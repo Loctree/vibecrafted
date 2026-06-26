@@ -2,6 +2,26 @@
 # 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. command deck
 set -euo pipefail
 
+_vc_source_launcher_ulimits() {
+  local script_dir candidate
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  for candidate in \
+    "$script_dir/../runtime/scripts/lib/ulimits.sh" \
+    "${VIBECRAFTED_ROOT:-}/runtime/scripts/lib/ulimits.sh" \
+    "${VIBECRAFTED_TOOLS_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/vibecrafted/tools}/vibecrafted-current/runtime/scripts/lib/ulimits.sh" \
+    "${VIBECRAFTED_HOME:-$HOME/.vibecrafted}/runtime/scripts/lib/ulimits.sh"; do
+    [[ -n "$candidate" && -r "$candidate" ]] || continue
+    # shellcheck disable=SC1090
+    source "$candidate"
+    vc_raise_launcher_limits
+    return 0
+  done
+  printf '[warn] launcher ulimit helper not found; continuing without rlimit raise\n' >&2
+  return 0
+}
+_vc_source_launcher_ulimits
+unset -f _vc_source_launcher_ulimits
+
 _expand_home_path() {
   local raw="${1:-}"
   case "$raw" in
@@ -12,8 +32,15 @@ _expand_home_path() {
 }
 
 crafted_home="$(_expand_home_path "${VIBECRAFTED_HOME:-$HOME/.vibecrafted}")"
+if [[ -n "${VIBECRAFTED_RUNTIME_HOME:-}" ]]; then
+  crafted_runtime_home="$(_expand_home_path "$VIBECRAFTED_RUNTIME_HOME")"
+elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
+  crafted_runtime_home="$(_expand_home_path "$XDG_DATA_HOME/vibecrafted")"
+else
+  crafted_runtime_home="$HOME/.local/share/vibecrafted"
+fi
 crafted_skills="$crafted_home/skills"
-crafted_tools="$crafted_home/tools/vibecrafted-current"
+crafted_tools="$(_expand_home_path "${VIBECRAFTED_TOOLS_HOME:-$crafted_runtime_home/tools}")/vibecrafted-current"
 
 _bold='\033[1m'
 _dim='\033[2m'
@@ -25,9 +52,9 @@ _cyan='\033[36m'
 _red='\033[31m'
 _reset='\033[0m'
 
-_agents=(claude codex gemini)
-_modes=(implement research review plan prompt observe await)
-_skills=(decorate delegate dou followup hydrate implement intents justdo marbles ownership partner polarize prune release research review scaffold workflow)
+_agents=(claude codex gemini agy junie grok)
+_modes=(implement research review plan prompt observe await stop)
+_skills=(audit decorate delegate dou followup hydrate implement intents justdo marbles ownership partner polarize prune release research review scaffold workflow)
 
 _script_repo_root() {
   local script_dir
@@ -35,9 +62,35 @@ _script_repo_root() {
   cd "$script_dir/.." && pwd
 }
 
+_package_resource_root() {
+  local script_root candidate
+  script_root="$(_script_repo_root)"
+  for candidate in \
+    "$script_root" \
+    "$script_root/vibecrafted-core/vibecrafted_core"; do
+    [[ -d "$candidate/runtime" && -d "$candidate/skills" ]] || continue
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  return 1
+}
+
+_prepend_repo_bin_path() {
+  local repo_source bin_dir
+  repo_source="$(_repo_source_root 2>/dev/null || _script_repo_root)"
+  bin_dir="$repo_source/bin"
+  [[ -d "$bin_dir" ]] || return 0
+  case ":${PATH:-}:" in
+    *":$bin_dir:"*) ;;
+    *) export PATH="$bin_dir${PATH:+:$PATH}" ;;
+  esac
+}
+
 _is_framework_source_root() {
   local candidate="${1:-}"
-  [[ -n "$candidate" && -f "$candidate/VERSION" && -f "$candidate/scripts/vibecrafted" && -d "$candidate/skills" ]]
+  [[ -n "$candidate" && -f "$candidate/VERSION" && -f "$candidate/scripts/vibecrafted" ]] || return 1
+  [[ -d "$candidate/skills" || -d "$candidate/vibecrafted-core/vibecrafted_core/skills" ]] || return 1
+  [[ -d "$candidate/runtime" || -d "$candidate/vibecrafted-core/vibecrafted_core/runtime" ]]
 }
 
 _repo_source_root() {
@@ -95,7 +148,10 @@ PY
 
 _has_agent() {
   local candidate="${1:-}"
-  [[ "$candidate" == "claude" || "$candidate" == "codex" || "$candidate" == "gemini" ]]
+  case "$candidate" in
+    claude|codex|gemini|agy|junie|grok) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 _has_mode() {
@@ -127,11 +183,17 @@ _is_marbles_control_subcommand() {
 _skill_candidates() {
   local skill="$1"
   local runtime="${2:-}"
-  local repo_source
+  local repo_source package_root
   repo_source="$(_repo_source_root 2>/dev/null || true)"
+  package_root="$(_package_resource_root 2>/dev/null || true)"
 
   if [[ -n "$repo_source" ]]; then
     printf '%s\n' "$repo_source/skills/${skill}/SKILL.md"
+    printf '%s\n' "$repo_source/vibecrafted-core/vibecrafted_core/skills/${skill}/SKILL.md"
+  fi
+
+  if [[ -n "$package_root" ]]; then
+    printf '%s\n' "$package_root/skills/${skill}/SKILL.md"
   fi
 
   if [[ -n "$runtime" ]]; then
@@ -155,25 +217,30 @@ _resolve_skill_path() {
     return 0
   done < <(_skill_candidates "$skill" "$runtime")
 
-  printf '%b[error]%b Could not find %s.\n' "$_red" "$_reset" "$skill" >&2
+  printf '%b✗%b Could not find %s.\n' "$_red" "$_reset" "$skill" >&2
   printf '  Expected one of:\n' >&2
   _skill_candidates "$skill" "$runtime" | sed 's/^/    - /' >&2
   return 1
 }
 
 _helper_candidates() {
-  local repo_source repo_helper
+  local repo_source repo_helper package_root
   repo_source="$(_repo_source_root 2>/dev/null || true)"
-  repo_helper="$(_script_repo_root)/skills/vc-agents/shell/vetcoders.sh"
+  package_root="$(_package_resource_root 2>/dev/null || true)"
+  repo_helper="$(_script_repo_root)/runtime/shell/vetcoders.sh"
   if [[ -n "$repo_source" ]]; then
-    printf '%s\n' "$repo_source/skills/vc-agents/shell/vetcoders.sh"
+    printf '%s\n' "$repo_source/runtime/shell/vetcoders.sh"
+    printf '%s\n' "$repo_source/vibecrafted-core/vibecrafted_core/runtime/shell/vetcoders.sh"
+  fi
+  if [[ -n "$package_root" ]]; then
+    printf '%s\n' "$package_root/runtime/shell/vetcoders.sh"
   fi
   # Prefer the staged control plane over the mutable shared skill store so a
   # freshly updated launcher cannot be shadowed by older installed helpers.
   printf '%s\n' \
-    "$crafted_tools/skills/vc-agents/shell/vetcoders.sh" \
+    "$crafted_tools/runtime/shell/vetcoders.sh" \
     "${XDG_CONFIG_HOME:-$HOME/.config}/vetcoders/vc-skills.sh" \
-    "$crafted_skills/vc-agents/shell/vetcoders.sh" \
+    "$crafted_skills/runtime/shell/vetcoders.sh" \
     "$repo_helper"
 }
 
@@ -193,7 +260,7 @@ _ensure_helpers_loaded() {
     source "$helper"
     return 0
   done < <(_helper_candidates)
-  printf '%b[error]%b Could not find the 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. helper layer.\n' "$_red" "$_reset" >&2
+  printf '%b✗%b Could not find the 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. helper layer.\n' "$_red" "$_reset" >&2
   printf '  Expected one of:\n' >&2
   _helper_candidates | sed 's/^/    - /' >&2
   return 1
@@ -215,7 +282,7 @@ _run_helper() {
     helper_real="$(_realpath_quiet "$resolved" 2>/dev/null || true)"
     self_real="$(_realpath_quiet "$self_path" 2>/dev/null || true)"
     if [[ -n "$helper_real" && -n "$self_real" && "$helper_real" == "$self_real" ]]; then
-      printf '%b[error]%b Helper %s resolved back to vibecrafted itself.\n' "$_red" "$_reset" "$helper" >&2
+      printf '%b✗%b Helper %s resolved back to vibecrafted itself.\n' "$_red" "$_reset" "$helper" >&2
       printf '  Add the missing function definition to vetcoders.sh instead of relying on PATH fallback.\n' >&2
       return 1
     fi
@@ -223,7 +290,13 @@ _run_helper() {
     return 0
   fi
 
-  printf '%b[error]%b Missing helper %s.\n' "$_red" "$_reset" "$helper" >&2
+  printf '%b✗%b Missing helper %s.\n' "$_red" "$_reset" "$helper" >&2
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    printf '  Non-interactive shells should use the standalone bin/vc-* wrappers.\n' >&2
+    printf '  Add this repo bin directory to PATH or run scripts/install-foundations.sh:\n' >&2
+    local path_literal="\$PATH"
+    printf '    export PATH="%s/bin:%s"\n' "$(_repo_source_root 2>/dev/null || _script_repo_root)" "$path_literal" >&2
+  fi
   return 1
 }
 
@@ -255,6 +328,85 @@ _control_plane_script() {
   return 1
 }
 
+_loop_script() {
+  local repo_source package_root candidate
+  repo_source="$(_repo_source_root 2>/dev/null || true)"
+  package_root="$(_package_resource_root 2>/dev/null || true)"
+  for candidate in \
+    "${repo_source:+$repo_source/runtime/scripts/vibecrafted-loop.sh}" \
+    "${repo_source:+$repo_source/vibecrafted-core/vibecrafted_core/runtime/scripts/vibecrafted-loop.sh}" \
+    "${package_root:+$package_root/runtime/scripts/vibecrafted-loop.sh}" \
+    "$crafted_tools/runtime/scripts/vibecrafted-loop.sh" \
+    "$(_script_repo_root)/runtime/scripts/vibecrafted-loop.sh"; do
+    [[ -n "$candidate" && -f "$candidate" ]] || continue
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  return 1
+}
+
+_cron_script() {
+  local repo_source package_root candidate
+  repo_source="$(_repo_source_root 2>/dev/null || true)"
+  package_root="$(_package_resource_root 2>/dev/null || true)"
+  for candidate in \
+    "${repo_source:+$repo_source/runtime/scripts/vibecrafted-cron.sh}" \
+    "${repo_source:+$repo_source/vibecrafted-core/vibecrafted_core/runtime/scripts/vibecrafted-cron.sh}" \
+    "${package_root:+$package_root/runtime/scripts/vibecrafted-cron.sh}" \
+    "$crafted_tools/runtime/scripts/vibecrafted-cron.sh" \
+    "$(_script_repo_root)/runtime/scripts/vibecrafted-cron.sh"; do
+    [[ -n "$candidate" && -f "$candidate" ]] || continue
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  return 1
+}
+
+_core_module_dir() {
+  _dispatcher_core_dir
+}
+
+_dispatcher_core_dir() {
+  local repo_source candidate
+  repo_source="$(_repo_source_root 2>/dev/null || true)"
+  for candidate in \
+    "${repo_source:+$repo_source/vibecrafted-core}" \
+    "${repo_source:+$repo_source/vibecrafted-core/vibecrafted_core/..}" \
+    "$crafted_tools/vibecrafted-core" \
+    "$(_script_repo_root)/vibecrafted-core" \
+    "$(_script_repo_root)/.."; do
+    [[ -n "$candidate" && -f "$candidate/vibecrafted_core/dispatcher.py" ]] || continue
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  return 1
+}
+
+# Resolve the interpreter that owns vibecrafted_core by reading the shebang
+# from the uv-tool shim on PATH, since it carries the correct uv python.
+_vibecrafted_python() {
+  local resolved shebang py
+  if [[ -n "${VIBECRAFTED_PYTHON:-}" && -x "$VIBECRAFTED_PYTHON" ]]; then
+    printf '%s\n' "$VIBECRAFTED_PYTHON"
+    return 0
+  fi
+  resolved="$(command -v vibecrafted 2>/dev/null || true)"
+  if [[ -n "$resolved" && -f "$resolved" ]]; then
+    shebang="$(head -n 1 "$resolved" 2>/dev/null || true)"
+    if [[ "$shebang" =~ ^#\! ]]; then
+      py="${shebang#\#!}"
+      # Strip leading/trailing whitespace
+      py="${py#"${py%%[![:space:]]*}"}"
+      py="${py%"${py##*[![:space:]]}"}"
+      if [[ -x "$py" ]]; then
+        printf '%s\n' "$py"
+        return 0
+      fi
+    fi
+  fi
+  command -v python3 2>/dev/null || command -v python 2>/dev/null || printf 'python3\n'
+}
+
 _sync_control_plane_best_effort() {
   local script_path
   script_path="$(_control_plane_script 2>/dev/null || true)"
@@ -283,6 +435,7 @@ _is_help_flag() {
 
 _skill_summary() {
   case "$1" in
+    audit) printf 'READ-ONLY falsification of a completed plan or multi-task implementation.\n' ;;
     decorate) printf 'Visual finishing and UX coherence pass.\n' ;;
     delegate) printf 'Native in-session subagent delegation.\n' ;;
     dou) printf 'Definition of Undone audit across the product surface.\n' ;;
@@ -305,6 +458,15 @@ _skill_summary() {
   esac
 }
 
+_skill_version() {
+  case "$1" in
+    audit) printf '1.0.0\n' ;;
+    followup) printf '2.2.0\n' ;;
+    review) printf '2.0.0\n' ;;
+    *) return 1 ;;
+  esac
+}
+
 _print_common_skill_flags() {
   printf '%bCommon flags:%b\n' "$_bold" "$_reset"
   printf '  -p, --prompt <text>            Inline prompt\n'
@@ -320,6 +482,7 @@ _print_skill_specific_flags() {
       ;;
     polarize)
       printf '\n%bSkill-specific flags:%b\n' "$_bold" "$_reset"
+      printf '  --count <n>                    Polarize loop count; same loop runtime as marbles\n'
       printf '  --task <text>                  Run loct prism preflight and inject the payload\n'
       printf '  --no-aicx                      Opt out of AICX evidence for the prism preflight\n'
       ;;
@@ -333,6 +496,7 @@ _print_skill_specific_flags() {
 }
 
 _print_ship_path() {
+  printf '  %bvc-ship codex --prompt "Run the full lifecycle"%b\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted dou claude --prompt "Audit launch readiness"%b\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted decorate codex --prompt "Polish the release surface"%b\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted hydrate codex --prompt "Package the product"%b\n' "$_cyan" "$_reset"
@@ -341,9 +505,10 @@ _print_ship_path() {
 
 cmd_skill_help() {
   local skill="$1"
-  local agent="${2:-<claude|codex|gemini>}"
+  local agent="${2:-<claude|codex|gemini|agy|junie|grok>}"
   local wrapper="vc-$skill"
   local display_skill="$skill"
+  local version=""
 
   if [[ "$skill" == "research" ]]; then
     agent=""
@@ -356,6 +521,10 @@ cmd_skill_help() {
   printf '\n'
   printf '%b⚒%b  %b%s%b\n' "$_copper" "$_reset" "$_bold" "$display_skill" "$_reset"
   printf '%b─────────────────────────────────────────%b\n' "$_steel" "$_reset"
+  version="$(_skill_version "$skill" 2>/dev/null || true)"
+  if [[ -n "$version" ]]; then
+    printf '  version %s\n' "$version"
+  fi
   printf '  %s' "$(_skill_summary "$skill")"
   printf '\n'
   printf '%bUsage:%b\n' "$_bold" "$_reset"
@@ -379,6 +548,10 @@ cmd_skill_help() {
   printf '\n'
   printf '%bExamples:%b\n' "$_bold" "$_reset"
   case "$skill" in
+    audit)
+      printf '  vibecrafted audit codex --prompt "Verify this completed plan against runtime truth"\n'
+      printf '  vc-audit claude --file /path/to/completed-plan.md\n'
+      ;;
     implement)
       printf '  vibecrafted implement codex --prompt "Ship the feature"\n'
       printf '  vc-implement claude --file /path/to/brief.md\n'
@@ -435,7 +608,7 @@ cmd_agent_help() {
   printf '  Plan-based helper modes for %s.\n' "$agent"
   printf '\n'
   printf '%bUsage:%b\n' "$_bold" "$_reset"
-  printf '  vibecrafted %s <implement|research|review|plan|prompt|observe|await> [args]\n' "$agent"
+  printf '  vibecrafted %s <implement|research|review|plan|prompt|observe|await|stop> [args]\n' "$agent"
   printf '\n'
   printf '%bModes:%b\n' "$_bold" "$_reset"
   printf '  implement <plan.md>            Execute a plan file\n'
@@ -445,12 +618,14 @@ cmd_agent_help() {
   printf '  prompt    <plan.md>            Free-form prompt with plan context\n'
   printf '  observe   --last               Check the last report or transcript\n'
   printf '  await     --last               Wait for metadata completion + summary\n'
+  printf '  stop      --run-id <id>        TERM the launcher process group and mark stopped\n'
   printf '\n'
   printf '%bExamples:%b\n' "$_bold" "$_reset"
   printf '  vibecrafted %s implement .vibecrafted/plans/my-plan.md\n' "$agent"
   printf '  vibecrafted %s research .vibecrafted/plans/my-plan.md\n' "$agent"
   printf '  vibecrafted %s observe --last\n' "$agent"
   printf '  vibecrafted %s await --last\n' "$agent"
+  printf '  vibecrafted %s stop --run-id <id>\n' "$agent"
   printf '\n'
 }
 
@@ -458,7 +633,7 @@ cmd_start_help() {
   printf '\n'
   printf '%b⚒%b  %bstart%b\n' "$_copper" "$_reset" "$_bold" "$_reset"
   printf '%b─────────────────────────────────────────%b\n' "$_steel" "$_reset"
-  printf '  Start the operator Zellij session (default board: operator).\n'
+  printf '  Start the operator vc-frame session (default board: operator).\n'
   printf '\n'
   printf '%bUsage:%b\n' "$_bold" "$_reset"
   printf '  vibecrafted start\n'
@@ -472,7 +647,7 @@ cmd_start_help() {
   printf '  vc-start operator\n'
   printf '  vc-start resume\n'
   printf '\n'
-  printf '  Direct %bvc-<workflow> <agent>%b calls outside Zellij auto-enter the\n' "$_cyan" "$_reset"
+  printf '  Direct %bvc-<workflow> <agent>%b calls outside vc-frame auto-enter the\n' "$_cyan" "$_reset"
   printf '  operator session and run the workflow in a new tab.\n'
   printf '\n'
 }
@@ -481,14 +656,14 @@ cmd_dashboard_help() {
   printf '\n'
   printf '%b⚒%b  %bdashboard%b\n' "$_copper" "$_reset" "$_bold" "$_reset"
   printf '%b─────────────────────────────────────────%b\n' "$_steel" "$_reset"
-  printf '  Thin shim over native Zellij for operator session management.\n'
+  printf '  Thin shim over native vc-frame for operator session management.\n'
   printf '\n'
   printf '%bUsage:%b\n' "$_bold" "$_reset"
   printf '  vibecrafted dashboard [layout]          Open/switch to a dashboard layout\n'
-  printf '  vibecrafted dashboard ls                List active Zellij sessions\n'
-  printf '  vibecrafted dashboard switch <name>     Switch session (inside Zellij) or attach (outside)\n'
-  printf '  vibecrafted dashboard attach <name>     Attach to a session from outside Zellij\n'
-  printf '  vibecrafted dashboard kill <name>       Kill a Zellij session\n'
+  printf '  vibecrafted dashboard ls                List active vc-frame sessions\n'
+  printf '  vibecrafted dashboard switch <name>     Switch session (inside vc-frame) or attach (outside)\n'
+  printf '  vibecrafted dashboard attach <name>     Attach to a session from outside vc-frame\n'
+  printf '  vibecrafted dashboard kill <name>       Kill a vc-frame session\n'
   printf '  vibecrafted dashboard gc [flags]        Prune dead sessions and optionally stale detached ones\n'
   printf '\n'
   printf '%bLayouts:%b  dashboard (default), marbles, workflow, research, operator\n' "$_bold" "$_reset"
@@ -502,6 +677,80 @@ cmd_dashboard_help() {
   printf '\n'
 }
 
+cmd_loop_help() {
+  printf '\n'
+  printf '%b⚒%b  %bloop%b\n' "$_copper" "$_reset" "$_bold" "$_reset"
+  printf '%b─────────────────────────────────────────%b\n' "$_steel" "$_reset"
+  printf '  Interactive Agent-Operator continuation plus async worker await chaining.\n'
+  printf '\n'
+  printf '%bUsage:%b\n' "$_bold" "$_reset"
+  printf '  vibecrafted loop start --prompt "Conduct this dispatch to stop point"\n'
+  printf '  vibecrafted loop start --file /path/to/master-dispatch.md --completion-promise READY\n'
+  printf '  vibecrafted loop next\n'
+  printf '  vibecrafted loop complete --promise READY\n'
+  printf '  vibecrafted loop await-run --run-id wflw-123456-789 --then-cmd '"'"'vibecrafted workflow codex --file next.md'"'"'\n'
+  printf '  vc-loop status\n'
+  printf '\n'
+  printf '%bState:%b\n' "$_bold" "$_reset"
+  printf '  Default state file: <repo-root>/.vibecrafted/operator-loop.local.md\n'
+  printf '  Local state is ignored by git via /.vibecrafted.\n'
+  printf '\n'
+  printf '%bSafety:%b\n' "$_bold" "$_reset"
+  printf '  --then-cmd is an Operator-approved argv command executed after a successful await.\n'
+  printf '  Do not use it for push/deploy/publish unless the active plan explicitly says so.\n'
+  printf '\n'
+  printf '%bWhy:%b\n' "$_bold" "$_reset"
+  printf '  The front door stays small; the runtime script owns state, iteration,\n'
+  printf '  completion promises, and background await chains for operator sessions.\n'
+  printf '\n'
+}
+
+cmd_cron_help() {
+  printf '\n'
+  printf '%b⚒%b  %bcron%b\n' "$_copper" "$_reset" "$_bold" "$_reset"
+  printf '%b─────────────────────────────────────────%b\n' "$_steel" "$_reset"
+  printf '  Cron-safe LOOP heartbeat backed by Vibecrafted Core.\n'
+  printf '  Captures Loctree + AICX context and can resume an operator-approved next command after an idle window.\n'
+  printf '\n'
+  printf '%bUsage:%b\n' "$_bold" "$_reset"
+  printf '  vibecrafted cron tick [--root <repo>] [--after-idle-minutes 10] [--then-cmd <cmd>]\n'
+  printf '  vibecrafted cron line [--root <repo>] [--every-minutes 10] [--then-cmd <cmd>]\n'
+  printf '  vc-cron tick --root /path/to/repo --no-context\n'
+  printf '\n'
+  printf '%bReal crontab line:%b\n' "$_bold" "$_reset"
+  printf '  vibecrafted cron line --root /path/to/repo --every-minutes 10 --then-cmd '"'"'vibecrafted loop next'"'"'\n'
+  printf '\n'
+  printf '%bSafety:%b\n' "$_bold" "$_reset"
+  printf '  tick refuses hard-stop commands such as push, deploy, publish, release, reset, checkout --, and rm -rf.\n'
+  printf '  Runtime shell is only a wrapper; implementation lives in vibecrafted-core.\n'
+  printf '\n'
+}
+
+cmd_dispatch_help() {
+  printf '\n'
+  printf '%b⚒%b  %bdispatch%b\n' "$_copper" "$_reset" "$_bold" "$_reset"
+  printf '%b─────────────────────────────────────────%b\n' "$_steel" "$_reset"
+  printf '  Run a vibecrafted.dispatch.v1 TOML plan through the deterministic supervisor.\n'
+  printf '  Also preserves dispatch run for one-worker async lifecycle supervision.\n'
+  printf '  dispatch run owns process spawn, transcript capture, artifact validation, and exit status.\n'
+  printf '\n'
+  printf '%bUsage:%b\n' "$_bold" "$_reset"
+  printf '  vibecrafted dispatch <plan.dispatch.toml> [--doctor|--dry-run|--json|--resume <run-id>]\n'
+  printf '  vibecrafted dispatch run --run-id <id> --root <path> --report <path> --transcript <path> -- <command> [args]\n'
+  printf '\n'
+  printf '%bExamples:%b\n' "$_bold" "$_reset"
+  printf '  vibecrafted dispatch analyzer-truth.dispatch.toml --doctor\n'
+  printf '  vibecrafted dispatch analyzer-truth.dispatch.toml --dry-run --json\n'
+  printf '  vibecrafted dispatch run --run-id demo --root . --report .vibecrafted/report.md --transcript .vibecrafted/trace.log --json -- bash worker.sh\n'
+  printf '\n'
+  printf '%bContract:%b\n' "$_bold" "$_reset"
+  printf '  --doctor validates only and exits non-zero on dispatch-doctor errors.\n'
+  printf '  --dry-run renders every worker prompt under reports_dir/dry-run without launching.\n'
+  printf '  Full dispatch writes tracker.md, journal.md, handoff.md, and dispatch-result.json.\n'
+  printf '  Exit code is the worker exit code when the worker fails.\n'
+  printf '  Exit code 2 means the worker exited cleanly but the artifact contract failed.\n'
+  printf '\n'
+}
 cmd_gui_help() {
   printf '\n'
   printf '%b⚒%b  %bgui%b\n' "$_copper" "$_reset" "$_bold" "$_reset"
@@ -547,7 +796,7 @@ cmd_resume_help() {
   printf '  Resume an existing agent session.\n'
   printf '\n'
   printf '%bUsage:%b\n' "$_bold" "$_reset"
-  printf '  vibecrafted resume <claude|codex|gemini> --session <session_id> [flags]\n'
+  printf '  vibecrafted resume <claude|codex|gemini|agy|junie|grok> --session <session_id> [flags]\n'
   printf '\n'
   printf '%bExamples:%b\n' "$_bold" "$_reset"
   printf '  vibecrafted resume claude --session abc123\n'
@@ -564,8 +813,8 @@ cmd_init_help() {
   printf '  Start an interactive repository orientation session with an agent.\n'
   printf '\n'
   printf '%bUsage:%b\n' "$_bold" "$_reset"
-  printf '  vibecrafted init [claude|codex|gemini]\n'
-  printf '  vc-init [claude|codex|gemini]\n'
+  printf '  vibecrafted init [claude|codex|gemini|agy|junie|grok]\n'
+  printf '  vc-init [claude|codex|gemini|agy|junie|grok]\n'
   printf '\n'
   printf '%bExamples:%b\n' "$_bold" "$_reset"
   printf '  vibecrafted init claude\n'
@@ -633,6 +882,27 @@ cmd_version_help() {
   printf '\n'
 }
 
+cmd_server_help() {
+  printf '\n'
+  printf '%b⚒%b  %bserver%b\n' "$_copper" "$_reset" "$_bold" "$_reset"
+  printf '%b─────────────────────────────────────────%b\n' "$_steel" "$_reset"
+  printf '  Manage the local control-plane viewer server.\n'
+  printf '\n'
+  printf '%bUsage:%b\n' "$_bold" "$_reset"
+  printf '  vibecrafted server [start|stop|status|open|doctor] [options]\n'
+  printf '\n'
+  printf '%bOptions:%b\n' "$_bold" "$_reset"
+  printf '  --port, -p <port>  Specify the port (default: 3024)\n'
+  printf '  --host, -h <host>  Specify the host (default: 127.0.0.1)\n'
+  printf '\n'
+  printf '%bExamples:%b\n' "$_bold" "$_reset"
+  printf '  vibecrafted server start --port 3024\n'
+  printf '  vibecrafted server status\n'
+  printf '  vibecrafted server stop\n'
+  printf '\n'
+}
+
+
 cmd_telemetry_help() {
   printf '\n'
   printf '%b⚒%b  %btelemetry%b\n' "$_copper" "$_reset" "$_bold" "$_reset"
@@ -640,8 +910,8 @@ cmd_telemetry_help() {
   printf '  Smoke the marbles telemetry path through the installed command deck.\n'
   printf '\n'
   printf '%bUsage:%b\n' "$_bold" "$_reset"
-  printf '  telemetry smoke [--agent <claude|codex|gemini>] [--count <n>] [--root <path>] [--no-watch|--watch]\n'
-  printf '  vibecrafted telemetry smoke [--agent <claude|codex|gemini>] [--count <n>] [--root <path>] [--no-watch|--watch]\n'
+  printf '  telemetry smoke [--agent <claude|codex|gemini|agy|junie|grok>] [--count <n>] [--root <path>] [--no-watch|--watch]\n'
+  printf '  vibecrafted telemetry smoke [--agent <claude|codex|gemini|agy|junie|grok>] [--count <n>] [--root <path>] [--no-watch|--watch]\n'
   printf '\n'
   printf '%bExamples:%b\n' "$_bold" "$_reset"
   printf '  telemetry smoke --count 1 --no-watch\n'
@@ -747,7 +1017,7 @@ cmd_telemetry_smoke() {
         return 0
         ;;
       *)
-        printf '%b[error]%b Unknown telemetry smoke flag: %s\n' "$_red" "$_reset" "$1" >&2
+        printf '%b✗%b Unknown telemetry smoke flag: %s\n' "$_red" "$_reset" "$1" >&2
         printf '\n' >&2
         cmd_telemetry_help >&2
         return 1
@@ -757,7 +1027,7 @@ cmd_telemetry_smoke() {
   done
 
   _has_agent "$agent" || {
-    printf '%b[error]%b Unknown agent: %s\n' "$_red" "$_reset" "$agent" >&2
+    printf '%b✗%b Unknown agent: %s\n' "$_red" "$_reset" "$agent" >&2
     return 1
   }
   _ensure_helpers_loaded || return 1
@@ -794,7 +1064,7 @@ cmd_telemetry() {
       cmd_telemetry_smoke "$@"
       ;;
     *)
-      printf '%b[error]%b Unknown telemetry subcommand: %s\n' "$_red" "$_reset" "$subcommand" >&2
+      printf '%b✗%b Unknown telemetry subcommand: %s\n' "$_red" "$_reset" "$subcommand" >&2
       printf '\n' >&2
       cmd_telemetry_help >&2
       return 1
@@ -852,7 +1122,7 @@ cmd_gui() {
   fi
   gui_script="$(_installer_gui_script 2>/dev/null || true)"
   [[ -n "$gui_script" ]] || {
-    printf '%b[error]%b installer_gui.py not found.\n' "$_red" "$_reset" >&2
+    printf '%b✗%b installer_gui.py not found.\n' "$_red" "$_reset" >&2
     return 1
   }
   repo_source="$(_repo_source_root 2>/dev/null || true)"
@@ -863,6 +1133,362 @@ cmd_gui() {
   fi
   python3 "$gui_script" --source "$repo_source" "$@"
 }
+
+cmd_server() {
+  local verb="${1:-help}"
+  shift || true
+
+  if [[ "$verb" == "-h" || "$verb" == "--help" || "$verb" == "help" ]]; then
+    cmd_server_help
+    return 0
+  fi
+
+  case "$verb" in
+    start)
+      local port="3024"
+      local host="127.0.0.1"
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --port|-p)
+            port="$2"
+            shift 2
+            ;;
+          --host|-h)
+            host="$2"
+            shift 2
+            ;;
+          *)
+            shift
+            ;;
+        esac
+      done
+
+      # 1. Check if already running
+      local pid_file="$HOME/.vibecrafted/server/server.pid"
+      local status_file="$HOME/.vibecrafted/server/status.json"
+      if [[ -f "$pid_file" ]]; then
+        local existing_pid
+        existing_pid=$(cat "$pid_file" 2>/dev/null || true)
+        if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
+          # Check health
+          local actual_host="127.0.0.1"
+          local actual_port="3024"
+          if [[ -f "$status_file" ]]; then
+            actual_host=$(python3 -c "import json; print(json.load(open('$status_file')).get('host', '127.0.0.1'))" 2>/dev/null || echo "127.0.0.1")
+            actual_port=$(python3 -c "import json; print(json.load(open('$status_file')).get('port', '3024'))" 2>/dev/null || echo "3024")
+          fi
+          if python3 -c "import urllib.request; urllib.request.urlopen('http://$actual_host:$actual_port/api/control/state', timeout=1.0)" >/dev/null 2>&1; then
+            printf "Server is already running (PID %s) at http://%s:%s\n" "$existing_pid" "$actual_host" "$actual_port"
+            return 0
+          else
+            # Stale PID or unhealthy - stop/cleanup
+            printf "Unhealthy or stale server process found at PID %s. Cleaning up...\n" "$existing_pid"
+            kill "$existing_pid" 2>/dev/null || true
+            sleep 0.5
+            kill -9 "$existing_pid" 2>/dev/null || true
+            rm -f "$pid_file"
+          fi
+        else
+          rm -f "$pid_file"
+        fi
+      fi
+
+      # 2. Pre-check port sanity
+      if ! python3 -c "import socket; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('$host', $port)); s.close()" 2>/dev/null; then
+        printf "%b✗%b Port %s is already in use.\n" "$_red" "$_reset" "$port" >&2
+        return 1
+      fi
+
+      # 3. Locate binary & site root
+      local server_bin="$HOME/.local/bin/vc-server"
+      if [[ ! -f "$server_bin" ]]; then
+        printf "%b✗%b vc-server binary not found at %s. Please run 'make install-all' or 'make install-server' first.\n" "$_red" "$_reset" "$server_bin" >&2
+        return 1
+      fi
+
+      local site_root="${VIBECRAFTED_RUNTIME_HOME:-$HOME/.local/share/vibecrafted}/server/site"
+      if [[ ! -d "$site_root" ]]; then
+        printf "%b✗%b site assets directory not found at %s. Please run 'make install-all' or 'make install-server' first.\n" "$_red" "$_reset" "$site_root" >&2
+        return 1
+      fi
+
+      # 4. Start process
+      mkdir -p "$HOME/.vibecrafted/server"
+      printf "Starting local control-plane viewer at http://%s:%s...\n" "$host" "$port"
+      
+      nohup env VC_SERVER_ADDR="$host:$port" \
+                VC_SERVER_SITE_ROOT="$site_root" \
+                VIBECRAFTED_HOME="${VIBECRAFTED_HOME:-$HOME/.vibecrafted}" \
+                "$server_bin" > "$HOME/.vibecrafted/server/server.log" 2>&1 < /dev/null &
+      local server_pid=$!
+      echo "$server_pid" > "$pid_file"
+
+      # Write initial status.json
+      cat <<EOF > "$status_file"
+{
+  "pid": $server_pid,
+  "host": "$host",
+  "port": $port,
+  "started_at": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+  "status": "starting"
+}
+EOF
+
+      # 5. Wait for health
+      local timeout=15
+      local elapsed=0
+      local healthy=0
+      while [[ $elapsed -lt 30 ]]; do
+        if ! kill -0 "$server_pid" 2>/dev/null; then
+          printf "%b✗%b Server process died immediately. Check log at %s/server.log\n" "$_red" "$_reset" "$HOME/.vibecrafted/server" >&2
+          python3 -c "import json, os; p='$status_file'; d=json.load(open(p)) if os.path.exists(p) else {}; d['status']='failed'; json.dump(d, open(p, 'w'))"
+          return 1
+        fi
+        if python3 -c "import urllib.request; urllib.request.urlopen('http://$host:$port/api/control/state', timeout=1.0)" >/dev/null 2>&1; then
+          healthy=1
+          break
+        fi
+        sleep 0.5
+        elapsed=$((elapsed + 1))
+      done
+
+      if [[ $healthy -eq 1 ]]; then
+        printf "%b✓%b Server is up and healthy at http://%s:%s\n" "$_green" "$_reset" "$host" "$port"
+        python3 -c "import json, os; p='$status_file'; d=json.load(open(p)) if os.path.exists(p) else {}; d['status']='running'; json.dump(d, open(p, 'w'))"
+        return 0
+      else
+        printf "%b✗%b Server started but failed health check at http://%s:%s/api/control/state after %s seconds.\n" "$_red" "$_reset" "$host" "$port" "$timeout" >&2
+        kill "$server_pid" 2>/dev/null || true
+        rm -f "$pid_file"
+        python3 -c "import json, os; p='$status_file'; d=json.load(open(p)) if os.path.exists(p) else {}; d['status']='failed'; json.dump(d, open(p, 'w'))"
+        return 1
+      fi
+      ;;
+    stop)
+      local pid_file="$HOME/.vibecrafted/server/server.pid"
+      local status_file="$HOME/.vibecrafted/server/status.json"
+      if [[ ! -f "$pid_file" ]]; then
+        printf "Server is not running.\n"
+        if [[ -f "$status_file" ]]; then
+          python3 -c "import json, os; p='$status_file'; d=json.load(open(p)) if os.path.exists(p) else {}; d['status']='stopped'; d['pid']=None; json.dump(d, open(p, 'w'))"
+        fi
+        return 0
+      fi
+
+      local pid
+      pid=$(cat "$pid_file" 2>/dev/null || true)
+      if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+        printf "Server is not running.\n"
+        rm -f "$pid_file"
+        if [[ -f "$status_file" ]]; then
+          python3 -c "import json, os; p='$status_file'; d=json.load(open(p)) if os.path.exists(p) else {}; d['status']='stopped'; d['pid']=None; json.dump(d, open(p, 'w'))"
+        fi
+        return 0
+      fi
+
+      printf "Stopping server (PID %s)...\n" "$pid"
+      kill -15 "$pid" 2>/dev/null || true
+
+      local elapsed=0
+      local exited=0
+      while [[ $elapsed -lt 50 ]]; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+          exited=1
+          break
+        fi
+        sleep 0.1
+        elapsed=$((elapsed + 1))
+      done
+
+      if [[ $exited -eq 0 ]]; then
+        printf "Server did not exit on SIGTERM, sending SIGKILL...\n"
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+
+      rm -f "$pid_file"
+      if [[ -f "$status_file" ]]; then
+        python3 -c "import json, os; p='$status_file'; d=json.load(open(p)) if os.path.exists(p) else {}; d['status']='stopped'; d['pid']=None; json.dump(d, open(p, 'w'))"
+      fi
+      printf "%b✓%b Server stopped.\n" "$_green" "$_reset"
+      return 0
+      ;;
+    status)
+      local pid_file="$HOME/.vibecrafted/server/server.pid"
+      local status_file="$HOME/.vibecrafted/server/status.json"
+      local pid=""
+      local host="127.0.0.1"
+      local port="3024"
+
+      if [[ -f "$status_file" ]]; then
+        host=$(python3 -c "import json; print(json.load(open('$status_file')).get('host', '127.0.0.1'))" 2>/dev/null || echo "127.0.0.1")
+        port=$(python3 -c "import json; print(json.load(open('$status_file')).get('port', '3024'))" 2>/dev/null || echo "3024")
+      fi
+
+      if [[ -f "$pid_file" ]]; then
+        pid=$(cat "$pid_file" 2>/dev/null || true)
+      fi
+
+      if [[ -z "$pid" ]]; then
+        printf "Status: STOPPED\n"
+        return 0
+      fi
+
+      if ! kill -0 "$pid" 2>/dev/null; then
+        printf "Status: STALE-PID (Process %s is dead, but pidfile exists)\n" "$pid"
+        return 0
+      fi
+
+      if python3 -c "import urllib.request; urllib.request.urlopen('http://$host:$port/api/control/state', timeout=1.0)" >/dev/null 2>&1; then
+        printf "Status: RUNNING (PID %s, listening on http://%s:%s)\n" "$pid" "$host" "$port"
+        return 0
+      else
+        printf "Status: UNHEALTHY (PID %s is active, but http://%s:%s/api/control/state is not responding)\n" "$pid" "$host" "$port"
+        return 0
+      fi
+      ;;
+    open)
+      local status_file="$HOME/.vibecrafted/server/status.json"
+      local host="127.0.0.1"
+      local port="3024"
+      if [[ -f "$status_file" ]]; then
+        host=$(python3 -c "import json; print(json.load(open('$status_file')).get('host', '127.0.0.1'))" 2>/dev/null || echo "127.0.0.1")
+        port=$(python3 -c "import json; print(json.load(open('$status_file')).get('port', '3024'))" 2>/dev/null || echo "3024")
+      fi
+
+      if python3 -c "import urllib.request; urllib.request.urlopen('http://$host:$port/api/control/state', timeout=1.0)" >/dev/null 2>&1; then
+        printf "Opening http://%s:%s/ in browser...\n" "$host" "$port"
+        if command -v open >/dev/null 2>&1; then
+          open "http://$host:$port/"
+        elif command -v xdg-open >/dev/null 2>&1; then
+          xdg-open "http://$host:$port/"
+        else
+          printf "Please open http://%s:%s/ manually.\n" "$host" "$port"
+        fi
+        return 0
+      else
+        printf "%b✗%b Server is not running or unhealthy. Start it first with 'vibecrafted server start'.\n" "$_red" "$_reset" >&2
+        return 1
+      fi
+      ;;
+    doctor)
+      local has_errors=0
+      printf "Checking vibecrafted-server installation and runtime health...\n"
+
+      # 1. Binary check
+      local server_bin="$HOME/.local/bin/vc-server"
+      if [[ -f "$server_bin" ]]; then
+        if [[ -x "$server_bin" ]]; then
+          printf "  [%b✓%b] Binary present and executable at %s\n" "$_green" "$_reset" "$server_bin"
+        else
+          printf "  [%b✗%b] Binary at %s is not executable\n" "$_red" "$_reset" "$server_bin"
+          has_errors=1
+        fi
+      else
+        printf "  [%b✗%b] Binary missing at %s\n" "$_red" "$_reset" "$server_bin"
+        has_errors=1
+      fi
+      local compat_server_bin="$HOME/.local/bin/vibecrafted-server-web"
+      if [[ -f "$compat_server_bin" ]]; then
+        printf "  [%b✓%b] Compatibility binary present at %s\n" "$_green" "$_reset" "$compat_server_bin"
+      else
+        printf "  [%b!%b] Compatibility binary missing at %s\n" "$_yellow" "$_reset" "$compat_server_bin"
+      fi
+
+      # 2. Site root & Fonts check
+      local site_root="${VIBECRAFTED_RUNTIME_HOME:-$HOME/.local/share/vibecrafted}/server/site"
+      if [[ -d "$site_root" ]]; then
+        printf "  [%b✓%b] Site root present at %s\n" "$_green" "$_reset" "$site_root"
+        if [[ -d "$site_root/fonts" ]]; then
+          local font_count
+          font_count=$(find "$site_root/fonts" -type f | wc -l | tr -d ' ')
+          if [[ "$font_count" -gt 0 ]]; then
+            printf "  [%b✓%b] Fonts present in %s/fonts (%s files)\n" "$_green" "$_reset" "$site_root" "$font_count"
+          else
+            printf "  [%b✗%b] Fonts directory is empty: %s/fonts\n" "$_red" "$_reset" "$site_root"
+            has_errors=1
+          fi
+        else
+          printf "  [%b✗%b] Fonts directory missing at %s/fonts\n" "$_red" "$_reset" "$site_root"
+          has_errors=1
+        fi
+      else
+        printf "  [%b✗%b] Site root missing at %s\n" "$_red" "$_reset" "$site_root"
+        has_errors=1
+      fi
+
+      # 3. Control plane check
+      local cp_dir="${VIBECRAFTED_HOME:-$HOME/.vibecrafted}/control_plane"
+      if [[ -d "$cp_dir" ]]; then
+        printf "  [%b✓%b] Control plane directory exists and is readable at %s\n" "$_green" "$_reset" "$cp_dir"
+      else
+        printf "  [%b!%b] Control plane directory not found at %s (this is fine; it will be created when runs start)\n" "$_yellow" "$_reset" "$cp_dir"
+      fi
+
+      # 4. Pid-vs-http coherence check
+      local pid_file="$HOME/.vibecrafted/server/server.pid"
+      local status_file="$HOME/.vibecrafted/server/status.json"
+      local pid=""
+      local host="127.0.0.1"
+      local port="3024"
+
+      if [[ -f "$status_file" ]]; then
+        host=$(python3 -c "import json; print(json.load(open('$status_file')).get('host', '127.0.0.1'))" 2>/dev/null || echo "127.0.0.1")
+        port=$(python3 -c "import json; print(json.load(open('$status_file')).get('port', '3024'))" 2>/dev/null || echo "3024")
+      fi
+
+      if [[ -f "$pid_file" ]]; then
+        pid=$(cat "$pid_file" 2>/dev/null || true)
+      fi
+
+      if [[ -n "$pid" ]]; then
+        local pid_alive=0
+        if kill -0 "$pid" 2>/dev/null; then
+          pid_alive=1
+          printf "  [%b✓%b] Server PID %s is active\n" "$_green" "$_reset" "$pid"
+        else
+          printf "  [%b✗%b] Stale PID file: process %s is dead\n" "$_red" "$_reset" "$pid"
+          has_errors=1
+        fi
+        
+        if python3 -c "import urllib.request; urllib.request.urlopen('http://$host:$port/api/control/state', timeout=1.0)" >/dev/null 2>&1; then
+          printf "  [%b✓%b] HTTP server is healthy and responding at http://%s:%s\n" "$_green" "$_reset" "$host" "$port"
+          if [[ $pid_alive -eq 0 ]]; then
+            printf "  [%b✗%b] Split brain: HTTP responds but PID is dead/mismatched\n" "$_red" "$_reset"
+            has_errors=1
+          fi
+        else
+          if [[ $pid_alive -eq 1 ]]; then
+            printf "  [%b✗%b] Process %s is running but HTTP health check at http://%s:%s/api/control/state is not responding\n" "$_red" "$_reset" "$pid" "$host" "$port"
+            has_errors=1
+          else
+            printf "  [i] Server is stopped (cleaned up)\n"
+          fi
+        fi
+      else
+        printf "  [i] Server is stopped (no pid file)\n"
+        if ! python3 -c "import socket; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', 3024)); s.close()" 2>/dev/null; then
+          printf "  [%b!%b] Port 3024 is in use by another process (non-fatal, but 'vibecrafted server start' without custom port will fail)\n" "$_yellow" "$_reset"
+        else
+          printf "  [%b✓%b] Default port 3024 is free\n" "$_green" "$_reset"
+        fi
+      fi
+
+      if [[ $has_errors -eq 0 ]]; then
+        printf "\n%b✓%b Server doctor check passed.\n" "$_green" "$_reset"
+        return 0
+      else
+        printf "\n%b✗%b Server doctor check failed.\n" "$_red" "$_reset" >&2
+        return 1
+      fi
+      ;;
+    *)
+      printf "%b✗%b Unknown server action: %s\n" "$_red" "$_reset" "$verb" >&2
+      cmd_server_help >&2
+      return 1
+      ;;
+  esac
+}
+
 
 cmd_tui() {
   local tui_dir manifest_path binary_path external_binary deck_path state_root
@@ -898,13 +1524,13 @@ cmd_tui() {
   fi
 
   [[ -n "$tui_dir" ]] || {
-    printf '%b[error]%b operator-tui crate not found in the current source tree and vc-operator is not installed.\n' "$_red" "$_reset" >&2
+    printf '%b✗%b operator-tui crate not found in the current source tree and vc-operator is not installed.\n' "$_red" "$_reset" >&2
     printf '  To install the experimental TUI, run: cargo install vc-operator\n' >&2
     return 1
   }
 
   command -v cargo >/dev/null 2>&1 || {
-    printf '%b[error]%b cargo is required to build the Rust operator console.\n' "$_red" "$_reset" >&2
+    printf '%b✗%b cargo is required to build the Rust operator console.\n' "$_red" "$_reset" >&2
     printf '  Expected manifest: %s\n' "$manifest_path" >&2
     return 1
   }
@@ -942,7 +1568,7 @@ cmd_help() {
   case "$topic" in
     ""|-h|--help)
       ;;
-    claude|codex|gemini)
+    claude|codex|gemini|agy|junie|grok)
       cmd_agent_help "$topic"
       return
       ;;
@@ -970,12 +1596,28 @@ cmd_help() {
       cmd_telemetry_help
       return
       ;;
+    loop)
+      cmd_loop_help
+      return
+      ;;
+    cron)
+      cmd_cron_help
+      return
+      ;;
+    dispatch)
+      cmd_dispatch_help
+      return
+      ;;
     status)
       cmd_status_help
       return
       ;;
     doctor)
       cmd_doctor_help
+      return
+      ;;
+    server)
+      cmd_server_help
       return
       ;;
     update)
@@ -1002,83 +1644,49 @@ cmd_help() {
       cmd_skill_help "implement"
       return
       ;;
-    decorate|delegate|dou|followup|hydrate|intents|justdo|marbles|ownership|partner|polarize|prune|release|research|review|scaffold|workflow)
+    audit|decorate|delegate|dou|followup|hydrate|intents|justdo|marbles|ownership|partner|polarize|prune|release|research|review|scaffold|workflow)
       cmd_skill_help "$topic"
       return
       ;;
   esac
-  if [[ "$raw_topic" == "--full" ]] || (( VIBECRAFTED_VERBOSE )); then
+  if [[ "$raw_topic" == "--all" || "$raw_topic" == "--full" ]]; then
     cmd_help_full
     return
   fi
   if [[ -n "$raw_topic" ]]; then
-    printf '%b[error]%b Unknown help topic: %s\n' "$_red" "$_reset" "$raw_topic" >&2
-    printf '  Try %bvibecrafted help%b for the command deck.\n' "$_cyan" "$_reset" >&2
+    printf '%b✗%b unknown help topic: %s\n' "$_red" "$_reset" "$raw_topic" >&2
+    printf '  %b→ try:%b %bvibecrafted help%b\n' "$_dim" "$_reset" "$_cyan" "$_reset" >&2
     return 1
   fi
   local ver
   ver="$(_version)"
   printf '\n'
-  printf '%b⚒  𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. %s%b\n' "$_bold$_copper" "$ver" "$_reset"
+  printf '%b⚒  𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. %s%b — release engine for AI-developed software\n' "$_bold$_copper" "$ver" "$_reset"
   printf '%b─────────────────────────────────────────%b\n' "$_steel" "$_reset"
-  printf '  Release engine for AI-developed software.\n'
-  printf '  Install locally. Work from evidence.\n'
   printf '\n'
-  printf '%bFront door:%b\n' "$_bold" "$_reset"
-  printf '  %bvibecrafted help%b                      Show the command deck\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted help --full%b               Full reference (all skills, modes, aliases)\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted help%b <topic>              Help for a skill, agent, or command\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted init%b [agent]              Start an interactive init session\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted gui%b                       Launch the localhost control plane\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted tui%b                       Launch the Rust operator console\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted dashboard%b [layout]        Launch an optional repo-owned Zellij dashboard\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted telemetry smoke%b [flags]  Smoke the marbles telemetry path\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted%b <skill> <agent> [flags]   Run an agent-scoped framework skill\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted%b research [--prompt <text>|--file <path>]   Triple-agent research launcher\n' "$_cyan" "$_reset"
-  printf '  %bvc-research%b [--prompt <text>|--file <path>]     Triple-agent research launcher\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted resume%b <agent> [flags]    Resume an existing agent session\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted%b <agent> <mode> [args]     implement/research/review/plan/prompt/observe\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted status%b                    Today'"'"'s agent activity\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted doctor%b                    Verify installation health\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted uninstall%b                 Reverse the install\n' "$_cyan" "$_reset"
+  printf '%bUsage:%b\n' "$_bold" "$_reset"
+  printf '  vibecrafted <command> [args]\n'
+  printf '  vibecrafted <skill> <agent> [-p <prompt> | -f <file>]\n'
   printf '\n'
-  printf '%bSkill inventory (19 live workflows):%b\n' "$_bold" "$_reset"
-  printf '  Core: init · scaffold · workflow · implement · followup · marbles · polarize · dou · decorate · hydrate · release\n'
-  printf '  Support: agents · delegate · intents · ownership · partner · prune · research · review\n'
-  printf '  For daily tasks, use implement or justdo as convenient aliases.\n'
+  printf '%bCommands:%b\n' "$_bold" "$_reset"
+  printf '  %binit%b [agent]         Orient an agent in this repo\n' "$_cyan" "$_reset"
+  printf '  %b<skill> <agent>%b      Run a workflow with an agent\n' "$_cyan" "$_reset"
+  printf '  %bresume%b <agent>       Continue a previous session\n' "$_cyan" "$_reset"
+  printf '  %bstatus%b               Today'"'"'s agent activity\n' "$_cyan" "$_reset"
+  printf '  %bdoctor%b               Installation health — pass/fail\n' "$_cyan" "$_reset"
+  printf '  %bupdate%b               Update to the latest release\n' "$_cyan" "$_reset"
+  printf '  %bhelp%b [topic|--all]   This deck · full reference\n' "$_cyan" "$_reset"
   printf '\n'
-  printf '%bStart here:%b\n' "$_bold" "$_reset"
-  printf '  If you want the simplest path, skip the dashboard and use plain commands:\n'
-  printf '  %bvibecrafted init claude%b\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted workflow claude --prompt "Plan and implement <task>"%b\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted implement codex --prompt "Ship <task>"%b\n' "$_cyan" "$_reset"
-  printf '  When you are ready to ship, run the full path:\n'
-  _print_ship_path
-  printf '  Dashboard is optional. Your plain-language guide lives at %b%s/START_HERE.md%b.\n' "$_cyan" "$crafted_home" "$_reset"
+  printf '%bShip cycle:%b\n' "$_bold" "$_reset"
+  printf '  scaffold → implement → review → workflow → followup → marbles → audit → polarize → dou → hydrate → release\n'
+  printf '  %b14 more skills: vibecrafted help --all%b\n' "$_dim" "$_reset"
+  printf '\n'
+  printf '%bAgents:%b  claude · codex · gemini · agy · junie · grok\n' "$_bold" "$_reset"
   printf '\n'
   printf '%bExamples:%b\n' "$_bold" "$_reset"
   printf '  vibecrafted init claude\n'
-  printf '  vibecrafted gui --no-open\n'
-  printf '  vibecrafted tui\n'
-  printf '  vibecrafted dashboard marbles\n'
-  printf '  vibecrafted telemetry smoke --count 1 --no-watch\n'
-  printf '  vibecrafted workflow claude --prompt "Plan and implement auth"\n'
-  printf '  vibecrafted implement codex --prompt "Ship the feature"\n'
-  printf '  vibecrafted codex implement .vibecrafted/plans/my-plan.md\n'
-  printf '  vibecrafted codex observe --last\n'
-  printf '  vibecrafted resume claude --session <id> --prompt "Continue"\n'
-  printf '\n'
-  printf '%bSkill flags (uniform contract):%b\n' "$_bold" "$_reset"
-  printf '  -p, --prompt <text>            Inline prompt\n'
-  printf '  -f, --file <path.md>           Input file as prompt context\n'
-  printf '  --count <n>                    Marbles loop count (default: 3)\n'
-  printf '  --depth <n>                    Marbles plan crawl depth (default: 3)\n'
-  printf '  --session <id>                 Session ID for vibecrafted resume\n'
-  printf '\n'
-  printf '%bGlobal options:%b\n' "$_bold" "$_reset"
-  printf '  --verbose                      Detailed output from all commands\n'
-  printf '\n'
-  printf '  %bvibecrafted help --full%b for the complete reference.\n' "$_dim" "$_reset"
+  printf '  vibecrafted implement codex -p "Ship dark mode"\n'
+  printf '  vibecrafted marbles claude -p "Loop until clean"\n'
   printf '\n'
 }
 
@@ -1096,8 +1704,9 @@ cmd_help_full() {
   printf '  %bscaffold%b   → Plan architecture from a vague idea\n' "$_copper" "$_reset"
   printf '  %binit%b       → Orient: history, eyes, verify\n' "$_copper" "$_reset"
   printf '  %bworkflow%b   → Examine → Research → Implement\n' "$_copper" "$_reset"
-  printf '  %bfollowup%b   → Audit post-implementation direction, gaps, and drift\n' "$_copper" "$_reset"
+  printf '  %bfollowup%b   (vc-followup v2.2.0) → Audit post-implementation direction, gaps, and drift\n' "$_copper" "$_reset"
   printf '  %bmarbles%b    → Convergence loop (counterexample elimination)\n' "$_copper" "$_reset"
+  printf '  %baudit%b      (vc-audit v1.0.0) → Plan-vs-code falsification with requirements matrix\n' "$_copper" "$_reset"
   printf '  %bdou%b        → Definition of Undone audit\n' "$_copper" "$_reset"
   printf '  %bdecorate%b   → Visual finishing and UX coherence\n' "$_copper" "$_reset"
   printf '  %bhydrate%b    → Packaging and go-to-market\n' "$_copper" "$_reset"
@@ -1124,10 +1733,8 @@ cmd_help_full() {
   printf '\n'
   printf '%b=== RESEARCH (launcher) ===%b\n' "$_bold" "$_reset"
   printf '\n'
-  printf '  %bvibecrafted research%b --prompt "text"%b   Launch Claude + codex + gemini swarm\n' "$_cyan" "$_reset" "$_reset"
-  printf '  %bvc-research%b --prompt "text"%b         Launch Claude + codex + gemini swarm\n' "$_cyan" "$_reset" "$_reset"
-  printf '  %bvibecrafted research%b --file plan.md%b    Launch swarm from plan file\n' "$_cyan" "$_reset" "$_reset"
-  printf '  %bvc-research%b --file plan.md%b          Launch swarm from plan file\n' "$_cyan" "$_reset" "$_reset"
+  printf '  %bvibecrafted research%b [--prompt "text" | --file plan.md]   Launch Claude + codex + junie swarm\n' "$_cyan" "$_reset"
+  printf '  %bEvery skill also installs a vc-<skill> shortcut.%b\n' "$_dim" "$_reset"
   printf '\n'
   printf '%b=== TELEMETRY ===%b\n' "$_bold" "$_reset"
   printf '\n'
@@ -1136,15 +1743,21 @@ cmd_help_full() {
   printf '\n'
   printf '%b=== OPERATOR SURFACE ===%b\n' "$_bold" "$_reset"
   printf '\n'
-  printf '  %bvibecrafted dashboard%b [layout]        Open/switch to a Zellij dashboard\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted dashboard ls%b              List active Zellij sessions\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted dashboard gc%b [flags]      Prune dead/stale Zellij sessions\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted dashboard switch%b <name>   Switch to session (Zellij-native)\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted dashboard%b [layout]        Open/switch to a vc-frame dashboard\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted loop%b                      Interactive operator loop + async awaits\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted cron%b                      Cron-safe LOOP heartbeat + context capture\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted ship%b                      Start VC-Ship loop and dispatch a checkpoint\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted dispatch%b <file.toml>      Deterministic dispatch.v1 supervisor\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted dispatch%b run ...          Async lifecycle supervisor for one worker\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted dashboard ls%b              List active vc-frame sessions\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted dashboard gc%b [flags]      Prune dead/stale vc-frame sessions\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted dashboard switch%b <name>   Switch to session (vc-frame-native)\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted start%b [layout]            Alias for %bvibecrafted dashboard%b\n' "$_cyan" "$_reset" "$_cyan" "$_reset"
   printf '  %bvibecrafted gui%b                       Public/local-web launch + observe surface\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted tui%b                       Rust operator console over shared state\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted server%b <action>           Manage local control-plane viewer server\n' "$_cyan" "$_reset"
   printf '\n'
-  printf '  Agents: %bclaude%b · %bcodex%b · %bgemini%b\n' "$_bold" "$_reset" "$_bold" "$_reset" "$_bold" "$_reset"
+  printf '  Agents: %bclaude%b · %bcodex%b · %bgemini%b · %bagy%b · %bjunie%b · %bgrok%b\n' "$_bold" "$_reset" "$_bold" "$_reset" "$_bold" "$_reset" "$_bold" "$_reset" "$_bold" "$_reset" "$_bold" "$_reset"
   printf '\n'
   printf '%b=== ADDITIONAL SKILLS ===%b\n' "$_bold" "$_reset"
   printf '\n'
@@ -1154,17 +1767,19 @@ cmd_help_full() {
   printf '  %bpartner%b    Shared steering and executive reasoning with the user\n' "$_copper" "$_reset"
   printf '  %bownership%b  Full-spectrum operational ownership and delivery\n' "$_copper" "$_reset"
   printf '  %bdelegate%b   In-session native subagent delegation\n' "$_copper" "$_reset"
-  printf '  %bresearch%b   Triple-agent research (claude + codex + gemini)\n' "$_copper" "$_reset"
-  printf '  %breview%b     Bounded PR, branch, commit-range, or artifact-pack review\n' "$_copper" "$_reset"
+  printf '  %bresearch%b   Triple-agent research (claude + codex + junie)\n' "$_copper" "$_reset"
+  printf '  %breview%b     (vc-review v2.0.0) Bounded PR, branch, commit-range, or artifact-pack review\n' "$_copper" "$_reset"
   printf '  %bprune%b      Runtime/publish cone extraction\n' "$_copper" "$_reset"
   printf '\n'
   printf '%b=== MANAGEMENT ===%b\n' "$_bold" "$_reset"
   printf '\n'
   printf '  %bvibecrafted help%b                      Compact command deck\n' "$_cyan" "$_reset"
-  printf '  %bvibecrafted help --full%b               This full reference\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted help --all%b                This full reference\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted init%b [agent]              Interactive init session\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted gui%b                       Launch the localhost control plane\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted tui%b                       Launch the Rust operator console\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted dispatch%b <file.toml>      Deterministic dispatch.v1 supervisor\n' "$_cyan" "$_reset"
+  printf '  %bvibecrafted dispatch%b run ...          Async lifecycle supervisor for one worker\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted telemetry smoke%b [flags]  Smoke the marbles telemetry path\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted resume%b <agent> [flags]    Resume an existing agent session\n' "$_cyan" "$_reset"
   printf '  %bvibecrafted status%b                    Today'"'"'s agent activity\n' "$_cyan" "$_reset"
@@ -1182,7 +1797,7 @@ cmd_help_full() {
   printf '\n'
   printf '  -p, --prompt <text>            Inline prompt\n'
   printf '  -f, --file <path.md>           Input file as prompt context\n'
-  printf '  --count <n>                    Marbles loop count (default: 3)\n'
+  printf '  --count <n>                    Marbles / Polarize loop count (default: 3)\n'
   printf '  --depth <n>                    Marbles plan crawl depth (default: 3)\n'
   printf '  --session <id>                 Session ID for vibecrafted resume\n'
   printf '\n'
@@ -1204,6 +1819,8 @@ cmd_help_full() {
   printf '  vibecrafted gui\n'
   printf '  vibecrafted tui\n'
   printf '  vibecrafted dashboard workflow\n'
+  printf '  vibecrafted dispatch analyzer-truth.dispatch.toml --doctor\n'
+  printf '  vibecrafted dispatch run --run-id demo --root . --report report.md --transcript trace.log -- bash worker.sh\n'
   printf '  vibecrafted telemetry smoke --count 1 --no-watch\n'
   printf '  vibecrafted workflow claude --prompt "Plan and implement auth"\n'
   printf '  vibecrafted workflow claude --file /path/to/brief.md\n'
@@ -1224,24 +1841,104 @@ cmd_start() {
     cmd_start_help
     return 0
   fi
-  local previous_repo_zellij_pref="${VIBECRAFTED_PREFER_REPO_ZELLIJ-}"
+  local previous_repo_vc_frame_pref="${VIBECRAFTED_PREFER_REPO_VC_FRAME-}"
   local status
   _ensure_helpers_loaded || return 1
-  export VIBECRAFTED_PREFER_REPO_ZELLIJ=1
+  export VIBECRAFTED_PREFER_REPO_VC_FRAME=1
   _run_helper vc-start "$@"
   status=$?
-  if [[ -n "${previous_repo_zellij_pref}" ]]; then
-    export VIBECRAFTED_PREFER_REPO_ZELLIJ="${previous_repo_zellij_pref}"
+  if [[ -n "${previous_repo_vc_frame_pref}" ]]; then
+    export VIBECRAFTED_PREFER_REPO_VC_FRAME="${previous_repo_vc_frame_pref}"
   else
-    unset VIBECRAFTED_PREFER_REPO_ZELLIJ
+    unset VIBECRAFTED_PREFER_REPO_VC_FRAME
   fi
   return "$status"
 }
 
+cmd_loop() {
+  local script_path
+  if _is_help_flag "${1:-}"; then
+    cmd_loop_help
+    return 0
+  fi
+  script_path="$(_loop_script 2>/dev/null || true)"
+  [[ -n "$script_path" ]] || {
+    printf '%b✗%b Loop runtime script not found.\n' "$_red" "$_reset" >&2
+    return 1
+  }
+  bash "$script_path" "$@"
+}
+
+cmd_cron() {
+  local script_path
+  if _is_help_flag "${1:-}"; then
+    cmd_cron_help
+    return 0
+  fi
+  script_path="$(_cron_script 2>/dev/null || true)"
+  [[ -n "$script_path" ]] || {
+    printf '%b✗%b Cron runtime wrapper not found.\n' "$_red" "$_reset" >&2
+    return 1
+  }
+  bash "$script_path" "$@"
+}
+
+cmd_ship() {
+  local core_dir
+  if _is_help_flag "${1:-}"; then
+    printf 'Usage: vibecrafted ship <agent> [--start-stage scaffold] (--file <path>|--prompt <text>) [--await-stages]\n'
+    printf '       vc-ship <agent> [--checkpoint scaffold] (--file <path>|--prompt <text>)\n'
+    return 0
+  fi
+  core_dir="$(_dispatcher_core_dir 2>/dev/null || true)"
+  [[ -n "$core_dir" ]] || {
+    printf '%b✗%b Vibecrafted Core module not found.\n' "$_red" "$_reset" >&2
+    return 1
+  }
+  PYTHONPATH="$core_dir${PYTHONPATH:+:$PYTHONPATH}" "$(_vibecrafted_python)" -m vibecrafted_core.ship "$@"
+}
+
+cmd_dispatch() {
+  local core_dir
+  if _is_help_flag "${1:-}"; then
+    cmd_dispatch_help
+    return 0
+  fi
+  core_dir="$(_dispatcher_core_dir 2>/dev/null || true)"
+  [[ -n "$core_dir" ]] || {
+    printf '%b✗%b Async dispatcher module not found.\n' "$_red" "$_reset" >&2
+    printf '  Expected vibecrafted-core/vibecrafted_core/dispatcher.py in the source or installed tools tree.\n' >&2
+    return 1
+  }
+  if [[ "${1:-}" == "run" ]]; then
+    PYTHONPATH="$core_dir${PYTHONPATH:+:$PYTHONPATH}" "$(_vibecrafted_python)" -m vibecrafted_core.dispatcher "$@"
+    return $?
+  fi
+  PYTHONPATH="$core_dir${PYTHONPATH:+:$PYTHONPATH}" "$(_vibecrafted_python)" -m vibecrafted_core.dispatch.cli "$@"
+}
+
+cmd_core_workflow_skill() {
+  local skill="$1"
+  local agent="$2"
+  shift 2 || true
+  local core_dir core_skill
+  core_skill="$skill"
+  [[ "$core_skill" != "justdo" ]] || core_skill="implement"
+  core_dir="$(_dispatcher_core_dir 2>/dev/null || true)"
+  [[ -n "$core_dir" ]] || {
+    printf '%b✗%b Vibecrafted Core module not found.\n' "$_red" "$_reset" >&2
+    printf '  Expected vibecrafted-core/vibecrafted_core/cli.py in the source or installed tools tree.\n' >&2
+    return 1
+  }
+  PYTHONPATH="$core_dir${PYTHONPATH:+:$PYTHONPATH}" \
+    "$(_vibecrafted_python)" -m vibecrafted_core.cli "$core_skill" "$agent" --source-dir "$(_script_repo_root)" "$@"
+}
+
 cmd_init() {
   local agent="${1:-claude}"
+  _prepend_repo_bin_path
   _has_agent "$agent" || {
-    printf '%b[error]%b Unknown agent: %s\n' "$_red" "$_reset" "$agent" >&2
+    printf '%b✗%b Unknown agent: %s\n' "$_red" "$_reset" "$agent" >&2
     return 1
   }
 
@@ -1249,6 +1946,9 @@ cmd_init() {
     claude) command -v claude >/dev/null 2>&1 || return 1 ;;
     codex) command -v codex >/dev/null 2>&1 || return 1 ;;
     gemini) command -v gemini >/dev/null 2>&1 || return 1 ;;
+    agy) command -v agy >/dev/null 2>&1 || return 1 ;;
+    junie) command -v junie >/dev/null 2>&1 || return 1 ;;
+    grok) command -v grok >/dev/null 2>&1 || return 1 ;;
   esac
 
   [[ $# -gt 0 ]] && shift
@@ -1271,10 +1971,20 @@ cmd_doctor() {
     [[ -n "$candidate" && -f "$candidate" ]] && installer="$candidate" && break
   done
   [[ -n "$installer" ]] || {
-    printf '%b[error]%b Doctor installer not found. Is 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. installed?\n' "$_red" "$_reset" >&2
+    printf '%b✗%b Doctor installer not found. Is 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. installed?\n' "$_red" "$_reset" >&2
     return 1
   }
   python3 "$installer" doctor
+}
+
+_vc_frame_or_vc_frame_bin() {
+  local bin=""
+  bin="$(command -v vc-frame 2>/dev/null || true)"
+  if [[ -n "$bin" ]]; then
+    printf '%s\n' "$bin"
+    return 0
+  fi
+  return 1
 }
 
 cmd_dashboard() {
@@ -1283,49 +1993,53 @@ cmd_dashboard() {
     return 0
   fi
 
-  # Thin shim subcommands — delegate directly to Zellij without loading
+  # Thin shim subcommands — delegate directly to vc-frame without loading
   # the full helper layer. This keeps ls/switch/attach/kill instant.
   case "${1:-}" in
     ls|list|sessions)
-      command -v zellij >/dev/null 2>&1 || {
-        printf '%b[error]%b zellij is required.\n' "$_red" "$_reset" >&2; return 1
+      local vc_frame_bin=""
+      vc_frame_bin="$(_vc_frame_or_vc_frame_bin)" || {
+        printf '%b✗%b vc-frame is required.\n' "$_red" "$_reset" >&2; return 1
       }
-      zellij list-sessions
+      "$vc_frame_bin" list-sessions
       return
       ;;
     switch)
       shift
-      command -v zellij >/dev/null 2>&1 || {
-        printf '%b[error]%b zellij is required.\n' "$_red" "$_reset" >&2; return 1
+      local vc_frame_bin=""
+      vc_frame_bin="$(_vc_frame_or_vc_frame_bin)" || {
+        printf '%b✗%b vc-frame is required.\n' "$_red" "$_reset" >&2; return 1
       }
-      [[ -n "${1:-}" ]] || { printf '%b[error]%b Session name required.\n' "$_red" "$_reset" >&2; return 1; }
-      if [[ -n "${ZELLIJ+set}" ]]; then
-        zellij action switch-session "$1"
+      [[ -n "${1:-}" ]] || { printf '%b✗%b Session name required.\n' "$_red" "$_reset" >&2; return 1; }
+      if [[ -n "${VC_FRAME+set}" ]]; then
+        "$vc_frame_bin" action switch-session "$1"
       else
-        zellij attach "$1"
+        "$vc_frame_bin" attach "$1"
       fi
       return
       ;;
     attach)
       shift
-      command -v zellij >/dev/null 2>&1 || {
-        printf '%b[error]%b zellij is required.\n' "$_red" "$_reset" >&2; return 1
+      local vc_frame_bin=""
+      vc_frame_bin="$(_vc_frame_or_vc_frame_bin)" || {
+        printf '%b✗%b vc-frame is required.\n' "$_red" "$_reset" >&2; return 1
       }
-      [[ -n "${1:-}" ]] || { printf '%b[error]%b Session name required.\n' "$_red" "$_reset" >&2; return 1; }
-      if [[ -n "${ZELLIJ+set}" ]]; then
-        zellij action switch-session "$1"
+      [[ -n "${1:-}" ]] || { printf '%b✗%b Session name required.\n' "$_red" "$_reset" >&2; return 1; }
+      if [[ -n "${VC_FRAME+set}" ]]; then
+        "$vc_frame_bin" action switch-session "$1"
       else
-        zellij attach "$1"
+        "$vc_frame_bin" attach "$1"
       fi
       return
       ;;
     kill)
       shift
-      command -v zellij >/dev/null 2>&1 || {
-        printf '%b[error]%b zellij is required.\n' "$_red" "$_reset" >&2; return 1
+      local vc_frame_bin=""
+      vc_frame_bin="$(_vc_frame_or_vc_frame_bin)" || {
+        printf '%b✗%b vc-frame is required.\n' "$_red" "$_reset" >&2; return 1
       }
-      [[ -n "${1:-}" ]] || { printf '%b[error]%b Session name required.\n' "$_red" "$_reset" >&2; return 1; }
-      zellij kill-session "$1"
+      [[ -n "${1:-}" ]] || { printf '%b✗%b Session name required.\n' "$_red" "$_reset" >&2; return 1; }
+      "$vc_frame_bin" kill-session "$1"
       return
       ;;
     gc)
@@ -1336,21 +2050,18 @@ cmd_dashboard() {
       ;;
   esac
 
-  local previous_repo_zellij_pref="${VIBECRAFTED_PREFER_REPO_ZELLIJ-}"
-  local status
   _ensure_helpers_loaded || return 1
-  export VIBECRAFTED_PREFER_REPO_ZELLIJ=1
   _run_helper vc-dashboard "$@"
-  status=$?
-  if [[ -n "${previous_repo_zellij_pref}" ]]; then
-    export VIBECRAFTED_PREFER_REPO_ZELLIJ="${previous_repo_zellij_pref}"
-  else
-    unset VIBECRAFTED_PREFER_REPO_ZELLIJ
-  fi
-  return "$status"
 }
 
 cmd_stats() {
+  case "${1:-}" in
+    skills|skill-context|context)
+      cmd_stats_skills
+      return
+      ;;
+  esac
+
   local today_dir ts_prefix artifacts_dir local_artifacts_dir matches
   local search_dirs=()
   
@@ -1379,6 +2090,90 @@ cmd_stats() {
   printf '\n'
 }
 
+cmd_stats_skills() {
+  command -v python3 >/dev/null 2>&1 || {
+    printf '%b✗%b python3 is required for skill context stats.\n' "$_red" "$_reset" >&2
+    return 1
+  }
+
+  python3 - <<'PY'
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+import os
+import re
+
+home = Path.home()
+roots = [
+    home / ".codex" / "skills",
+    home / ".agents" / "skills",
+    home / ".local" / "share" / "vibecrafted" / "tools" / "vibecrafted-current" / "skills",
+    home / ".local" / "share" / "vibecrafted" / "tools" / "vibecrafted-local" / "skills",
+    home / ".codex" / "plugins" / "cache",
+]
+
+records = []
+visited = set()
+for root in roots:
+    if not root.exists():
+        continue
+    for skill_file in sorted(root.rglob("SKILL.md")):
+        try:
+            real = skill_file.resolve()
+        except OSError:
+            real = skill_file
+        if real in visited:
+            continue
+        visited.add(real)
+        try:
+            text = skill_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        name_match = re.search(r"^name:\s*(.+)$", text, re.MULTILINE)
+        name = name_match.group(1).strip().strip("'\"") if name_match else skill_file.parent.name
+        desc_match = re.search(
+            r"^description:\s*(?:>[-]?\s*)?\n?(.*?)(?:\n[a-zA-Z_-]+:|\n---)",
+            text,
+            re.MULTILINE | re.DOTALL,
+        )
+        desc = ""
+        if desc_match:
+            desc = " ".join(line.strip().strip("'\"") for line in desc_match.group(1).splitlines() if line.strip())
+        records.append((name, len(desc), str(skill_file)))
+
+by_name = defaultdict(list)
+for name, desc_len, path in records:
+    by_name[name].append((desc_len, path))
+
+duplicates = {name: paths for name, paths in by_name.items() if len(paths) > 1}
+desc_chars = sum(desc_len for _, desc_len, _ in records)
+top = sorted(records, key=lambda row: row[1], reverse=True)[:12]
+
+print()
+print("⚒  Vibecrafted Skill Context Stats")
+print("─────────────────────────────────────────")
+print("  Codex announced skills metadata budget: 2%")
+print("  Exact total context allocation is runtime-private; this report measures local skill metadata only.")
+print()
+print(f"  skill files:        {len(records)}")
+print(f"  unique names:       {len(by_name)}")
+print(f"  duplicate groups:   {len(duplicates)}")
+print(f"  description chars:  {desc_chars}")
+print()
+if top:
+    print("  largest descriptions:")
+    for name, desc_len, path in top:
+        short_path = path.replace(str(home), "~")
+        print(f"    {desc_len:5d}  {name:28s} {short_path}")
+print()
+if duplicates:
+    print("  duplicate names:")
+    for name, paths in sorted(duplicates.items()):
+        print(f"    {name}: {len(paths)}")
+PY
+}
+
 cmd_uninstall() {
   # Bypass make for the same reason as cmd_doctor: prevent the
   # `make: Entering directory` and `*** Error N` traceback from
@@ -1392,7 +2187,7 @@ cmd_uninstall() {
     [[ -n "$candidate" && -f "$candidate" ]] && installer="$candidate" && break
   done
   [[ -n "$installer" ]] || {
-    printf '%b[error]%b Uninstall installer not found.\n' "$_red" "$_reset" >&2
+    printf '%b✗%b Uninstall installer not found.\n' "$_red" "$_reset" >&2
     return 1
   }
   python3 "$installer" uninstall
@@ -1438,29 +2233,29 @@ _fetch_checked_release_file() {
   sums_file="$(dirname "$output_file")/SHA256SUMS"
 
   if ! curl -fsSL "$file_url" -o "$output_file"; then
-    printf '%b[error]%b Could not fetch %s from %s.\n' "$_red" "$_reset" "$label" "$file_url" >&2
+    printf '%b✗%b Could not fetch %s from %s.\n' "$_red" "$_reset" "$label" "$file_url" >&2
     return 1
   fi
 
   printf '  Verifying %s via SHA256SUMS\n' "$label"
   if ! curl -fsSL "${base_url}/SHA256SUMS" -o "$sums_file"; then
-    printf '%b[error]%b Could not fetch SHA256SUMS from %s.\n' "$_red" "$_reset" "${base_url}/SHA256SUMS" >&2
+    printf '%b✗%b Could not fetch SHA256SUMS from %s.\n' "$_red" "$_reset" "${base_url}/SHA256SUMS" >&2
     return 1
   fi
 
   expected="$(_expected_sha_from_sums "$sums_file" "$(basename "$output_file")")"
   [[ -n "$expected" ]] || {
-    printf '%b[error]%b SHA256SUMS does not contain an entry for %s.\n' "$_red" "$_reset" "$(basename "$output_file")" >&2
+    printf '%b✗%b SHA256SUMS does not contain an entry for %s.\n' "$_red" "$_reset" "$(basename "$output_file")" >&2
     return 1
   }
 
   actual="$(_sha256_file "$output_file")" || {
-    printf '%b[error]%b Could not compute SHA256 for %s.\n' "$_red" "$_reset" "$label" >&2
+    printf '%b✗%b Could not compute SHA256 for %s.\n' "$_red" "$_reset" "$label" >&2
     return 1
   }
 
   if [[ "$actual" != "$expected" ]]; then
-    printf '%b[error]%b SHA256 mismatch for %s: expected %s, got %s.\n' "$_red" "$_reset" "$label" "$expected" "$actual" >&2
+    printf '%b✗%b SHA256 mismatch for %s: expected %s, got %s.\n' "$_red" "$_reset" "$label" "$expected" "$actual" >&2
     return 1
   fi
 
@@ -1473,7 +2268,7 @@ _run_remote_install_fallback() {
   local tmpdir install_file status=0
 
   tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/vibecrafted-update.XXXXXX")" || {
-    printf '%b[error]%b Could not create a temporary directory for install.sh.\n' "$_red" "$_reset" >&2
+    printf '%b✗%b Could not create a temporary directory for install.sh.\n' "$_red" "$_reset" >&2
     return 1
   }
   install_file="$tmpdir/install.sh"
@@ -1490,7 +2285,7 @@ _run_remote_install_fallback() {
 
 _post_update_cleanup() {
   # Remove known stale files that may survive across version transitions.
-  local tools_dir="${crafted_tools:-$HOME/.vibecrafted/tools/vibecrafted-current}"
+  local tools_dir="${crafted_tools:-$HOME/.local/share/vibecrafted/tools/vibecrafted-current}"
   local stale_candidates=(
     "$tools_dir/scripts/vibecraft"
     "$tools_dir/scripts/vc-implement"
@@ -1615,11 +2410,35 @@ cmd_resume() {
   }
   shift || true
   _has_agent "$agent" || {
-    printf '%b[error]%b Unknown agent: %s\n' "$_red" "$_reset" "$agent" >&2
+    printf '%b✗%b Unknown agent: %s\n' "$_red" "$_reset" "$agent" >&2
     return 1
   }
   _ensure_helpers_loaded || return 1
   _run_helper vc-resume "$agent" "$@"
+}
+
+# Core owns the agent lifecycle verbs (observe / await / stop): they resolve a
+# run read-follows-write via resolve_run (runtime_runs/ first, artifacts/ fallback,
+# else a loud "still launching"). Route them straight to the core CLI — never the
+# legacy shell helper / observe.sh, which reads only artifacts/ and would emit
+# "No metadata" for a run the core already tracks. Closes the split-brain on the
+# path the tarball puts on PATH (the deck), not just in cli:main.
+cmd_lifecycle() {
+  local agent="$1"
+  local verb="$2"
+  shift 2 || true
+  local core_dir
+  core_dir="$(_dispatcher_core_dir 2>/dev/null || true)"
+  [[ -n "$core_dir" ]] || {
+    printf '%b✗%b Vibecrafted Core module not found.\n' "$_red" "$_reset" >&2
+    return 1
+  }
+  PYTHONPATH="$core_dir${PYTHONPATH:+:$PYTHONPATH}" "$(_vibecrafted_python)" -m vibecrafted_core.cli "$agent" "$verb" "$@"
+}
+
+# Back-compat thin wrapper; prefer cmd_lifecycle.
+cmd_stop() {
+  cmd_lifecycle "$1" stop "${@:2}"
 }
 
 run_mode() {
@@ -1636,10 +2455,17 @@ run_mode() {
       prompt)    printf '  Free-form prompt with plan context.\n  Usage: vibecrafted %s prompt <plan.md>\n' "$agent" ;;
       observe)   printf '  Check the last agent report or transcript.\n  Usage: vibecrafted %s observe --last\n' "$agent" ;;
       await)     printf '  Wait for the last agent run to finish via metadata.\n  Usage: vibecrafted %s await --last\n' "$agent" ;;
+      stop)      printf '  Stop a run by launcher process group.\n  Usage: vibecrafted %s stop --run-id <id>\n' "$agent" ;;
     esac
     printf '\n'
     return 0
   fi
+  case "$mode" in
+    observe|await|stop)
+      cmd_lifecycle "$agent" "$mode" "$@"
+      return
+      ;;
+  esac
   _ensure_helpers_loaded || return 1
   _run_helper "${agent}-${mode}" "$@"
 }
@@ -1656,16 +2482,6 @@ run_skill() {
 
   if [[ "$skill" == "init" ]]; then
     cmd_init "$agent" "$@"
-    return
-  fi
-
-  if [[ "$skill" == "research" ]]; then
-    _ensure_helpers_loaded || return 1
-    if [[ "$agent" == "await" ]]; then
-      _run_helper "vc-research-await" "$@"
-      return
-    fi
-    _run_helper "vc-research" "${agent:+$agent}" "$@"
     return
   fi
 
@@ -1686,7 +2502,7 @@ run_skill() {
   fi
 
   if [[ "$skill" == "marbles" && "$agent" == --* ]]; then
-    printf '%b[error]%b Missing marbles agent before flags.\n' "$_red" "$_reset" >&2
+    printf '%b✗%b Missing marbles agent before flags.\n' "$_red" "$_reset" >&2
     printf '  Try: vibecrafted marbles codex %s %s\n' "$agent" "$*" >&2
     printf '\n' >&2
     cmd_skill_help "$skill" >&2
@@ -1704,11 +2520,18 @@ run_skill() {
   }
 
   _has_agent "$agent" || {
-    printf '%b[error]%b Unknown agent: %s\n' "$_red" "$_reset" "$agent" >&2
+    printf '%b✗%b Unknown agent: %s\n' "$_red" "$_reset" "$agent" >&2
     printf '\n' >&2
     cmd_skill_help "$skill" >&2
     return 1
   }
+
+  case "$skill" in
+    implement|justdo|workflow|research|review|marbles)
+      cmd_core_workflow_skill "$skill" "$agent" "$@"
+      return
+      ;;
+  esac
 
   local dispatch_skill="$skill"
   [[ "$dispatch_skill" != "implement" ]] || dispatch_skill="justdo"
@@ -1722,7 +2545,7 @@ run_skill() {
     _vetcoders_skill_entry "$agent" "$dispatch_skill" "$@"
     return
   fi
-  printf '%b[error]%b Missing helper %s and no generic skill entry is available.\n' "$_red" "$_reset" "$helper_name" >&2
+  printf '%b✗%b Missing helper %s and no generic skill entry is available.\n' "$_red" "$_reset" "$helper_name" >&2
   return 1
 }
 
@@ -1753,6 +2576,22 @@ run_wrapper() {
     cmd_dashboard "$@"
     return
   fi
+  if [[ "$wrapper" == "vc-loop" ]]; then
+    cmd_loop "$@"
+    return
+  fi
+  if [[ "$wrapper" == "vc-cron" ]]; then
+    cmd_cron "$@"
+    return
+  fi
+  if [[ "$wrapper" == "vc-ship" ]]; then
+    cmd_ship "$@"
+    return
+  fi
+  if [[ "$wrapper" == "vc-dispatch" ]]; then
+    cmd_dispatch "$@"
+    return
+  fi
   if [[ "$wrapper" == "vc-gui" ]]; then
     cmd_gui "$@"
     return
@@ -1767,7 +2606,7 @@ run_wrapper() {
   fi
   local skill="${wrapper#vc-}"
   _has_skill "$skill" || {
-    printf '%b[error]%b Unknown wrapper: %s\n' "$_red" "$_reset" "$wrapper" >&2
+    printf '%b✗%b Unknown wrapper: %s\n' "$_red" "$_reset" "$wrapper" >&2
     return 1
   }
   run_skill "$skill" "$@"
@@ -1809,16 +2648,21 @@ main() {
     init) cmd_init "$@" ;;
     resume) cmd_resume "$@" ;;
     gui) cmd_gui "$@" ;;
+    server) cmd_server "$@" ;;
     tui) cmd_tui "$@" ;;
     doctor|check) cmd_doctor ;;
     dashboard|mc|mission-control|sessions) cmd_dashboard "$@" ;;
+    loop) cmd_loop "$@" ;;
+    cron) cmd_cron "$@" ;;
+    ship) cmd_ship "$@" ;;
+    dispatch|dispatcher) cmd_dispatch "$@" ;;
     telemetry) cmd_telemetry "$@" ;;
-    stats|status) cmd_stats ;;
+    stats|status) cmd_stats "$@" ;;
     update|upgrade) cmd_update "$@" ;;
     uninstall|remove) cmd_uninstall ;;
     version|--version|-v) printf 'vibecrafted %s\n' "$(_version)" ;;
     agents) cmd_agents "$@" ;;
-    claude|codex|gemini)
+    claude|codex|gemini|agy|junie|grok)
       local mode="${1:-}"
       if _is_help_flag "$mode"; then
         cmd_agent_help "$cmd"
@@ -1830,13 +2674,13 @@ main() {
       }
       shift || true
       _has_mode "$mode" || {
-        printf '%b[error]%b Unknown mode: %s\n' "$_red" "$_reset" "$mode" >&2
+        printf '%b✗%b Unknown mode: %s\n' "$_red" "$_reset" "$mode" >&2
         return 1
       }
       run_mode "$cmd" "$mode" "$@"
       ;;
     implement) run_skill "implement" "$@" ;;
-    decorate|delegate|dou|followup|hydrate|intents|justdo|marbles|ownership|partner|polarize|prune|release|research|review|scaffold|workflow)
+    audit|decorate|delegate|dou|followup|hydrate|intents|justdo|marbles|ownership|partner|polarize|prune|release|research|review|scaffold|workflow)
       run_skill "$cmd" "$@"
       ;;
     *)
