@@ -14,7 +14,7 @@ responsibly.
 
 **Do not open a public issue.**
 
-Email: **security@vetcoders.io**
+Email: **hello@vetcoders.io**
 
 Include:
 

@@ -4,8 +4,8 @@
 //! It periodically sends lightweight ping probes and tracks response times,
 //! triggering server restarts when the backend becomes unresponsive.
 //!
-//! Created by M&K (c)2025 The LibraxisAI Team
-//! Co-Authored-By: [Maciej](security@vetcoders.io) & [Claude](the1st@whoai.am)
+//! Created by vetcoders (c)2025
+//! Co-Authored-By: vetcoders
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
