@@ -272,6 +272,8 @@ fn mission_app(state: MissionControlState) -> App {
             launch_runtime: LaunchRuntime::Terminal,
             terminal_binary: "vc-frame".into(),
             tick_rate: Duration::from_millis(250),
+            server: "http://100.64.0.10:3025".into(),
+            view: voc::observe::ConsoleView::Full,
         },
         state: ControlPlaneState::empty("/fixture/state"),
         runs: Vec::new(),
@@ -297,6 +299,8 @@ fn mission_app(state: MissionControlState) -> App {
         mission_control: state,
         mission_focus: 0,
         mission_artifact_root: PathBuf::from("/fixture/artifacts"),
+        observe: Default::default(),
+        memory: Default::default(),
     }
 }
 
