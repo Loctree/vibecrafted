@@ -1,65 +1,81 @@
-# Compile Embargo — Phase-Aware Recovery Contract
+# Compile Embargo — W2 Integration Responsibility
 
-A compile embargo protects architectural shaping from compiler- and test-driven redesign.
-Under the Founder's authorization, checkpoint commits may use `--no-verify` or an equivalent
-selective bypass for deferred Ruff, compile, lint, type-check, and test gates. Keep coherent work
-committed; a temporarily failing build is not a reason to leave the only recovery point in a dirty tree.
+Compile embargo separates architectural construction from executable verification.
+It is a phase contract, not a personal permission or an exception granted by a
+particular person. Workers must not reshape a cut merely to make a partial system
+pass local gates.
 
-## Admission gate
+## W1 and W2 workers: structural work
 
-A scaffold may declare compile embargo only when all of the following are explicit:
+Workers map dependencies, implement the assigned contract, inspect interfaces and
+connections, and preserve coherent local checkpoint commits. They do not run
+compilers, builds, formatters, linters, type checks, tests, or selectively chosen
+gates during structural W1/W2 work. Tests may be authored and inspected without
+being executed. Workers record unknowns, risks, missing connections and the
+verification that the integrator will need.
 
-- the Founder decision that authorizes the experiment;
-- the phases covered and the exact compile/lint/test gates deferred in each phase;
-- the assertions or structural evidence that replace those gates temporarily;
-- the attestation that ends the embargo (for example `W2_STRUCTURALLY_CLOSED`), its required author,
-  journal location, and commit SHA;
-- the checkpoint procedure: which hooks and gates are deferred or bypassed, and the report location
-  that records what actually ran and what was skipped.
+A local checkpoint may use `git commit --no-verify` when hooks would run gates.
+No selective gate prerequisite or hook-policy implementation is required first.
+This bypass skips the whole Git hook entrypoint; record all controls actually
+skipped, including security controls. Preserve correct attribution and stage only
+owned changes. A checkpoint preserves work; it does not certify correctness or
+security. It does not authorize a push, publication or release.
 
-For a local worker checkpoint under a declared embargo, `--no-verify` is fully authorized. It
-bypasses Git's bundled hook entrypoint as a whole; it is not a selective execution mechanism and
-does not impose a security-hook prerequisite on the worker. Its authorization is limited to the
-declared checkpoint scope, not to a claim that skipped gates passed. Preserve accurate commit
-attribution and the authorized ref/operation scope. Record the deferred gates with the commit and
-report the gates that actually ran or were skipped.
+## Integrator W2: assemble, then verify
 
-Use a selective repository-owned, policy-aware hook policy when available. Its absence does not
-block a local worker checkpoint or require building a new policy system first: phase authorization
-is sufficient for every checkpoint in that phase. Do not weaken product assertions to obtain green.
+The designated W2 integrator owns the transition from structural work to
+executable verification. The integrator:
 
-## Recovery channel under embargo
+1. checks exact worker commits, scope, dependencies and interface contracts;
+2. assembles the cuts and resolves structural gaps between components;
+3. records `W2_STRUCTURALLY_CLOSED` against the exact assembled SHA when the
+   system is structurally complete enough for meaningful verification;
+4. restores and runs the full applicable gates, including security and secret
+   checks skipped by checkpoint hooks;
+5. assigns bounded repairs from those results and verifies the repaired state.
 
-The embargo has three distinct states:
+Structural integration during W2 is permitted before executable gates. It is
+explicitly unverified and must retain all outstanding verification obligations.
+Workers neither choose a subset of gates nor close the embargo themselves.
 
-| State                              | Owner and allowed action                                                                                                                                                                            | Evidence and meaning                                                                                                                                            |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Local worker checkpoint            | Worker commits in its Fleet Worktree and stops. No worker push, publication, or remote `embargo/<plan-id>` ref; a push using `--no-verify` is an exclusive Founder button.                          | Exact SHA, scope, and report of gates run/skipped. The bundled hook entrypoint may be bypassed; this is neither security-clean nor verified delivery.           |
-| Structural admission under embargo | Designated integrator verifies the exact worker commit and scope, runs Semgrep plus secret/security review, and may integrate the local baton so later worker waves build on coherent architecture. | Structurally admitted only. Compile, lint, type-check, and tests remain deferred until named closure; the integrator never calls a skipped security gate clean. |
-| Verified delivery                  | Designated integrator after named closure.                                                                                                                                                          | Full language-appropriate deferred and normal gates pass and are recorded against the exact admitted SHA.                                                       |
+`W2_STRUCTURALLY_CLOSED` means **assembled and ready to check**, not **working**.
+A failed gate after closure calls for implementation repair, not weaker assertions
+or an automatic reopening of embargo. A further structural phase must be recorded
+explicitly by its integrator, with its scope and closure condition.
 
-The plan, tracker, journal, and `.dispatch.toml` artifact remain the sources of execution truth.
-Structural admission is a local architectural join, not a delivery claim or a second control plane.
+## Evidence and phase state
 
-## Releasing the embargo
+The plan and handoff identify the phase, W2 integrator, cut boundaries, structural
+proof, deferred verification, and closure condition. Each checkpoint records its
+SHA, owned scope, risks, and controls run or skipped. The integrator records the
+assembled SHA, closure attestation, gate results and remaining product acceptance.
+Use existing plan, tracker, journal and dispatch records; do not create a parallel
+control plane. In Vibecrafted the Operator journal is `.vibecrafted/THE_JOURNAL.md`.
 
-The named attestation ends the embargo. Before verified delivery:
+Repository hook adapters must reflect this division of responsibility. A malformed
+marker is an error, never permission to widen a bypass. A marker or adapter alone
+is not proof that enforcement works. Outside structural W1/W2 the normal gates
+apply. Closure restores the gates; retaining the closure receipt does not keep
+embargo active.
 
-1. run every deferred gate plus the normal full gate set;
-2. record results and the attestation against the exact commit SHA;
-3. have the designated integrator record verified delivery against the exact admitted SHA;
-4. retain the local checkpoint and structural-admission receipts as recovery evidence until
-   integration policy permits cleanup.
+## One policy, repository-specific commands
 
-### Mixed-repository deferred-gate matrix
+The policy applies across languages. Deferred worker execution includes Swift
+build/type-check/tests, Rust check/build/Clippy/fmt/tests, Python Ruff/type-check/
+tests, Shell syntax/format/lint/tests, and frontend format/lint/type-check/tests.
+The repository supplies exact commands; a historical four-ID allowlist is not the
+universal policy.
 
-Until named closure, structural admission does not authorize compile, lint, type-check, or test
-execution merely to make an embargo green. At closure, run the applicable categories for the
-admitted scope: Swift — build/type-check and tests; Rust — `cargo check`/Clippy and tests; Python —
-lint/type-check and tests; Shell — syntax, formatter/linter, and script tests. The exact commands
-belong to the repository's normal gate contract and are recorded with the admitted SHA.
+Codescribe's `embargo.toml`, `embargo-guard.sh` and self-test are an existing adapter
+profile, not assumed Vibecrafted implementation. Its older selective four-gate
+policy and absolute checkpoint bypass prohibition do not describe this unified
+contract. Updating this document does not update Codescribe's hooks or repository.
 
-A failed deferred gate triggers repair of the implementation. A renewed structural embargo and
-its checkpoint bypass require a recorded phase decision; neither a failing test nor an old bypass
-receipt is evidence of verified delivery.
-Merge, tag, release, publication, and stable promotion remain `vc-release` buttons.
+## Delivery
+
+Before delivery, the integrator must complete every required gate and real product
+acceptance on the exact delivered generation. Signing, notarization, installation,
+session preservation and user interaction checks remain separate evidence where
+applicable. No checkpoint, structural admission, closure marker or green unit test
+alone proves verified delivery. Publication and release retain their existing
+operation boundaries; embargo grants no additional authority.
