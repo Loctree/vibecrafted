@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -137,6 +139,9 @@ def test_pack_projection_writes_provenance_into_install_state(
     skill = generation / "vibecrafted-core/vibecrafted_core/skills/vc-demo"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    x9eval_skill = skill.parent / "x9eval"
+    x9eval_skill.mkdir()
+    (x9eval_skill / "SKILL.md").write_text("# x9eval\n", encoding="utf-8")
     _write_pack(generation, sha=sha, source=_matching_source(sha))
 
     def stage_file(path: Path, content: str, mode: int = 0o644) -> None:
@@ -169,6 +174,9 @@ def test_pack_projection_writes_provenance_into_install_state(
     loaded = installer.InstallState.load(state_path.parent)
     assert loaded.repo_commit == sha[:8]
     assert loaded.repo_origin == "pack-provenance"
+    assert "x9eval" in state["skills"]
+    for runtime in ("agents", "claude", "codex"):
+        assert (home / f".{runtime}" / "skills/x9eval").resolve() == x9eval_skill
     assert state_path.is_relative_to(home)
     if real_stamp is None:
         assert not real_state.exists()
@@ -186,4 +194,74 @@ def test_pack_identity_confirms_url_for_loctree_home(tmp_path: Path) -> None:
         _SHA[:8],
         "https://github.com/Loctree/vibecrafted",
         "pack-provenance",
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises the POSIX PATH shim")
+def test_pack_launcher_runs_x9eval_from_its_skill_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = Path(__file__).resolve().parents[2]
+    core = root / "vibecrafted-core"
+    runtime_home = tmp_path / "runtime"
+    generation = runtime_home / "releases/demo"
+    bin_dir = generation / "bin"
+    subprocess.run(
+        [
+            sys.executable,
+            str(root / "scripts/render-python-entrypoint-launchers.py"),
+            "--pyproject",
+            str(core / "pyproject.toml"),
+            "--bin-dir",
+            str(bin_dir),
+        ],
+        check=True,
+    )
+    (bin_dir / "python3").symlink_to(sys.executable)
+    assert "x9eval" in installer._runtime_published_launcher_names(bin_dir)
+    assert installer._runtime_launcher_public_name("x12eval") is None
+    public_bin = tmp_path / "launcher-bin"
+    public_bin.mkdir()
+    public = public_bin / "x9eval"
+    public.write_text(
+        installer._runtime_launcher_body(
+            generation=generation,
+            config_home=tmp_path / "config",
+            crafted_home=tmp_path / "state",
+            runtime_home=runtime_home,
+            frame_config=tmp_path / "frame",
+            executable=bin_dir / "x9eval",
+        ),
+        encoding="utf-8",
+    )
+    public.chmod(0o755)
+    caps = tmp_path / "caps.json"
+    caps.write_text('{"providers":{"grok":{"available":true}}}', encoding="utf-8")
+    monkeypatch.setenv("PATH", f"{public_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("PYTHONPATH", str(core))
+    monkeypatch.setenv("X9_RUNNER", sys.executable)
+    monkeypatch.setenv("X9EVAL_CAPABILITIES_FILE", str(caps))
+    monkeypatch.delenv("X9EVAL_CONFIG", raising=False)
+    monkeypatch.delenv("MANIFEST_PATH", raising=False)
+    result = subprocess.run(
+        ["x9eval", "grok:grok-4.7:xhigh", "-p", "check", "--dry-run"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    default_config = core / "vibecrafted_core/skills/x9eval/config.default.toml"
+    assert f"Config: {default_config}" in result.stdout
+    assert "grok-4.7 (unverified)" in result.stdout
+
+    proof = installer.load_skill_provenance(default_config.parent.parent)["x9eval"]
+    assert (
+        installer._git_blob_id(default_config.read_bytes())
+        in proof.files["config.default.toml"]
+    )
+    launcher = default_config.parent / "scripts/x9eval"
+    assert (
+        installer._git_blob_id(launcher.read_bytes()) in proof.files["scripts/x9eval"]
     )

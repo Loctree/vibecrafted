@@ -47,6 +47,16 @@ def runtime_root() -> Path:
     return runtime_path()
 
 
+def x9eval_main() -> int:
+    """Run the launcher owned by the packaged x9eval skill."""
+    from runpy import run_path
+
+    from .package_resources import resource_path
+
+    launcher = resource_path("skills", "x9eval", "scripts", "x9eval")
+    return run_path(str(launcher))["main"]()
+
+
 def _print_workflow_help(workflow_id: str) -> int:
     """Print rendered help text for a workflow and return the CLI exit code 0."""
     from .help_surface import render_workflow_help
