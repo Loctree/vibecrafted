@@ -85,6 +85,12 @@ MANIFEST_NAME = "SKILL_PROVENANCE.json"
 SKILL_FILE = "SKILL.md"
 NULL_OID = "0" * 40
 SYMLINK_MODE = "120000"
+_SKILL_HISTORY_PATHS = (
+    f"*/vc-*/{SKILL_FILE}",
+    f"vc-*/{SKILL_FILE}",
+    f"*/x9eval/{SKILL_FILE}",
+    f"x9eval/{SKILL_FILE}",
+)
 
 
 @dataclass
@@ -178,8 +184,12 @@ def _raw_entries(
     return entries
 
 
+def _is_framework_skill(name: str) -> bool:
+    return name.startswith("vc-") or name == "x9eval"
+
+
 def _skill_name(path: str) -> str | None:
-    """Skill name owning `path`, or None when the path is not a `vc-*` SKILL.md.
+    """Framework skill owning `path`, or None for other SKILL.md files.
 
     The localized `pl/` mirror of a skill ships the same skill under the same
     name, so `skills/pl/vc-init/SKILL.md` and `skills/vc-init/SKILL.md` both
@@ -189,7 +199,7 @@ def _skill_name(path: str) -> str | None:
     if len(parts) < 2 or parts[-1] != SKILL_FILE:
         return None
     owner = parts[-2]
-    return owner if owner.startswith("vc-") else None
+    return owner if _is_framework_skill(owner) else None
 
 
 def _ignored_path(rel: str) -> bool:
@@ -208,14 +218,12 @@ def _ignored_path(rel: str) -> bool:
 def collect_skill_roots(repo: Path) -> dict[str, set[str]]:
     """Map skill name → every directory that has ever held its `SKILL.md`.
 
-    This is what makes a `vc-*` directory a skill directory. Anything else that
+    This is what makes a framework directory a skill directory. Anything else that
     merely carries the name — `runtime/vc-marbles/`, `bin/vc-review` — is not
     one, and its files are not that skill's files.
     """
     roots: dict[str, set[str]] = {}
-    for *_modes, path in _raw_entries(
-        repo, [f"*/vc-*/{SKILL_FILE}", f"vc-*/{SKILL_FILE}"]
-    ):
+    for *_modes, path in _raw_entries(repo, list(_SKILL_HISTORY_PATHS)):
         name = _skill_name(path)
         if name is None:
             continue
@@ -227,7 +235,7 @@ def collect_history_oids(repo: Path) -> dict[str, set[str]]:
     """Map skill name → git blob oids of every `SKILL.md` ever committed for it."""
     oids: dict[str, set[str]] = {}
     for _smode, _dmode, src, dst, path in _raw_entries(
-        repo, [f"*/vc-*/{SKILL_FILE}", f"vc-*/{SKILL_FILE}"]
+        repo, list(_SKILL_HISTORY_PATHS)
     ):
         name = _skill_name(path)
         if name is None:
@@ -290,11 +298,7 @@ def collect_history_files(
     """
     owners = {(root, name) for name, group in roots.items() for root in group}
     pathspecs = sorted(
-        {
-            f"{root}/vc-*/*" if root else "vc-*/*"
-            for group in roots.values()
-            for root in group
-        }
+        f"{root}/{name}/*" if root else f"{name}/*" for root, name in owners
     )
     files: dict[str, dict[str, set[str]]] = {}
     links: dict[tuple[str, str], set[str]] = {}
@@ -329,14 +333,14 @@ def collect_history_files(
 def _owning_skill(path: str, owners: set[tuple[str, str]]) -> tuple[str, str] | None:
     """Split `path` into `(skill name, path inside the skill dir)`, or None.
 
-    The first `vc-*` component decides, and only if the directory above it is a
-    root where that skill has actually lived. A nested `vc-*` directory inside a
-    skill belongs to the outer skill's tree; a `vc-*` file is not a directory at
+    The first framework skill component decides, and only if the directory above
+    it is a root where that skill has actually lived. A nested skill directory
+    belongs to the outer skill's tree; a skill-shaped file is not a directory at
     all.
     """
     parts = path.split("/")
     for index, part in enumerate(parts[:-1]):
-        if not part.startswith("vc-"):
+        if not _is_framework_skill(part):
             continue
         if ("/".join(parts[:index]), part) in owners:
             return part, "/".join(parts[index + 1 :])

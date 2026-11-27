@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-11-25",
+  "generated_at": "2026-11-27",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5399,6 +5399,49 @@
           "d63d358cfa0acf16142ba70ac58d28d4ddb02246",
           "e3aab7e8b0c4d79bcd65db193716e2d896091bb0",
           "e86e81c4c6bdc88deacc56762e0c403849501fdd"
+        ]
+      }
+    },
+    "x9eval": {
+      "sha256": [
+        "7df86dbc396395afe69360cc2f673b6bac9b6822d53c3c8e539b9624a40d8dd2"
+      ],
+      "files": {
+        "README.md": [
+          "4ce152f2020bb7eb103f85cf5ed88deb405c43fd"
+        ],
+        "SKILL.md": [
+          "5abd5917f1d348a8fa0972b290ff21a076e614c4"
+        ],
+        "config.default.toml": [
+          "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
+        ],
+        "examples/screenscribe-3x9-wave.md": [
+          "126cf85b583970a73d8f2e7a42c7b22132031bb8"
+        ],
+        "references/cold-scaffold-contract.md": [
+          "c200b66159dd82881e51a7bae7cdda577e87abac"
+        ],
+        "references/compile-embargo.md": [
+          "1fe95c3d47881f706cace7f573229d3249471a3f"
+        ],
+        "references/outsourced-integrator.md": [
+          "988bcbc4b133bcf406704781d03a922b3762ba77"
+        ],
+        "references/worker-steering-and-quorum.md": [
+          "0fa31edb3a8901cefdc29efb4f5134555e8c7fda"
+        ],
+        "scripts/x9eval": [
+          "d78ef3df06db2936d05fe08988f12c0aa34c22b7"
+        ],
+        "scripts/x9eval_ops.py": [
+          "021cef9c59cdea9df0d110d84f74b4a6fc25c7dc"
+        ],
+        "tests/test_x9eval.py": [
+          "40a6d2ac8e67890898fa80b940cce6cf4cdfcd6b"
+        ],
+        "tests/test_x9eval_ops.py": [
+          "2a246512609a5e878a93cd2d1b7283beb3dc5db7"
         ]
       }
     }
