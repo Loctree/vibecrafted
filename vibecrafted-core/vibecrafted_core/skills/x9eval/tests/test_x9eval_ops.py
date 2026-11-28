@@ -475,6 +475,7 @@ def test_x9eval_launcher_dry_run_writes_manifest(tmp_path: Path, monkeypatch) ->
         [
             sys.executable,
             str(LAUNCHER_SCRIPT),
+            "--only",
             "claude",
             "--dry-run",
             "--prompt",

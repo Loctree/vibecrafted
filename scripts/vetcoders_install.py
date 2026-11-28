@@ -712,7 +712,7 @@ OPTIONAL_DEPS = [
 ]  # helpers work in bash and zsh; core install works without either
 
 OLD_SKILL_PREFIX = "vetcoders-"
-EXPLICIT_BUNDLED_SKILLS = frozenset({"x9eval"})
+EXPLICIT_BUNDLED_SKILLS = frozenset({"x9eval", "x9run"})
 OLD_HELPER_NAME = "vetcoders-skills.zsh"
 SKILL_ROOT_RULE_FILES = (
     "VERIFICATION_RULE.md",
@@ -3176,6 +3176,7 @@ PYTHON_ENTRYPOINT_LAUNCHERS = [
     "vibecrafted-resume",
     "verify-vibecrafted-walkaround",
     "x9eval",
+    "x9run",
 ]
 
 RELEASE_CONTRACT_PACKAGE_ASSETS = (
@@ -17729,7 +17730,7 @@ _RUNTIME_WRAPPER_VERBS = {
     "vc-workspace": "workspace",
 }
 _RUNTIME_NAMESPACE_PREFIXES = ("vc-", "vibecrafted")
-_RUNTIME_NAMESPACE_NAMES = {"vibecraft", "telemetry", "x9eval"}
+_RUNTIME_NAMESPACE_NAMES = {"vibecraft", "telemetry", "x9eval", "x9run"}
 
 
 def _runtime_install_paths(runtime_home_override: str | None = None) -> dict[str, Path]:

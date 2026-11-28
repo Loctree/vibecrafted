@@ -90,6 +90,8 @@ _SKILL_HISTORY_PATHS = (
     f"vc-*/{SKILL_FILE}",
     f"*/x9eval/{SKILL_FILE}",
     f"x9eval/{SKILL_FILE}",
+    f"*/x9run/{SKILL_FILE}",
+    f"x9run/{SKILL_FILE}",
 )
 
 
@@ -185,7 +187,7 @@ def _raw_entries(
 
 
 def _is_framework_skill(name: str) -> bool:
-    return name.startswith("vc-") or name == "x9eval"
+    return name.startswith("vc-") or name in {"x9eval", "x9run"}
 
 
 def _skill_name(path: str) -> str | None:

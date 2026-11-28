@@ -2292,6 +2292,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"vibecrafted {__version__}")
         return 0
 
+    if raw_args and raw_args[0] == "wave":
+        from .wrappers import x9run_wave_main
+
+        return x9run_wave_main(raw_args[1:])
+    if raw_args and raw_args[0] == "atlas":
+        from .wrappers import x9run_atlas_main
+
+        return x9run_atlas_main(raw_args[1:])
+
     # Help is a product surface, not argparse fallout.  Resolve it before the
     # shell-deck compatibility router or any workflow runtime is imported so
     # every installed entrypoint teaches the same contract.  ``help --all``
