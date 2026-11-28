@@ -153,6 +153,9 @@ _PROCESS_ALLOW: frozenset[str] = frozenset(
         "HOMEPATH",
         # wrappers._env_for_run pins the spawn substrate. Not a secret.
         "VETCODERS_SPAWN_RUNTIME",
+        # x9bus launch ticket handoff (24-hex request id + optional bridge home).
+        "X9BUS_LAUNCH_TICKET",
+        "X9BUS_BRIDGE_HOME",
     }
 )
 

@@ -321,6 +321,8 @@ def test_provider_rows_cover_the_declarable_agent_universe(
     # `swarm` is a research execution target, not a declarable launcher agent.
     assert sorted(payload["providers"]) == sorted(workflow.SUPPORTED_AGENTS - {"swarm"})
     assert "gemini" not in payload["providers"]
+    assert payload["bus_ticket_handoff"] is True
+    assert set(payload["external_products"]) == {"vc-frame", "vc-terminal"}
     for name, provider in payload["providers"].items():
         assert set(provider) == {
             "binary",
@@ -331,7 +333,11 @@ def test_provider_rows_cover_the_declarable_agent_universe(
             "permissions_default",
             "controls",
             "interactive_verbs",
+            "supported_runtimes",
+            "headless_interactive",
         }, name
+        assert provider["supported_runtimes"] == ["plain", "visible", "headless"], name
+        assert isinstance(provider["headless_interactive"], bool), name
         # An unavailable provider must say why; silence would read as a bug.
         if not provider["available"]:
             assert provider["reason"], name

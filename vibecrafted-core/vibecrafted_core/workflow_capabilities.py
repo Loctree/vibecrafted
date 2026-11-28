@@ -30,6 +30,7 @@ from .execution_controls import (
     default_permissions,
     resolve_execution_controls,
 )
+from .external_products import external_products_capabilities
 from .model_overrides import MODEL_OVERRIDE_FLAGS
 from .research_config import (
     DEFAULT_RESEARCH_AGENTS,
@@ -178,6 +179,10 @@ def provider_capabilities_payload() -> dict[str, dict[str, Any]]:
     search_path = agent_tool_search_path()
     for agent in sorted(SUPPORTED_AGENTS - {"swarm"}):
         executable = which(agent_cli_name(agent), path=search_path)
+        continuity = capability_for(agent)
+        headless_interactive = (
+            continuity is not None and continuity.noninteractive_resume == SUPPORTED
+        )
         providers[agent] = {
             "binary": agent_cli_name(agent),
             "executable": executable or "",
@@ -197,6 +202,8 @@ def provider_capabilities_payload() -> dict[str, dict[str, Any]]:
             "permissions_default": default_permissions(agent),
             "controls": _control_cells(agent),
             "interactive_verbs": interactive_verbs(agent),
+            "supported_runtimes": ["plain", "visible", "headless"],
+            "headless_interactive": headless_interactive,
         }
     return providers
 
@@ -331,6 +338,8 @@ def workflow_capabilities_payload() -> dict[str, Any]:
         "providers": provider_capabilities_payload(),
         "environments": environment_capabilities_payload(),
         "paths": paths_payload(),
+        "bus_ticket_handoff": True,
+        "external_products": external_products_capabilities(),
     }
 
 
