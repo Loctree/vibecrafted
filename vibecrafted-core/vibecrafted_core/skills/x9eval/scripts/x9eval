@@ -3,13 +3,21 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Resolve and launch a config-driven x9eval wave."""
+"""x9eval — Classic Universal 9-Model (3x Claude + 3x Codex + 3x AGY) Wave Launcher.
+
+Restores the classic pre-27.11 3x3 CLI surface (--only, --claude-only, --codex-only,
+--agy-only, --c/--o/--g, --c1..--c3, --o1..--o3, --g1..--g3, ENV overrides) in
+portable stdlib Python 3.11+ so it works identically across macOS, Linux, and Windows.
+
+For TOML-configured multi-tier fleets (student..profesor, x12, xai, custom pins),
+use `x9run wave`.
+
+𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
+"""
 
 from __future__ import annotations
 
-import argparse
 import json
-import math
 import os
 import re
 import shlex
@@ -18,436 +26,308 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
-from collections.abc import Iterator
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.default.toml"
-RUN_ID = re.compile(r"\b[a-z]{3,8}-\d{6}-\d{6}-\d{5}\b")
-NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
-RETIRED_FLAGS = {
-    "--only",
-    "--fleets",
-    "--claude-only",
-    "--codex-only",
-    "--agy-only",
-    "--c",
-    "--o",
-    "--g",
-    "--claude-agent",
-    "--codex-agent",
-    "--agy-agent",
-    *(f"--{agent}{n}" for agent in "cogx" for n in range(1, 4)),
-}
+RUN_ID_RE = re.compile(r"\b[a-z]{3,8}-\d{6}-\d{6}-\d{5}\b")
 
 
-class WaveError(ValueError):
-    """The wave cannot proceed."""
-
-
-@dataclass(frozen=True)
-class Slot:
-    agent: str
-    model: str
-    effort: str
-    source: str
-
-
-@dataclass(frozen=True)
-class Config:
-    path: Path
-    selection: str | None
+@dataclass
+class ClassicOptions:
+    c_agent: str
+    o_agent: str
+    g_agent: str
+    c_models: list[str]
+    o_models: list[str]
+    g_models: list[str]
     skill: str
+    repo: str
+    base_sha: str
+    plan_dir: str
+    worktree: str
+    sleep_sec: float
+    retries: int
+    retry_sleep_sec: float
+    fleets: str
+    manifest_path: str
     embargo: bool
-    max_slots: int
-    agents: dict[str, list[str]]
-    fleets: dict[str, list[str]]
+    dry_run: bool
+    plans: list[str]
+    prompts: list[str]
+    extra_args: list[str]
 
 
-def config_path(explicit: str | None) -> Path:
-    if explicit is not None and not explicit.strip():
-        raise WaveError("--config requires a file path")
-    override = explicit if explicit is not None else os.environ.get("X9EVAL_CONFIG")
-    if override:
-        return Path(override).expanduser().resolve()
-    user_config = Path.home() / ".config/x9run/x9eval.toml"
-    if user_config.exists() or user_config.is_symlink():
-        return user_config
-    return DEFAULT_CONFIG
-
-
-def read_table(data: dict, section: str) -> dict:
-    table = data.get(section, {})
-    if not isinstance(table, dict):
-        raise WaveError(f"[{section}] must be a TOML table")
-    return table
-
-
-def read_catalog(data: dict, section: str, key: str) -> dict[str, list[str]]:
-    catalog = {}
-    for name in read_table(data, section):
-        if not NAME.fullmatch(name):
-            raise WaveError(f"Invalid name in [{section}]: {name!r}")
-        table = read_table(data[section], name)
-        entries = table.get(key)
-        if (
-            not isinstance(entries, list)
-            or not entries
-            or not all(isinstance(entry, str) and entry.strip() for entry in entries)
-        ):
-            raise WaveError(
-                f"[{section}.{name}].{key} must be a non-empty array of strings"
-            )
-        catalog[name] = entries
-    return catalog
-
-
-def load_config(path: Path) -> Config:
-    try:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
-        defaults = read_table(data, "defaults")
-        selection = defaults.get("fleets")
-        skill = defaults.get("skill", "workflow")
-        embargo = defaults.get("embargo", True)
-        max_slots = defaults.get("max_slots", 12)
-        if "fleets" in defaults and (
-            not isinstance(selection, str) or not selection.strip()
-        ):
-            raise WaveError("[defaults].fleets must be a non-empty comma list")
-        if not isinstance(skill, str) or not NAME.fullmatch(skill):
-            raise WaveError("[defaults].skill must be a skill name")
-        if type(embargo) is not bool:
-            raise WaveError("[defaults].embargo must be a boolean")
-        if type(max_slots) is not int or max_slots < 1:
-            raise WaveError("[defaults].max_slots must be a positive integer")
-        agents = read_catalog(data, "agents", "models")
-        fleets = read_catalog(data, "fleets", "slots")
-        if collisions := agents.keys() & fleets.keys():
-            raise WaveError(
-                f"Names defined in both [fleets] and [agents]: {', '.join(sorted(collisions))}"
-            )
-    except (OSError, ValueError) as exc:
-        raise WaveError(f"Config {path}: {exc}") from exc
-    return Config(path, selection, skill, embargo, max_slots, agents, fleets)
-
-
-def parse_slot(entry: str, source: str) -> Slot:
-    parts = [part.strip() for part in entry.split(":")]
-    if (
-        len(parts) not in (2, 3)
-        or not NAME.fullmatch(parts[0])
-        or any(
-            not part or part.startswith("-") or any(c.isspace() for c in part)
-            for part in parts[1:]
-        )
-    ):
-        raise WaveError(f"Expected agent:model[:effort] at {source}")
-    return Slot(parts[0], parts[1], parts[2] if len(parts) == 3 else "", source)
-
-
-def resolve_groups(
-    config: Config, selection: str, *, force_slots: bool
-) -> list[list[Slot]]:
-    seen: dict[tuple[str, str, str], str] = {}
-
-    def register(slot: Slot) -> Slot:
-        key = (slot.agent, slot.model, slot.effort)
-        if key in seen:
-            raise WaveError(
-                f"Duplicate slot {':'.join(filter(None, key))}: {seen[key]} and {slot.source}"
-            )
-        seen[key] = slot.source
-        if not force_slots and len(seen) > config.max_slots:
-            raise WaveError(
-                f"Selection exceeds max_slots={config.max_slots}; use --force-slots to override"
-            )
-        return slot
-
-    def expand(
-        entry: str, source: str, ancestors: tuple[str, ...] = ()
-    ) -> Iterator[list[Slot]]:
-        entry = entry.strip()
-        if not entry:
-            raise WaveError(f"Empty selection entry at {source}")
-        if ":" in entry:
-            yield [register(parse_slot(entry, source))]
-        elif entry in config.fleets:
-            if entry in ancestors:
-                raise WaveError(f"Fleet cycle: {' -> '.join((*ancestors, entry))}")
-            for index, member in enumerate(config.fleets[entry], 1):
-                yield from expand(
-                    member,
-                    f"{source} -> {entry}.slots[{index}]={member}",
-                    (*ancestors, entry),
-                )
-        elif entry in config.agents:
-            yield [
-                register(
-                    parse_slot(
-                        f"{entry}:{model}",
-                        f"{source} -> {entry}.models[{index}]={model}",
-                    )
-                )
-                for index, model in enumerate(config.agents[entry], 1)
-            ]
-        else:
-            known = (
-                ", ".join(sorted(config.fleets.keys() | config.agents.keys()))
-                or "(none)"
-            )
-            raise WaveError(
-                f"Unknown fleet or agent {entry!r} at {source}; known names: {known}"
-            )
-
-    return [
-        group
-        for index, entry in enumerate(selection.split(","), 1)
-        for group in expand(entry, f"selection[{index}]={entry.strip()}")
-    ]
-
-
-def capability_providers() -> dict:
-    """Read the runtime's provider catalog, or an explicit test fixture."""
-    fixture = os.environ.get("X9EVAL_CAPABILITIES_FILE")
-    try:
-        if fixture:
-            payload = json.loads(Path(fixture).expanduser().read_bytes())
-        else:
-            result = subprocess.run(
-                ["vibecrafted", "capabilities", "--json"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            )
-            payload = json.loads(result.stdout)
-    except subprocess.CalledProcessError as exc:
-        raise WaveError(
-            f"vibecrafted capabilities --json failed (exit {exc.returncode}): {exc.stderr.strip()}"
-        ) from exc
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-        raise WaveError(f"Could not read provider capabilities: {exc}") from exc
-    providers = payload.get("providers") if isinstance(payload, dict) else None
-    if not isinstance(providers, dict):
-        raise WaveError("Provider capabilities must contain a providers object")
-    return providers
-
-
-def verify_agents(groups: list[list[Slot]]) -> None:
-    providers = capability_providers()
-    for agent in dict.fromkeys(slot.agent for group in groups for slot in group):
-        if agent not in providers:
-            raise WaveError(
-                f"Unknown agent {agent!r}; known agents: {', '.join(sorted(providers)) or '(none)'}"
-            )
-        provider = providers[agent]
-        if not isinstance(provider, dict) or provider.get("available") is not True:
-            reason = provider.get("reason") if isinstance(provider, dict) else ""
-            raise WaveError(
-                f"Agent {agent!r} is unavailable" + (f": {reason}" if reason else "")
-            )
-
-
-def nonnegative_seconds(value: str) -> float:
-    seconds = float(value)
-    if not math.isfinite(seconds) or seconds < 0:
-        raise argparse.ArgumentTypeError("expected finite non-negative seconds")
-    return seconds
-
-
-def positive_int(value: str) -> int:
-    count = int(value)
-    if count < 1:
-        raise argparse.ArgumentTypeError("expected a positive integer")
-    return count
-
-
-def parse_args(argv: list[str]) -> tuple[argparse.Namespace, str | None, list[str]]:
-    parser = argparse.ArgumentParser(
-        prog="x9eval",
-        allow_abbrev=False,
-        usage="x9eval [SELECTION] (--prompt TEXT | --file PATH ... | --plan-dir DIR) [options]",
-        description="Launch a configured wave. SELECTION is a comma list of fleet names, agent names, or agent:model[:effort] pins.",
-        epilog=(
-            "Selections: claude (3), xai (3 mixed), claude,codex,agy (9), "
-            "claude,codex,agy,xai or x12 (12), grok:grok-4.7:xhigh (1). "
-            "Omit SELECTION to use [defaults].fleets. Unknown runner flags pass "
-            "through. Use -- to pass options that overlap with x9eval."
+def _default_options() -> ClassicOptions:
+    env = os.environ
+    return ClassicOptions(
+        c_agent=env.get("C", "claude"),
+        o_agent=env.get("O", "codex"),
+        g_agent=env.get("G", "agy"),
+        c_models=[
+            env.get("C1", "claude-opus-5-5"),
+            env.get("C2", "claude-sonnet-5-5"),
+            env.get("C3", "claude-fable-5-2"),
+        ],
+        o_models=[
+            env.get("O1", "gpt-6.2-sol"),
+            env.get("O2", "gpt-6.1-terra"),
+            env.get("O3", "gpt-6.2-astra"),
+        ],
+        g_models=[
+            env.get("G1", "gemini-pro-orchestrator-neon"),
+            env.get("G2", "gemini-pro-orchestrator-argon"),
+            env.get("G3", "gemini-4-hydrogen-xhigh"),
+        ],
+        skill=env.get("SKILL", "workflow"),
+        repo=env.get("REPO", ""),
+        base_sha=env.get("BASE_SHA", ""),
+        plan_dir=env.get("PLAN_DIR", ""),
+        worktree=env.get("WORKTREE", "true"),
+        sleep_sec=_parse_nonnegative_float(env.get("SLEEP_SEC", "3"), "SLEEP_SEC"),
+        retries=_parse_positive_int(env.get("RETRIES", "3"), "RETRIES"),
+        retry_sleep_sec=_parse_nonnegative_float(
+            env.get("RETRY_SLEEP_SEC", "4"), "RETRY_SLEEP_SEC"
         ),
+        fleets=env.get("FLEETS", "claude,codex,agy"),
+        manifest_path=env.get("MANIFEST_PATH", ""),
+        embargo=True,
+        dry_run=False,
+        plans=[],
+        prompts=[],
+        extra_args=[],
     )
-    parser.add_argument(
-        "-p", "--prompt", action="append", default=[], help="inline task (repeatable)"
-    )
-    parser.add_argument(
-        "-f",
-        "--file",
-        "--plan",
-        action="extend",
-        nargs="+",
-        default=[],
-        help="one or more plan paths",
-    )
-    parser.add_argument(
-        "-d",
-        "--plan-dir",
-        default=os.environ.get("PLAN_DIR"),
-        help="directory of cut-*.md and w1-*.md plans",
-    )
-    parser.add_argument(
-        "-r",
-        "-C",
-        "--repo",
-        "--root",
-        default=os.environ.get("REPO"),
-        help="target repository path or slug",
-    )
-    parser.add_argument(
-        "-b",
-        "--base",
-        default=os.environ.get("BASE_SHA"),
-        help="baseline ref or SHA (default: target HEAD)",
-    )
-    parser.add_argument(
-        "--skill", help="runner skill (default: SKILL or [defaults].skill)"
-    )
-    parser.add_argument(
-        "--worktree",
-        nargs="?",
-        const="true",
-        default=os.environ.get("WORKTREE", "true"),
-        help="isolated worktrees (true/false)",
-    )
-    parser.add_argument(
-        "--manifest",
-        default=os.environ.get("MANIFEST_PATH"),
-        help="persist wave receipts atomically",
-    )
-    parser.add_argument(
-        "--embargo",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="mark whether the wave uses compile embargo",
-    )
-    parser.add_argument(
-        "--config",
-        help="TOML file, ahead of X9EVAL_CONFIG and ~/.config/x9run/x9eval.toml",
-    )
-    parser.add_argument(
-        "--force-slots", action="store_true", help="override the configured max_slots"
-    )
-    parser.add_argument(
-        "--sleep",
-        "--delay",
-        type=nonnegative_seconds,
-        default=os.environ.get("SLEEP_SEC", "3"),
-        help="seconds between slots (default: 3)",
-    )
-    parser.add_argument(
-        "--retries",
-        type=positive_int,
-        default=os.environ.get("RETRIES", "3"),
-        help="maximum attempts per slot (default: 3)",
-    )
-    parser.add_argument(
-        "--retry-sleep",
-        type=nonnegative_seconds,
-        default=os.environ.get("RETRY_SLEEP_SEC", "4"),
-        help="seconds between attempts (default: 4)",
-    )
-    parser.add_argument(
-        "-n",
-        "--dry-run",
-        action="store_true",
-        help="show the resolved slot table and runner commands",
-    )
+
+
+def _parse_nonnegative_float(raw: str, name: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a non-negative number, got {raw!r}") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {raw!r}")
+    return value
+
+
+def _parse_positive_int(raw: str, name: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1, got {raw!r}")
+    return value
+
+
+def usage(opts: ClassicOptions) -> str:
+    return f"""x9eval — Classic 9-Model Fleet Launcher (3x Claude · 3x Codex · 3x AGY)
+
+Operator Rule:
+  This script (+ x9eval_ops.py + the Vibecrafted runtime) is all you need.
+  Do NOT micromanage worktrees (git worktree add), hand-roll loops/tmux, or
+  manually overcomplicate orchestration — the runtime owns isolation & state.
+  For TOML-configured multi-tier fleets, use `x9run wave`.
+
+Usage:
+  x9eval --prompt "<task>" [options] [runner flags...]
+  x9eval --file <plan.md> [plan2.md ...] [options] [runner flags...]
+  x9eval --plan-dir <dir> [options] [runner flags...]
+
+Input & Target Flags:
+  -p, --prompt <text>          Inline prompt passed to the runner
+  -f, --file <path...>         One or more plan files (repeatable or glob-expanded)
+  -d, --plan-dir <dir>         Directory of plans (globs cut-*.md / w1-*.md if --file omitted)
+  -r, -C, --repo <path|slug>   Target repo (default: $REPO, git root of cwd, or $PWD)
+  -b, --base <ref|SHA>         Pinned baseline (default: $BASE_SHA or current repo HEAD SHA)
+      --skill <name>           Target runner skill (default: {opts.skill})
+      --worktree <true|false>  Isolated worktrees per run (default: {opts.worktree})
+      --manifest <path>        Write structured wave manifest JSON (for x9eval_ops.py)
+      --no-embargo             Mark wave as non-embargo (e.g., pure READ or Founder opt-out)
+
+Model & Fleet Flags (or set C/O/G, C1..C3, O1..O3, G1..G3 in env):
+      --only <claude,codex,agy> Subset of fleets to launch (default: {opts.fleets})
+      --claude-only / --codex-only / --agy-only
+      --c / --o / --g <agent>   Provider binary names (defaults: {opts.c_agent} / {opts.o_agent} / {opts.g_agent})
+      --c1 / --c2 / --c3 <model> Claude tiers ({opts.c_models[0]} / {opts.c_models[1]} / {opts.c_models[2]})
+      --o1 / --o2 / --o3 <model> Codex tiers  ({opts.o_models[0]} / {opts.o_models[1]} / {opts.o_models[2]})
+      --g1 / --g2 / --g3 <model> AGY tiers    ({opts.g_models[0]} / {opts.g_models[1]} / {opts.g_models[2]})
+
+Launcher Control:
+      --sleep <sec>            Seconds between launches (default: {opts.sleep_sec:g})
+      --retries <n>            Contention retry attempts (default: {opts.retries})
+      --retry-sleep <sec>      Seconds between retries (default: {opts.retry_sleep_sec:g})
+  -n, --dry-run                Print runner commands without executing
+  -h, --help                   Show this help
+
+Runner Resolution (first match wins):
+  1. $X9_RUNNER (if set; receives <skill> <agent> ...)
+  2. x9run (when installed in PATH; invokes: x9run <skill> <agent> ...)
+  3. vc-workflow (when skill == workflow)
+  4. vibecrafted (invokes: vibecrafted <skill> <agent> ...)
+
+Any other flags (--runtime, --permissions, --sandbox, --json, etc.) are passed
+directly to the underlying runner.
+"""
+
+
+def _require_value(args: list[str], idx: int, flag: str) -> tuple[str, int]:
+    if idx + 1 >= len(args):
+        raise ValueError(f"{flag} requires a value")
+    return args[idx + 1], idx + 2
+
+
+def parse_args(argv: Sequence[str]) -> tuple[ClassicOptions, bool]:
+    opts = _default_options()
     args = list(argv)
-    selection = args.pop(0) if args and not args[0].startswith("-") else None
-    separator = args.index("--") if "--" in args else len(args)
-    options, extra = parser.parse_known_args(args[:separator])
-    extra.extend(args[separator + 1 :])
-    for token in extra:
-        flag = token.split("=", 1)[0]
-        if flag in RETIRED_FLAGS:
-            parser.error(f"{flag} was removed; use SELECTION or --config")
-        if (
-            flag.startswith("--")
-            and len(flag) > 2
-            and any(pin.startswith(flag) for pin in ("--model", "--effort"))
-        ):
-            parser.error(
-                f"{flag} is reserved; use agent:model[:effort] in SELECTION or config"
-            )
-    if not (options.prompt or options.file or options.plan_dir):
-        parser.error("provide --prompt, --file, or --plan-dir")
-    if any(not prompt for prompt in options.prompt):
-        parser.error("--prompt requires non-empty text")
-    return options, selection, extra
+    if not args:
+        return opts, True
+
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in ("-h", "--help"):
+            return opts, True
+        if tok == "--":
+            opts.extra_args.extend(args[idx + 1 :])
+            break
+        if tok in ("-p", "--prompt"):
+            val, idx = _require_value(args, idx, tok)
+            if not val:
+                raise ValueError(f"{tok} requires non-empty text")
+            opts.prompts.append(val)
+        elif tok in ("-f", "--file", "--plan"):
+            idx += 1
+            if idx >= len(args) or args[idx].startswith("-"):
+                raise ValueError(f"{tok} requires at least one path")
+            while idx < len(args) and not args[idx].startswith("-"):
+                opts.plans.append(args[idx])
+                idx += 1
+        elif tok in ("-d", "--plan-dir"):
+            opts.plan_dir, idx = _require_value(args, idx, tok)
+        elif tok in ("-r", "-C", "--repo", "--root"):
+            opts.repo, idx = _require_value(args, idx, tok)
+        elif tok in ("-b", "--base"):
+            opts.base_sha, idx = _require_value(args, idx, tok)
+        elif tok == "--skill":
+            opts.skill, idx = _require_value(args, idx, tok)
+        elif tok == "--manifest":
+            opts.manifest_path, idx = _require_value(args, idx, tok)
+        elif tok == "--no-embargo":
+            opts.embargo = False
+            idx += 1
+        elif tok == "--embargo":
+            opts.embargo = True
+            idx += 1
+        elif tok == "--worktree":
+            if idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+                opts.worktree, idx = args[idx + 1], idx + 2
+            else:
+                opts.worktree = "true"
+                idx += 1
+        elif tok in ("--only", "--fleets"):
+            opts.fleets, idx = _require_value(args, idx, tok)
+        elif tok.startswith("--only=") or tok.startswith("--fleets="):
+            opts.fleets = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--claude-only":
+            opts.fleets = "claude"
+            idx += 1
+        elif tok == "--codex-only":
+            opts.fleets = "codex"
+            idx += 1
+        elif tok == "--agy-only":
+            opts.fleets = "agy"
+            idx += 1
+        elif tok in ("--c", "--claude-agent"):
+            opts.c_agent, idx = _require_value(args, idx, tok)
+        elif tok in ("--o", "--codex-agent"):
+            opts.o_agent, idx = _require_value(args, idx, tok)
+        elif tok in ("--g", "--agy-agent"):
+            opts.g_agent, idx = _require_value(args, idx, tok)
+        elif tok == "--c1":
+            opts.c_models[0], idx = _require_value(args, idx, tok)
+        elif tok == "--c2":
+            opts.c_models[1], idx = _require_value(args, idx, tok)
+        elif tok == "--c3":
+            opts.c_models[2], idx = _require_value(args, idx, tok)
+        elif tok == "--o1":
+            opts.o_models[0], idx = _require_value(args, idx, tok)
+        elif tok == "--o2":
+            opts.o_models[1], idx = _require_value(args, idx, tok)
+        elif tok == "--o3":
+            opts.o_models[2], idx = _require_value(args, idx, tok)
+        elif tok == "--g1":
+            opts.g_models[0], idx = _require_value(args, idx, tok)
+        elif tok == "--g2":
+            opts.g_models[1], idx = _require_value(args, idx, tok)
+        elif tok == "--g3":
+            opts.g_models[2], idx = _require_value(args, idx, tok)
+        elif tok in ("--sleep", "--delay"):
+            raw, idx = _require_value(args, idx, tok)
+            opts.sleep_sec = _parse_nonnegative_float(raw, tok)
+        elif tok == "--retries":
+            raw, idx = _require_value(args, idx, tok)
+            opts.retries = _parse_positive_int(raw, tok)
+        elif tok == "--retry-sleep":
+            raw, idx = _require_value(args, idx, tok)
+            opts.retry_sleep_sec = _parse_nonnegative_float(raw, tok)
+        elif tok in ("-n", "--dry-run"):
+            opts.dry_run = True
+            idx += 1
+        else:
+            opts.extra_args.append(tok)
+            idx += 1
+    return opts, False
 
 
 def resolve_runner(skill: str) -> list[str]:
-    if override := os.environ.get("X9_RUNNER"):
-        if not (binary := shutil.which(override)):
-            raise WaveError(f"X9_RUNNER executable not found: {override}")
+    override = os.environ.get("X9_RUNNER", "").strip()
+    if override:
+        binary = shutil.which(override) or (override if Path(override).is_file() else None)
+        if not binary:
+            raise ValueError(f"X9_RUNNER executable not found: {override}")
         return [binary, skill]
     for name in ("x9run", "vc-workflow", "vibecrafted"):
         if name == "vc-workflow" and skill != "workflow":
             continue
-        if binary := shutil.which(name):
+        binary = shutil.which(name)
+        if binary:
             return [binary] if name == "vc-workflow" else [binary, skill]
-    raise WaveError(
-        "Runner not found: set X9_RUNNER or install x9run, vc-workflow, or vibecrafted"
-    )
+    return ["vc-workflow"]
 
 
-def resolve_tasks(args: argparse.Namespace) -> list[tuple[str, list[str]]]:
-    plan_dir = Path(args.plan_dir).expanduser().resolve() if args.plan_dir else None
-    plans = [Path(plan).expanduser() for plan in args.file]
-    if plan_dir is not None and not plans:
-        plans = [
-            path
+def _git_value(*args: str) -> str:
+    res = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def resolve_plans(opts: ClassicOptions) -> list[str]:
+    plan_dir = Path(opts.plan_dir).expanduser().resolve() if opts.plan_dir else None
+    raw_plans = list(opts.plans)
+    if plan_dir is not None and not raw_plans:
+        found = [
+            str(p)
             for pattern in ("cut-*.md", "w1-*.md")
-            for path in sorted(plan_dir.glob(pattern))
+            for p in sorted(plan_dir.glob(pattern))
         ]
-        if not plans and not args.prompt:
-            raise WaveError(f"No cut-*.md or w1-*.md plans found in {plan_dir}")
-    prompts = [["--prompt", prompt] for prompt in args.prompt]
-    if not plans:
-        return [("", prompt) for prompt in prompts]
-    tasks = []
-    for plan in plans:
-        if not plan.is_file() and plan_dir is not None:
-            plan = plan_dir / plan
-        if not plan.is_file():
-            raise WaveError(f"Plan file not found: {plan}")
-        path = str(plan.resolve())
-        tasks.append(
-            (path, ["--file", path, *[item for prompt in prompts for item in prompt]])
-        )
-    return tasks
-
-
-def git_value(*args: str) -> str:
-    result = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
-    return result.stdout.strip() if result.returncode == 0 else ""
-
-
-def resolve_target(args: argparse.Namespace) -> tuple[str, str]:
-    repo = args.repo or git_value("rev-parse", "--show-toplevel") or str(Path.cwd())
-    base = args.base or ""
-    path = Path(repo).expanduser()
-    if path.is_dir():
-        repo = str(path.resolve())
-        if not base:
-            base = git_value("-C", repo, "rev-parse", "HEAD")
-    return repo, base
+        raw_plans.extend(found)
+    resolved: list[str] = []
+    for raw in raw_plans:
+        candidate = Path(raw).expanduser()
+        if candidate.is_file():
+            resolved.append(str(candidate.resolve()))
+        elif plan_dir is not None and (plan_dir / raw).is_file():
+            resolved.append(str((plan_dir / raw).resolve()))
+        else:
+            raise ValueError(f"Plan file not found: {raw}")
+    if not resolved and not opts.prompts and not opts.extra_args:
+        raise ValueError("Provide --prompt <text>, --file <path>, or --plan-dir <dir>")
+    return resolved
 
 
 def write_manifest(path: Path, payload: dict) -> None:
-    """Publish a complete manifest with the last observed slot before continuing."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
     try:
@@ -465,16 +345,15 @@ def write_manifest(path: Path, payload: dict) -> None:
             temp_path.unlink(missing_ok=True)
 
 
-def launch_receipt(slot: Slot, plan: str, output: str, rc: int) -> dict:
+def parse_receipt(agent: str, model: str, plan_path: str, output: str, rc: int) -> dict:
     entry = {
         "run_id": "",
+        "agent": agent,
+        "model": model,
+        "plan_file": plan_path,
         "worktree": "",
         "report": "",
         "transcript": "",
-        "agent": slot.agent,
-        "model": slot.model,
-        "effort": slot.effort,
-        "plan_file": plan,
         "launch_rc": rc,
         "launched_at": datetime.now(UTC).isoformat(),
     }
@@ -484,157 +363,191 @@ def launch_receipt(slot: Slot, plan: str, output: str, rc: int) -> dict:
             parsed, _ = decoder.raw_decode(output, match.end() - 1)
         except ValueError:
             continue
-        command = parsed.get("command") or parsed.get("dispatch_command") or []
+        if not isinstance(parsed, dict):
+            continue
         fields = {
-            "run_id": parsed.get("run_id"),
-            "worktree": parsed.get("worktree_path") or parsed.get("root"),
-            "report": parsed.get("report"),
-            "transcript": parsed.get("transcript"),
+            "run_id": parsed.get("run_id") or "",
+            "worktree": parsed.get("worktree_path") or parsed.get("root") or "",
+            "report": parsed.get("report") or "",
+            "transcript": parsed.get("transcript") or "",
         }
-        if isinstance(command, list):
+        cmd_list = parsed.get("command") or parsed.get("dispatch_command") or []
+        if isinstance(cmd_list, list):
             for flag, key in (
                 ("--run-id", "run_id"),
                 ("--root", "worktree"),
                 ("--report", "report"),
                 ("--transcript", "transcript"),
             ):
-                for token, value in pairwise(command):
-                    if token == flag and not fields[key]:
-                        fields[key] = value
+                for tok, val in pairwise(cmd_list):
+                    if tok == flag and not fields[key]:
+                        fields[key] = val
         if fields["run_id"]:
-            entry.update({key: str(value or "") for key, value in fields.items()})
+            entry.update({k: str(v or "") for k, v in fields.items()})
             break
-    if not entry["run_id"] and (match := RUN_ID.search(output)):
-        entry["run_id"] = match[0]
+    if not entry["run_id"]:
+        m = RUN_ID_RE.search(output)
+        if m:
+            entry["run_id"] = m.group(0)
     return entry
 
 
-def launch(
-    command: list[str],
-    args: argparse.Namespace,
-    slot: Slot,
-    plan: str,
-    *,
-    capture: bool,
-) -> tuple[int, dict | None, str]:
-    receipt = None
-    output = ""
-    for attempt in range(1, args.retries + 1):
-        if capture:
-            result = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                check=False,
+def resolve_fleets(opts: ClassicOptions) -> list[tuple[str, str, list[str]]]:
+    groups: list[tuple[str, str, list[str]]] = []
+    for item in (part.strip().lower() for part in opts.fleets.split(",") if part.strip()):
+        if item in ("claude", "c"):
+            groups.append(
+                (
+                    opts.c_agent,
+                    f"Claude Fleet ({' / '.join(opts.c_models)})",
+                    list(opts.c_models),
+                )
             )
-            output = result.stdout
-            receipt = launch_receipt(slot, plan, output, result.returncode)
+        elif item in ("codex", "o"):
+            groups.append(
+                (
+                    opts.o_agent,
+                    f"OpenAI Codex Fleet ({' / '.join(opts.o_models)})",
+                    list(opts.o_models),
+                )
+            )
+        elif item in ("agy", "g"):
+            groups.append(
+                (
+                    opts.g_agent,
+                    f"Antigravity (AGY) Fleet ({' / '.join(opts.g_models)})",
+                    list(opts.g_models),
+                )
+            )
         else:
-            result = subprocess.run(command, check=False)
-        # A run ID means the runtime already allocated a run even if it
-        # returned non-zero. Keep that receipt and avoid launching it twice.
-        if result.returncode == 0 or (receipt and receipt["run_id"]):
-            return result.returncode, receipt, output
-        if attempt < args.retries:
-            print_runner_output(output)
-            print(
-                f"[warn] Runner exited {result.returncode} (attempt {attempt}/{args.retries}); retrying in {args.retry_sleep:g}s",
-                file=sys.stderr,
+            raise ValueError(
+                f"Unknown fleet {item!r} (use claude,codex,agy; for custom TOML fleets use `x9run wave`)"
             )
-            time.sleep(args.retry_sleep)
-    return result.returncode, receipt, output
+    if not groups:
+        raise ValueError("No fleets selected (use claude,codex,agy)")
+    return groups
 
 
-def print_runner_output(output: str) -> None:
-    if output:
-        print(output, end="" if output.endswith("\n") else "\n", flush=True)
+def run_classic_wave(opts: ClassicOptions) -> int:
+    runner_cmd = resolve_runner(opts.skill)
+    plans = resolve_plans(opts)
+    groups = resolve_fleets(opts)
 
+    repo = opts.repo or _git_value("rev-parse", "--show-toplevel") or str(Path.cwd())
+    base_sha = opts.base_sha
+    repo_path = Path(repo).expanduser()
+    if repo_path.is_dir():
+        repo = str(repo_path.resolve())
+        if not base_sha:
+            base_sha = _git_value("-C", repo, "rev-parse", "HEAD")
 
-def run_wave(args: argparse.Namespace, selection: str | None, extra: list[str]) -> int:
-    config = load_config(config_path(args.config))
-    selection = config.selection if selection is None else selection
-    if selection is None:
-        raise WaveError(
-            f"Config {config.path}: set [defaults].fleets or pass SELECTION"
-        )
-    groups = resolve_groups(config, selection, force_slots=args.force_slots)
-    skill = args.skill or os.environ.get("SKILL") or config.skill
-    if not NAME.fullmatch(skill):
-        raise WaveError("Expected a skill name")
-    embargo = config.embargo if args.embargo is None else args.embargo
-    tasks = resolve_tasks(args)
-    repo, base = resolve_target(args)
-    verify_agents(groups)
-    runner = resolve_runner(skill)
-    common = ["--repo", repo]
-    if base:
-        common.extend(["--base", base])
-    if args.worktree:
-        common.extend(["--worktree", args.worktree])
-    manifest = Path(args.manifest).expanduser().resolve() if args.manifest else None
-    if manifest is not None and (
-        manifest == config.path.resolve()
-        or any(plan and manifest == Path(plan) for plan, _ in tasks)
-    ):
-        raise WaveError("--manifest must not overwrite the config or a plan file")
-    receipts = []
+    manifest = (
+        Path(opts.manifest_path).expanduser().resolve() if opts.manifest_path else None
+    )
+    receipts: list[dict] = []
     payload = {
         "schema": "x9eval.wave-manifest.v1",
         "created_at": datetime.now(UTC).isoformat(),
         "repo": repo,
-        "base_sha": base,
-        "skill": skill,
-        "embargo": embargo,
-        "dry_run": args.dry_run,
+        "base_sha": base_sha,
+        "skill": opts.skill,
+        "embargo": opts.embargo,
+        "dry_run": opts.dry_run,
         "finalized": False,
         "runs": receipts,
     }
     if manifest is not None:
         write_manifest(manifest, payload)
-        if "--json" not in extra:
-            extra = [*extra, "--json"]
-    if args.dry_run:
-        print(f"Config: {config.path}")
-        print("AGENT\tMODEL\tEFFORT\tSOURCE ENTRY")
-        for group in groups:
-            for slot in group:
-                print(
-                    f"{slot.agent}\t{slot.model} (unverified)\t{slot.effort or '(default)'} (unverified)\t{slot.source}"
-                )
 
-    remaining = sum(map(len, groups)) * len(tasks)
-    rc = 0
-    for group in groups:
+    tasks: list[tuple[str, list[str]]] = []
+    if plans:
+        for plan in plans:
+            t_args = ["--file", plan]
+            for pr in opts.prompts:
+                t_args.extend(["--prompt", pr])
+            tasks.append((plan, t_args))
+    elif opts.prompts:
+        for pr in opts.prompts:
+            tasks.append(("", ["--prompt", pr]))
+    else:
+        tasks.append(("", []))
+
+    extra = list(opts.extra_args)
+    if manifest is not None and "--json" not in extra:
+        extra.append("--json")
+
+    total_slots = sum(len(models) for _, _, models in groups) * len(tasks)
+    launched = 0
+
+    for agent, label, models in groups:
+        print(
+            f"==== Launching {label} via '{' '.join(runner_cmd)}' @ base {base_sha or 'HEAD'} (embargo={str(opts.embargo).lower()}) ====",
+            flush=True,
+        )
         for plan, task_args in tasks:
-            for slot in group:
-                command = [*runner, slot.agent, "--model", slot.model]
-                if slot.effort:
-                    command.extend(["--effort", slot.effort])
-                command.extend([*common, *task_args, *extra])
-                if args.dry_run:
-                    print(f"[dry-run] {shlex.join(command)}")
-                    rc = 0
-                    receipt = launch_receipt(slot, plan, "", rc) if manifest else None
-                    output = ""
-                else:
-                    rc, receipt, output = launch(
-                        command, args, slot, plan, capture=manifest is not None
-                    )
+            for model in models:
+                cmd = [*runner_cmd, agent, "--model", model, "--repo", repo]
+                if base_sha:
+                    cmd.extend(["--base", base_sha])
+                if opts.worktree:
+                    cmd.extend(["--worktree", opts.worktree])
+                cmd.extend(task_args)
+                cmd.extend(extra)
+
+                if opts.dry_run:
+                    print(f"[dry-run] {shlex.join(cmd)}", flush=True)
+                    if manifest is not None:
+                        receipts.append(parse_receipt(agent, model, plan, "", 0))
+                        write_manifest(manifest, payload)
+                    launched += 1
+                    continue
+
+                rc = 1
+                out = ""
+                receipt = None
+                for attempt in range(1, opts.retries + 1):
+                    if manifest is not None:
+                        proc = subprocess.run(
+                            cmd,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            errors="replace",
+                            check=False,
+                        )
+                        out = proc.stdout
+                        rc = proc.returncode
+                        if out:
+                            print(out, end="" if out.endswith("\n") else "\n", flush=True)
+                        receipt = parse_receipt(agent, model, plan, out, rc)
+                    else:
+                        proc = subprocess.run(cmd, check=False)
+                        rc = proc.returncode
+                    if rc == 0 or (receipt and receipt["run_id"]):
+                        break
+                    if attempt < opts.retries:
+                        print(
+                            f"[warn] {' '.join(runner_cmd)} launch contention (attempt {attempt}/{opts.retries}) for {agent}/{model}; retrying in {opts.retry_sleep_sec:g}s...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        time.sleep(opts.retry_sleep_sec)
+
                 if manifest is not None and receipt is not None:
                     receipts.append(receipt)
                     write_manifest(manifest, payload)
-                print_runner_output(output)
-                if rc:
+
+                if rc != 0:
                     print(
-                        f"[error] Launch failed for {slot.agent}/{slot.model} (exit {rc})",
+                        f"[error] Launch failed for {agent}/{model} (exit {rc})",
                         file=sys.stderr,
                     )
                     return rc if rc > 0 else 128 - rc
-                remaining -= 1
-                if remaining and args.sleep and not args.dry_run:
-                    time.sleep(args.sleep)
+
+                launched += 1
+                if launched < total_slots and opts.sleep_sec > 0:
+                    time.sleep(opts.sleep_sec)
+
     if manifest is not None:
         payload["finalized"] = True
         write_manifest(manifest, payload)
@@ -642,10 +555,15 @@ def run_wave(args: argparse.Namespace, selection: str | None, extra: list[str]) 
     return 0
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     try:
-        return run_wave(*parse_args(sys.argv[1:]))
-    except (OSError, WaveError, RecursionError) as exc:
+        args = sys.argv[1:] if argv is None else argv
+        opts, show_help = parse_args(args)
+        if show_help:
+            print(usage(opts), end="")
+            return 0 if args else 1
+        return run_classic_wave(opts)
+    except ValueError as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

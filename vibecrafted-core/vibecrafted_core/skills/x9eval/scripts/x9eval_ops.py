@@ -288,7 +288,7 @@ def scan_embargo_commands(transcript_path: Path) -> list[CommandMatch]:
     hits: list[CommandMatch] = []
     for line_no, cmd in _extract_executed_commands(transcript_path):
         # Allow the worker's own megaphone inbox watcher and ACK commands!
-        if "x9eval_ops.py" in cmd and "watch-inbox" in cmd:
+        if ("x9eval_ops.py" in cmd or "x9run_ops.py" in cmd) and "watch-inbox" in cmd:
             continue
         if "message" in cmd and ("--receive" in cmd or "--ack" in cmd):
             continue

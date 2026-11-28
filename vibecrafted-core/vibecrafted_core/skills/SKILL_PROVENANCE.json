@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-11-27",
+  "generated_at": "2026-11-28",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5404,17 +5404,86 @@
     },
     "x9eval": {
       "sha256": [
+        "10c2e0b6e74f47b10e17f27126c4eb254c437d860cbc814322dbbd4deef3946a",
         "7df86dbc396395afe69360cc2f673b6bac9b6822d53c3c8e539b9624a40d8dd2"
       ],
       "files": {
         "README.md": [
-          "4ce152f2020bb7eb103f85cf5ed88deb405c43fd"
+          "4ce152f2020bb7eb103f85cf5ed88deb405c43fd",
+          "f59608902c419416a2d64e03d3c3c8af0404847e"
         ],
         "SKILL.md": [
+          "56dc64eb65a743eca9555d59e6a17886d644bd9f",
           "5abd5917f1d348a8fa0972b290ff21a076e614c4"
         ],
         "config.default.toml": [
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
+        ],
+        "examples/sample-eval.json": [
+          "5839855baecb0c7266b6425657cab50c5371e0b6"
+        ],
+        "examples/screenscribe-3x9-wave.md": [
+          "126cf85b583970a73d8f2e7a42c7b22132031bb8"
+        ],
+        "references/cold-scaffold-contract.md": [
+          "bf6cfbe8fd2a119ce44c7095bf45afe90e2050e2",
+          "c200b66159dd82881e51a7bae7cdda577e87abac"
+        ],
+        "references/compile-embargo.md": [
+          "09c0ca4f39331f716f7373e8a8b132bc1bdd409e",
+          "1fe95c3d47881f706cace7f573229d3249471a3f"
+        ],
+        "references/eval-grading-sheet.md": [
+          "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
+        ],
+        "references/outsourced-integrator.md": [
+          "988bcbc4b133bcf406704781d03a922b3762ba77",
+          "db09d58275c22ae49b3df4a5febc1ffed3e0cb08"
+        ],
+        "references/worker-steering-and-quorum.md": [
+          "0fa31edb3a8901cefdc29efb4f5134555e8c7fda",
+          "f2869a33dd7d689d80dff2a2d62ce29c421308a2"
+        ],
+        "scripts/atlas_gen.py": [
+          "c92e90b0640155c9d837f2834e27a0d763bcbc07"
+        ],
+        "scripts/x9eval": [
+          "9dc37d18416fda03af691e037092bd469b14fc5c",
+          "d78ef3df06db2936d05fe08988f12c0aa34c22b7"
+        ],
+        "scripts/x9eval_ops.py": [
+          "021cef9c59cdea9df0d110d84f74b4a6fc25c7dc",
+          "95355356800c2ce25ce8f5fe5ced111f076411ee"
+        ],
+        "tests/test_x9eval.py": [
+          "40a6d2ac8e67890898fa80b940cce6cf4cdfcd6b",
+          "ed5783db1a0b1b34506231fd5bc646bec348a84c"
+        ],
+        "tests/test_x9eval_ops.py": [
+          "2a246512609a5e878a93cd2d1b7283beb3dc5db7",
+          "ac5abdc889ae7d631573b005f06da7fd4b101a5b"
+        ]
+      }
+    },
+    "x9run": {
+      "sha256": [
+        "1e5f1e73c2a0faf2ffe7de23584bcf75a8c4ca40d227441db362371b0c833fd2"
+      ],
+      "files": {
+        "README.md": [
+          "8e19398c659b7749029a70bc3c574a0508cb14d5"
+        ],
+        "SKILL.md": [
+          "98fd9b8fbd3314394a1086f42fa28c2841a305ab"
+        ],
+        "config.default.toml": [
+          "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
+        ],
+        "examples/sample-atlas.json": [
+          "6553370b85bee3b7a711ce1ea74f6b4bc9e91e2d"
+        ],
+        "examples/sample-eval.json": [
+          "5839855baecb0c7266b6425657cab50c5371e0b6"
         ],
         "examples/screenscribe-3x9-wave.md": [
           "126cf85b583970a73d8f2e7a42c7b22132031bb8"
@@ -5425,23 +5494,53 @@
         "references/compile-embargo.md": [
           "1fe95c3d47881f706cace7f573229d3249471a3f"
         ],
+        "references/eval-grading-sheet.md": [
+          "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
+        ],
+        "references/html-gate-and-delivery.md": [
+          "11a77868df230d0b09ab136d255762cdbab4da92"
+        ],
         "references/outsourced-integrator.md": [
           "988bcbc4b133bcf406704781d03a922b3762ba77"
+        ],
+        "references/pipeline-architecture.md": [
+          "af14da7b36bb016ec297a925235d7e50576121e5"
+        ],
+        "references/professor-warm-resume.md": [
+          "f847cb4e1117ae03d18252bc1ca07e038557a6f1"
         ],
         "references/worker-steering-and-quorum.md": [
           "0fa31edb3a8901cefdc29efb4f5134555e8c7fda"
         ],
-        "scripts/x9eval": [
-          "d78ef3df06db2936d05fe08988f12c0aa34c22b7"
+        "scripts/atlas_gen.py": [
+          "06f876fd604c15bdbfa44873d26c05115b25c4e2",
+          "f274db5487edabab9556f9e496a97e742da80b77"
         ],
-        "scripts/x9eval_ops.py": [
-          "021cef9c59cdea9df0d110d84f74b4a6fc25c7dc"
+        "scripts/x9run_ops.py": [
+          "95355356800c2ce25ce8f5fe5ced111f076411ee"
         ],
-        "tests/test_x9eval.py": [
-          "40a6d2ac8e67890898fa80b940cce6cf4cdfcd6b"
+        "scripts/x9run_wave.py": [
+          "f6d67ac2384af8af129a45dfd69e7174759beb8b"
         ],
-        "tests/test_x9eval_ops.py": [
-          "2a246512609a5e878a93cd2d1b7283beb3dc5db7"
+        "templates/atlas-editorial.base.html": [
+          "e3d196d6652bf4344732f022dd5854328ebae35c"
+        ],
+        "templates/atlas-v2.schema.json": [
+          "564d9349c19b2caf63073bf50fb8859dcda8235a"
+        ],
+        "templates/eval-grading.schema.json": [
+          "d48c9e438bb52741866fb83c44a8ef9773dda59b"
+        ],
+        "tests/test_atlas_gen.py": [
+          "568d851da8251ffba4eec3d29041dcd8e77e4b88",
+          "94b9623ba5017423a38e31d9b16dc642f85559f9"
+        ],
+        "tests/test_x9run_ops.py": [
+          "9db72fc3da96477c73a891817288260647e4f1e6",
+          "fbcee51bf217e8aea3c2957d74b821c909fe07a1"
+        ],
+        "tests/test_x9run_wave.py": [
+          "a8319dfd0896ba63601176e3dfdc8d43d7a34eb7"
         ]
       }
     }

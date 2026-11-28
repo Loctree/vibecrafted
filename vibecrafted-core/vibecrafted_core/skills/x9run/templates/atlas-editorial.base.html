@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="pl" data-shade="travertine">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{TITLE}}</title>
+  <style>
+    /* =========================================================================
+       Vibecrafted Mineral Editorial System — 4 Mineral Shades (100% Offline)
+       Zero external CDNs · Zero panel-on-panel chrome · 1-depth hairline craft
+       ========================================================================= */
+    :root {
+      --font-display: "Fraunces", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+      --font-sans: "Manrope", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+      --radius-card: 14px;
+      --radius-ctrl: 10px;
+      --radius-pill: 999px;
+      --max-w: 1360px;
+    }
+
+    /* 1. TRAWERTYN (Warm editorial stone light) */
+    :root[data-shade="travertine"] {
+      color-scheme: light;
+      --bg: #d9d3cd; --surface: #e5e0da; --surface-2: #cec7c0;
+      --border: #bdb5ad; --border-strong: #9e958c;
+      --ink: #0d0d0c; --ink-2: #3f3930; --ink-3: #635c4f;
+      --accent: #816628; --accent-text: #654d19; --accent-wash: rgba(129, 102, 40, 0.13); --accent-line: rgba(129, 102, 40, 0.38);
+      --teal: #27635c; --teal-wash: rgba(39, 99, 92, 0.12); --teal-line: rgba(39, 99, 92, 0.35);
+      --terra: #864435; --terra-wash: rgba(134, 68, 53, 0.12); --terra-line: rgba(134, 68, 53, 0.36);
+      --primary: #171513; --on-primary: #f4efe4;
+      --code-bg: rgba(13, 13, 12, 0.065); --topbar-bg: rgba(217, 211, 205, 0.94);
+    }
+
+    /* 2. WAPIEŃ (Cool luminous limestone light) */
+    :root[data-shade="limestone"] {
+      color-scheme: light;
+      --bg: #ded9d3; --surface: #eae6e1; --surface-2: #d4cec7;
+      --border: #c3bcb4; --border-strong: #a39b92;
+      --ink: #0d0d0c; --ink-2: #433d34; --ink-3: #665f53;
+      --accent: #816628; --accent-text: #654d19; --accent-wash: rgba(129, 102, 40, 0.12); --accent-line: rgba(129, 102, 40, 0.36);
+      --teal: #28655d; --teal-wash: rgba(40, 101, 93, 0.11); --teal-line: rgba(40, 101, 93, 0.34);
+      --terra: #874536; --terra-wash: rgba(135, 69, 54, 0.11); --terra-line: rgba(135, 69, 54, 0.35);
+      --primary: #171513; --on-primary: #f4efe4;
+      --code-bg: rgba(13, 13, 12, 0.06); --topbar-bg: rgba(222, 217, 211, 0.94);
+    }
+
+    /* 3. MIĘKKI GRAFIT (Calm cool dark) */
+    :root[data-shade="soft-graphite"] {
+      color-scheme: dark;
+      --bg: #1b1b1d; --surface: #232326; --surface-2: #2b2b2f;
+      --border: #333338; --border-strong: #4a4a52;
+      --ink: #f4efe4; --ink-2: #cfc8ba; --ink-3: #a49e93;
+      --accent: #c9a554; --accent-text: #e4c66d; --accent-wash: rgba(201, 165, 84, 0.15); --accent-line: rgba(201, 165, 84, 0.38);
+      --teal: #65b5ab; --teal-wash: rgba(93, 168, 158, 0.16); --teal-line: rgba(93, 168, 158, 0.38);
+      --terra: #df917b; --terra-wash: rgba(217, 138, 116, 0.16); --terra-line: rgba(217, 138, 116, 0.40);
+      --primary: #f4efe4; --on-primary: #151412;
+      --code-bg: rgba(244, 239, 228, 0.08); --topbar-bg: rgba(27, 27, 29, 0.94);
+    }
+
+    /* 4. CIEPŁY WĘGIEL (Warm charcoal dark) */
+    :root[data-shade="warm-charcoal"] {
+      color-scheme: dark;
+      --bg: #201f1e; --surface: #282624; --surface-2: #312f2c;
+      --border: #3a3733; --border-strong: #544f48;
+      --ink: #f4efe4; --ink-2: #d3cbbe; --ink-3: #a89f92;
+      --accent: #ccaa5a; --accent-text: #e7c973; --accent-wash: rgba(204, 170, 90, 0.15); --accent-line: rgba(204, 170, 90, 0.38);
+      --teal: #68b8ae; --teal-wash: rgba(104, 184, 174, 0.16); --teal-line: rgba(104, 184, 174, 0.38);
+      --terra: #e2957f; --terra-wash: rgba(226, 149, 127, 0.16); --terra-line: rgba(226, 149, 127, 0.40);
+      --primary: #f4efe4; --on-primary: #171513;
+      --code-bg: rgba(244, 239, 228, 0.08); --topbar-bg: rgba(32, 31, 30, 0.94);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font-family: var(--font-sans); line-height: 1.55; -webkit-font-smoothing: antialiased; }
+    code { font-family: var(--font-mono); font-size: 12px; background: var(--code-bg); padding: 1px 5px; border-radius: 5px; }
+
+    .topbar { position: sticky; top: 0; z-index: 40; background: var(--topbar-bg); backdrop-filter: blur(12px); border-bottom: 1px solid var(--border); }
+    .topbar-inner { max-width: var(--max-w); margin: 0 auto; padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+    .brand-title { font-family: var(--font-display); font-size: 19px; font-weight: 600; margin: 0; letter-spacing: -0.015em; }
+    .brand-sub { font-family: var(--font-mono); font-size: 12px; color: var(--ink-3); }
+    .nav-links { display: flex; gap: 6px; flex-wrap: wrap; }
+    .nav-a { font-size: 12.5px; font-weight: 600; color: var(--ink-2); text-decoration: none; padding: 5px 10px; border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--surface); }
+    .nav-a:hover { border-color: var(--ink); color: var(--ink); }
+
+    .topbar-right { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .shade-group { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-pill); padding: 2px; background: var(--surface); }
+    .shade-btn { border: 0; background: transparent; color: var(--ink-2); font-size: 12px; font-weight: 500; padding: 5px 9px; border-radius: var(--radius-pill); cursor: pointer; }
+    .shade-btn.active { background: var(--primary); color: var(--on-primary); }
+    .export-btn { border: 1px solid var(--primary); background: var(--primary); color: var(--on-primary); font-size: 12.5px; font-weight: 600; padding: 7px 14px; border-radius: var(--radius-pill); cursor: pointer; }
+    .export-btn:hover { opacity: 0.9; }
+
+    .wrap { max-width: var(--max-w); margin: 0 auto; padding: 22px 20px 64px; }
+    section { scroll-margin-top: 76px; margin-bottom: 22px; }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 20px 22px; }
+    .sec-title { font-family: var(--font-display); font-size: 22px; font-weight: 600; margin: 0 0 6px; letter-spacing: -0.015em; }
+    .sec-lead { margin: 0 0 14px; color: var(--ink-2); font-size: 14px; }
+    .note-input { width: 100%; border: 1px solid var(--border-strong); background: var(--bg); color: var(--ink); font-size: 12.8px; padding: 7px 11px; border-radius: 8px; outline: none; }
+    .note-input:focus { border-color: var(--accent); }
+
+    .footer { margin-top: 28px; padding-top: 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--ink-3); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+    .toast { position: fixed; bottom: 20px; right: 20px; z-index: 90; background: var(--primary); color: var(--on-primary); padding: 10px 16px; border-radius: var(--radius-pill); font-size: 13px; font-weight: 600; opacity: 0; transform: translateY(10px); transition: all 0.2s ease; pointer-events: none; }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    {{EXTRA_CSS}}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div>
+        <h1 class="brand-title">{{TOPBAR_TITLE}}</h1>
+        <div class="brand-sub">{{TOPBAR_SUB}}</div>
+      </div>
+      <nav class="nav-links" aria-label="Sekcje">{{NAV_LINKS}}</nav>
+      <div class="topbar-right">
+        <div class="shade-group" role="group" aria-label="Odcień mineralny">
+          <button type="button" class="shade-btn active" data-shade="travertine">Trawertyn</button>
+          <button type="button" class="shade-btn" data-shade="limestone">Wapień</button>
+          <button type="button" class="shade-btn" data-shade="soft-graphite">Miękki grafit</button>
+          <button type="button" class="shade-btn" data-shade="warm-charcoal">Ciepły węgiel</button>
+        </div>
+        <button type="button" class="export-btn" id="copy-export">{{EXPORT_LABEL}}</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    {{MAIN_HTML}}
+    <footer class="footer">
+      <span>{{FOOTER_LEFT}}</span>
+      <span>𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI</span>
+    </footer>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      const SHADE_KEY = {{SHADE_KEY_JSON}};
+      function setShade(shade) {
+        document.documentElement.setAttribute("data-shade", shade);
+        localStorage.setItem(SHADE_KEY, shade);
+        document.querySelectorAll(".shade-btn").forEach((b) => b.classList.toggle("active", b.dataset.shade === shade));
+      }
+      const savedShade = localStorage.getItem(SHADE_KEY);
+      if (savedShade) setShade(savedShade);
+      document.querySelectorAll(".shade-btn").forEach((b) => b.addEventListener("click", () => setShade(b.dataset.shade)));
+
+      function toast(msg) {
+        const el = document.getElementById("toast");
+        el.textContent = msg;
+        el.classList.add("show");
+        setTimeout(() => el.classList.remove("show"), 2200);
+      }
+
+      {{SCRIPT_BODY}}
+    })();
+  </script>
+</body>
+</html>
