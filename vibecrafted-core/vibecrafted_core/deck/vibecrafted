@@ -6819,7 +6819,14 @@ cmd_fork() {
   session_name="$projection_host"
   pane_title="$(_vetcoders_interactive_pane_title "$agent" "$root_dir" "$model")"
   cmd_script="$(_vetcoders_tmp_script_path "vc-fork-cmd" "$root_dir")"
-  _vetcoders_write_command_script "$cmd_script" "$command_text" || return 1
+  local fork_command_text="$command_text"
+  if [[ -n "${X9BUS_LAUNCH_TICKET:-}" ]]; then
+    fork_command_text="export X9BUS_LAUNCH_TICKET=$(printf '%q' "$X9BUS_LAUNCH_TICKET"); $fork_command_text"
+  fi
+  if [[ -n "${X9BUS_BRIDGE_HOME:-}" ]]; then
+    fork_command_text="export X9BUS_BRIDGE_HOME=$(printf '%q' "$X9BUS_BRIDGE_HOME"); $fork_command_text"
+  fi
+  _vetcoders_write_command_script "$cmd_script" "$fork_command_text" || return 1
 
   local -a pane_args=(action new-pane --near-current-pane --name "$pane_title" --cwd "$root_dir")
   if [[ "$placement" == floating ]]; then

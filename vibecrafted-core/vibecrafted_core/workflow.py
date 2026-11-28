@@ -518,6 +518,10 @@ def _runtime_script_exports(
         exports["VIBECRAFTED_OPERATOR_SESSION"] = worker_session
     if runtime in {"terminal", "visible"}:
         exports["VIBECRAFTED_TEE_OUTPUT"] = "1"
+    for bus_key in ("X9BUS_LAUNCH_TICKET", "X9BUS_BRIDGE_HOME"):
+        bus_val = str(os.environ.get(bus_key) or "").strip()
+        if bus_val:
+            exports[bus_key] = bus_val
     return exports
 
 

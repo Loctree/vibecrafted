@@ -6,8 +6,11 @@ import asyncio
 import json
 import math
 import os
+import re
+import shutil
 import signal
 import stat
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -750,6 +753,7 @@ class AsyncRunHandle:
     operator_stop_cursor: str = "0"
     operator_stopped: bool = False
     operator_stop_reason: str = ""
+    bus_ticket_redeemed: bool = False
 
     @property
     def state(self) -> RunState:
@@ -1720,6 +1724,72 @@ class AsyncSupervisor:
         )
         return resolved if isinstance(resolved, str) else ""
 
+    def _redeem_bus_launch_ticket(
+        self, handle: AsyncRunHandle, session_id: str
+    ) -> None:
+        """Redeem an `X9BUS_LAUNCH_TICKET` once a real provider session id lands.
+
+        Runs outside the run-meta lock, never raises, and skips quietly when no
+        valid 24-hex ticket is present or `<ticket>.result.json` already exists.
+        """
+        if handle.bus_ticket_redeemed or not session_id.strip():
+            return
+        ticket = str(os.environ.get("X9BUS_LAUNCH_TICKET") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{24}", ticket):
+            return
+        bridge_override = str(os.environ.get("X9BUS_BRIDGE_HOME") or "").strip()
+        bridge_home = (
+            Path(bridge_override).expanduser()
+            if bridge_override
+            else Path.home() / ".x9bus" / "agent-bridge"
+        )
+        result_path = (
+            bridge_home / "runtime" / "launch-tickets" / f"{ticket}.result.json"
+        )
+        if result_path.exists():
+            handle.bus_ticket_redeemed = True
+            return
+        x9bus_bin = shutil.which("x9bus")
+        if not x9bus_bin:
+            print(
+                f"[supervisor] x9bus not on PATH; skipping launch ticket {ticket} redemption",
+                file=sys.stderr,
+            )
+            return
+        agent_name = str(handle.agent or "").strip() or "unknown"
+        try:
+            proc = subprocess.run(
+                [
+                    x9bus_bin,
+                    "--redeem-ticket",
+                    ticket,
+                    "--provider",
+                    agent_name,
+                    "--session",
+                    session_id.strip(),
+                    "--bridge-home",
+                    str(bridge_home),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(
+                f"[supervisor] x9bus --redeem-ticket failed for {ticket}: {exc}",
+                file=sys.stderr,
+            )
+            return
+        if proc.returncode == 0:
+            handle.bus_ticket_redeemed = True
+        else:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            print(
+                f"[supervisor] x9bus --redeem-ticket exited {proc.returncode} for {ticket}: {detail}",
+                file=sys.stderr,
+            )
+
     def _publish_stream_session_identity(self, handle: AsyncRunHandle) -> None:
         """Publish a provider-reported child identity while its run is live.
 
@@ -1731,10 +1801,13 @@ class AsyncSupervisor:
         if handle.meta_path is None or not handle.stream_session_id.strip():
             return
 
+        published: list[str] = []
+
         def _enrich(payload: dict[str, object]) -> dict[str, object] | None:
             resolved = self._validated_stream_session_id(handle, payload)
             if not resolved:
                 return None
+            published.append(resolved)
             payload.update(
                 {
                     "session_id": resolved,
@@ -1757,7 +1830,9 @@ class AsyncSupervisor:
             # Durable metadata is observational: losing it must not terminate
             # an otherwise healthy provider process. Terminal settlement gets
             # one final merge attempt through `_write_meta_summary`.
-            pass
+            return
+        if published:
+            self._redeem_bus_launch_ticket(handle, published[-1])
 
     def _write_meta_summary(self, handle: AsyncRunHandle) -> None:
         """Merge a full run-state summary (status, usage, cost, failure, origin) into meta.json."""

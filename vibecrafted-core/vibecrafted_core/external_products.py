@@ -204,6 +204,111 @@ def resolve_frame(
     raise ProductUnavailable(f"vc-frame missing from PATH. {FRAME_HINT}")
 
 
+def _probe_frame_build_info(binary: Path) -> dict[str, object]:
+    """Read optional ``vc-frame --build-info`` JSON without raising."""
+    try:
+        result = subprocess.run(
+            [str(binary), "--build-info"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if result.returncode != 0 or not result.stdout.strip():
+        return {}
+    try:
+        parsed = json.loads(result.stdout)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _probe_binary_version_text(binary: Path) -> str:
+    try:
+        result = subprocess.run(
+            [str(binary), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def external_products_capabilities() -> dict[str, dict[str, object]]:
+    """Rich read-only capability records for vc-frame and vc-terminal."""
+    payload: dict[str, dict[str, object]] = {}
+
+    try:
+        terminal_path = resolve_terminal()
+    except ProductUnavailable as exc:
+        payload["vc-terminal"] = {
+            "status": "unavailable",
+            "available": False,
+            "path": "",
+            "executable": "",
+            "version": "",
+            "message": str(exc),
+        }
+    else:
+        version_text = _probe_binary_version_text(terminal_path)
+        ver_match = re.search(r"(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)", version_text)
+        payload["vc-terminal"] = {
+            "status": "available",
+            "available": True,
+            "path": str(terminal_path),
+            "executable": str(terminal_path),
+            "version": ver_match.group(1) if ver_match else "",
+        }
+
+    try:
+        frame_path = resolve_frame()
+    except ProductUnavailable as exc:
+        payload["vc-frame"] = {
+            "status": "unavailable",
+            "available": False,
+            "path": "",
+            "executable": "",
+            "version": "",
+            "background_cols_default": None,
+            "message": str(exc),
+        }
+    else:
+        build_info = _probe_frame_build_info(frame_path)
+        version = str(
+            build_info.get("human_version") or build_info.get("version") or ""
+        ).strip()
+        if not version:
+            version_text = _probe_binary_version_text(frame_path)
+            ver_match = re.search(
+                r"(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)", version_text
+            )
+            version = ver_match.group(1) if ver_match else ""
+        raw_cols = build_info.get("background_cols_default")
+        background_cols = (
+            raw_cols
+            if isinstance(raw_cols, int)
+            and not isinstance(raw_cols, bool)
+            and raw_cols > 0
+            else None
+        )
+        payload["vc-frame"] = {
+            "status": "available",
+            "available": True,
+            "path": str(frame_path),
+            "executable": str(frame_path),
+            "version": version,
+            "background_cols_default": background_cols,
+        }
+    return payload
+
+
 def product_status() -> dict[str, dict[str, str]]:
     result = {}
     for name, resolver in (
