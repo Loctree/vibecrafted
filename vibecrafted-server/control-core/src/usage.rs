@@ -81,6 +81,33 @@ pub struct UsageReport {
     /// immediately; legacy recovery never blocks the projection or writes runs.
     #[serde(default)]
     pub recovery: UsageRecovery,
+    /// Pre-bucketed time series matching the active filter window so chart
+    /// consumers render accurate X/Y axes, scales and tooltips without guessing.
+    #[serde(default)]
+    pub series: UsageTimeSeries,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageTimeSeries {
+    pub window: String,
+    pub bucket_seconds: i64,
+    pub window_start: String,
+    pub window_end: String,
+    pub peak_tokens: u64,
+    pub peak_cost_usd: f64,
+    pub total_cost_usd: f64,
+    pub buckets: Vec<UsageSeriesBucket>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageSeriesBucket {
+    pub start: String,
+    pub end: String,
+    pub label: String,
+    pub tokens_total: u64,
+    pub cost_usd: f64,
+    pub runs: usize,
+    pub runs_failed: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -243,6 +270,7 @@ impl ControlPlane {
             agents: dimensions(&runs, |run| display_value(&run.agent)),
             models: dimensions(&runs, |run| display_value(&run.model)),
         };
+        let series = build_series(now, &filter.since_label, &runs);
         UsageReport {
             schema: USAGE_REPORT_SCHEMA.to_string(),
             generated_at: now.to_rfc3339(),
@@ -263,7 +291,106 @@ impl ControlPlane {
             dimensions,
             local_sources: local.sources,
             recovery,
+            series,
         }
+    }
+}
+
+fn build_series(now: DateTime<Utc>, since_label: &str, runs: &[UsageRun]) -> UsageTimeSeries {
+    let now_s = now.timestamp();
+    let (bucket_seconds, bucket_count, is_hourly): (i64, usize, bool) = match since_label {
+        "24h" => (3600, 24, true),
+        "7d" => (86_400, 7, false),
+        "30d" => (86_400, 30, false),
+        _ => {
+            let earliest_s = runs
+                .iter()
+                .filter_map(|run| parse_timestamp(&run.recorded_at).map(|dt| dt.timestamp()))
+                .min()
+                .unwrap_or(now_s - 29 * 86_400);
+            let span_days = ((now_s - earliest_s).max(0) / 86_400) as usize + 1;
+            (86_400, span_days.clamp(7, 90), false)
+        }
+    };
+    let end_aligned = ((now_s / bucket_seconds) + 1) * bucket_seconds;
+    let start_aligned = end_aligned - (bucket_count as i64) * bucket_seconds;
+
+    let mut buckets = (0..bucket_count)
+        .map(|idx| {
+            let b_start = start_aligned + (idx as i64) * bucket_seconds;
+            let b_end = b_start + bucket_seconds;
+            let dt_start = DateTime::from_timestamp(b_start, 0).unwrap_or(now);
+            let dt_end = DateTime::from_timestamp(b_end, 0).unwrap_or(now);
+            let label = if is_hourly {
+                dt_start.format("%d %H:00").to_string()
+            } else {
+                dt_start.format("%m-%d").to_string()
+            };
+            UsageSeriesBucket {
+                start: dt_start.to_rfc3339(),
+                end: dt_end.to_rfc3339(),
+                label,
+                tokens_total: 0,
+                cost_usd: 0.0,
+                runs: 0,
+                runs_failed: 0,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    for run in runs {
+        let Some(stamp) = parse_timestamp(&run.recorded_at) else {
+            continue;
+        };
+        let ts = stamp.timestamp();
+        if ts < start_aligned || ts >= end_aligned {
+            continue;
+        }
+        let idx = ((ts - start_aligned) / bucket_seconds) as usize;
+        if let Some(bucket) = buckets.get_mut(idx) {
+            bucket.runs += 1;
+            if run.status != "ok" && run.status != "completed" && run.status != "success" {
+                bucket.runs_failed += 1;
+            }
+            if let Some(toks) = run.tokens.tokens_total.as_u64() {
+                bucket.tokens_total = bucket.tokens_total.saturating_add(toks);
+            }
+            if let Some(cost) = run
+                .cost
+                .amount
+                .as_f64()
+                .filter(|c| c.is_finite() && *c >= 0.0)
+            {
+                bucket.cost_usd += cost;
+            }
+        }
+    }
+
+    let mut peak_tokens = 0u64;
+    let mut peak_cost_usd = 0.0f64;
+    let mut total_cost_usd = 0.0f64;
+    for bucket in &mut buckets {
+        bucket.cost_usd = (bucket.cost_usd * 1_000_000.0).round() / 1_000_000.0;
+        peak_tokens = peak_tokens.max(bucket.tokens_total);
+        if bucket.cost_usd > peak_cost_usd {
+            peak_cost_usd = bucket.cost_usd;
+        }
+        total_cost_usd += bucket.cost_usd;
+    }
+
+    UsageTimeSeries {
+        window: since_label.to_string(),
+        bucket_seconds,
+        window_start: DateTime::from_timestamp(start_aligned, 0)
+            .unwrap_or(now)
+            .to_rfc3339(),
+        window_end: DateTime::from_timestamp(end_aligned, 0)
+            .unwrap_or(now)
+            .to_rfc3339(),
+        peak_tokens,
+        peak_cost_usd,
+        total_cost_usd: (total_cost_usd * 1_000_000.0).round() / 1_000_000.0,
+        buckets,
     }
 }
 

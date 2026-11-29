@@ -613,3 +613,28 @@ def publish_receipt(path: Path, receipt: dict[str, Any]) -> None:
                 os.unlink(tmp, dir_fd=dir_fd)
         finally:
             os.close(dir_fd)
+
+
+def route_cut(
+    *,
+    task_class: str = "medium",
+    candidates: list[str] | tuple[str, ...] | None = None,
+    exclude: list[str] | tuple[str, ...] | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Select the highest-headroom routable agent for a dispatch cut via SDK routing."""
+    from vibecrafted_core.routing import evaluate_fleet_routing
+
+    return evaluate_fleet_routing(
+        task_class=task_class,
+        candidates=candidates,
+        exclude=exclude,
+        refresh=refresh,
+    )
+
+
+def check_draining(*, refresh: bool = False) -> list[dict[str, Any]]:
+    """Return active draining/critical/exhausted quota alerts for dispatch admission."""
+    from vibecrafted_core.routing import draining_alerts
+
+    return draining_alerts(refresh=refresh)
