@@ -111,19 +111,21 @@ for agent in request["agents"]:
                 if code:
                     row["status"], row["detail"] = "error", f"kimi exit {code}"
             elif agent == "agy":
-                if quota:
-                    module = load("agy_monitor", "agy-monitor/agy_monitor.py")
-                    code = module.cmd_once(module.load_config(None))
-                    if code:
-                        row["status"], row["detail"] = "error", "no active agy session"
-                else:
-                    row["status"] = "unavailable"
-                    row["detail"] = "agy keeps estimated transcripts only; no token ledger"
+                module = load("agy_monitor", "agy-monitor/agy_monitor.py")
+                code = module.cmd_once(module.load_config(None))
+                if code:
+                    row["status"] = "error" if quota else "unavailable"
+                    row["detail"] = "no active agy session"
             elif agent in fleet_engine.FLEET_AGENTS:
                 if quota:
                     native = getattr(fleet_engine, "refresh_native_quota", None)
-                    found = agent == "codex" and native and native(
-                        agent, fleet_engine.default_store(agent), fleet_engine.quota_dir(agent)
+                    found = bool(
+                        native
+                        and native(
+                            agent,
+                            fleet_engine.default_store(agent),
+                            fleet_engine.quota_dir(agent),
+                        )
                     )
                     if not found:
                         row["status"] = "unavailable"

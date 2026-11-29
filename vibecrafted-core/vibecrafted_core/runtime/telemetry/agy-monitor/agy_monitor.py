@@ -563,6 +563,51 @@ def cmd_once(cfg: dict, conversation_id: str | None = None) -> int:
     tracker = AgyTranscriptTracker(transcript_path, cid, cfg)
     agg = tracker.update()
     procs = inspect_agy_processes()
+    last_success_ts = int(agg.get("last_success_ts") or 0)
+    try:
+        file_mtime_ms = int(transcript_path.stat().st_mtime * 1000)
+        last_success_ts = max(last_success_ts, file_mtime_ms)
+    except OSError:
+        pass
+
+    native_windows: list[dict] = []
+    native_obs: dict = {}
+    drain_info: dict | None = None
+    try:
+        telemetry_parent = str(Path(__file__).resolve().parent.parent)
+        if telemetry_parent not in sys.path:
+            sys.path.insert(0, telemetry_parent)
+        import native_quota as _native_quota
+
+        native_obs = _native_quota.collect_omp_usage_history("agy")
+        raw_windows = native_obs.get("windows")
+        if isinstance(raw_windows, list):
+            native_windows = raw_windows
+        drain_info = _native_quota.compute_drain_metrics(
+            "agy",
+            native_windows,
+            tokens_recent_24h=int(agg.get("estimated_tokens") or 0),
+        )
+    except (ImportError, OSError, ValueError, TypeError, KeyError) as exc:
+        logging.getLogger(__name__).debug("native_quota enrichment skipped: %s", exc)
+
+    quota_block: dict = {
+        "status": "RESOURCE_EXHAUSTED"
+        if (agg.get("last_429_ts", 0) > last_success_ts)
+        else "OK",
+        "last_success_ts": last_success_ts,
+        "last_error_ts": agg.get("last_error_ts"),
+        "last_429_ts": agg.get("last_429_ts"),
+        "quota_reset_in": agg.get("quota_reset_in"),
+    }
+    if native_windows:
+        quota_block["windows"] = native_windows
+        quota_block["observed_at"] = native_obs.get("observed_at")
+        quota_block["source"] = native_obs.get("source")
+        quota_block["provenance"] = native_obs.get("provenance")
+        quota_block["scope"] = native_obs.get("scope")
+    if drain_info is not None:
+        quota_block["drain"] = drain_info
 
     snap = {
         "ts": int(time.time()),
@@ -581,15 +626,7 @@ def cmd_once(cfg: dict, conversation_id: str | None = None) -> int:
             "estimated_tokens": agg.get("estimated_tokens"),
             "cost_usd": round(agg.get("cost_usd", 0.0), 4),
         },
-        "quota": {
-            "status": "RESOURCE_EXHAUSTED"
-            if (agg.get("last_429_ts", 0) > agg.get("last_success_ts", 0))
-            else "OK",
-            "last_success_ts": agg.get("last_success_ts"),
-            "last_error_ts": agg.get("last_error_ts"),
-            "last_429_ts": agg.get("last_429_ts"),
-            "quota_reset_in": agg.get("quota_reset_in"),
-        },
+        "quota": quota_block,
         "processes": procs,
         # Estimated tokens are not a provider ledger, so there is no archive.
         "live_total": None,
