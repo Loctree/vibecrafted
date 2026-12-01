@@ -40,6 +40,7 @@ import time
 from pathlib import Path
 
 import pytest
+from _generation_local_host import present_generation_local_host
 
 from scripts import distribution_manifest as manifest
 
@@ -48,6 +49,14 @@ DECK = REPO_ROOT / "scripts" / "vibecrafted"
 CORE = "vibecrafted-core/vibecrafted_core"
 RUNTIME_TREE = REPO_ROOT / CORE / "runtime"
 PRIMARY_SHELL = REPO_ROOT / "config" / "alacritty" / "launch-primary-shell.zsh"
+
+
+@pytest.fixture(autouse=True)
+def _generation_local_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The fixture generations carry their engines under libexec, the
+    # generation-local contract; see tests/_generation_local_host.py.
+    present_generation_local_host(monkeypatch, tmp_path)
+
 
 # Which helper tree actually got sourced. Appended to the real facades, so the
 # answer comes from the runtime's own load, not from a test-side guess.
