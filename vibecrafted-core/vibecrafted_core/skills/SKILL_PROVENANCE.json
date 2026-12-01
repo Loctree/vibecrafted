@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-11-28",
+  "generated_at": "2026-12-01",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5471,7 +5471,8 @@
     "x9run": {
       "sha256": [
         "1e5f1e73c2a0faf2ffe7de23584bcf75a8c4ca40d227441db362371b0c833fd2",
-        "533802cacd515bfa0bc692f75de4a98bbaf8cb1ecdf0383095aa5edef6932c1b"
+        "533802cacd515bfa0bc692f75de4a98bbaf8cb1ecdf0383095aa5edef6932c1b",
+        "760b49aee73b1293d29b805fe37feb66afeddfbea38d876202f36cefba1ed5d3"
       ],
       "files": {
         "README.md": [
@@ -5480,7 +5481,8 @@
         ],
         "SKILL.md": [
           "3db81fff7158522e3aa11763140aced353b9626e",
-          "98fd9b8fbd3314394a1086f42fa28c2841a305ab"
+          "98fd9b8fbd3314394a1086f42fa28c2841a305ab",
+          "9f2cdb459ca99d1f012e3fb2870f98d0bc5ff557"
         ],
         "config.default.toml": [
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
@@ -5513,10 +5515,12 @@
         ],
         "references/pipeline-architecture.md": [
           "20889befd5e5a6ffeb1bdffd5d4042f741ea6397",
-          "af14da7b36bb016ec297a925235d7e50576121e5"
+          "af14da7b36bb016ec297a925235d7e50576121e5",
+          "ba4e58b3648b4cc9c77a12bb149fd71d9f605f7b"
         ],
         "references/professor-warm-resume.md": [
           "6c0b3a52ca4805336c1f8ba3796f7805d539d283",
+          "9600e574c9fdf83cfdcb1e9409318aad65aa02e7",
           "f847cb4e1117ae03d18252bc1ca07e038557a6f1"
         ],
         "references/worker-steering-and-quorum.md": [
