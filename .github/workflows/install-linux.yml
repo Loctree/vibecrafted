@@ -765,7 +765,6 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustup target add --toolchain "$RUSTUP_TOOLCHAIN" \
             wasm32-unknown-unknown wasm32-wasip1
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           curl -L --proto '=https' --tlsv1.2 -sSf \
             -o /tmp/install-binstall.sh \
             https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh
