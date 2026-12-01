@@ -21,10 +21,13 @@ Stage 2 bridges Founder-approved Stage 1.5 scope into Stage 3 Cold-Eyes Professo
 
 ## 2. Stage 3 — Cold-Eyes Professors & `professor_sessions.json`
 
-Launch one independent `vc-scaffold` Professor per band, rotating across model families (Claude, Codex, AGY):
+Launch **3 independent `vc-scaffold` Professors across model families (Claude, Codex, AGY)** so **every Professor analyzes ALL bands in full** into its own isolated output folder (`scaffolds/prof-claude/`, `scaffolds/prof-codex/`, `scaffolds/prof-agy/`). **Never** split bands 1-per-Professor — splitting removes cross-family architectural falsification and seam checking across the whole system:
 
 ```bash
-vibecrafted scaffold claude --model claude-fable-5-2 --file /path/to/stage2-band-3.md
+x9run wave claude:claude-fable-5-2:medium,codex:gpt-6.2-astra:medium,agy:gemini-4-neon-high \
+  --skill scaffold --no-embargo --file /path/to/seed-all-bands.md \
+  --repo /path/to/repo --base <BASE_SHA> --worktree true \
+  --manifest /path/to/scaffolds/professors_wave_manifest.json
 ```
 
 Immediately record every launched Professor in `scaffolds/professor_sessions.json`:
@@ -32,11 +35,13 @@ Immediately record every launched Professor in `scaffolds/professor_sessions.jso
 ```json
 [
   {
-    "band": "band-3",
+    "scope": "all-bands",
     "agent": "claude",
     "model": "claude-fable-5-2",
+    "effort": "medium",
     "run_id": "scaf-261128-150126-38834",
     "state": "parked",
+    "output_dir": "/path/to/scaffolds/prof-claude",
     "vc_session_id": "01a22276-...",
     "provider_native_session_id": "c9121e3b-6d95-4d69-afef-67b16bd80d8b",
     "worktree": "/path/to/worktree"

@@ -92,7 +92,7 @@ Deep references:
 ### Phase 1 & 1.5 — Conceptual Specs & Warm-Resumed Cold-Eyes Professors
 
 1. Write lean per-band conceptual specs: Founder doctrine, user outcomes, read-only donor pointers, target seams, hard invariants, explicit OUT-of-scope cuts. **Forbidden:** pre-coding Rust/TS structs, interfaces, or internal filenames.
-2. Dispatch independent `vc-scaffold` Professors across model families and record `run_id` + `provider_native_session_id` in `scaffolds/professor_sessions.json`.
+2. Dispatch **all 3 independent `vc-scaffold` Professors across model families** (Claude, Codex, AGY — e.g. `claude-fable-5-2:medium`, `gpt-6.2-astra:medium`, `gemini-4-neon-high`) where **each Professor analyzes ALL bands in full** into its own output folder (`scaffolds/prof-{claude,codex,agy}/`), never splitting bands 1-per-Professor. Record every `run_id` + `provider_native_session_id` in `scaffolds/professor_sessions.json`, then synthesize the strongest cross-family seams into `briefs/`.
 3. **Warm-Session Resume:** After Founder corrections on the HTML gate, resume the Professor via `--session <provider_native_session_id>` (preserving prompt cache instead of cold restarts).
 4. Require every brief to: define **3–4 coarse cherry-pickable Atomic Cut commits** (Core/IPC, Store, UI, Tests), **omit `agent:`** in YAML frontmatter, include `COMPILE_EMBARGO`, and include the 1-way megaphone watcher.
 5. Pass `x9run_ops.py preflight` (`errors: 0`) before launch.
