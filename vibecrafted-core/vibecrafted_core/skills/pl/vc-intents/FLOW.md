@@ -23,12 +23,13 @@ flowchart TD
 
 ## Trasy
 
-| Wejście                                             | Argumenty                                        | Produkuje                                               | Wyjście               |
-| --------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------- | --------------------- |
-| `/vc-intents`                                       | okno (`--since/--until` albo temat), repo z cwd  | workdir z ledgerem, kolejką, planami, stroną przeglądu  | interaktywnie         |
-| `vibecrafted intents <agent>`                       | jeden tor: JSON sharda albo toru, ścieżka briefu | `<shard>.json` albo `<tor>.verdicts.json`, raport       | `0` po dispatchu      |
-| `intents_cli.py <workdir> --lang pl plan --stage …` | `extract` · `confront` · `implement`             | plan `vibecrafted.dispatch.v1` pod `<artifacts>/plans/` | `0`                   |
-| `intents_cli.py <workdir> --lang pl status`         | —                                                | liczniki, powody otwarcia                               | `0` CLOSED · `1` OPEN |
+| Wejście                                             | Argumenty                                                               | Produkuje                                               | Wyjście                                            |
+| --------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------- |
+| `/vc-intents`                                       | okno (`--since/--until` albo temat), repo z cwd                         | workdir z ledgerem, kolejką, planami, stroną przeglądu  | interaktywnie                                      |
+| `vibecrafted intents <agent>`                       | jeden tor: JSON sharda albo toru, ścieżka briefu                        | `<shard>.json` albo `<tor>.verdicts.json`, raport       | `0` po dispatchu                                   |
+| `intents_cli.py <workdir> --lang pl plan --stage …` | `extract` · `confront` · `implement`; `extract` przyjmuje `--shard sNN` | plan `vibecrafted.dispatch.v1` pod `<artifacts>/plans/` | `0`                                                |
+| `intents_cli.py <workdir> --lang pl append`         | `--until` późniejszy dzień                                              | wyłącznie kolejny shard; rozszerzone okno `sweep.json`  | `0`; `nothing new`, gdy ten dzień już jest w oknie |
+| `intents_cli.py <workdir> --lang pl status`         | —                                                                       | liczniki, powody otwarcia                               | `0` CLOSED · `1` OPEN                              |
 
 ### Krawędzie eskalacji
 
@@ -50,4 +51,6 @@ flowchart TD
 ### Powrót po cięciu lub kompakcji
 
 `status` → przeczytaj `LEDGER.md` → `queue` → `plan --stage implement`. Nie
-powtarzaj sweepu ani ekstrakcji; oba są na dysku i drogie.
+powtarzaj sweepu ani ekstrakcji; oba są na dysku i drogie. Dzień, który dopłynął
+po sweepie, dokleja `append`, a potem `plan --stage extract --shard` wyłącznie
+dla nowego sharda.
