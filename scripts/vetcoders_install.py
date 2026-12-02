@@ -916,30 +916,54 @@ def _doctor_action_items(findings: Sequence[DoctorFinding]) -> list[str]:
     return actions
 
 
-def write_start_here_guide(
-    store_path: Path, state: InstallState, findings: Sequence[DoctorFinding]
-) -> Path:
-    """Render and write the START_HERE.md onboarding guide summarizing install health, current
-    state, and the next fix actions from `findings`.
+def render_start_here_guide(
+    store_path: Path,
+    state: InstallState,
+    findings: Sequence[DoctorFinding],
+    *,
+    launcher_home: Path | None = None,
+    health_override: str | None = None,
+) -> str:
+    """Render the START_HERE.md onboarding guide summarizing install health, current
+    state, runtime shortcuts, and the next fix actions from `findings`.
     """
-    guide_path = start_here_path()
-    guide_path.parent.mkdir(parents=True, exist_ok=True)
-
-    ok_count, warn_count, fail_count = _doctor_totals(findings)
-    if fail_count:
-        health_line = f"Needs attention ({ok_count} ok, {warn_count} warnings, {fail_count} failures)"
-    elif warn_count:
-        health_line = f"Ready with warnings ({ok_count} ok, {warn_count} warnings, {fail_count} failures)"
+    if health_override is not None:
+        health_line = health_override
     else:
-        health_line = f"Ready to work ({ok_count} ok, {warn_count} warnings, {fail_count} failures)"
+        ok_count, warn_count, fail_count = _doctor_totals(findings)
+        if fail_count:
+            health_line = f"Needs attention ({ok_count} ok, {warn_count} warnings, {fail_count} failures)"
+        elif warn_count:
+            health_line = f"Ready with warnings ({ok_count} ok, {warn_count} warnings, {fail_count} failures)"
+        else:
+            health_line = f"Ready to work ({ok_count} ok, {warn_count} warnings, {fail_count} failures)"
 
     runtime_views = ", ".join(state.runtimes) if state.runtimes else "none detected"
     helper_file = _helper_target_path()
-    helper_line = (
-        f"installed at {helper_file}"
-        if helper_file.exists()
-        else "not installed; `vibecrafted ...` still works, `vc-*` shortcuts stay optional"
-    )
+    core_shortcuts = ("vc-start", "vc-observe", "vc-await", "vc-stop")
+    if helper_file.exists():
+        helper_line = f"installed at {helper_file}"
+    elif launcher_home is not None:
+        helper_line = (
+            f"CLI wrappers installed in {launcher_home} "
+            f"({', '.join(f'`{name}`' for name in core_shortcuts)}, etc.); "
+            "optional shell-function shim not sourced"
+        )
+    else:
+        found_wrappers = [
+            (name, path)
+            for name in core_shortcuts
+            if (path := _find_launcher_wrapper(name)) is not None
+        ]
+        if found_wrappers:
+            wrapper_dir = found_wrappers[0][1].parent
+            wrapper_list = ", ".join(f"`{name}`" for name, _ in found_wrappers)
+            helper_line = (
+                f"CLI wrappers installed in {wrapper_dir} ({wrapper_list}, etc.); "
+                "optional shell-function shim not sourced"
+            )
+        else:
+            helper_line = "not installed; `vibecrafted ...` still works, `vc-*` shortcuts stay optional"
     present_foundations = [
         foundation.name for foundation in FOUNDATIONS if foundation.is_installed()
     ]
@@ -975,6 +999,12 @@ def write_start_here_guide(
         "3. `vibecrafted init claude` — orient an agent in a real repo",
         '4. `vibecrafted implement codex --prompt "Ship <task>"` — first cut',
         "",
+        "## Following dispatched runs & model pins",
+        "- `vc-observe <agent> --run-id <id> --tail 25` — bounded one-shot transcript tail (omit `--tail` to stream live)",
+        "- `vc-await <agent> --run-id <id>` — join the canonical monitor until settlement (run in background; never use ad-hoc sleep/schedule pollers)",
+        "- `vc-stop <agent> --run-id <id>` — stop an active run by launcher process group",
+        '- `agy models` — check live `agy` model IDs before pinning; native `invoke_subagent(Model="flash_lite")` resolves to `gemini-3.5-flash-lite`, NOT `gemini-4-hydrogen-*`',
+        "",
         "## Ship-ready path",
         '1. `vibecrafted dou claude --prompt "Audit launch readiness"`',
         '2. `vibecrafted decorate codex --prompt "Polish the release surface"`',
@@ -1008,7 +1038,20 @@ def write_start_here_guide(
         ]
     )
 
-    guide_path.write_text("\n".join(lines), encoding="utf-8")
+    return "\n".join(lines)
+
+
+def write_start_here_guide(
+    store_path: Path, state: InstallState, findings: Sequence[DoctorFinding]
+) -> Path:
+    """Render and write the START_HERE.md onboarding guide summarizing install health, current
+    state, and the next fix actions from `findings`.
+    """
+    guide_path = start_here_path()
+    guide_path.parent.mkdir(parents=True, exist_ok=True)
+    guide_path.write_text(
+        render_start_here_guide(store_path, state, findings), encoding="utf-8"
+    )
     return guide_path
 
 
@@ -22204,6 +22247,7 @@ def _runtime_rescue_expected_publication_paths(
         paths["product_config"] / "vc-terminal" / "vc-terminal.toml",
         paths["product_config"] / "vc-terminal" / _PRODUCT_PRIMARY_SHELL_NAME,
         paths["crafted_home"] / STATE_FILE,
+        paths["crafted_home"] / START_HERE_FILE,
     ]
     # Ownership history is not a mutation set. Immutable releases are reused
     # or newly created; no historical generation is overwritten by publication.
@@ -25185,7 +25229,13 @@ def _runtime_transaction_paths(
     allowed = (
         allowed
         or _receipt_projection_path_is_allowed(destination)
-        or (destination == paths["crafted_home"] / STATE_FILE)
+        or (
+            destination
+            in {
+                paths["crafted_home"] / STATE_FILE,
+                paths["crafted_home"] / START_HERE_FILE,
+            }
+        )
         or _local_skill_selector_is_allowed(destination, paths)
         or _local_skill_view_is_allowed(destination)
     )
@@ -26454,6 +26504,7 @@ def _install_runtime_agent_projections(
     *,
     version: str,
     runtime_home: Path,
+    launcher_home: Path,
     receipt: dict[str, Any],
     stage_file: Callable[..., None],
     stage_symlink: Callable[[Path, Path], None],
@@ -26525,6 +26576,17 @@ def _install_runtime_agent_projections(
     stage_file(
         vibecrafted_home() / STATE_FILE,
         json.dumps(asdict(state), indent=2) + "\n",
+        mode=0o644,
+    )
+    stage_file(
+        start_here_path(),
+        render_start_here_guide(
+            skills_root,
+            state,
+            (),
+            launcher_home=launcher_home,
+            health_override=f"Installed ({version}); run `vibecrafted doctor` for full health audit",
+        ),
         mode=0o644,
     )
     return skill_names, runtimes
@@ -29137,6 +29199,7 @@ def _install_runtime_pack(
         generation,
         version=version,
         runtime_home=runtime_home,
+        launcher_home=paths["launcher_home"],
         receipt=receipt,
         stage_file=stage_launcher,
         stage_symlink=stage_symlink,
