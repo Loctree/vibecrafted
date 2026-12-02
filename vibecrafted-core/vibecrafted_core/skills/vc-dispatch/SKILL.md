@@ -90,11 +90,11 @@ pre-flight → DISPATCH → SPANKO → SPRAWDZENIE → FLIP → BATON → next c
                 └── refire ←┘  (partial delivery / convergence pressure)
 ```
 
-Every cut declares an explicit `model` pin matching its class (`--model` for claude/cursor, `-m` for codex); never substitute a Founder pin silently.
+Every cut declares an explicit `model` pin matching its class (`--model` for claude/cursor/agy, `-m` for codex); verify live `agy` IDs via `agy models` first (`invoke_subagent(Model="flash_lite")` resolves to `gemini-3.5-flash-lite`, NOT `gemini-4-hydrogen-*`). Never substitute a Founder pin silently.
 
 1. **Pre-flight:** prove verify commands are non-vacuous (`--collect-only`, semantic probes, `--doctor` → `--dry-run` placeholder check per [references/toml-plan-preflight.md](references/toml-plan-preflight.md)).
-2. **Dispatch:** pass one prompt file (`--file <p.md>`, never argv) under `ulimit -f unlimited`; headless by default, foreground gates + report + commit in worker turn; record receipt.
-3. **Spanko:** immediately arm supervisor-side `vibecrafted await <agent> --run-id <id>` (no ad-hoc polling); reconcile 3-signal liveness (await verdict, terminal run meta, dead pid + promised report); give living workers zero interference.
+2. **Dispatch:** pass one prompt file (`--file <p.md>`, never argv) under `ulimit -f unlimited`; headless by default, foreground gates + report + commit in worker turn; record receipt (including `next_commands`).
+3. **Spanko:** immediately arm supervisor-side `vc-await <agent> --run-id <id>` (or `vibecrafted await ...`) in background — never ad-hoc sleep/schedule timers (MCP `vc_await_run` blocks the turn synchronously); inspect live output with `vc-observe <agent> --run-id <id> --tail 25`. Reconcile 3-signal liveness (await verdict, terminal run meta, dead pid + promised report); give living workers zero interference.
 4. **Sprawdzenie:** confirm commit SHA, diff vs brief, report results, and run declared supervisor verifiers.
 5. **Flip:** single-writer `[~]→[x]` only on verifier proof (`references/ledger.md`); worker checkboxes are claims only.
 6. **Baton:** carry landed commits, moved files, and re-read instructions into the next prompt.
