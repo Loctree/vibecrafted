@@ -145,7 +145,16 @@ def _unescape_partial(value: str) -> str:
 def _command_text(value: Any) -> str:
     """Pull the operator-visible command or argument out of a tool input."""
     if isinstance(value, dict):
-        for key in ("command", "cmd", "query", "pattern", "file_path", "path", "url"):
+        for key in (
+            "command",
+            "cmd",
+            "CommandLine",
+            "query",
+            "pattern",
+            "file_path",
+            "path",
+            "url",
+        ):
             text = _stringish(value.get(key))
             if text:
                 return text
@@ -155,9 +164,12 @@ def _command_text(value: Any) -> str:
                 return _command_text(json.loads(arguments))
             except json.JSONDecodeError:
                 return arguments
-        nested = value.get("input")
-        if nested is not None and nested is not value:
-            return _command_text(nested)
+        for nested_key in ("input", "tool_info", "parameters"):
+            nested = value.get(nested_key)
+            if nested is not None and nested is not value:
+                extracted = _command_text(nested)
+                if extracted:
+                    return extracted
         return ""
     if isinstance(value, str) and value.strip().startswith("{"):
         try:

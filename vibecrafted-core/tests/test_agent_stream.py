@@ -922,3 +922,18 @@ def test_filter_stream_writes_omp_authoritative_last_message(tmp_path) -> None:
     assert filter_stream("omp", stdin=stream, stdout=out, last_message_file=last) == 0
     assert last.read_text(encoding="utf-8") == "final\nanswer"
     assert out.getvalue() == b"final\nanswer"
+
+
+def test_agy_tool_info_command_line_surfaces_in_flushed_burst() -> None:
+    parser = AgentStreamParser("agy")
+    assert (
+        parser.feed_line(
+            b'{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE",'
+            b'"step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command",'
+            b'"parameters":{"CommandLine":"loct context /repo"}}}}\n'
+        )
+        == ""
+    )
+    flushed = parser.flush_tool_burst()
+    assert "run_command" in flushed
+    assert "loct context /repo" in flushed
