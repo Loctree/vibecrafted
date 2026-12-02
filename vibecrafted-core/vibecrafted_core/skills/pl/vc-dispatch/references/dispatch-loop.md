@@ -40,10 +40,13 @@ pre-flight → DISPATCH → SPANKO → SPRAWDZENIE → FLIP → BATON → next c
 swoją klasą — cut mechaniczny, w pełni rozpisany, jedzie na tańszym,
 szybszym tierze; cut chirurgiczny albo niosący decyzje — na mocniejszym
 tierze. Pin jedzie z planem do launchera (`Cut.model` →
-`WorkflowLaunchSpec.model` → flaga modelu agenta: `--model` dla claude i
-cursor, `-m` dla codex). Cut bez pinu leci na defaulcie
-konta — a to NIE-decyzja, nie bezpieczny default: pinuj świadomie, a brak
-pinu traktuj jako smell do rozwiązania przed startem.
+`WorkflowLaunchSpec.model` → flaga modelu agenta: `--model` dla claude,
+cursor i agy, `-m` dla codex). Dla `agy` sprawdź żywe ID przez `agy models`
+przed przypięciem — natywne `invoke_subagent(Model="flash_lite")` rozwiązuje
+się na `gemini-3.5-flash-lite` (wyłącznie tani grep/inwentarz), **nie** na
+`gemini-4-hydrogen-*` (`gemini-4-hydrogen-low/medium/high/xhigh`). Cut bez pinu
+leci na defaulcie konta — a to NIE-decyzja, nie bezpieczny default: pinuj
+świadomie, a brak pinu traktuj jako smell do rozwiązania przed startem.
 
 1. **Pre-flight (raz na linię)**: testuj komendy verify z briefów przed startem;
    bramka pasująca do 0 testów jest trywialnie zielona; żądaj ≥1 nowego
@@ -71,8 +74,11 @@ pinu traktuj jako smell do rozwiązania przed startem.
 
 3. **Spanko**: czekaj przez artefakty, nigdy przez gapienie się w pane. Użyj
    dedykowanej komendy jako standardowej pętli dyspozytora. Kanoniczny kontrakt
-   supervisora (zobacz `docs/runtime/AGENT_OPS.md`): po dispatchu uzbrój
-   `vibecrafted await <agent> --run-id <id>` natychmiast, po stronie supervisora.
+   supervisora (zobacz `docs/runtime/AGENT_OPS.md`): po dispatchu uzbrój w tle
+   `vc-await <agent> --run-id <id>` (lub `vibecrafted await <agent> --run-id <id>`)
+   natychmiast, po stronie supervisora, a postęp sprawdzaj przez
+   `vc-observe <agent> --run-id <id> --tail 25` (obie komendy są w `next_commands`
+   receiptu launchu; MCP `vc_await_run` blokuje bieżącą turę synchronicznie).
    JSON control-plane, pliki raportów, transkrypty, karty terminala i
    zaplanowane wybudzenia są wyłącznie diagnostyczne, nie są sygnałem
    wybudzenia. Hedge'owanie await ad-hoc pollerami/watcherami to naruszenie
