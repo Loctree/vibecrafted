@@ -5362,3 +5362,31 @@ def test_guardian_native_resume_preserves_strict_mcp_profile(
     else:
         assert result["accepted"] is True
         assert launches[0].mcp_config == str(frozen)
+
+
+def test_launch_receipt_and_machine_receipt_expose_next_commands() -> None:
+    run_id = "audi-261202-161945-47214"
+    expected = {
+        "observe": f"vc-observe agy --run-id {run_id} --tail 25",
+        "await": f"vc-await agy --run-id {run_id}",
+        "stop": f"vc-stop agy --run-id {run_id}",
+    }
+
+    assert workflow._launch_next_commands("agy", run_id) == expected
+
+    recovered = workflow._canonical_run_launch_payload(
+        {"receipt": {}, "idempotency_key": "k-1"},
+        {"run_id": run_id, "agent": "agy", "skill": "audit", "root": "/tmp/repo"},
+    )
+    assert recovered["next_commands"] == expected
+
+    machine = workflow.machine_launch_receipt(
+        {
+            "accepted": True,
+            "run_id": run_id,
+            "agent": "agy",
+            "skill": "audit",
+            "root": "/tmp/repo",
+        }
+    )
+    assert machine["next_commands"] == expected
