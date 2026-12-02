@@ -1495,3 +1495,20 @@ def test_worktree_tool_is_readonly_and_has_no_mutation_endpoints() -> None:
         "vc_worktrees_merge",
         "vc_worktree_merge_plan",
     }.intersection(tools)
+
+
+@pytest.mark.parametrize("tool_name", ["vc_launch", "vc_run_launch"])
+def test_launch_tools_document_agy_models_and_follow_commands(tool_name: str) -> None:
+    from fastmcp import Client
+
+    async def inspect() -> Any:
+        async with Client(server.build_server()) as client:
+            return {tool.name: tool for tool in await client.list_tools()}
+
+    description = _run(inspect())[tool_name].description or ""
+    assert "next_commands" in description
+    assert "vc-observe" in description
+    assert "vc-await" in description
+    assert "agy models" in description
+    assert "flash_lite" in description
+    assert "gemini-4-hydrogen-*" in description

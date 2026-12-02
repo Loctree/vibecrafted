@@ -2488,6 +2488,10 @@ def machine_launch_receipt(payload: dict[str, Any]) -> dict[str, Any]:
             receipt[key] = _json_plain(payload[key])
     if isinstance(payload.get("guard"), dict):
         receipt["guard"] = dict(payload["guard"])
+    if isinstance(payload.get("next_commands"), dict):
+        receipt["next_commands"] = dict(payload["next_commands"])
+    elif accepted and receipt["run_id"]:
+        receipt["next_commands"] = _launch_next_commands(agent, receipt["run_id"])
     return receipt
 
 
@@ -2833,16 +2837,28 @@ def _retryable_launch_payload(
     }
 
 
+def _launch_next_commands(agent: str, run_id: str) -> dict[str, str]:
+    """Return copy-pasteable CLI commands for observing, awaiting, or stopping a run."""
+    agent_token = shlex.quote(agent) if agent else "<agent>"
+    run_token = shlex.quote(run_id)
+    return {
+        "observe": f"vc-observe {agent_token} --run-id {run_token} --tail 25",
+        "await": f"vc-await {agent_token} --run-id {run_token}",
+        "stop": f"vc-stop {agent_token} --run-id {run_token}",
+    }
+
+
 def _canonical_run_launch_payload(
     record: dict[str, Any], run: dict[str, Any]
 ) -> dict[str, Any]:
     """Recover acceptance only from a canonical run with qualified liveness."""
     stored = dict(record.get("receipt") or {})
     run_id = str(run.get("run_id") or record.get("run_id") or "")
+    agent_name = str(run.get("agent") or record.get("agent") or "")
     payload = {
         **stored,
         "run_id": run_id,
-        "agent": str(run.get("agent") or record.get("agent") or ""),
+        "agent": agent_name,
         "skill": str(run.get("skill") or record.get("skill") or ""),
         "root": str(run.get("root") or record.get("root") or ""),
         "accepted": True,
@@ -2852,6 +2868,8 @@ def _canonical_run_launch_payload(
         "idempotency_key": str(record.get("idempotency_key") or ""),
         "message": f"Recovered canonical launch for {run_id}",
     }
+    if run_id and "next_commands" not in payload:
+        payload["next_commands"] = _launch_next_commands(agent_name, run_id)
     for field in (
         "report",
         "transcript",
@@ -4119,6 +4137,7 @@ def launch_workflow(
             **launch_tracking,
             "retry_of": retry_of,
             "launch_log": str(launch_log),
+            "next_commands": _launch_next_commands(spec.agent, run_id),
             "spec": safe_spec,
             # Launch acceptance is already durable in the event stream, run meta,
             # and dispatcher process. A global board reconciliation here can block
