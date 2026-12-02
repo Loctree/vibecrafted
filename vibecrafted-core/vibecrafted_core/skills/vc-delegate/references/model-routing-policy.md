@@ -31,8 +31,12 @@ Runtime availability notes:
 
 - Claude: for extensive long-running tasks prefer `opus[1m]`; for lighter
   tasks `sonnet[1m]`.
-- Gemini: if `gemini-3.1-pro-preview` is unavailable or unstable during peak
-  demand, fall back to `auto-gemini-3`.
+- `agy` / Gemini: verify live external model IDs with `agy models` before
+  pinning (`gemini-4-neon-*`, `gemini-4-carbon-*`, `gemini-4-hydrogen-*`,
+  `gemini-pro-orchestrator-*`). Native `invoke_subagent(Model="flash_lite")`
+  resolves to `gemini-3.5-flash-lite` (strictly for cheap mechanical
+  inventory/extraction), **not** `gemini-4-hydrogen-*` — never treat
+  `flash_lite` as a substitute for `agy --model gemini-4-hydrogen-xhigh`.
 - A subagent role label alone does not prove the actual model or reasoning
   effort; when confirming routing, use available runtime metadata, without
   mandatory polling after every spawn.

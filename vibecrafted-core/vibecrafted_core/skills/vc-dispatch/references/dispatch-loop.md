@@ -41,7 +41,11 @@ pre-flight → DISPATCH → SPANKO → SPRAWDZENIE → FLIP → BATON → next c
 matches its class — a mechanical, fully-briefed cut runs on a cheaper, faster
 tier, a surgical or decision-bearing cut on a stronger tier. The pin
 rides the plan into the launcher (`Cut.model` → `WorkflowLaunchSpec.model` →
-the agent's model flag: `--model` for claude and cursor, `-m` for codex). An unpinned
+the agent's model flag: `--model` for claude, cursor, and agy, `-m` for codex).
+For `agy`, check live IDs via `agy models` before pinning — native
+`invoke_subagent(Model="flash_lite")` resolves to `gemini-3.5-flash-lite`
+(cheap inventory/grep only), **not** `gemini-4-hydrogen-*`
+(`gemini-4-hydrogen-low/medium/high/xhigh`). An unpinned
 cut runs on the account default — which is a non-decision, not a safe default:
 pin deliberately, and treat a missing pin as a smell to resolve before launch.
 
@@ -73,7 +77,11 @@ pin deliberately, and treat a missing pin as a smell to resolve before launch.
 3. **Spanko**: await through artifacts, never by staring at a pane. Use the
    dedicated command as the standard dispatcher loop. Canonical supervisor
    contract (see `docs/runtime/AGENT_OPS.md`): After dispatch, arm
-   `vibecrafted await <agent> --run-id <id>` immediately, supervisor-side.
+   `vc-await <agent> --run-id <id>` (or `vibecrafted await <agent> --run-id <id>`)
+   immediately, supervisor-side in the background, and tail progress with
+   `vc-observe <agent> --run-id <id> --tail 25` (both are returned in the launch
+   receipt's `next_commands`; MCP `vc_await_run` blocks the current turn
+   synchronously).
    Control-plane JSON, report files, transcripts, panes, and scheduled wakeups
    are diagnostic only, not wake signals. Hedging await with ad-hoc
    pollers/watchers is a Class 3 violation; fix `control_plane.await_run`, do
