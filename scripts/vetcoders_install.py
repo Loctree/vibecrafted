@@ -26504,10 +26504,10 @@ def _install_runtime_agent_projections(
     *,
     version: str,
     runtime_home: Path,
-    launcher_home: Path,
     receipt: dict[str, Any],
     stage_file: Callable[..., None],
     stage_symlink: Callable[[Path, Path], None],
+    launcher_home: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """Project the immutable generation into the agent-native discovery surfaces."""
     skills_root = generation / "vibecrafted-core/vibecrafted_core/skills"

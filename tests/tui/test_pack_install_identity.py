@@ -183,6 +183,11 @@ def test_pack_projection_writes_provenance_into_install_state(
         assert (home / f".{runtime}" / "skills/x9eval").resolve() == x9eval_skill
         assert (home / f".{runtime}" / "skills/x9run").resolve() == x9run_skill
     assert state_path.is_relative_to(home)
+    start_here = (home / ".vibecrafted" / installer.START_HERE_FILE).read_text(
+        encoding="utf-8"
+    )
+    assert "Framework version: 4.3.1" in start_here
+    assert "vc-observe <agent> --run-id <id> --tail 25" in start_here
     if real_stamp is None:
         assert not real_state.exists()
     else:
