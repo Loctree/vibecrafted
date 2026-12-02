@@ -2251,3 +2251,43 @@ def test_vc_frame_delivery_host_path_does_not_redefine_installed_defaults(
     )
     assert findings
     assert all(f.level == "ok" for f in findings), findings
+
+
+def test_write_start_here_guide_reports_cli_wrappers_and_run_follow_hints(
+    tmp_path: Path, monkeypatch
+) -> None:
+    home = tmp_path / "home"
+    config_home = home / ".config"
+    crafted_home = home / ".vibecrafted"
+    store_path = crafted_home / "skills"
+    launcher_bin = home / ".local" / "bin"
+
+    store_path.mkdir(parents=True)
+    launcher_bin.mkdir(parents=True)
+    for name in ("vc-start", "vc-observe", "vc-await", "vc-stop"):
+        _write_executable(launcher_bin / name, "#!/usr/bin/env bash\nexit 0\n")
+
+    state = installer.InstallState(
+        framework_version="4.6.1+g00000000",
+        skills=["vc-dispatch", "vc-agents"],
+        runtimes=["agents", "claude", "codex"],
+        shell_helpers=False,
+    )
+    _pin_canonical_runtime_roots(monkeypatch, home, crafted_home)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("PATH", str(launcher_bin))
+    monkeypatch.setattr(installer, "FOUNDATIONS", [])
+
+    guide_path = installer.write_start_here_guide(store_path, state, [])
+    guide_text = guide_path.read_text(encoding="utf-8")
+
+    assert "CLI wrappers installed in" in guide_text
+    assert "`vc-observe`" in guide_text
+    assert "`vc-await`" in guide_text
+    assert "not installed; `vibecrafted ...` still works" not in guide_text
+    assert "## Following dispatched runs & model pins" in guide_text
+    assert "vc-observe <agent> --run-id <id> --tail 25" in guide_text
+    assert "vc-await <agent> --run-id <id>" in guide_text
+    assert "agy models" in guide_text
+    assert "gemini-3.5-flash-lite" in guide_text
+    assert "gemini-4-hydrogen-*" in guide_text
