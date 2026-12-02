@@ -91,11 +91,11 @@ pre-flight → DISPATCH → SPANKO → SPRAWDZENIE → FLIP → BATON → next c
                 └── refire ←┘  (partial delivery / convergence pressure)
 ```
 
-Każdy cut deklaruje jawny pin `model` zgodny ze swoją klasą (`--model` dla claude/cursor, `-m` dla codex); nigdy cicho nie podmieniaj pinu Foundera.
+Każdy cut deklaruje jawny pin `model` zgodny ze swoją klasą (`--model` dla claude/cursor/agy, `-m` dla codex); dla `agy` sprawdzaj najpierw `agy models` (`invoke_subagent(Model="flash_lite")` rozwiązuje się na `gemini-3.5-flash-lite`, NIE `gemini-4-hydrogen-*`). Nigdy cicho nie podmieniaj pinu Foundera.
 
 1. **Pre-flight:** udowodnij niepuste komendy verify (`--collect-only`, sondy semantyczne, `--doctor` → `--dry-run` z bramką placeholderów wg [references/toml-plan-preflight.md](references/toml-plan-preflight.md)).
-2. **Dispatch:** jeden plik promptu (`--file <p.md>`, nigdy argv) pod `ulimit -f unlimited`; domyślnie headless, bramki na pierwszym planie + raport + commit w turze workera; zapisz receipt.
-3. **Spanko:** natychmiast uzbrój po stronie supervisora `vibecrafted await <agent> --run-id <id>` (bez ad-hoc pollingu); pogódź 3 sygnały liveness (await verdict, terminalny stan meta, martwy pid + obiecany raport); zero ingerencji w żywego workera.
+2. **Dispatch:** jeden plik promptu (`--file <p.md>`, nigdy argv) pod `ulimit -f unlimited`; domyślnie headless, bramki na pierwszym planie + raport + commit w turze workera; zapisz receipt (wraz z `next_commands`).
+3. **Spanko:** natychmiast uzbrój w tle po stronie supervisora `vc-await <agent> --run-id <id>` (lub `vibecrafted await ...`) — bez ad-hoc timerów/schedule (MCP `vc_await_run` blokuje turę synchronicznie); podglądaj wyjście przez `vc-observe <agent> --run-id <id> --tail 25`. Pogódź 3 sygnały liveness (await verdict, terminalny stan meta, martwy pid + obiecany raport); zero ingerencji w żywego workera.
 4. **Sprawdzenie:** potwierdź SHA commita, diff względem briefu, wyniki raportu i uruchom zadeklarowane verifiery supervisora.
 5. **Flip:** pojedynczy zapis `[~]→[x]` wyłącznie na dowodzie verifiera (`references/ledger.md`); checkboxy workera są tylko claimem.
 6. **Baton:** przenieś wylądowane commity, przesunięte pliki i nakaz ponownego odczytu do kolejnego promptu.
