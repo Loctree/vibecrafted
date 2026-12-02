@@ -902,6 +902,13 @@ def _render_agent_lines(lines: list[str], agent: str) -> tuple[list[str], bool]:
         if line.lstrip().startswith("{"):
             saw_json = True
         chunks.append(parser.feed_line((line + "\n").encode("utf-8")))
+    # Active runs (notably agy during long tool-calling stretches) hold tool
+    # notes in the parser's burst buffer until the next text/result event.
+    # Flush them at window end so one-shot --tail/--head observe shows real
+    # in-flight tool activity instead of stopping at the opening init line.
+    trailing = parser.flush_tool_burst()
+    if trailing:
+        chunks.append(trailing)
     # Coalesce first: parser fragments without trailing newlines (grok thought
     # tokens) must merge into full lines before any windowing happens.
     rendered: list[str] = []
@@ -1692,6 +1699,9 @@ def _observe_watch(
             if raw.lstrip().startswith("{"):
                 saw_json = True
             chunks.append(parser.feed_line((raw + "\n").encode("utf-8")))
+        trailing = parser.flush_tool_burst()
+        if trailing:
+            chunks.append(trailing)
         rendered: list[str] = []
         for rendered_line in "".join(chunks).splitlines():
             clean = rendered_line.strip()
