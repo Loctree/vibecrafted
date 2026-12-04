@@ -668,6 +668,8 @@ def build_server() -> Any:
         mode: str | None = None,
         home: str | None = None,
         await_completion: bool = False,
+        model: str = "",
+        worktree: bool | None = None,
     ) -> dict[str, Any]:
         """Launch a workflow through the Vibecrafted core runtime.
 
@@ -686,6 +688,10 @@ def build_server() -> Any:
             payload["root"] = root
         if mode is not None:
             payload["mode"] = mode
+        if model:
+            payload["model"] = model
+        if worktree is not None:
+            payload["worktree"] = worktree
         with _override_vibecrafted_home(home):
             try:
                 _control_plane.ensure_launch_storage()
@@ -729,12 +735,25 @@ def build_server() -> Any:
         mode: str | None = None,
         home: str | None = None,
         await_completion: bool = False,
+        model: str = "",
+        worktree: bool | None = None,
     ) -> dict[str, Any]:
         """Mutating: launch a workflow through the Vibecrafted core runtime.
 
         With ``await_completion``, join the canonical monitor and return the
         launch receipt (including run_id/report), completion verdict and exit_code.
-        Otherwise return the receipt immediately.
+        Otherwise return the receipt immediately, including ``next_commands``
+        (``vc-observe <agent> --run-id <id> --tail 25``, background
+        ``vc-await <agent> --run-id <id>``, ``vc-stop <agent> --run-id <id>``).
+        Prefer background ``vc-await`` / ``vc-observe`` over ad-hoc timers
+        (``vc_await_run`` MCP blocks the current turn synchronously).
+
+        ``model`` optionally pins a provider model; empty keeps core selection.
+        For ``agy``, verify live IDs via ``agy models`` (native
+        ``invoke_subagent(Model="flash_lite")`` resolves to
+        ``gemini-3.5-flash-lite``, not ``gemini-4-hydrogen-*``).
+        ``worktree`` selects execution isolation; None keeps core defaults.
+        ``mode`` remains a workflow label, independent of both controls.
 
         This spawns an agent process and writes control-plane artifacts.
         Launch validation and process creation stay in
@@ -751,6 +770,8 @@ def build_server() -> Any:
             mode=mode,
             home=home,
             await_completion=await_completion,
+            model=model,
+            worktree=worktree,
         )
 
     @mcp.tool(
@@ -771,12 +792,22 @@ def build_server() -> Any:
         mode: str | None = None,
         home: str | None = None,
         await_completion: bool = False,
+        model: str = "",
+        worktree: bool | None = None,
     ) -> dict[str, Any]:
         """Mutating alias of ``vc_launch`` for run-lifecycle naming symmetry.
 
         With ``await_completion``, join the canonical monitor and return the
         launch receipt (including run_id/report), completion verdict and exit_code.
-        Otherwise return the receipt immediately.
+        Otherwise return the receipt immediately, including ``next_commands``
+        (``vc-observe <agent> --run-id <id> --tail 25``, background
+        ``vc-await <agent> --run-id <id>``, ``vc-stop <agent> --run-id <id>``).
+        Prefer background ``vc-await`` / ``vc-observe`` over ad-hoc timers
+        (``vc_await_run`` MCP blocks the current turn synchronously).
+
+        For ``agy`` model pins, check ``agy models`` first (native
+        ``invoke_subagent(Model="flash_lite")`` resolves to
+        ``gemini-3.5-flash-lite``, not ``gemini-4-hydrogen-*``).
 
         This spawns an agent process and writes control-plane artifacts.
         """
@@ -791,6 +822,8 @@ def build_server() -> Any:
             mode=mode,
             home=home,
             await_completion=await_completion,
+            model=model,
+            worktree=worktree,
         )
 
     @mcp.tool(annotations={"readOnlyHint": True})
