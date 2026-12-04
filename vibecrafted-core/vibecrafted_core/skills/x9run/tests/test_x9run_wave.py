@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -150,6 +151,39 @@ def test_config_priority_without_merging(wave, tmp_path, monkeypatch):
     assert str(SKILL / "config.default.toml") in result.stdout
     assert result.stdout.count("[dry-run]") == 9
     assert not calls.exists()
+
+
+def test_run_config_beside_the_plans_outranks_the_user_file(wave, tmp_path):
+    """Two runs with different settings must not share one user-global file."""
+    run, _, manifest, _ = wave
+    user_config = tiny_config(tmp_path / ".config/x9run/x9eval.toml", "user-model")
+    user_before = user_config.read_bytes()
+    plans = tmp_path / "plans"
+    plans.mkdir()
+    (plans / "cut-01.md").touch()
+    options = ("--plan-dir", str(plans), "--dry-run", "--manifest", str(manifest))
+
+    result = run(*options)
+    assert result.returncode == 0, result.stderr
+    assert str(user_config) in result.stdout
+    assert json.loads(manifest.read_text())["config"]["path"] == str(user_config)
+
+    run_config = tiny_config(plans / "x9run.toml", "run-model")
+    result = run(*options)
+    assert result.returncode == 0, result.stderr
+    assert "run-model" in result.stdout
+    assert "user-model" not in result.stdout
+    payload = json.loads(manifest.read_text())
+    assert payload["config"] == {
+        "path": str(run_config.resolve()),
+        "sha256": hashlib.sha256(run_config.read_bytes()).hexdigest(),
+    }
+    assert payload["slots"] == [{"agent": "claude", "model": "run-model", "effort": ""}]
+    assert user_config.read_bytes() == user_before
+
+    cli_config = tiny_config(tmp_path / "cli.toml", "cli-model")
+    result = run(*options, "--config", str(cli_config))
+    assert "cli-model" in result.stdout
 
 
 def test_fleet_name_can_mix_agents_and_nested_fleets(wave):
