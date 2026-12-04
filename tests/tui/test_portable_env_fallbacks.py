@@ -6,6 +6,8 @@ from pathlib import Path
 
 from vibecrafted_core.external_products import FRAME_MIN
 
+from tests._apple_trust_fixture import doubled_products_source
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FOUNDATIONS_SCRIPT = REPO_ROOT / "scripts" / "install-foundations.sh"
 BASE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
@@ -99,6 +101,12 @@ def test_install_foundations_default_treats_agent_cli_bootstrap_as_best_effort(
     env = os.environ.copy()
     env["HOME"] = str(home)
     env["PATH"] = f"{fake_bin}{os.pathsep}{BASE_PATH}"
+    # Trust the fixture vc-frame on macOS too so this test stays offline and
+    # isolates the best-effort agents leg instead of hitting GitHub Releases.
+    trusted_source = doubled_products_source(
+        tmp_path / "trusted-source", trusted=[fake_bin / "vc-frame"]
+    )
+    env["VIBECRAFTED_SOURCE"] = str(trusted_source)
     # Keep the operator's real cockpit config out of the sandbox so the
     # vc-frame gate result is deterministic on every host.
     env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg")
