@@ -2055,7 +2055,7 @@ try:
     with tarfile.open(pack, "r:gz") as archive:
         members = archive.getmembers()
         manifests = [m for m in members if m.name.endswith("/runtime-pack-provenance.json") and m.name.count("/") == 1]
-        if len(manifests) != 1 or not manifests[0].isfile() or manifests[0].size > 2_000_000:
+        if len(manifests) != 1 or not manifests[0].isfile() or manifests[0].size > 8_000_000:
             raise ValueError("missing or ambiguous Runtime Pack provenance")
         manifest = json.load(archive.extractfile(manifests[0]))
         if manifest.get("platform") != platform or manifest.get("architecture") != arch:

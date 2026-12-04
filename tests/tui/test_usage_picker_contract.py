@@ -122,6 +122,7 @@ class Element {
  replaceChildren(...children){for(const child of this.children)child.parentElement=null;this.children=[];this.append(...children);}
  remove(){if(this.parentElement){const siblings=this.parentElement.children;siblings.splice(siblings.indexOf(this),1);this.parentElement=null;}}
  contains(child){return this===child||this.children.some(item=>item.contains(child));}
+ querySelectorAll(selector){const attr=selector.match(/^\[([\w-]+)\]$/)?.[1];if(!attr)return [];const found=[];const walk=node=>{for(const child of node.children){if(child.hasAttribute(attr))found.push(child);walk(child);}};walk(this);return found;}
  setAttribute(name,value){const current=this.attributes.find(attr=>attr.name===name);if(current)current.value=String(value);else this.attributes.push({name,value:String(value)});}
  getAttribute(name){return this.attributes.find(attr=>attr.name===name)?.value??null;}
  hasAttribute(name){return this.attributes.some(attr=>attr.name===name);}
@@ -147,7 +148,7 @@ if(cards.length!==8)throw Error('peers lost');
 for(const card of cards){const name=card.children[0].children[0].textContent;const index=ids.indexOf(name);if(card.children[0].children[1].textContent!==states[index])throw Error('state collapsed for '+name);}
 const measuredCard=cards.find(card=>card.children[0].children[0].textContent==='agy');
 const meta=measuredCard.children.at(-1).children[1].textContent;
- if(!meta.includes('148h ago') || !meta.includes('model old-model'))throw Error('observation age/scope lost');
+ if(!meta.includes('6d 4h ago') || !meta.includes('model old-model'))throw Error('observation age/scope lost');
  if(fetched.some(url=>url.includes('refresh=')))throw Error('implicit network refresh');
  if(timers.length!==1 || timers[0].ms!==15000)throw Error('unexpected timer');
  await timers[0].fn();
@@ -155,7 +156,7 @@ const meta=measuredCard.children.at(-1).children[1].textContent;
  await nodes.get('quota-refresh').events.click();
  if(fetched.at(-1)!=='/api/usage/quota?refresh=network')throw Error('explicit refresh lost');
  const retainedCard=[...host.children,...nodes.get('quota-unmeasured').children].find(card=>card.children[0].children[0].textContent==='agy');
- if(retainedCard.children[0].children[1].textContent!=='stale' || !retainedCard.children.at(-1).children[1].textContent.includes('148h ago'))throw Error('refresh laundered observation');
+ if(retainedCard.children[0].children[1].textContent!=='stale' || !retainedCard.children.at(-1).children[1].textContent.includes('6d 4h ago'))throw Error('refresh laundered observation');
  console.log(JSON.stringify({ids,states,meta,fetched}));
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
@@ -170,7 +171,7 @@ const meta=measuredCard.children.at(-1).children[1].textContent;
     evidence = json.loads(result.stdout)
     assert len(evidence["ids"]) == 8
     assert evidence["states"][0] == "stale"
-    assert "148h ago" in evidence["meta"]
+    assert "6d 4h ago" in evidence["meta"]
 
 
 @pytest.mark.parametrize(
