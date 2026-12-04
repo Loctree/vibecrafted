@@ -30,10 +30,93 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const SCHEMA: &str = "vibecrafted.quota-dashboard.v1";
+const ROUTING_SCHEMA: &str = "vibecrafted.quota-routing.v1";
 const STALE_SECS: u64 = 300;
+const OMP_HISTORY_STALE_SECS: u64 = 24 * 3600;
 const NEAR_LIMIT: f64 = 0.85;
 const BLOCKED_LIMIT: f64 = 1.0;
 const MAX_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RoutingQuery {
+    pub task_class: Option<String>,
+    pub candidates: Option<String>,
+    pub exclude: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DrainSnapshot {
+    pub state: String,
+    pub burn_rate_tokens_per_hour: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_rate_pct_per_hour: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_exhaustion_seconds: Option<u64>,
+    pub routable: bool,
+    pub routing_score: u8,
+    pub recommended_action: String,
+    pub reason: String,
+}
+
+impl Default for DrainSnapshot {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            burn_rate_tokens_per_hour: 0.0,
+            burn_rate_pct_per_hour: None,
+            eta_exhaustion_seconds: None,
+            routable: true,
+            routing_score: 70,
+            recommended_action: "use".to_string(),
+            reason: "No active drain detected".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DrainAlert {
+    pub agent: String,
+    pub severity: &'static str,
+    pub drain_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_rate_pct_per_hour: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_exhaustion_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+    pub recommended_action: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+struct QuotaRoutingResponse {
+    schema: &'static str,
+    generated_at: String,
+    task_class: String,
+    recommended_agent: Option<String>,
+    fallback_chain: Vec<String>,
+    draining_alerts: Vec<DrainAlert>,
+    candidates: Vec<RoutingCandidate>,
+}
+
+#[derive(Debug, Serialize)]
+struct RoutingCandidate {
+    agent: String,
+    state: String,
+    drain_state: String,
+    routable: bool,
+    routing_score: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resets_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eta_exhaustion_seconds: Option<u64>,
+    recommended_action: String,
+    reason: String,
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct QuotaQuery {
@@ -53,6 +136,7 @@ struct QuotaDashboard {
     schema: &'static str,
     generated_at: String,
     agents: Vec<QuotaAgent>,
+    draining_alerts: Vec<DrainAlert>,
     /// Present only on an explicit refresh request: exactly what the
     /// server-owned collector did, per provider. An explicit ask is never
     /// answered silently — a failed or skipped refresh is as visible as a
@@ -93,6 +177,7 @@ pub struct QuotaAgent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<String>,
     pub scope: QuotaScope,
+    pub drain: DrainSnapshot,
 }
 
 /// What a quota observation is about; `None` means "not scoped to this".
@@ -287,13 +372,180 @@ pub async fn quota(
         });
     }
 
+    let draining_alerts = collect_draining_alerts(&agents);
     let body = QuotaDashboard {
         schema: SCHEMA,
         generated_at: Utc::now().to_rfc3339(),
         agents,
+        draining_alerts,
         refresh,
     };
     no_store(Json(body).into_response())
+}
+
+pub async fn routing(
+    Extension(plane): Extension<ControlPlane>,
+    Query(query): Query<RoutingQuery>,
+) -> Response {
+    let home = plane.home();
+    let empty_q = QuotaQuery::default();
+    let all_agents = PROVIDERS
+        .iter()
+        .filter_map(|provider| read_provider(provider, &home, &empty_q))
+        .collect::<Vec<_>>();
+    let draining_alerts = collect_draining_alerts(&all_agents);
+
+    let task_class = query
+        .task_class
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "medium".to_string());
+
+    let allow: Option<Vec<String>> = query.candidates.as_deref().map(|raw| {
+        raw.split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let deny: Vec<String> = query
+        .exclude
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut ranked = all_agents
+        .into_iter()
+        .filter(|agent| agent.id != "omp")
+        .filter(|agent| {
+            allow
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|c| c == agent.id))
+        })
+        .filter(|agent| !deny.iter().any(|d| d == agent.id))
+        .map(|agent| {
+            let bonus = task_class_bonus(&task_class, agent.id);
+            let adjusted = if !agent.drain.routable || agent.state == "exhausted" {
+                0u8
+            } else {
+                (i16::from(agent.drain.routing_score) + bonus).clamp(1, 100) as u8
+            };
+            let tightest = agent
+                .bars
+                .iter()
+                .filter(|b| !b.stale)
+                .min_by(|a, b| {
+                    a.remaining_ratio
+                        .unwrap_or(1.0)
+                        .partial_cmp(&b.remaining_ratio.unwrap_or(1.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .or_else(|| agent.bars.first());
+            RoutingCandidate {
+                agent: agent.id.to_string(),
+                state: agent.state.to_string(),
+                drain_state: agent.drain.state.clone(),
+                routable: agent.drain.routable && agent.state != "exhausted",
+                routing_score: adjusted,
+                remaining_ratio: tightest.and_then(|b| b.remaining_ratio),
+                resets_at: tightest.and_then(|b| b.resets_at),
+                eta_exhaustion_seconds: agent.drain.eta_exhaustion_seconds,
+                recommended_action: agent.drain.recommended_action.clone(),
+                reason: agent.drain.reason.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    ranked.sort_by(|left, right| {
+        right
+            .routable
+            .cmp(&left.routable)
+            .then_with(|| right.routing_score.cmp(&left.routing_score))
+            .then_with(|| left.agent.cmp(&right.agent))
+    });
+
+    let fallback_chain = ranked
+        .iter()
+        .filter(|c| c.routable)
+        .map(|c| c.agent.clone())
+        .collect::<Vec<_>>();
+    let recommended_agent = fallback_chain.first().cloned();
+
+    let body = QuotaRoutingResponse {
+        schema: ROUTING_SCHEMA,
+        generated_at: Utc::now().to_rfc3339(),
+        task_class,
+        recommended_agent,
+        fallback_chain,
+        draining_alerts,
+        candidates: ranked,
+    };
+    no_store(Json(body).into_response())
+}
+
+fn task_class_bonus(task_class: &str, agent: &str) -> i16 {
+    match task_class {
+        "light" => match agent {
+            "grok" | "cursor" | "kimi" => 12,
+            "agy" | "copilot" => 6,
+            "codex" | "claude" => -8,
+            _ => 0,
+        },
+        "heavy" | "architect" => match agent {
+            "claude" | "codex" => 12,
+            "agy" => 8,
+            "grok" | "cursor" => 2,
+            _ => -4,
+        },
+        _ => match agent {
+            "claude" | "codex" | "agy" => 6,
+            "grok" | "cursor" => 6,
+            _ => 0,
+        },
+    }
+}
+
+fn collect_draining_alerts(agents: &[QuotaAgent]) -> Vec<DrainAlert> {
+    let mut alerts = Vec::new();
+    for agent in agents {
+        let severity = match agent.drain.state.as_str() {
+            "exhausted" => Some("blocked"),
+            "critical" => Some("critical"),
+            "draining" => Some("warning"),
+            _ => None,
+        };
+        let Some(severity) = severity else {
+            continue;
+        };
+        let tightest = agent
+            .bars
+            .iter()
+            .filter(|b| !b.stale)
+            .min_by(|a, b| {
+                a.remaining_ratio
+                    .unwrap_or(1.0)
+                    .partial_cmp(&b.remaining_ratio.unwrap_or(1.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .or_else(|| agent.bars.first());
+        alerts.push(DrainAlert {
+            agent: agent.id.to_string(),
+            severity,
+            drain_state: agent.drain.state.clone(),
+            remaining_ratio: tightest.and_then(|b| b.remaining_ratio),
+            burn_rate_pct_per_hour: agent.drain.burn_rate_pct_per_hour,
+            eta_exhaustion_seconds: agent.drain.eta_exhaustion_seconds,
+            resets_at: tightest.and_then(|b| b.resets_at),
+            recommended_action: agent.drain.recommended_action.clone(),
+            reason: agent.drain.reason.clone(),
+        });
+    }
+    alerts
 }
 
 fn wants_refresh(query: &QuotaQuery) -> bool {
@@ -409,6 +661,14 @@ fn project(
                 pool: default_pool_for(id),
                 ..QuotaScope::default()
             },
+            drain: DrainSnapshot {
+                state: "idle".to_string(),
+                routable: true,
+                routing_score: 50,
+                recommended_action: "prefer_cheap".to_string(),
+                reason: "Unreadable quota snapshot".to_string(),
+                ..DrainSnapshot::default()
+            },
         },
         Source::Json { label, value } => {
             let mut fields = parse(id, &value);
@@ -439,7 +699,15 @@ fn project(
                 })
             };
             let age_s = observed_ts.map(age_secs);
-            let stale = fields.force_stale || age_s.is_some_and(|age| age > STALE_SECS);
+            let is_omp_history = fields.provenance.as_deref() == Some("omp_local_usage_history")
+                || value.pointer("/quota/source").and_then(Value::as_str)
+                    == Some("omp.agent_db.usage_history");
+            let max_age = if is_omp_history {
+                OMP_HISTORY_STALE_SECS
+            } else {
+                STALE_SECS
+            };
+            let stale = fields.force_stale || age_s.is_some_and(|age| age > max_age);
             let state = observation_state(fields.status, stale, observed_ts.is_some());
             if stale || observed_ts.is_none() {
                 if fields.status == "blocked" {
@@ -456,6 +724,8 @@ fn project(
                     fields.detail.push_str(tag);
                 }
             }
+            let drain = parse_drain_json(&value)
+                .unwrap_or_else(|| derive_drain(&fields.bars, fields.tokens, state, stale));
             let pool = fields.pool.or_else(|| default_pool_for(id));
             QuotaAgent {
                 native_windows: native,
@@ -488,6 +758,7 @@ fn project(
                     limit_id: fields.limit_id,
                     plan_type: fields.plan_type,
                 },
+                drain,
             }
         }
     };
@@ -620,6 +891,142 @@ fn absent(
         scope: QuotaScope {
             pool,
             ..QuotaScope::default()
+        },
+        drain: DrainSnapshot {
+            state: "idle".to_string(),
+            routable: true,
+            routing_score: 60,
+            recommended_action: "use".to_string(),
+            reason: "No quota observation collected yet".to_string(),
+            ..DrainSnapshot::default()
+        },
+    }
+}
+
+fn parse_drain_json(value: &Value) -> Option<DrainSnapshot> {
+    let drain = value.pointer("/quota/drain")?.as_object()?;
+    let state = drain.get("state")?.as_str()?.to_string();
+    let burn_tokens = drain
+        .get("burn_rate_tokens_per_hour")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let burn_pct = drain
+        .get("burn_rate_pct_per_hour")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let eta = drain.get("eta_exhaustion_seconds").and_then(Value::as_u64);
+    let routable = drain
+        .get("routable")
+        .and_then(Value::as_bool)
+        .unwrap_or(state != "exhausted");
+    let routing_score = drain
+        .get("routing_score")
+        .and_then(Value::as_u64)
+        .map(|s| s.min(100) as u8)
+        .unwrap_or(if routable { 70 } else { 0 });
+    let recommended_action = drain
+        .get("recommended_action")
+        .and_then(Value::as_str)
+        .unwrap_or(if routable { "use" } else { "hold_until_reset" })
+        .to_string();
+    let reason = drain
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(DrainSnapshot {
+        state,
+        burn_rate_tokens_per_hour: burn_tokens,
+        burn_rate_pct_per_hour: burn_pct,
+        eta_exhaustion_seconds: eta,
+        routable,
+        routing_score,
+        recommended_action,
+        reason,
+    })
+}
+
+fn derive_drain(bars: &[QuotaBar], tokens: Option<u64>, state: &str, stale: bool) -> DrainSnapshot {
+    let burn_tokens = (tokens.unwrap_or(0) as f64 / 24.0 * 10.0).round() / 10.0;
+    let tightest = bars
+        .iter()
+        .filter(|b| !b.stale && b.remaining_ratio.is_some())
+        .min_by(|a, b| {
+            a.remaining_ratio
+                .unwrap_or(1.0)
+                .partial_cmp(&b.remaining_ratio.unwrap_or(1.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .or_else(|| bars.iter().find(|b| b.remaining_ratio.is_some()));
+
+    if state == "exhausted" {
+        return DrainSnapshot {
+            state: "exhausted".to_string(),
+            burn_rate_tokens_per_hour: burn_tokens,
+            burn_rate_pct_per_hour: None,
+            eta_exhaustion_seconds: Some(0),
+            routable: false,
+            routing_score: 0,
+            recommended_action: "hold_until_reset".to_string(),
+            reason: "Provider quota exhausted".to_string(),
+        };
+    }
+
+    if let Some(bar) = tightest {
+        let rem = bar.remaining_ratio.unwrap_or(1.0).clamp(0.0, 1.0);
+        let used_pct = (1.0 - rem) * 100.0;
+        let (d_state, score, action) = if rem <= 0.01 {
+            ("exhausted", 0u8, "hold_until_reset")
+        } else if rem <= 0.10 {
+            ("critical", (rem * 100.0).max(5.0) as u8, "reroute")
+        } else if rem <= 0.25 {
+            ("draining", ((rem * 100.0) as u8 + 10).min(45), "throttle")
+        } else if rem <= 0.50 {
+            (
+                "elevated",
+                ((rem * 100.0) as u8 + 15).min(70),
+                "prefer_cheap",
+            )
+        } else if rem < 0.95 {
+            ("steady", ((rem * 100.0) as u8).min(95), "use")
+        } else {
+            ("idle", 98u8, "use")
+        };
+        let adj_score = if stale {
+            score.saturating_sub(15).max(10)
+        } else {
+            score
+        };
+        return DrainSnapshot {
+            state: d_state.to_string(),
+            burn_rate_tokens_per_hour: burn_tokens,
+            burn_rate_pct_per_hour: None,
+            eta_exhaustion_seconds: None,
+            routable: d_state != "exhausted",
+            routing_score: adj_score,
+            recommended_action: action.to_string(),
+            reason: format!("{used_pct:.0}% used ({})", bar.label),
+        };
+    }
+
+    DrainSnapshot {
+        state: if tokens.unwrap_or(0) > 0 {
+            "steady"
+        } else {
+            "idle"
+        }
+        .to_string(),
+        burn_rate_tokens_per_hour: burn_tokens,
+        burn_rate_pct_per_hour: None,
+        eta_exhaustion_seconds: None,
+        routable: true,
+        routing_score: if stale { 55 } else { 72 },
+        recommended_action: "use".to_string(),
+        reason: if stale {
+            "Stale observation; local counters only".to_string()
+        } else {
+            "Unmeasured provider window; local counters active".to_string()
         },
     }
 }
@@ -1008,12 +1415,19 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
             .and_then(iso_to_ts)
             .filter(|timestamp| *timestamp <= now.saturating_add(60));
         let reset = window.get("resets_at").and_then(Value::as_u64);
-        let (Some(ratio), Some(minutes), Some(timestamp), Some(reset)) =
-            (ratio, minutes, timestamp, reset)
-        else {
+        let source = text_field(window, "source").or_else(|| text_field(quota, "source"));
+        let is_omp_history = source.as_deref() == Some("omp.agent_db.usage_history");
+        let (Some(ratio), Some(timestamp)) = (ratio, timestamp) else {
             continue;
         };
-        if reset <= timestamp {
+        if !is_omp_history {
+            let (Some(_), Some(reset_val)) = (minutes, reset) else {
+                continue;
+            };
+            if reset_val <= timestamp {
+                continue;
+            }
+        } else if reset.is_some_and(|reset_val| reset_val <= timestamp) {
             continue;
         }
         let remaining = window
@@ -1023,17 +1437,20 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
         if remaining.is_some_and(|remaining| (remaining + ratio - 1.0).abs() > 0.02) {
             continue;
         }
-        let stale = window.get("stale").and_then(Value::as_bool) == Some(true)
-            || now.saturating_sub(timestamp) > STALE_SECS
-            || reset <= now;
-        let label = if minutes % 1440 == 0 {
-            format!("{}d", minutes / 1440)
-        } else if minutes % 60 == 0 {
-            format!("{}h", minutes / 60)
+        let max_age = if is_omp_history {
+            OMP_HISTORY_STALE_SECS
         } else {
-            format!("{minutes}m")
+            STALE_SECS
         };
-        let source = text_field(window, "source").or_else(|| text_field(quota, "source"));
+        let stale = window.get("stale").and_then(Value::as_bool) == Some(true)
+            || now.saturating_sub(timestamp) > max_age
+            || reset.is_some_and(|reset_val| reset_val <= now);
+        let label = text_field(window, "label").unwrap_or_else(|| match minutes {
+            Some(m) if m % 1440 == 0 => format!("{}d", m / 1440),
+            Some(m) if m % 60 == 0 => format!("{}h", m / 60),
+            Some(m) => format!("{m}m"),
+            None => text_field(window, "id").unwrap_or_else(|| "quota".to_string()),
+        });
         let scope = QuotaScope {
             pool: pool.clone(),
             account: field("account"),
@@ -1048,8 +1465,8 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
             text: format!("{:.0}% used", ratio * 100.0),
             level: if stale { "unknown" } else { ratio_level(ratio) },
             remaining_ratio: remaining,
-            window_minutes: Some(minutes),
-            resets_at: Some(reset),
+            window_minutes: minutes,
+            resets_at: reset,
             observed_at: text_field(window, "observed_at"),
             source,
             scope: Some(scope),

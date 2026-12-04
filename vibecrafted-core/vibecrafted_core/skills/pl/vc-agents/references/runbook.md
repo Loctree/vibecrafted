@@ -47,10 +47,15 @@ env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CLAUDE_CODE_CHILD_SESSION 
   zsh -lc 'vibecrafted workflow <agent> ...'
 ```
 
-Komendy towarzyszące: `vibecrafted await <agent> --run-id <id>` (uzbrój od razu),
-`observe` (końcówka transkryptu), `stop` (TERM grupy procesu),
+Komendy towarzyszące (oraz skróty CLI `vc-*` w `~/.local/bin`, zwracane w
+`next_commands` receiptu launchu): `vc-await <agent> --run-id <id>` /
+`vibecrafted await <agent> --run-id <id>` (uzbrój od razu w tle; MCP
+`vc_await_run` blokuje turę synchronicznie), `vc-observe <agent> --run-id <id> --tail 25`
+(końcówka transkryptu), `vc-stop <agent> --run-id <id>` (TERM grupy procesu),
 `usage [--run-id ...]` (tokeny i koszt raportowany przez providera — podaj przy
-rozliczeniu). Jeśli narzędzia są niedostępne, zgłoś brak konfiguracji spawnu.
+rozliczeniu). Przed pinem modelu `agy` sprawdź żywe ID przez `agy models` —
+natywne `invoke_subagent(Model="flash_lite")` to `gemini-3.5-flash-lite`,
+**nie** `gemini-4-hydrogen-*`. Jeśli narzędzia są niedostępne, zgłoś brak konfiguracji spawnu.
 
 ## Konwencja wyjścia
 
@@ -108,7 +113,7 @@ Przepustowość wynika z jakości planu:
    „CANON/INWARIANT — implement exactly, never reinterpret”; powtórz w prefiksie dispatchu.
 3. **Jeden snap, jeden cut.** Użyj `vibecrafted workflow <agent>` z modelem
    wybranym przez Foundera, `--worktree true` i tekstowym prefiksem przed
-   `$(cat plan.md)`. Usuń zmienne sesji CLAUDE_* i od razu uzbrój await.
+   `$(cat plan.md)`. Usuń zmienne sesji CLAUDE\_\* i od razu uzbrój await.
 4. **Bramka integratora po powrocie.** Powtórz testy workera w jego worktree
    z czystym PATH, zbadaj produkt z tego binarium i klasyfikuj czerwone testy
    porównaniem z czystym baseline HEAD. Integruj przez `--no-ff` i push zgodnie

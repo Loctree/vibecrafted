@@ -96,6 +96,36 @@ fn usage_first_view_prioritizes_analytics_and_discloses_missing_quota_compactly(
     }
 }
 
+#[test]
+fn usage_charts_expose_scales_tooltips_metric_switch_and_drain_routing_controls() {
+    let html = usage_html();
+    for needle in [
+        "id=\"usage-chart-heat-legend\"",
+        "id=\"usage-chart-heat-tip\"",
+        "id=\"usage-chart-cost-tip\"",
+        "data-chart-metric=\"cost\"",
+        "data-chart-metric=\"tokens\"",
+        "data-chart-metric=\"rate\"",
+        "id=\"quota-drain-banner\"",
+        "id=\"quota-routing-strip\"",
+        "data-routing-class=\"light\"",
+        "data-routing-class=\"medium\"",
+        "data-routing-class=\"heavy\"",
+        "data-routing-class=\"architect\"",
+        "class=\"usage-dimension-head\"",
+        "usage-chart-grid",
+        "usage-chart-xticks",
+        "Hourly activity · ",
+        "draining_alerts",
+        "/api/usage/routing?task_class=",
+    ] {
+        assert!(
+            html.contains(needle),
+            "UsagePage missing upgraded telemetry/chart surface: {needle}"
+        );
+    }
+}
+
 fn element_with_id(html: &str, id: &str) -> String {
     let needle = format!("id=\"{id}\"");
     let id_at = html

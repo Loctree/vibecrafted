@@ -2265,3 +2265,71 @@ def test_message_command_malformed_utf8_is_bounded_failure(
     assert "Traceback" not in captured.out
     assert "UnicodeDecodeError" not in captured.err
     assert "SECRET_MARKER_DO_NOT_PERSIST" not in captured.err
+
+
+def test_tail_lines_flushes_active_agy_tool_burst_before_final_response(
+    tmp_path: Path,
+) -> None:
+    transcript = tmp_path / "transcript.log"
+    transcript.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event": "init",
+                        "conversation_id": "conv-active",
+                        "init": {"model": "gemini-4-hydrogen-xhigh"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 0,
+                            "state": "DONE",
+                            "step_type": "user_input",
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 2,
+                            "state": "ACTIVE",
+                            "step_type": "tool",
+                            "tool_name": "read_file",
+                            "tool_info": {
+                                "name": "read_file",
+                                "parameters": {"Path": "/repo/src/lib.rs"},
+                            },
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_index": 3,
+                            "state": "ACTIVE",
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "tool_info": {
+                                "name": "run_command",
+                                "parameters": {"CommandLine": "cargo test --workspace"},
+                            },
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    lines, error = cli._tail_lines(str(transcript), agent="agy", max_lines=25)
+    assert error == ""
+    joined = "\n".join(lines)
+    assert "session: conv-active" in joined
+    assert "1x read_file" in joined
+    assert "1x run_command: cargo 1" in joined

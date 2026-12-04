@@ -7,11 +7,50 @@ order: 50
 
 # vc-frame: The Terminal Dashboard
 
-vc-frame is the terminal dashboard layer: multiplexed operator layouts, a
-sessions rail, and viewer tabs for finished runs. It is an observation
-surface, not an execution surface — workers run headless in their own
-processes, and vc-frame projects their state. You can close every dashboard
-and lose nothing but the view.
+vc-frame is the Vibecrafted terminal workspace and session multiplexer: a
+signed multi-platform terminal binary in mutualism with `Vibecrafted.app` (which
+embeds `vc-frame` inside its macOS bundle while `vc-frame` also ships standalone
+for macOS, Linux, and Windows). It provides multiplexed operator layouts, a live
+sessions rail, and viewer tabs for finished runs. For autonomous fleet flights,
+it acts as an observation surface rather than an execution owner — workers run
+headless in their own processes, and vc-frame projects their state.
+
+## Operator surface & Key Contract v3
+
+Inside a `vc-frame` session, the workspace is organized into three zones:
+
+- **Top `compact-bar`** — Brand pill (`𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.`), input mode badge (`LOCK` /
+  `PANE` / `TAB` / `SCROLL`), fisheye tab cards, and action chips (`Voc`,
+  `Composer`, `Panels`, `Quick cmd`, typography/theme badge).
+- **Left `session-manager` rail** — Live session tree with an inline activity
+  cell (`⠿` live output, `[!]` bell, `⚠` non-zero exit, `Ⅱ` held pane), active
+  project cards, and the bottom `f · x · n` finished-run strip.
+- **Bottom `status-bar`** — Single-line health bar (`LIVE`, session uptime,
+  CPU / MEM / DISK telemetry, and release badge).
+
+Default Key Contract v3 bindings inside `Vibecrafted.app` (`vc-terminal`):
+
+| Shortcut          | Action                                                  |
+| ----------------- | ------------------------------------------------------- |
+| `Cmd+←` / `Cmd+→` | Switch to previous / next tab                           |
+| `Cmd+↑` / `Cmd+↓` | Switch to previous / next session in the rail           |
+| `Shift+Cmd+.`     | Open `Quick cmd` palette                                |
+| `Cmd+E`           | Open `Composer` prompt modal                            |
+| `Ctrl+=`          | Split pane to the right in the current directory        |
+| `Ctrl+s` then `e` | Open pane scrollback in `$EDITOR`                       |
+| `Ctrl+g`          | Toggle locked mode (pass all keys directly to terminal) |
+
+## Standalone CLI & diagnostics
+
+When invoked directly, `vc-frame` provides peer-session navigation and
+non-destructive clinic commands:
+
+```bash
+vc-frame visit <session>          # switch existing client or attach to <session>
+vc-frame doctor                   # diagnose config shadowing, lock stranding, freshness
+vc-frame doctor --json            # the same findings as a machine document
+vc-frame repair key-bindings      # retire a frozen keybinds block so Key Contract v3 applies
+```
 
 ## Opening a dashboard
 

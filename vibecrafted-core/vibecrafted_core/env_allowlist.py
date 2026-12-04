@@ -153,6 +153,9 @@ _PROCESS_ALLOW: frozenset[str] = frozenset(
         "HOMEPATH",
         # wrappers._env_for_run pins the spawn substrate. Not a secret.
         "VETCODERS_SPAWN_RUNTIME",
+        # x9bus launch ticket handoff (24-hex request id + optional bridge home).
+        "X9BUS_LAUNCH_TICKET",
+        "X9BUS_BRIDGE_HOME",
     }
 )
 
@@ -235,6 +238,7 @@ _PROVIDER_ALLOW: frozenset[str] = frozenset(
 # paired with GIT_CONFIG_COUNT above.
 _PREFIX_ALLOW: tuple[str, ...] = (
     "VIBECRAFTED_",
+    "X9RUN_",
     "XDG_",
     "LC_",
     "SPAWN_",

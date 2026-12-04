@@ -652,9 +652,10 @@ def test_cmd_doctor_fix_launchers_repairs_missing_wrappers(
         detached_source / "bin/python3",
         f'#!/bin/sh\nexec {installer.shlex_quote(str(Path(sys.executable).absolute()))} "$@"\n',
     )
-    # The source fixture must carry its native terminal donor, as a real pack does.
-    shutil.copyfile("/usr/bin/true", detached_source / "bin/vc-terminal")
-    (detached_source / "bin/vc-terminal").chmod(0o755)
+    # Darwin resolves the independent App; Linux retains its flat native host.
+    if sys.platform != "darwin":
+        shutil.copyfile("/usr/bin/true", detached_source / "bin/vc-terminal")
+        (detached_source / "bin/vc-terminal").chmod(0o755)
     _write_test_source_provenance(detached_source)
     monkeypatch.setattr(
         installer, "_doctor_launcher_source_root", lambda _store: detached_source
@@ -990,7 +991,7 @@ def _write_release_contract_runtime_manifest(
     current_tools: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert len(_RUNTIME_GENERATION_FIXTURE_SOURCES) == 13
+    assert len(_RUNTIME_GENERATION_FIXTURE_SOURCES) == 15
     assert (
         frozenset(_RUNTIME_GENERATION_FIXTURE_SOURCES)
         == installer._RUNTIME_GENERATION_REQUIRED_HASHES
@@ -1352,6 +1353,8 @@ def test_release_contract_inventory_names_runner_schema_policy_and_key() -> None
     assert "verify-vibecrafted-walkaround" in installer.PYTHON_ENTRYPOINT_LAUNCHERS
     assert installer.RELEASE_CONTRACT_PACKAGE_ASSETS == (
         "product_contract.py",
+        "external_products.py",
+        "terminal_host.py",
         "runtime_pack_contract.py",
         "walkaround_runner.py",
         "schemas/unified_product.schema.v1.json",
@@ -2248,3 +2251,43 @@ def test_vc_frame_delivery_host_path_does_not_redefine_installed_defaults(
     )
     assert findings
     assert all(f.level == "ok" for f in findings), findings
+
+
+def test_write_start_here_guide_reports_cli_wrappers_and_run_follow_hints(
+    tmp_path: Path, monkeypatch
+) -> None:
+    home = tmp_path / "home"
+    config_home = home / ".config"
+    crafted_home = home / ".vibecrafted"
+    store_path = crafted_home / "skills"
+    launcher_bin = home / ".local" / "bin"
+
+    store_path.mkdir(parents=True)
+    launcher_bin.mkdir(parents=True)
+    for name in ("vc-start", "vc-observe", "vc-await", "vc-stop"):
+        _write_executable(launcher_bin / name, "#!/usr/bin/env bash\nexit 0\n")
+
+    state = installer.InstallState(
+        framework_version="4.6.1+g00000000",
+        skills=["vc-dispatch", "vc-agents"],
+        runtimes=["agents", "claude", "codex"],
+        shell_helpers=False,
+    )
+    _pin_canonical_runtime_roots(monkeypatch, home, crafted_home)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("PATH", str(launcher_bin))
+    monkeypatch.setattr(installer, "FOUNDATIONS", [])
+
+    guide_path = installer.write_start_here_guide(store_path, state, [])
+    guide_text = guide_path.read_text(encoding="utf-8")
+
+    assert "CLI wrappers installed in" in guide_text
+    assert "`vc-observe`" in guide_text
+    assert "`vc-await`" in guide_text
+    assert "not installed; `vibecrafted ...` still works" not in guide_text
+    assert "## Following dispatched runs & model pins" in guide_text
+    assert "vc-observe <agent> --run-id <id> --tail 25" in guide_text
+    assert "vc-await <agent> --run-id <id>" in guide_text
+    assert "agy models" in guide_text
+    assert "gemini-3.5-flash-lite" in guide_text
+    assert "gemini-4-hydrogen-*" in guide_text
