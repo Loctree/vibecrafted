@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-11-28",
+  "generated_at": "2026-12-01",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -2688,6 +2688,7 @@
         ],
         "FLOW.md": [
           "002257d067d040844dea48d291586478d8302d09",
+          "05d1e8358b28e25951b062a72874952ab5df09d2",
           "15f293284a372528ea8d91b8734bab1178560b6b",
           "32e89211387f0eb74d03558f949115a0281d8262",
           "4277ab12f2f28e9e7b84511c8271d6cb43ef2a65",
@@ -5409,6 +5410,9 @@
         "a74ec4c449d7c31506f2d67a90fa2a49d8a7cc859ffa3b5acb3b56c79d6fac52"
       ],
       "files": {
+        "FLOW.md": [
+          "61ec91970428749b70225dfc1527b3f358061724"
+        ],
         "README.md": [
           "4ce152f2020bb7eb103f85cf5ed88deb405c43fd",
           "f59608902c419416a2d64e03d3c3c8af0404847e"
@@ -5474,6 +5478,9 @@
         "533802cacd515bfa0bc692f75de4a98bbaf8cb1ecdf0383095aa5edef6932c1b"
       ],
       "files": {
+        "FLOW.md": [
+          "b14b1799ffa18ccddd0fd8836d66b8a1e2c2a825"
+        ],
         "README.md": [
           "8d1bf3eded997fad46d80d25de927588270b6923",
           "8e19398c659b7749029a70bc3c574a0508cb14d5"

@@ -28,7 +28,31 @@ PRESENCE = REPO_ROOT / "docs" / "presence"
 
 # Deliberate, operator-visible gaps. Adding a canonical .md without a PL
 # mirror requires either the translation or an entry here — never silence.
-COVERAGE_EXEMPT: set[str] = set()
+# x9run and x9eval operational wave/eval specifications are English-canonical
+# while the multi-tier fleet and atlas contract settles.
+COVERAGE_EXEMPT: set[str] = {
+    "x9eval/FLOW.md",
+    "x9eval/README.md",
+    "x9eval/SKILL.md",
+    "x9eval/examples/screenscribe-3x9-wave.md",
+    "x9eval/references/cold-scaffold-contract.md",
+    "x9eval/references/compile-embargo.md",
+    "x9eval/references/eval-grading-sheet.md",
+    "x9eval/references/outsourced-integrator.md",
+    "x9eval/references/worker-steering-and-quorum.md",
+    "x9run/FLOW.md",
+    "x9run/README.md",
+    "x9run/SKILL.md",
+    "x9run/examples/screenscribe-3x9-wave.md",
+    "x9run/references/cold-scaffold-contract.md",
+    "x9run/references/compile-embargo.md",
+    "x9run/references/eval-grading-sheet.md",
+    "x9run/references/html-gate-and-delivery.md",
+    "x9run/references/outsourced-integrator.md",
+    "x9run/references/pipeline-architecture.md",
+    "x9run/references/professor-warm-resume.md",
+    "x9run/references/worker-steering-and-quorum.md",
+}
 
 # The runtime feedback ledger is appended per-run; its PL mirror follows in
 # batches, so commit-timestamp freshness would flap on every ledger entry.
