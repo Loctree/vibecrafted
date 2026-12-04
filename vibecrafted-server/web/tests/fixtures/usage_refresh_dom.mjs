@@ -225,10 +225,22 @@ const quota = () => ({
     },
   ],
 });
-let html = await readFile(input, "utf8");
-const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].map(
-  (m) => m[1],
-);
+// Split the SSR document into its script bodies and the markup around them in
+// one pass (any tag case, attributes, `</script >` end tags), so no regex
+// replace has to leave a half-removed `<script` behind.
+const splitScripts = (doc) => {
+  const bodies = [];
+  let markup = "",
+    last = 0;
+  for (const m of doc.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
+    bodies.push(m[1]);
+    markup += doc.slice(last, m.index);
+    last = m.index + m[0].length;
+  }
+  return { bodies, markup: markup + doc.slice(last) };
+};
+const { bodies: scripts, markup } = splitScripts(await readFile(input, "utf8"));
+let html = markup;
 let usageScript = scripts.find((s) =>
     s.includes("document.querySelector('[data-usage-dashboard]')"),
   ),
@@ -246,7 +258,6 @@ if (process.env.VIBECRAFTED_USAGE_BEFORE) {
     "utf8",
   );
 }
-html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
 const css = await readFile(process.env.VIBECRAFTED_TEST_CSS, "utf8");
 html =
   '<!doctype html><html data-theme="dark"><head><meta charset="utf-8"><style>' +
