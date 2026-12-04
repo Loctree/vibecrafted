@@ -33,6 +33,26 @@ jobs:
         with:
           node-version: "24"
 
+      # GitHub can create a missing environment with no protection rules.
+      - name: Require the npm deployment review gate
+        run: |
+          api="https://api.github.com/repos/Loctree/vibecrafted/environments/npm-publish"
+          if ! environment=$(curl --fail --silent --show-error --max-time 10 "$api") ||
+             ! policies=$(curl --fail --silent --show-error --max-time 10 "$api/deployment-branch-policies"); then
+            echo "::error::Configure the npm-publish environment and its main-only branch policy before publishing."
+            exit 1
+          fi
+          node - "$environment" "$policies" <<'NODE'
+          const environment = JSON.parse(process.argv[2]);
+          const policies = JSON.parse(process.argv[3]);
+          const reviewers = environment.protection_rules?.find(rule => rule.type === "required_reviewers");
+          const policy = policies.branch_policies?.[0];
+          if (!reviewers?.reviewers?.length || policies.total_count !== 1 ||
+              policy?.name !== "main" || (policy.type && policy.type !== "branch")) {
+            throw new Error("npm-publish must require reviewers and allow only the main branch");
+          }
+          NODE
+
       - name: Verify the release ref and pack its launcher
         env:
           RELEASE_TAG: ${{ inputs.tag }}
