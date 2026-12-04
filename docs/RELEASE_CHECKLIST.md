@@ -262,6 +262,14 @@ Ship order for this repository:
    the site, and the GitHub Release all name this `VERSION`. That is the
    definition-of-undone check, not a preflight that can pass before step 1.
 
+For native Linux release preparation, set the website publisher's
+`LINUX_WORKFLOW_REF` to a remote branch or tag pointing at the exact product
+commit being released and containing the current Linux workflow. The publisher
+passes that ref to `gh workflow run --ref` and sends the full product SHA as
+`source_ref`. `install-linux.yml` checks that SHA against the dispatch commit
+before checkout and builds the dispatch commit. The same run supplies x64 and,
+when requested, arm64. Use the existing Windows workflow ref setting separately.
+
 This tree's `install.sh` accepts a channel only when:
 
 - `channel/main.json` binds top-level `archive_url`, and each supported host

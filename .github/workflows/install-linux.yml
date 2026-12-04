@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Immutable product source Git SHA (may differ from workflow SHA)
+        description: Expected full Git SHA of the dispatched branch or tag
         required: true
         type: string
       terminal_revision:
@@ -82,7 +82,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.97.0"
     outputs:
-      source_sha: ${{ steps.request.outputs.source_sha }}
       terminal_sha: ${{ steps.build.outputs.terminal_sha }}
       frame_sha: ${{ steps.build.outputs.frame_sha }}
       request_id: ${{ steps.request.outputs.request_id }}
@@ -92,22 +91,21 @@ jobs:
         id: request
         shell: bash
         env:
-          VC_REQUEST_SOURCE: ${{ inputs.source_ref || github.sha }}
+          VC_EXPECTED_SOURCE_SHA: ${{ inputs.source_ref }}
           VC_REQUEST_TERMINAL: ${{ inputs.terminal_revision }}
           VC_REQUEST_FRAME: ${{ inputs.frame_revision }}
           VC_REQUEST_ID: ${{ inputs.request_id }}
           VC_REQUEST_SIGNING: ${{ inputs.release_signing || false }}
         run: |
           set -euo pipefail
-          source="${VC_REQUEST_SOURCE}"
           terminal="${VC_REQUEST_TERMINAL}"
           frame="${VC_REQUEST_FRAME}"
           request="${VC_REQUEST_ID}"
-          [[ "$source" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "source_ref must be a full immutable Git SHA" >&2
-            exit 1
-          }
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$VC_EXPECTED_SOURCE_SHA" != "$GITHUB_SHA" ]]; then
+              echo "The dispatched branch or tag must resolve to the requested product SHA" >&2
+              exit 1
+            fi
             [[ "$terminal" =~ ^[0-9a-f]{40}$ ]] || {
               echo "terminal_revision must be a full Git SHA" >&2
               exit 1
@@ -130,16 +128,14 @@ jobs:
             exit 1
           fi
           {
-            echo "source_sha=$source"
             echo "terminal_sha=$terminal"
             echo "frame_sha=$frame"
             echo "request_id=$request"
             echo "release_signing=$sign"
           } >> "$GITHUB_OUTPUT"
 
+      # Use the commit selected by the event. The dispatch input only checks it.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ steps.request.outputs.source_sha }}
 
       - name: Set up Python 3.11
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -173,15 +169,12 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
-          # This job executes the caller-chosen source_sha. setup-uv defaults to a
-          # shared GitHub cache on hosted runners; a dispatch run would save it into
-          # the default-branch scope. Never write that cache from this job.
           enable-cache: false
 
       - name: Build and sign the exact-source CI carrier
         id: build
         env:
-          VC_SOURCE_SHA: ${{ steps.request.outputs.source_sha }}
+          VC_SOURCE_SHA: ${{ github.sha }}
           VC_TERMINAL_SHA: ${{ steps.request.outputs.terminal_sha }}
           VC_FRAME_SHA: ${{ steps.request.outputs.frame_sha }}
           VC_RELEASE_MODE: ${{ steps.request.outputs.release_signing }}
@@ -192,7 +185,7 @@ jobs:
           umask 077
           actual="$(git rev-parse HEAD)"
           [[ "$actual" == "$VC_SOURCE_SHA" ]] || {
-            echo "checkout did not resolve to the requested product source" >&2
+            echo "checkout did not resolve to the workflow event commit" >&2
             exit 1
           }
           version="$(tr -d '[:space:]' < VERSION)"
@@ -302,8 +295,6 @@ jobs:
     runs-on: ${{ matrix.runner-version }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ needs.linux-runtime-pack.outputs.source_sha }}
 
       - name: Show platform fingerprint
         run: |
@@ -334,9 +325,6 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
-          # This job executes the caller-chosen source_sha. setup-uv defaults to a
-          # shared GitHub cache on hosted runners; a dispatch run would save it into
-          # the default-branch scope. Never write that cache from this job.
           enable-cache: false
 
       - name: Download the exact-source Runtime Pack
@@ -372,7 +360,7 @@ jobs:
 
       - name: Install the verified exact-source Runtime Pack
         env:
-          VC_SOURCE_SHA: ${{ needs.linux-runtime-pack.outputs.source_sha }}
+          VC_SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/runtime-pack"
@@ -494,8 +482,6 @@ jobs:
             tar
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ needs.linux-runtime-pack.outputs.source_sha }}
 
       - name: Download the exact-source Runtime Pack
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -536,7 +522,7 @@ jobs:
 
       - name: Install the verified exact-source Runtime Pack
         env:
-          VC_SOURCE_SHA: ${{ needs.linux-runtime-pack.outputs.source_sha }}
+          VC_SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
@@ -640,11 +626,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # Receipt tooling belongs to the workflow controller; the pack and the
-      # install jobs above checked out the requested product source.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ github.sha }}
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -658,7 +640,7 @@ jobs:
       - name: Bind and product-sign the successful native release
         shell: bash
         env:
-          VC_SOURCE_SHA: ${{ needs.linux-runtime-pack.outputs.source_sha }}
+          VC_SOURCE_SHA: ${{ github.sha }}
           VC_TERMINAL_SHA: ${{ needs.linux-runtime-pack.outputs.terminal_sha }}
           VC_FRAME_SHA: ${{ needs.linux-runtime-pack.outputs.frame_sha }}
           VC_REQUEST_ID: ${{ needs.linux-runtime-pack.outputs.request_id }}
@@ -722,7 +704,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.97.0"
     outputs:
-      source_sha: ${{ steps.request.outputs.source_sha }}
       terminal_sha: ${{ steps.build.outputs.terminal_sha }}
       frame_sha: ${{ steps.build.outputs.frame_sha }}
       request_id: ${{ steps.request.outputs.request_id }}
@@ -731,13 +712,16 @@ jobs:
         id: request
         shell: bash
         env:
-          VC_REQUEST_SOURCE: ${{ inputs.source_ref }}
+          VC_EXPECTED_SOURCE_SHA: ${{ inputs.source_ref }}
           VC_REQUEST_TERMINAL: ${{ inputs.terminal_revision }}
           VC_REQUEST_FRAME: ${{ inputs.frame_revision }}
           VC_REQUEST_ID: ${{ inputs.request_id }}
         run: |
           set -euo pipefail
-          [[ "$VC_REQUEST_SOURCE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          if [[ "$VC_EXPECTED_SOURCE_SHA" != "$GITHUB_SHA" ]]; then
+            echo "The dispatched branch or tag must resolve to the requested product SHA" >&2
+            exit 1
+          fi
           [[ "$VC_REQUEST_TERMINAL" =~ ^[0-9a-f]{40}$ ]] || exit 1
           [[ "$VC_REQUEST_FRAME" =~ ^[0-9a-f]{40}$ ]] || exit 1
           [[ "$VC_REQUEST_ID" =~ ^[0-9a-f]{24}$ ]] || exit 1
@@ -746,15 +730,12 @@ jobs:
             exit 1
           fi
           {
-            echo "source_sha=$VC_REQUEST_SOURCE"
             echo "terminal_sha=$VC_REQUEST_TERMINAL"
             echo "frame_sha=$VC_REQUEST_FRAME"
             echo "request_id=$VC_REQUEST_ID"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ steps.request.outputs.source_sha }}
 
       - name: Set up Python 3.11
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -764,9 +745,6 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
-          # This job executes the caller-chosen source_sha. setup-uv defaults to a
-          # shared GitHub cache on hosted runners; a dispatch run would save it into
-          # the default-branch scope. Never write that cache from this job.
           enable-cache: false
 
       - name: Install Runtime Pack build prerequisites
@@ -791,7 +769,7 @@ jobs:
       - name: Build and product-sign the arm64 carrier
         id: build
         env:
-          VC_SOURCE_SHA: ${{ steps.request.outputs.source_sha }}
+          VC_SOURCE_SHA: ${{ github.sha }}
           VC_TERMINAL_SHA: ${{ steps.request.outputs.terminal_sha }}
           VC_FRAME_SHA: ${{ steps.request.outputs.frame_sha }}
           VC_PLATFORM: linux-arm64
@@ -873,8 +851,6 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ needs.linux-arm64-runtime-pack.outputs.source_sha }}
 
       - name: Set up Python 3.11
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -884,9 +860,6 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
-          # This job executes the caller-chosen source_sha. setup-uv defaults to a
-          # shared GitHub cache on hosted runners; a dispatch run would save it into
-          # the default-branch scope. Never write that cache from this job.
           enable-cache: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -896,7 +869,7 @@ jobs:
 
       - name: Install the product-signed arm64 Runtime Pack
         env:
-          VC_SOURCE_SHA: ${{ needs.linux-arm64-runtime-pack.outputs.source_sha }}
+          VC_SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -930,8 +903,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ github.sha }}
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -945,7 +916,7 @@ jobs:
       - name: Bind and product-sign the successful arm64 release
         shell: bash
         env:
-          VC_SOURCE_SHA: ${{ needs.linux-arm64-runtime-pack.outputs.source_sha }}
+          VC_SOURCE_SHA: ${{ github.sha }}
           VC_TERMINAL_SHA: ${{ needs.linux-arm64-runtime-pack.outputs.terminal_sha }}
           VC_FRAME_SHA: ${{ needs.linux-arm64-runtime-pack.outputs.frame_sha }}
           VC_REQUEST_ID: ${{ needs.linux-arm64-runtime-pack.outputs.request_id }}
