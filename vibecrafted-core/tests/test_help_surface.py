@@ -25,6 +25,18 @@ def test_help_surface_covers_every_public_launcher() -> None:
         assert f"launch vc-{launcher} through core runtime" not in output
 
 
+def test_every_help_that_offers_model_also_offers_effort() -> None:
+    """--effort is parsed for every launch; the help must not hide it."""
+    documented = 0
+    for launcher in LAUNCHERS:
+        output = render_workflow_help(launcher)
+        if "  --model <name>" not in output:
+            continue
+        documented += 1
+        assert "  --effort <low|medium|high|…>" in output, launcher
+    assert documented
+
+
 def test_worker_help_declares_headless_as_the_default_surface() -> None:
     output = render_workflow_help("implement")
 
