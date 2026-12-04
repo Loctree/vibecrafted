@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""CLI: bump VERSION and mirror the new semver into every packaged declaration
-(plugin.json, core/MCP/guest pyproject.toml files, packaged VERSION files, and
-the server crates' Cargo.toml [package] versions)."""
+"""CLI: bump VERSION and mirror the new semver into packaged declarations."""
 
 from __future__ import annotations
 
@@ -42,7 +40,7 @@ CARGO_LOCK_PACKAGES = {
     ),
     Path("vibecrafted-app/Cargo.lock"): ("control-core",),
 }
-PLUGIN_MANIFEST_RELATIVE = Path("plugin.json")
+JSON_VERSION_RELATIVES = (Path("plugin.json"), Path("distribution/npm/package.json"))
 SOURCE_COMPONENTS_RELATIVE = Path("config/source-components.json")
 RELEASE_TEXT_PROJECTIONS = {
     Path("vibecrafted-app/shell-agent/app/project.yml"): (
@@ -116,11 +114,12 @@ def check_version_declarations(version_file: Path) -> str:
             for path in cargos
         }
     )
-    plugin_path = version_file.parent / PLUGIN_MANIFEST_RELATIVE
-    if plugin_path.exists():
-        declared[plugin_path] = str(
-            json.loads(plugin_path.read_text(encoding="utf-8")).get("version", "")
-        )
+    declared.update(
+        {
+            path: str(payload.get("version", ""))
+            for path, payload in _json_versions(version_file).items()
+        }
+    )
     for relative, patterns in RELEASE_TEXT_PROJECTIONS.items():
         path = version_file.parent / relative
         if not path.exists():
@@ -331,6 +330,14 @@ def _version_projections(
     return pyprojects, packaged, cargos if all(cargo_existing) else ()
 
 
+def _json_versions(version_file: Path) -> dict[Path, dict[str, object]]:
+    return {
+        path: json.loads(path.read_text(encoding="utf-8"))
+        for relative in JSON_VERSION_RELATIVES
+        if (path := version_file.parent / relative).exists()
+    }
+
+
 def update_version_declarations(version_file: Path, requested: str) -> tuple[str, str]:
     """Bump ``version_file`` and every mirrored pyproject/VERSION declaration.
 
@@ -356,11 +363,13 @@ def update_version_declarations(version_file: Path, requested: str) -> tuple[str
                 for path, text in pyproject_texts.items()
             }
         )
-        plugin_path = version_file.parent / PLUGIN_MANIFEST_RELATIVE
-        plugin_payload: dict[str, object] | None = None
-        if plugin_path.exists():
-            plugin_payload = json.loads(plugin_path.read_text(encoding="utf-8"))
-            declared[plugin_path] = str(plugin_payload.get("version", ""))
+        json_versions = _json_versions(version_file)
+        declared.update(
+            {
+                path: str(payload.get("version", ""))
+                for path, payload in json_versions.items()
+            }
+        )
         release_texts: dict[Path, tuple[str, tuple[re.Pattern[str], ...]]] = {}
         for relative, patterns in RELEASE_TEXT_PROJECTIONS.items():
             path = version_file.parent / relative
@@ -406,9 +415,9 @@ def update_version_declarations(version_file: Path, requested: str) -> tuple[str
             }
         )
         updates.update({path: next_version + "\n" for path in packaged_versions})
-        if plugin_payload is not None:
-            plugin_payload["version"] = next_version
-            updates[plugin_path] = json.dumps(plugin_payload, indent=2) + "\n"
+        for path, payload in json_versions.items():
+            payload["version"] = next_version
+            updates[path] = json.dumps(payload, indent=2) + "\n"
         for path, (text, patterns) in release_texts.items():
             updated = text
             for pattern in patterns:
