@@ -117,6 +117,41 @@ def test_guardian_thread_failure_revokes_readiness(tmp_path, monkeypatch):
         assert worker.error == "guardian failed: RuntimeError"
 
 
+def test_x9_launchers_get_their_own_named_host(tmp_path, monkeypatch):
+    """x9run and x9eval must not run as the shared vc-python process."""
+    spec = importlib.util.spec_from_file_location(
+        "named_host_renderer", ROOT / "scripts/render-python-entrypoint-launchers.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    manifest = tmp_path / "pyproject.toml"
+    manifest.write_text(
+        "[project.scripts]\n"
+        'x9run = "vibecrafted_core.cli:main"\n'
+        'x9eval = "vibecrafted_core.wrappers:x9eval_main"\n'
+        'vc-git = "vibecrafted_core.git:main"\n'
+        'unowned = "vibecrafted_core.cli:main"\n'
+    )
+    native: dict[str, str] = {}
+
+    def record(destination, target, _library, *, python_only=False):
+        native[destination.name] = target
+        destination.write_text("#!/bin/sh\nexit 0\n")
+
+    monkeypatch.setattr(module, "render_native_host", record)
+    created = module.render_launchers(
+        manifest, tmp_path / "bin", native_library="libpython3.14.dylib"
+    )
+
+    assert set(created) == {"x9run", "x9eval", "vc-git", "unowned"}
+    assert native == {
+        "x9run": "vibecrafted_core.cli:main",
+        "x9eval": "vibecrafted_core.wrappers:x9eval_main",
+        "vc-git": "vibecrafted_core.git:main",
+    }
+    assert (tmp_path / "bin/unowned").read_text().startswith("#!/bin/bash")
+
+
 def test_native_host_has_real_product_process_identity(tmp_path):
     spec = importlib.util.spec_from_file_location(
         "native_renderer", ROOT / "scripts/render-python-entrypoint-launchers.py"

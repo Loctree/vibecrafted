@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from itertools import pairwise
 from pathlib import Path
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.default.toml"
+RUN_CONFIG_NAME = "x9run.toml"
 RUN_ID = re.compile(r"\b[a-z]{3,8}-\d{6}-\d{6}-\d{5}\b")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 RETIRED_FLAGS = {
@@ -59,6 +61,7 @@ class Slot:
 @dataclass(frozen=True)
 class Config:
     path: Path
+    sha256: str
     selection: str | None
     skill: str
     embargo: bool
@@ -67,7 +70,8 @@ class Config:
     fleets: dict[str, list[str]]
 
 
-def config_path(explicit: str | None) -> Path:
+def config_path(explicit: str | None, plan_dir: str | None = None) -> Path:
+    """Pick one standalone config file; a run's own file outranks the user's."""
     if explicit is not None and not explicit.strip():
         raise WaveError("--config requires a file path")
     override = (
@@ -77,6 +81,10 @@ def config_path(explicit: str | None) -> Path:
     )
     if override:
         return Path(override).expanduser().resolve()
+    if plan_dir:
+        run_config = Path(plan_dir).expanduser().resolve() / RUN_CONFIG_NAME
+        if run_config.is_file():
+            return run_config
     for candidate in (
         Path.home() / ".config/x9run/config.toml",
         Path.home() / ".config/x9run/x9eval.toml",
@@ -114,8 +122,8 @@ def read_catalog(data: dict, section: str, key: str) -> dict[str, list[str]]:
 
 def load_config(path: Path) -> Config:
     try:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
+        raw = path.read_bytes()
+        data = tomllib.loads(raw.decode("utf-8"))
         defaults = read_table(data, "defaults")
         selection = defaults.get("fleets")
         skill = defaults.get("skill", "workflow")
@@ -139,7 +147,16 @@ def load_config(path: Path) -> Config:
             )
     except (OSError, ValueError) as exc:
         raise WaveError(f"Config {path}: {exc}") from exc
-    return Config(path, selection, skill, embargo, max_slots, agents, fleets)
+    return Config(
+        path,
+        hashlib.sha256(raw).hexdigest(),
+        selection,
+        skill,
+        embargo,
+        max_slots,
+        agents,
+        fleets,
+    )
 
 
 def parse_slot(entry: str, source: str) -> Slot:
@@ -343,7 +360,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, str | None, list[st
     )
     parser.add_argument(
         "--config",
-        help="TOML file, ahead of X9RUN_CONFIG, X9EVAL_CONFIG, ~/.config/x9run/config.toml, and ~/.config/x9run/x9eval.toml",
+        help="TOML file for this run, ahead of X9RUN_CONFIG, X9EVAL_CONFIG, PLAN_DIR/x9run.toml and the user files in ~/.config/x9run",
     )
     parser.add_argument(
         "--force-slots", action="store_true", help="override the configured max_slots"
@@ -562,7 +579,7 @@ def print_runner_output(output: str) -> None:
 
 
 def run_wave(args: argparse.Namespace, selection: str | None, extra: list[str]) -> int:
-    config = load_config(config_path(args.config))
+    config = load_config(config_path(args.config, args.plan_dir))
     selection = config.selection if selection is None else selection
     if selection is None:
         raise WaveError(
@@ -596,6 +613,12 @@ def run_wave(args: argparse.Namespace, selection: str | None, extra: list[str]) 
         "base_sha": base,
         "skill": skill,
         "embargo": embargo,
+        "config": {"path": str(config.path), "sha256": config.sha256},
+        "slots": [
+            {"agent": slot.agent, "model": slot.model, "effort": slot.effort}
+            for group in groups
+            for slot in group
+        ],
         "dry_run": args.dry_run,
         "finalized": False,
         "runs": receipts,

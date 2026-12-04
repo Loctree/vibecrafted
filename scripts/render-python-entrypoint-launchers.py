@@ -13,6 +13,10 @@ from pathlib import Path
 
 _LAUNCHER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _ENTRYPOINT_TARGET = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*\Z")
+# Launchers outside the vc-*/vibecrafted-* prefixes that still get their own
+# named host: without it they run as the shared vc-python process and cannot
+# be told apart in ps, top or Activity Monitor.
+_NAMED_HOSTS = frozenset({"verify-vibecrafted-walkaround", "x9eval", "x9run"})
 _DISPATCH = (
     "from importlib import import_module; import sys; "
     "target = sys.argv.pop(1); launcher = sys.argv.pop(1); "
@@ -45,8 +49,7 @@ def render_launchers(
 
         destination = bin_dir / (f"{name}.cmd" if windows else name)
         if native_library and (
-            name.startswith(("vc-", "vibecrafted-"))
-            or name == "verify-vibecrafted-walkaround"
+            name.startswith(("vc-", "vibecrafted-")) or name in _NAMED_HOSTS
         ):
             render_native_host(destination, target, native_library)
             created.append(name)
