@@ -1,0 +1,122 @@
+{
+  "meta": {
+    "project": "Example Product",
+    "title": "Example Product · Atlas Ekstrakcji V2",
+    "subtitle": "Stage 1.5 Founder Gate · przed wznowieniem Profesorów",
+    "hero_heading": "Jedna czysta mapa decyzji (2 bandy, 2 fale)",
+    "hero_lead": "Zamiast ściany 100+ mikrowierszy — konkretne efekty produktowe, jawny kontrakt API, szczere stanowisko inżynierskie i atomowe cuty pod x9eval.",
+    "baseline_ref": "target-repo@abcdef12",
+    "donor_ref": "legacy-repo@98765432 (READ-ONLY)",
+    "storage_key": "example_atlas_v2_state",
+    "kpis": [
+      { "value": "2 bandy", "label": "Fala A: Fundament · Fala B: Moduł flagowy" },
+      { "value": "3 aliasy AI", "label": "soap · master · vision (/v1/responses)" },
+      { "value": "1 luka P0", "label": "sealed_env czyta dziś tylko 1 parę endpoint/model" },
+      { "value": "2 sesje ciepłe", "label": "Profesorowie gotowi do --session resume" }
+    ]
+  },
+  "routing": {
+    "title": "1. Wiążąca Mapa Routingu AI (/v1/responses)",
+    "lead": "Klient wysyła kanoniczny alias zadania na publiczne Responses API albo lokalny serwer po Tailscale (100% parzystości kontraktu).",
+    "rows": [
+      {
+        "task": "Generowanie notatki strukturalnej",
+        "alias": "soap",
+        "env": "AI_SOAP_PRIMARY_MODEL",
+        "target": "primary-27b",
+        "fallback": "frontier-fast",
+        "local": "TAK — lokalny silnik ze schematem JSON",
+        "policy": "Ścisła wierność transkryptowi (faithfulness gate)."
+      },
+      {
+        "task": "Konsultacja specjalistyczna / ER",
+        "alias": "master",
+        "env": "AI_MASTER_PRIMARY_MODEL",
+        "target": "frontier-master + RAG",
+        "fallback": "frontier-backup",
+        "local": "Awaryjnie offline z wyraźnym banerem",
+        "policy": "Aktywne wsparcie decyzji, prefiks stabilny bajtowo pod Redis cache + previous_response_id."
+      }
+    ],
+    "contract_points": [
+      "Bajtowo stabilny prefiks systemowy + łańcuchowanie previous_response_id wyłącznie po response.completed.",
+      "Persistent wss:// z automatycznym fallbackiem na HTTP SSE przed pierwszym widocznym bajtem."
+    ],
+    "p0_alert": "sealed_env.rs czyta obecnie tylko 1 parę (endpoint, model) — naprawa jako P0 Cut 1.1."
+  },
+  "engine_audit": {
+    "title": "2. Uczciwy werdykt o lokalnym workerze",
+    "lead": "Sprawdzone w kodzie — bez hype'u i bez zatajania limitów.",
+    "strengths_title": "Co jest mocne",
+    "strengths": [
+      "Prywatny worker stdio NDJSON bez portu HTTP, izolowany sandboxem OS.",
+      "Twarde wymuszanie JSON Schema na GPU."
+    ],
+    "limits_title": "Twarde limity",
+    "limits": [
+      "1 model w pamięci naraz; brak KV prefix-cache między turami.",
+      "Tekst-only (brak analizy obrazów/PDF)."
+    ],
+    "verdict": "Świetny do lokalnych notatek offline; wielomodelowy routing i vision należą do Responses API."
+  },
+  "decisions": [
+    {
+      "id": "D1",
+      "title": "Podział na 2 fale i budżet slotów",
+      "question": "Czy uruchamiamy Fundament w Fali A (x9) przed modułem flagowym w Fali B (x3)?",
+      "recommendation": "Tak — Fala B zależy od kontraktu routingu z Fali A; sekwencja 2 fal eliminuje konflikty interfejsów.",
+      "options": [
+        "2 fale: Fala A (x9) -> Fala B (x3) (rekomendowane)",
+        "Obie fale naraz w x3"
+      ]
+    }
+  ],
+  "bands": [
+    {
+      "id": "band-1",
+      "title": "Band 1 — Fundament: Per-Flow Responses Router i P0 Kontrakty",
+      "wave": "Fala A · Fundament",
+      "slots_rec": "x9 (krytyczny fundament)",
+      "routing": "PER-FLOW: soap · master · vision",
+      "summary": "Zamykamy P0 routingu, persistent WS+SSE transport i testy kontraktu.",
+      "keep_redesign": [
+        "Pełna mapa aliasów z zaszyfrowanej paczki sealed_env.",
+        "Transport WS + SSE z previous_response_id i realnym TCP cancel."
+      ],
+      "drop": [
+        "Stare ścieżki /v1/chat/completions i nieużywane konektory OAuth."
+      ],
+      "cuts": [
+        "Cut 1.1 (Core): Per-flow router + persistent WS/SSE transport.",
+        "Cut 1.2 (Tests): Testy kontraktu, fallbacku i cancel."
+      ],
+      "bugs_count": 2,
+      "bugs_preview": [
+        "sealed_env.rs gubi aliasy poza jednym domyślnym modelem.",
+        "Brak ponowienia na HTTP 429 z Retry-After."
+      ]
+    },
+    {
+      "id": "band-2",
+      "title": "Band 2 — Moduł Analityczny",
+      "wave": "Fala B · Po fundamencie",
+      "slots_rec": "x3 (czysty, samodzielny zakres)",
+      "routing": "100% lokalny Rust — 0 wywołań LLM",
+      "summary": "Lekki dashboard z szyfrowanym indeksem i eksportem CSV/PDF.",
+      "keep_redesign": [
+        "1-strzałowy odczyt indeksu KPI i heatmapy 7x24."
+      ],
+      "drop": [
+        "Zbędny moduł przychodów i duplikaty helperów dat."
+      ],
+      "cuts": [
+        "Cut 2.1 (Engine): Szyfrowany indeks + agregacje.",
+        "Cut 2.2 (UI): 4 zakładki wykresów + eksport."
+      ],
+      "bugs_count": 1,
+      "bugs_preview": [
+        "Sekundy wyświetlane jako minuty (60x błąd jednostek)."
+      ]
+    }
+  ]
+}

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -169,12 +170,14 @@ def python_owned_commands() -> frozenset[str]:
             "doctor",
             "fork-source",
             "fork-session",
+            "frame",
             "paste",
             "procs",
             "reap",
             "receipt",
             "reinstall",
             "session-source",
+            "sessions",
             "settle",
             "ship",
             "stop",
@@ -398,6 +401,15 @@ def _add_launch_parser(sub: argparse._SubParsersAction, name: str) -> None:
         ),
     )
     run.add_argument(
+        "--mcp-config",
+        default="",
+        metavar="PATH.json",
+        help=(
+            "strict MCP profile: expose only its mcpServers; freeze it for "
+            "native continuations (supported direct agent workflows only)"
+        ),
+    )
+    run.add_argument(
         "--session",
         default="",
         help=(
@@ -486,6 +498,34 @@ def _build_parser() -> argparse.ArgumentParser:
         help="describe workflow execution contracts (versioned, machine-readable)",
     )
     capabilities.add_argument("--json", action="store_true")
+    frame_cmd = sub.add_parser(
+        "frame",
+        help="inspect or open admitted vc-frame sessions through the SDK",
+    )
+    frame_sub = frame_cmd.add_subparsers(dest="frame_action")
+    frame_sessions_cmd = frame_sub.add_parser(
+        "sessions", help="list live vc-frame sessions"
+    )
+    frame_sessions_cmd.add_argument("--json", action="store_true")
+    frame_open_cmd = frame_sub.add_parser(
+        "open",
+        help="focus, switch, or open one admitted vc-terminal host for a session",
+    )
+    frame_open_cmd.add_argument("--session", required=True)
+    frame_open_cmd.add_argument("--cwd", default="")
+    frame_open_cmd.add_argument("--json", action="store_true")
+    sessions_cmd = sub.add_parser(
+        "sessions",
+        help="discover recent control-plane and provider sessions for a repository",
+    )
+    add_repo_arguments(sessions_cmd)
+    sessions_cmd.add_argument(
+        "--agent",
+        default="",
+        help="optional provider filter (e.g. agy, claude, codex)",
+    )
+    sessions_cmd.add_argument("--limit", type=int, default=20)
+    sessions_cmd.add_argument("--json", action="store_true")
     config = sub.add_parser(
         "config",
         help="product configuration ownership and explicit shell onboarding",
@@ -639,6 +679,7 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="true|false",
         help="current explicit sandbox; omitted inherits the session's admitted one",
     )
+    resume.add_argument("--bus-ticket", default="")
     resume.add_argument("--json", action="store_true")
     fork_source = sub.add_parser(
         "fork-source",
@@ -674,6 +715,7 @@ def _build_parser() -> argparse.ArgumentParser:
     task_fork.add_argument("--worktree", default=None)
     task_fork.add_argument("--execution-runtime", default="")
     task_fork.add_argument("--source-dir", default="")
+    task_fork.add_argument("--bus-ticket", default="")
     inputs = task_fork.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--file", default="")
     inputs.add_argument("--prompt-stdin", action="store_true")
@@ -762,22 +804,42 @@ def _argv_names_stopped_run(argv: Sequence[str]) -> bool:
     )
 
 
+def _argv_requests_headless(argv: Sequence[str]) -> bool:
+    """True when argv explicitly requests ``--runtime headless``."""
+    for idx, token in enumerate(argv):
+        if token == "--runtime=headless":
+            return True
+        if token == "--runtime" and idx + 1 < len(argv) and argv[idx + 1] == "headless":
+            return True
+    return False
+
+
 def _normalize_raw_args(raw_args: list[str]) -> list[str]:
     """Canonicalize leading pairs so later dispatch sees one shape.
 
     ``<agent> <launcher>`` becomes ``<launcher> <agent>``.
-    ``resume <agent> --run-id|--last`` becomes ``<agent> resume …`` so the
-    stopped-run flag is not delegated to the deck (which historically had no
-    ``--run-id`` and swallowed it) or to ``_build_parser`` (no ``resume``
-    subcommand). ``--session`` / bare resume stay resume-first for the deck.
+    ``init <agent> --runtime headless`` becomes ``<agent> init …`` so detached
+    headless launches run through the Python dispatcher instead of the TTY deck.
+    ``resume <agent> --run-id|--last`` (or ``--runtime headless``) becomes
+    ``<agent> resume …`` so stopped-run and headless resume stay Python-owned.
     """
     if len(raw_args) >= 2 and raw_args[0] in AGENTS and raw_args[1] in LAUNCHERS:
         return [raw_args[1], raw_args[0], *raw_args[2:]]
     if (
         len(raw_args) >= 2
+        and raw_args[0] == "init"
+        and raw_args[1] in AGENTS
+        and _argv_requests_headless(raw_args[2:])
+    ):
+        return [raw_args[1], "init", *raw_args[2:]]
+    if (
+        len(raw_args) >= 2
         and raw_args[0] == "resume"
         and raw_args[1] in AGENTS
-        and _argv_names_stopped_run(raw_args[2:])
+        and (
+            _argv_names_stopped_run(raw_args[2:])
+            or _argv_requests_headless(raw_args[2:])
+        )
     ):
         return [raw_args[1], "resume", *raw_args[2:]]
     return raw_args
@@ -840,6 +902,13 @@ def _render_agent_lines(lines: list[str], agent: str) -> tuple[list[str], bool]:
         if line.lstrip().startswith("{"):
             saw_json = True
         chunks.append(parser.feed_line((line + "\n").encode("utf-8")))
+    # Active runs (notably agy during long tool-calling stretches) hold tool
+    # notes in the parser's burst buffer until the next text/result event.
+    # Flush them at window end so one-shot --tail/--head observe shows real
+    # in-flight tool activity instead of stopping at the opening init line.
+    trailing = parser.flush_tool_burst()
+    if trailing:
+        chunks.append(trailing)
     # Coalesce first: parser fragments without trailing newlines (grok thought
     # tokens) must merge into full lines before any windowing happens.
     rendered: list[str] = []
@@ -1277,6 +1346,7 @@ def _continue_launcher_named_session(
         source_path=source_path,
         permissions=str(getattr(args, "permissions", "") or ""),
         sandbox=getattr(args, "sandbox", "") or None,
+        mcp_config=str(getattr(args, "mcp_config", "") or ""),
     )
     if args.await_completion:
         return _emit_launch_result(
@@ -1629,6 +1699,9 @@ def _observe_watch(
             if raw.lstrip().startswith("{"):
                 saw_json = True
             chunks.append(parser.feed_line((raw + "\n").encode("utf-8")))
+        trailing = parser.flush_tool_burst()
+        if trailing:
+            chunks.append(trailing)
         rendered: list[str] = []
         for rendered_line in "".join(chunks).splitlines():
             clean = rendered_line.strip()
@@ -1767,12 +1840,129 @@ def _print_identity_mixup(kind: str, token: str) -> None:
     )
 
 
+def _validate_bus_ticket(ticket: str) -> str:
+    cleaned = str(ticket or "").strip().lower()
+    if not cleaned:
+        return ""
+    if not re.fullmatch(r"[0-9a-f]{24}", cleaned):
+        raise ValueError("--bus-ticket must be a 24-character lowercase hex id")
+    return cleaned
+
+
+def _agent_headless_init(agent: str, argv: Sequence[str]) -> int:
+    """``vibecrafted init <agent> --runtime headless``: detached headless launch."""
+    parser = argparse.ArgumentParser(prog=f"vibecrafted init {agent}")
+    parser.add_argument("--runtime", default="headless")
+    parser.add_argument("--permissions", default="")
+    parser.add_argument("--sandbox", nargs="?", const="true", default="")
+    parser.add_argument("-p", "--prompt", default="")
+    parser.add_argument("-f", "--file", dest="prompt_file", default="")
+    parser.add_argument("--prompt-stdin", action="store_true")
+    add_repo_arguments(parser)
+    parser.add_argument("--source-dir", default="")
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--base", default="")
+    parser.add_argument("--bus-ticket", default="")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(list(argv))
+    if args.model == "":
+        parser.error("CLI --model must be non-empty")
+    if args.runtime != "headless":
+        parser.error("headless init handler requires --runtime headless")
+    try:
+        bus_ticket = _validate_bus_ticket(args.bus_ticket)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    prompt = str(args.prompt or "")
+    if args.prompt_stdin:
+        if prompt or args.prompt_file:
+            parser.error("--prompt-stdin conflicts with --prompt/--file")
+        prompt = read_prompt_stream(sys.stdin)
+    elif args.prompt_file:
+        try:
+            prompt = Path(args.prompt_file).expanduser().read_bytes().decode("utf-8")
+        except OSError as exc:
+            print(f"error: cannot read --file: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        launch_root = select_repository(
+            args.repo, args.root, fallback=Path.cwd, label=f"init {agent}"
+        ).path
+    except RepoSelectionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if is_operator_home_root(launch_root):
+        print(
+            "error: refusing to launch against the home directory; "
+            "open a workspace in Vibecrafted or pass --repo",
+            file=sys.stderr,
+        )
+        return 2
+
+    source_dir = args.source_dir or package_root()
+    payload = {
+        "skill": "workflow",
+        "agent": agent,
+        "prompt": prompt,
+        "input_explicit": bool(prompt) or bool(args.prompt_file) or args.prompt_stdin,
+        "file": args.prompt_file,
+        "runtime": "headless",
+        "root": launch_root,
+        "repo": "",
+        "repo_selector": True,
+        "base": args.base,
+        "permissions": args.permissions,
+        "sandbox": args.sandbox,
+        "mode": "init",
+        "model": args.model,
+    }
+    try:
+        spec = normalize_launch_spec(payload, source_dir)
+    except ValueError as exc:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "accepted": False,
+                        "run_id": "",
+                        "agent": agent,
+                        "reason": "invalid_launch_spec",
+                        "detail": str(exc),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    extra_env = {"X9BUS_LAUNCH_TICKET": bus_ticket} if bus_ticket else None
+    result = launch_workflow(spec, source_dir, env=extra_env)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    elif result.get("accepted"):
+        print(f"run_id: {result.get('run_id') or ''}")
+    else:
+        print(
+            f"error: {result.get('detail') or result.get('reason') or 'refused'}",
+            file=sys.stderr,
+        )
+    return 0 if result.get("accepted") else 1
+
+
 def _agent_resume(agent: str, argv: Sequence[str]) -> int:
     """``vibecrafted resume <agent>``: continue a stopped control-plane run."""
     parser = argparse.ArgumentParser(prog=f"vibecrafted resume {agent}")
     parser.add_argument("--run-id", default="")
     parser.add_argument("--last", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--session", default="")
+    parser.add_argument("--runtime", default="")
+    parser.add_argument("--permissions", default="")
+    parser.add_argument("--sandbox", nargs="?", const="true", default="")
+    parser.add_argument("--bus-ticket", default="")
     parser.add_argument("-p", "--prompt", default="")
     parser.add_argument("-f", "--file", dest="prompt_file", default="")
     parser.add_argument("--prompt-stdin", action="store_true")
@@ -1784,6 +1974,12 @@ def _agent_resume(agent: str, argv: Sequence[str]) -> int:
     args = parser.parse_args(list(argv))
     if args.model == "":
         parser.error("CLI --model must be non-empty")
+    if args.runtime and args.runtime != "headless":
+        parser.error("Python resume handler supports only --runtime headless")
+    try:
+        bus_ticket = _validate_bus_ticket(args.bus_ticket)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     resume_root = ""
     if str(args.repo or "").strip() or str(args.root or "").strip():
@@ -1815,6 +2011,44 @@ def _agent_resume(agent: str, argv: Sequence[str]) -> int:
                     file=sys.stderr,
                 )
             return 2
+        if args.runtime == "headless":
+            prompt = str(args.prompt or "")
+            if args.prompt_stdin:
+                prompt = read_prompt_stream(sys.stdin)
+            elif args.prompt_file:
+                try:
+                    prompt = (
+                        Path(args.prompt_file).expanduser().read_bytes().decode("utf-8")
+                    )
+                except OSError as exc:
+                    print(f"error: cannot read --file: {exc}", file=sys.stderr)
+                    return 2
+            prev_ticket = os.environ.get("X9BUS_LAUNCH_TICKET")
+            if bus_ticket:
+                os.environ["X9BUS_LAUNCH_TICKET"] = bus_ticket
+            try:
+                resume_result = manual_resume_session(
+                    agent,
+                    session,
+                    args.source_dir or package_root(),
+                    prompt=prompt,
+                    root=resume_root or str(Path.cwd()),
+                    model=args.model,
+                    source_text=prompt,
+                    permissions=args.permissions,
+                    sandbox=args.sandbox or None,
+                )
+            finally:
+                if bus_ticket:
+                    if prev_ticket is None:
+                        os.environ.pop("X9BUS_LAUNCH_TICKET", None)
+                    else:
+                        os.environ["X9BUS_LAUNCH_TICKET"] = prev_ticket
+            if args.json:
+                print(json.dumps(resume_result, ensure_ascii=False, indent=2))
+            else:
+                _print_resume_session_receipt(resume_result)
+            return 0 if resume_result.get("accepted") else 1
         print(
             "Provider-session resume lives on the deck:",
             file=sys.stderr,
@@ -1870,19 +2104,29 @@ def _agent_resume(agent: str, argv: Sequence[str]) -> int:
             print(f"error: cannot read --file: {exc}", file=sys.stderr)
             return 2
 
-    result = operator_continue_run(
-        run_id,
-        source_dir=args.source_dir or package_root(),
-        prompt=prompt,
-        expected_agent=agent,
-        root=resume_root,
-        model=args.model,
-        plan_text=prompt if args.prompt_file else "",
-        source_path=str(Path(args.prompt_file).expanduser().resolve())
-        if args.prompt_file
-        else "",
-        base=args.base,
-    )
+    prev_ticket = os.environ.get("X9BUS_LAUNCH_TICKET")
+    if bus_ticket:
+        os.environ["X9BUS_LAUNCH_TICKET"] = bus_ticket
+    try:
+        result = operator_continue_run(
+            run_id,
+            source_dir=args.source_dir or package_root(),
+            prompt=prompt,
+            expected_agent=agent,
+            root=resume_root,
+            model=args.model,
+            plan_text=prompt if args.prompt_file else "",
+            source_path=str(Path(args.prompt_file).expanduser().resolve())
+            if args.prompt_file
+            else "",
+            base=args.base,
+        )
+    finally:
+        if bus_ticket:
+            if prev_ticket is None:
+                os.environ.pop("X9BUS_LAUNCH_TICKET", None)
+            else:
+                os.environ["X9BUS_LAUNCH_TICKET"] = prev_ticket
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     elif result.get("accepted"):
@@ -2282,6 +2526,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"vibecrafted {__version__}")
         return 0
 
+    if raw_args and raw_args[0] == "wave":
+        from .wrappers import x9run_wave_main
+
+        return x9run_wave_main(raw_args[1:])
+    if raw_args and raw_args[0] == "atlas":
+        from .wrappers import x9run_atlas_main
+
+        return x9run_atlas_main(raw_args[1:])
+
     # Help is a product surface, not argparse fallout.  Resolve it before the
     # shell-deck compatibility router or any workflow runtime is imported so
     # every installed entrypoint teaches the same contract.  ``help --all``
@@ -2344,7 +2597,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     python_commands = python_owned_commands()
-    agent_python_verbs = {"observe", "await", "stop", "resume"}
+    agent_python_verbs = {"observe", "await", "stop", "resume", "init"}
     is_lifecycle = shell_wrapper_verb is not None
     if raw_args and shell_wrapper_verb is None:
         first = raw_args[0]
@@ -2479,6 +2732,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .wrappers import stop_main
 
         return stop_main(["--agent", raw_args[0], *raw_args[2:]])
+    if len(raw_args) >= 2 and raw_args[0] in AGENTS and raw_args[1] == "init":
+        return _agent_headless_init(raw_args[0], raw_args[2:])
     if len(raw_args) >= 2 and raw_args[0] in AGENTS and raw_args[1] == "resume":
         return _agent_resume(raw_args[0], raw_args[2:])
     if len(raw_args) >= 2 and raw_args[0] in AGENTS and raw_args[1] == "observe":
@@ -2747,6 +3002,68 @@ def main(argv: Sequence[str] | None = None) -> int:
             for line in render_capabilities_lines(capabilities_payload):
                 print(line)
         return 0
+    if args.command == "frame":
+        from .frame_sdk import list_frame_sessions, open_frame_session
+
+        action = getattr(args, "frame_action", None)
+        if action == "sessions":
+            frame_payload = list_frame_sessions()
+            if args.json:
+                print(
+                    json.dumps(
+                        frame_payload, ensure_ascii=False, indent=2, sort_keys=True
+                    )
+                )
+            else:
+                for name in frame_payload.get("sessions") or []:
+                    print(name)
+            return 0
+        if action == "open":
+            rc, open_payload = open_frame_session(
+                args.session, cwd=str(getattr(args, "cwd", "") or "")
+            )
+            if args.json:
+                print(
+                    json.dumps(
+                        open_payload, ensure_ascii=False, indent=2, sort_keys=True
+                    )
+                )
+            elif open_payload.get("ok"):
+                print(
+                    f"frame {open_payload.get('action')}: {open_payload.get('session')}"
+                )
+            else:
+                print(f"error: {open_payload.get('error')}", file=sys.stderr)
+            return rc
+        print("usage: vibecrafted frame {sessions|open}", file=sys.stderr)
+        return 2
+    if args.command == "sessions":
+        from .frame_sdk import discover_repo_sessions
+
+        try:
+            target_repo = select_repository(
+                args.repo, args.root, fallback=Path.cwd, label="sessions"
+            ).path
+        except RepoSelectionError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        sessions_payload = discover_repo_sessions(
+            target_repo,
+            agent=str(getattr(args, "agent", "") or ""),
+            limit=int(getattr(args, "limit", 20) or 20),
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    sessions_payload, ensure_ascii=False, indent=2, sort_keys=True
+                )
+            )
+        else:
+            for item in sessions_payload.get("sessions") or []:
+                print(
+                    f"{item.get('agent', '')}\t{item.get('session_id', '')}\t{item.get('title', '')}"
+                )
+        return 0
     if args.command == "message":
         # In a container run the host remains the only owner. Never fall back
         # to a guest-local outbox if the relay is unavailable or an unsupported
@@ -2972,21 +3289,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        resume_result = manual_resume_session(
-            args.agent,
-            selection["agent_session_id"],
-            args.source_dir or package_root(),
-            prompt=prompt,
-            root=resume_root,
-            model=args.model,
-            source_text=prompt,
-            launch_meta={"session_selection": selection},
-            source_path=str(Path(args.prompt_file).expanduser().resolve())
-            if args.prompt_file
-            else "",
-            permissions=args.permissions,
-            sandbox=args.sandbox or None,
-        )
+        try:
+            bus_ticket = _validate_bus_ticket(getattr(args, "bus_ticket", ""))
+        except ValueError as exc:
+            parser.error(str(exc))
+        prev_ticket = os.environ.get("X9BUS_LAUNCH_TICKET")
+        if bus_ticket:
+            os.environ["X9BUS_LAUNCH_TICKET"] = bus_ticket
+        try:
+            resume_result = manual_resume_session(
+                args.agent,
+                selection["agent_session_id"],
+                args.source_dir or package_root(),
+                prompt=prompt,
+                root=resume_root,
+                model=args.model,
+                source_text=prompt,
+                launch_meta={"session_selection": selection},
+                source_path=str(Path(args.prompt_file).expanduser().resolve())
+                if args.prompt_file
+                else "",
+                permissions=args.permissions,
+                sandbox=args.sandbox or None,
+            )
+        finally:
+            if bus_ticket:
+                if prev_ticket is None:
+                    os.environ.pop("X9BUS_LAUNCH_TICKET", None)
+                else:
+                    os.environ["X9BUS_LAUNCH_TICKET"] = prev_ticket
         if args.json:
             print(json.dumps(resume_result, ensure_ascii=False, indent=2))
         else:
@@ -3166,6 +3497,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "depth": args.depth,
         "model": args.model,
         "effort": getattr(args, "effort", ""),
+        "mcp_config": getattr(args, "mcp_config", ""),
         "research_agents": research_agents,
         "synthesizer": getattr(args, "synthesizer", ""),
         "synthesizer_model": getattr(args, "synthesizer_model", ""),

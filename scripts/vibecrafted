@@ -5332,7 +5332,7 @@ cmd_help() {
   printf '  %binit%b [agent]         Orient an agent in this repo\n' "$_cyan" "$_reset"
   printf '  %b<skill> <agent>%b      Run a workflow with an agent\n' "$_cyan" "$_reset"
   printf '  %bresume%b <agent>       Continue a stopped run or a provider session\n' "$_cyan" "$_reset"
-  printf '  %bfork%b <agent>         Branch a provider session (--session | --run-id) into a new one; claude, codex, grok\n' "$_cyan" "$_reset"
+  printf '  %bfork%b <agent>         Branch a provider session (--session | --run-id) into a new one; claude, codex, grok, kimi\n' "$_cyan" "$_reset"
   printf '  %bobserve%b <agent>      Check a run report or transcript\n' "$_cyan" "$_reset"
   printf '  %bawait%b <agent>        Wait for a run to settle\n' "$_cyan" "$_reset"
   printf '  %bstop%b <agent>         Stop a tracked launcher process group\n' "$_cyan" "$_reset"
@@ -5624,7 +5624,8 @@ cmd_dispatch() {
     return 1
   }
   if [[ "${1:-}" == "run" ]]; then
-    PYTHONPATH="$core_dir${PYTHONPATH:+:$PYTHONPATH}" "$(_vibecrafted_python)" -m vibecrafted_core.dispatcher "$@"
+    shift
+    PYTHONPATH="$core_dir${PYTHONPATH:+:$PYTHONPATH}" "$(_vibecrafted_python)" -m vibecrafted_core.dispatcher run --check-precedent "$@"
     return $?
   fi
   PYTHONPATH="$core_dir${PYTHONPATH:+:$PYTHONPATH}" "$(_vibecrafted_python)" -m vibecrafted_core.dispatch.cli "$@"
@@ -6818,7 +6819,14 @@ cmd_fork() {
   session_name="$projection_host"
   pane_title="$(_vetcoders_interactive_pane_title "$agent" "$root_dir" "$model")"
   cmd_script="$(_vetcoders_tmp_script_path "vc-fork-cmd" "$root_dir")"
-  _vetcoders_write_command_script "$cmd_script" "$command_text" || return 1
+  local fork_command_text="$command_text"
+  if [[ -n "${X9BUS_LAUNCH_TICKET:-}" ]]; then
+    fork_command_text="export X9BUS_LAUNCH_TICKET=$(printf '%q' "$X9BUS_LAUNCH_TICKET"); $fork_command_text"
+  fi
+  if [[ -n "${X9BUS_BRIDGE_HOME:-}" ]]; then
+    fork_command_text="export X9BUS_BRIDGE_HOME=$(printf '%q' "$X9BUS_BRIDGE_HOME"); $fork_command_text"
+  fi
+  _vetcoders_write_command_script "$cmd_script" "$fork_command_text" || return 1
 
   local -a pane_args=(action new-pane --near-current-pane --name "$pane_title" --cwd "$root_dir")
   if [[ "$placement" == floating ]]; then

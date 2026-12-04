@@ -179,9 +179,11 @@ vibecrafted <launcher> <agent> --repo "$(pwd)" --model <founder's cost pick> \
   [--effort <tier>] --worktree true --prompt "Plan follows.\n\n$(cat "$PLAN")"
 ```
 
-Natychmiast po dispatchu uzbrój `vibecrafted await <agent> --run-id <id>`.
-Każde rozliczenie podaje `vibecrafted usage --run-id <id>` i koszt providera.
-Jeśli narzędzia są niedostępne, jawnie zgłoś brak poprawnej konfiguracji spawnu.
+Natychmiast po dispatchu uzbrój w tle `vc-await <agent> --run-id <id>` (podgląd:
+`vc-observe <agent> --run-id <id> --tail 25`). Przed pinem `agy` sprawdź
+`agy models` (`invoke_subagent(Model="flash_lite")` = `gemini-3.5-flash-lite`,
+NIE `gemini-4-hydrogen-*`). Każde rozliczenie podaje `vibecrafted usage --run-id <id>`
+i koszt providera. Jeśli narzędzia są niedostępne, jawnie zgłoś brak poprawnej konfiguracji spawnu.
 
 ## Artefakty i obserwacja
 

@@ -67,7 +67,7 @@ def test_manifest_ships_inside_the_store_with_the_expected_shape() -> None:
     assert skills, "manifest carries no skills"
     assert list(skills) == sorted(skills), "keys must be sorted for stable diffs"
     for name, entry in skills.items():
-        assert name.startswith("vc-"), name
+        assert name in {"x9eval", "x9run"} or name.startswith("vc-"), name
         assert set(entry) == {"sha256", "files"}, name
         hashes, files = entry["sha256"], entry["files"]
         assert list(hashes) == sorted(hashes), name

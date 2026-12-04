@@ -47,6 +47,44 @@ def runtime_root() -> Path:
     return runtime_path()
 
 
+def x9eval_main(argv: Sequence[str] | None = None) -> int:
+    """Run the classic 9-model launcher owned by the packaged x9eval skill."""
+    from runpy import run_path
+
+    from .package_resources import resource_path
+
+    launcher = resource_path("skills", "x9eval", "scripts", "x9eval")
+    return int(run_path(str(launcher))["main"](argv))
+
+
+def x9run_wave_main(argv: Sequence[str] | None = None) -> int:
+    """Run the TOML-configured fleet wave launcher owned by the packaged x9run skill."""
+    from runpy import run_path
+
+    from .package_resources import resource_path
+
+    launcher = resource_path("skills", "x9run", "scripts", "x9run_wave.py")
+    return int(
+        run_path(str(launcher))["main"](list(argv) if argv is not None else None)
+    )
+
+
+def x9run_atlas_main(argv: Sequence[str] | None = None) -> int:
+    """Run the shared offline HTML Decision Atlas / Eval Grading engine in skills/x9run."""
+    from runpy import run_path
+
+    from .package_resources import resource_path
+
+    engine = resource_path("skills", "x9run", "scripts", "atlas_gen.py")
+    saved = sys.argv
+    try:
+        if argv is not None:
+            sys.argv = [str(engine), *argv]
+        return int(run_path(str(engine))["main"]())
+    finally:
+        sys.argv = saved
+
+
 def _print_workflow_help(workflow_id: str) -> int:
     """Print rendered help text for a workflow and return the CLI exit code 0."""
     from .help_surface import render_workflow_help

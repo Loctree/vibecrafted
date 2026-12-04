@@ -1,0 +1,20 @@
+[defaults]
+fleets = "claude,codex,agy"
+skill = "workflow"
+embargo = true
+max_slots = 12
+
+[agents.claude]
+models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]
+
+[agents.codex]
+models = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"]
+
+[agents.agy]
+models = ["gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon", "gemini-4-hydrogen-xhigh"]
+
+[fleets.xai]
+slots = ["grok:grok-4.7:xhigh", "cursor:cursor-grok-4.6-high-fast", "cursor:composer-2.5"]
+
+[fleets.x12]
+slots = ["claude", "codex", "agy", "xai"]
