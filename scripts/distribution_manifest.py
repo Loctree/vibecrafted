@@ -9,6 +9,8 @@ never copied, and runtime/skills have one physical package owner.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import contextvars
 import gzip
 import hashlib
 import json
@@ -1211,8 +1213,42 @@ def _required_errors(root: Path) -> list[str]:
     return errors
 
 
+# Files the host writes into any directory it notices, product or not.
+_HOST_METADATA_FILES = frozenset({".DS_Store"})
+_transient_staging_roots: contextvars.ContextVar[tuple[Path, ...]] = (
+    contextvars.ContextVar("transient_staging_roots", default=())
+)
+
+
+@contextlib.contextmanager
+def _own_transient_staging(root: Path):
+    """Mark a staging tree this process builds and discards as its own.
+
+    Finder stamps .DS_Store into a new directory while it is being filled,
+    faster than any sweep. Inside a tree marked here such a file is host
+    metadata: no walk lists it, so it is neither measured nor archived. A
+    payload received from elsewhere is never marked and keeps refusing it.
+    """
+    token = _transient_staging_roots.set(
+        (*_transient_staging_roots.get(), root.resolve())
+    )
+    try:
+        yield
+    finally:
+        _transient_staging_roots.reset(token)
+
+
+def _is_own_transient_staging(root: Path) -> bool:
+    resolved = root.resolve()
+    return any(
+        resolved == owned or owned in resolved.parents
+        for owned in _transient_staging_roots.get()
+    )
+
+
 def _walk_entries(root: Path) -> Iterable[Path]:
     """Yield every directory then file under root, sorted, pruning forbidden dirs in-place."""
+    skip_host_metadata = _is_own_transient_staging(root)
     for current, directory_names, file_names in os.walk(root, followlinks=False):
         current_path = Path(current)
         directory_names.sort()
@@ -1220,6 +1256,12 @@ def _walk_entries(root: Path) -> Iterable[Path]:
         for name in directory_names:
             yield current_path / name
         for name in file_names:
+            if (
+                skip_host_metadata
+                and name in _HOST_METADATA_FILES
+                and stat.S_ISREG((current_path / name).lstat().st_mode)
+            ):
+                continue
             yield current_path / name
         directory_names[:] = [
             name
@@ -2081,10 +2123,13 @@ def create_archive(
         owner_repo=owner_repo,
         source_revision=source_revision,
     )
-    with tempfile.TemporaryDirectory(
-        prefix=".vibecrafted-archive-",
-        dir=output_path.parent,
-    ) as temporary:
+    with (
+        tempfile.TemporaryDirectory(
+            prefix=".vibecrafted-archive-",
+            dir=output_path.parent,
+        ) as temporary,
+        _own_transient_staging(Path(temporary)),
+    ):
         temporary_root = Path(temporary)
         payload_root = temporary_root / root_name
         candidate_archive = temporary_root / "candidate.tar.gz"
