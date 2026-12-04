@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import re
 import subprocess
 import tarfile
 from pathlib import Path
@@ -20,6 +22,9 @@ FRAME = "3" * 40
 CONTROLLER = "4" * 40
 REQUEST = "a" * 24
 GATES = {"ubuntu_native": "success", "debian_12": "success"}
+INSTALL_LINUX_WORKFLOW = (
+    Path(__file__).resolve().parents[2] / ".github/workflows/install-linux.yml"
+)
 
 
 @pytest.fixture(scope="module")
@@ -116,7 +121,7 @@ def _manifest(directory: Path, public: Path, **overrides):
 
 def test_product_signed_pack_becomes_a_linux_x64_receipt(signing, tmp_path):
     key, public = signing
-    _carrier(tmp_path, key)
+    pack = _carrier(tmp_path, key)
     receipt = _manifest(tmp_path, public)
     assert receipt["schema"] == release.SCHEMA
     assert receipt["product"] == {
@@ -126,7 +131,15 @@ def test_product_signed_pack_becomes_a_linux_x64_receipt(signing, tmp_path):
     }
     assert receipt["signing"] == {"runtime_pack": "product-key"}
     assert receipt["verification"] == GATES
-    assert receipt["runtime_pack"]["path"].endswith("-linux-x64.tar.gz")
+    assert receipt["runtime_pack"]["path"] == pack.name
+    assert receipt["workflow"] == {
+        "repository": "vetcoders/vibecrafted",
+        "run_id": 7,
+        "run_attempt": 1,
+        "controller_sha": CONTROLLER,
+        "source_sha": SOURCE,
+        "request_id": REQUEST,
+    }
 
 
 def test_rehearsal_key_and_failed_gate_are_refused(signing, tmp_path):
@@ -178,10 +191,7 @@ def test_wrong_key_and_wrong_repository_are_refused(signing, tmp_path):
 
 
 def test_install_linux_workflow_publishes_x64_and_keeps_arm64_optional():
-    workflow = (
-        Path(__file__).resolve().parents[2] / ".github/workflows/install-linux.yml"
-    )
-    text = workflow.read_text(encoding="utf-8")
+    text = INSTALL_LINUX_WORKFLOW.read_text(encoding="utf-8")
     data = yaml.safe_load(text)
     dispatch = data[True]["workflow_dispatch"]["inputs"]
     assert dispatch["release_signing"]["default"] is True
@@ -214,6 +224,74 @@ def test_install_linux_workflow_publishes_x64_and_keeps_arm64_optional():
     assert 'runtime_pack_unavailable_message "$channel_platform"' in installer
     # Linux x64 Runtime Pack provenance exceeded 2 MB once 4.6.1 added x9run/x9eval.
     assert "manifests[0].size > 16_000_000" in installer
+
+
+def test_install_linux_jobs_use_only_the_event_checkout():
+    workflow = yaml.safe_load(INSTALL_LINUX_WORKFLOW.read_text(encoding="utf-8"))
+    assert workflow[True]["workflow_dispatch"]["inputs"]["source_ref"]["required"]
+    for job in workflow["jobs"].values():
+        checkouts = []
+        for step in job["steps"]:
+            if uses := step.get("uses"):
+                assert re.search(r"@[0-9a-f]{40}$", uses)
+                if uses.startswith("actions/checkout@"):
+                    checkouts.append(step)
+            if "VC_SOURCE_SHA" in step.get("env", {}):
+                assert step["env"]["VC_SOURCE_SHA"] == "${{ github.sha }}"
+        assert len(checkouts) == 1
+        assert not {"ref", "repository"} & checkouts[0].get("with", {}).keys()
+    for job_name in ("linux-x64-release", "linux-arm64-release"):
+        steps = workflow["jobs"][job_name]["steps"]
+        receipt_step = next(
+            step
+            for step in steps
+            if "scripts/linux_release_manifest.py" in step.get("run", "")
+        )
+        assert receipt_step["env"]["VC_SOURCE_SHA"] == "${{ github.sha }}"
+        assert receipt_step["env"]["VC_CONTROLLER_SHA"] == "${{ github.sha }}"
+        assert (
+            '--run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"'
+            in receipt_step["run"]
+        )
+
+
+@pytest.mark.parametrize("job_name", ["linux-runtime-pack", "linux-arm64-runtime-pack"])
+@pytest.mark.parametrize("expected_sha", [SOURCE, CONTROLLER])
+def test_install_linux_dispatch_checks_source_before_checkout(
+    tmp_path, job_name, expected_sha
+):
+    workflow = yaml.safe_load(INSTALL_LINUX_WORKFLOW.read_text(encoding="utf-8"))
+    validation, checkout, *_ = workflow["jobs"][job_name]["steps"]
+    assert validation["env"]["VC_EXPECTED_SOURCE_SHA"] == "${{ inputs.source_ref }}"
+    assert checkout["uses"].startswith("actions/checkout@")
+
+    output = tmp_path / "github-output"
+    result = subprocess.run(
+        ["bash", "-c", validation["run"]],
+        check=False,
+        env={
+            **os.environ,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF_TYPE": "branch",
+            "GITHUB_REPOSITORY": "Loctree/vibecrafted",
+            "GITHUB_SHA": SOURCE,
+            "GITHUB_OUTPUT": str(output),
+            "VC_EXPECTED_SOURCE_SHA": expected_sha,
+            "VC_REQUEST_TERMINAL": TERMINAL,
+            "VC_REQUEST_FRAME": FRAME,
+            "VC_REQUEST_ID": REQUEST,
+            "VC_REQUEST_SIGNING": "true",
+        },
+        capture_output=True,
+        text=True,
+    )
+    if expected_sha == SOURCE:
+        assert result.returncode == 0, result.stderr
+        assert f"request_id={REQUEST}\n" in output.read_text(encoding="utf-8")
+    else:
+        assert result.returncode == 1
+        assert "must resolve to the requested product SHA" in result.stderr
+        assert not output.exists()
 
 
 def test_linux_release_manifest_accepts_over_2mb_provenance_and_caps_at_16mb(
