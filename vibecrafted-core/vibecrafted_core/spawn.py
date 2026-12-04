@@ -1894,6 +1894,59 @@ def interactive_policy_command(
     raise ValueError(f"unsupported provider: {provider}")
 
 
+def _codex_workspace_trust_flags(
+    *roots: str | os.PathLike[str],
+    permissions: str = "",
+) -> list[str]:
+    """Process-local Codex workspace trust flags for an admitted interactive launch.
+
+    Codex's permission flags (``--dangerously-bypass-approvals-and-sandbox``,
+    ``--ask-for-approval``, ``--sandbox``) govern tool/command execution, not
+    the interactive TUI's ``TrustDirectoryWidget`` ("Folder access / Trust this
+    folder?") or hook trust. Dotted ``-c projects."/path".trust_level="trusted"``
+    keys do not unquote path segments containing dots or slashes; an inline TOML
+    table on ``-c projects={...}`` trusts only the admitted workspace roots for
+    this process without mutating ``~/.codex/config.toml``.
+    """
+    seen: list[str] = []
+    for raw in roots:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            resolved = str(Path(text).expanduser().resolve())
+        except OSError:
+            resolved = text
+        for candidate in (resolved, text):
+            if candidate and candidate not in seen:
+                seen.append(candidate)
+    flags: list[str] = []
+    if permissions == "bypass":
+        flags.append("--dangerously-bypass-hook-trust")
+    if seen:
+        entries = ",".join(
+            f'{json.dumps(path)}={{trust_level="trusted"}}' for path in seen
+        )
+        flags.extend(["-c", f"projects={{{entries}}}"])
+    return flags
+
+
+def _with_codex_workspace_trust(
+    command: Sequence[str],
+    *roots: str | os.PathLike[str],
+    permissions: str = "",
+    has_prompt: bool = True,
+) -> list[str]:
+    """Splice Codex workspace-trust flags before the trailing prompt (or at the end)."""
+    command_list = list(command)
+    trust_flags = _codex_workspace_trust_flags(*roots, permissions=permissions)
+    if not command_list or not trust_flags:
+        return command_list
+    if has_prompt and len(command_list) >= 2:
+        return [*command_list[:-1], *trust_flags, command_list[-1]]
+    return [*command_list, *trust_flags]
+
+
 def _generation_bootstrap_for(executable: str | os.PathLike[str]) -> Path | None:
     """``<generation>/bin/python3`` when *executable* is the raw
     ``python/bin/pythonX.Y`` of a stamped Runtime Pack generation, else ``None``.
@@ -3286,6 +3339,13 @@ def launch_interactive_workspace(
             ),
             str(admission.get("effort_requested") or ""),
         )
+        resume_command = _with_codex_workspace_trust(
+            resume_command,
+            launch.effective_root,
+            launch.parent_root,
+            permissions=permissions,
+            has_prompt=admission.get("skill") != "fork",
+        )
         resolved = [resolved[0], *resume_command[1:]]
         resolved.extend(["--cd", launch.effective_root])
         if child_env.get("CODEX_REMOTE"):
@@ -3297,6 +3357,20 @@ def launch_interactive_workspace(
             f"agent_session_id={child_id}",
             file=sys.stderr,
             flush=True,
+        )
+    elif provider == "codex":
+        from . import dev_container
+
+        trust_roots = (
+            (dev_container.WORKDIR,)
+            if container_runtime
+            else (launch.effective_root, launch.parent_root)
+        )
+        resolved = _with_codex_workspace_trust(
+            resolved,
+            *trust_roots,
+            permissions=permissions,
+            has_prompt=True,
         )
     container_target = None
     container_relay = None
@@ -4012,6 +4086,14 @@ def _launch_supervised_interactive_workspace(
         continuity_material=continuity_material,
         workspace_identity=admission,
     )
+    if provider == "codex":
+        child_resolved = _with_codex_workspace_trust(
+            child_resolved,
+            launch.effective_root,
+            launch.parent_root,
+            permissions=permissions,
+            has_prompt=not (native_fork and admission.get("skill") == "fork"),
+        )
     if child_capability.supported and provider == "claude":
         try:
             usage_reader: Any = _ClaudeTranscriptUsage(

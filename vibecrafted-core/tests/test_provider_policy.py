@@ -1691,6 +1691,69 @@ def test_kimi_interactive_owner_trusts_only_its_selected_workspace(tmp_path):
     assert "KIMI_CODE_TRUST_WORKSPACE" not in env
 
 
+@pytest.mark.parametrize("permissions", ["bypass", "auto"])
+@pytest.mark.parametrize("runtime", ["local-native", "local-worktrees"])
+def test_codex_interactive_owner_trusts_only_its_selected_workspace(
+    tmp_path: Path, permissions: str, runtime: str
+) -> None:
+    repo = tmp_path / "selected"
+    _repo(repo)
+    capture = tmp_path / "codex-argv.json"
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    config_file = codex_home / "config.toml"
+    config_file.write_text('model = "gpt-5"\n', encoding="utf-8")
+    binary = tmp_path / "bin" / "codex"
+    binary.parent.mkdir()
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "if '--version' in sys.argv: print('codex-cli 0.172.0'); raise SystemExit(0)\n"
+        "if '--help' in sys.argv: print('exec resume fork'); raise SystemExit(0)\n"
+        f"pathlib.Path({str(capture)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'cwd': os.getcwd()}}))\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.update(
+        VIBECRAFTED_HOME=str(tmp_path / "state"),
+        VIBECRAFTED_RUNTIME_BIN=str(binary.parent),
+        CODEX_HOME=str(codex_home),
+        PATH=f"{binary.parent}{os.pathsep}{env['PATH']}",
+    )
+    argv = _interactive_argv(repo)
+    argv[argv.index("claude")] = "codex"
+    argv[argv.index("local-native")] = runtime
+    argv[argv.index("read-only")] = permissions
+    argv.extend(["--token-budget", "unmetered"])
+    result = subprocess.run(
+        argv,
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(capture.read_text(encoding="utf-8"))
+    observed_argv = observed["argv"]
+    effective_cwd = str(Path(observed["cwd"]).resolve())
+    assert observed_argv[-1].startswith("Read and follow the private task file: ")
+    assert (
+        "--dangerously-bypass-hook-trust" in observed_argv
+        if permissions == "bypass"
+        else "--dangerously-bypass-hook-trust" not in observed_argv
+    )
+    assert "-c" in observed_argv
+    override = observed_argv[observed_argv.index("-c") + 1]
+    assert override.startswith("projects={")
+    assert f'{json.dumps(effective_cwd)}={{trust_level="trusted"}}' in override
+    assert f'{json.dumps(str(repo.resolve()))}={{trust_level="trusted"}}' in override
+    assert config_file.read_text(encoding="utf-8") == 'model = "gpt-5"\n'
+
+
 def test_interactive_workspace_command_wraps_the_exact_init_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
