@@ -498,3 +498,16 @@ def test_x9eval_launcher_dry_run_writes_manifest(tmp_path: Path, monkeypatch) ->
     assert data["dry_run"] is True
     assert len(data["runs"]) == 3
     assert all(r["agent"] == "claude" for r in data["runs"])
+
+
+def test_major_embargo_regex_has_no_exponential_backtracking() -> None:
+    ops = _load_ops_module()
+    adversarial = "&env " + "!==! env " * 4000 + "x"
+    started = time.monotonic()
+    assert ops._MAJOR_EMBARGO_RE.search(adversarial) is None
+    assert time.monotonic() - started < 1.0
+    # Real shapes keep matching, including env-prefixed invocations.
+    assert ops._MAJOR_EMBARGO_RE.search("cd x && env A=1 cargo test")
+    assert ops._MAJOR_EMBARGO_RE.search("env FOO=a=b pytest -q")
+    assert ops._MAJOR_EMBARGO_RE.search("; env K=v uv run pytest")
+    assert ops._MAJOR_EMBARGO_RE.search("echo hi") is None
