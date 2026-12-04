@@ -988,12 +988,24 @@ pub fn UsagePage() -> impl IntoView {
                         <p class="usage-hero-caption" id="usage-hero-caption"></p>
                     </div>
                     <figure class="usage-chart" id="usage-chart-heat">
-                        <figcaption id="usage-chart-heat-title">"Days"</figcaption>
+                        <div class="usage-chart-head">
+                            <figcaption id="usage-chart-heat-title">"Days"</figcaption>
+                            <span class="usage-chart-legend" id="usage-chart-heat-legend"></span>
+                        </div>
                         <div class="usage-chart-plot" id="usage-chart-heat-plot"></div>
+                        <div class="usage-chart-tooltip" id="usage-chart-heat-tip" hidden></div>
                     </figure>
                     <figure class="usage-chart" id="usage-chart-cost">
-                        <figcaption id="usage-chart-cost-title">"Cost"</figcaption>
+                        <div class="usage-chart-head">
+                            <figcaption id="usage-chart-cost-title">"Cost"</figcaption>
+                            <div class="usage-chart-metric-switch" role="tablist" aria-label="Series metric">
+                                <button type="button" role="tab" aria-selected="true" class="is-active" data-chart-metric="cost">"Cost"</button>
+                                <button type="button" role="tab" aria-selected="false" data-chart-metric="tokens">"Tokens"</button>
+                                <button type="button" role="tab" aria-selected="false" data-chart-metric="rate">"Burn/h"</button>
+                            </div>
+                        </div>
                         <div class="usage-chart-plot" id="usage-chart-cost-plot"></div>
+                        <div class="usage-chart-tooltip" id="usage-chart-cost-tip" hidden></div>
                     </figure>
                 </section>
                 <section class="quota-board" aria-label="Live agent quota" data-quota-board>
@@ -1001,6 +1013,19 @@ pub fn UsagePage() -> impl IntoView {
                         <h2>"Live quota windows"</h2>
                         <span id="quota-status" role="status">"Reading provider observations…"</span>
                         <button type="button" id="quota-refresh" class="server-console-link" title="Read provider-owned quota sources (explicit request)">"Refresh quota"</button>
+                    </div>
+                    <div id="quota-drain-banner" class="quota-drain-banner" role="alert" hidden></div>
+                    <div id="quota-routing-strip" class="quota-routing-strip" aria-label="Quota-aware routing advisor" hidden>
+                        <div class="quota-routing-head">
+                            <span class="quota-routing-kicker">"Routing advisor"</span>
+                            <div class="quota-routing-classes" role="tablist" aria-label="Task class">
+                                <button type="button" role="tab" aria-selected="false" data-routing-class="light">"light"</button>
+                                <button type="button" role="tab" aria-selected="true" class="is-active" data-routing-class="medium">"medium"</button>
+                                <button type="button" role="tab" aria-selected="false" data-routing-class="heavy">"heavy"</button>
+                                <button type="button" role="tab" aria-selected="false" data-routing-class="architect">"architect"</button>
+                            </div>
+                        </div>
+                        <div id="quota-routing-body" class="quota-routing-body"></div>
                     </div>
                     <div id="quota-agents" class="quota-agents" aria-label="Measured quota windows"></div>
                     <p id="quota-empty" class="quota-empty">"No fresh remaining-limit measurements available. Usage totals are measured separately."</p>
@@ -1020,9 +1045,14 @@ pub fn UsagePage() -> impl IntoView {
                         <button type="button" role="tab" aria-selected="false" data-usage-dim="agents">"Agents"</button>
                         <button type="button" role="tab" aria-selected="false" data-usage-dim="models">"Models"</button>
                     </div>
-                    <div id="usage-providers" class="usage-dimension-list is-active" role="tabpanel"></div>
-                    <div id="usage-agents" class="usage-dimension-list" role="tabpanel" hidden></div>
-                    <div id="usage-models" class="usage-dimension-list" role="tabpanel" hidden></div>
+                    <div class="usage-dimension-wrap">
+                        <div class="usage-dimension-head" aria-hidden="true">
+                            <span>"Name"</span><span>"Runs"</span><span>"Failed"</span><span>"Known tokens"</span><span>"Unknowns"</span><span>"Cost"</span>
+                        </div>
+                        <div id="usage-providers" class="usage-dimension-list is-active" role="tabpanel"></div>
+                        <div id="usage-agents" class="usage-dimension-list" role="tabpanel" hidden></div>
+                        <div id="usage-models" class="usage-dimension-list" role="tabpanel" hidden></div>
+                    </div>
                 </section>
                 <div class="usage-split">
                 <section class="usage-runs-panel" aria-label="Recent usage runs">
@@ -1104,7 +1134,50 @@ fn quota_dashboard_script() -> &'static str {
     if (seconds === null || seconds === undefined) return '';
     if (seconds < 60) return seconds + 's ago';
     if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago';
-    return Math.floor(seconds / 3600) + 'h ago';
+    if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ago';
+    return Math.floor(seconds / 86400) + 'd ' + Math.floor((seconds % 86400) / 3600) + 'h ago';
+  };
+  const compactTok = (value) => {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return '';
+    const n = Number(value);
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B tok';
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M tok';
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k tok';
+    return Math.round(n) + ' tok';
+  };
+  const countdownText = (epochSeconds) => {
+    if (!epochSeconds || !Number.isFinite(Number(epochSeconds))) return '';
+    const delta = Math.round(Number(epochSeconds) - Date.now() / 1000);
+    const local = new Date(Number(epochSeconds) * 1000).toLocaleString();
+    if (delta <= 0) return 'Reset passed · ' + local;
+    const d = Math.floor(delta / 86400);
+    const h = Math.floor((delta % 86400) / 3600);
+    const m = Math.floor((delta % 3600) / 60);
+    const rel = d > 0 ? d + 'd ' + h + 'h' : h > 0 ? h + 'h ' + m + 'm' : Math.max(1, m) + 'm';
+    return 'Resets in ' + rel + ' · ' + local;
+  };
+  const drainSummary = (agent) => {
+    const drain = agent.drain || {};
+    const state = String(drain.state || drain.level || drain.severity || '').toLowerCase();
+    const rateTokHour = Number.isFinite(Number(drain.burn_rate_tokens_per_hour)) ? Number(drain.burn_rate_tokens_per_hour)
+      : Number.isFinite(Number(drain.tokens_per_min)) ? Number(drain.tokens_per_min) * 60 : null;
+    const pctPerHour = Number.isFinite(Number(drain.burn_rate_pct_per_hour)) ? Number(drain.burn_rate_pct_per_hour)
+      : Number.isFinite(Number(drain.pct_per_hour)) ? Number(drain.pct_per_hour) : null;
+    const etaS = Number.isFinite(Number(drain.eta_exhaustion_seconds)) ? Number(drain.eta_exhaustion_seconds)
+      : Number.isFinite(Number(drain.eta_seconds)) ? Number(drain.eta_seconds) : null;
+    const score = Number.isFinite(Number(drain.routing_score)) ? Math.round(Number(drain.routing_score)) : null;
+    const action = drain.recommended_action ? String(drain.recommended_action) : '';
+    const parts = [];
+    if (pctPerHour !== null && pctPerHour > 0) parts.push('burn ' + pctPerHour.toFixed(1) + '%/h');
+    else if (rateTokHour !== null && rateTokHour > 0) parts.push('burn ' + compactTok(rateTokHour).replace(' tok', '') + '/h');
+    if (etaS !== null && etaS > 0) {
+      const h = Math.floor(etaS / 3600), m = Math.floor((etaS % 3600) / 60);
+      parts.push('ETA ' + (h > 0 ? h + 'h ' + m + 'm' : Math.max(1, m) + 'm'));
+    }
+    if (action && action !== 'use') parts.push(action.replace(/_/g, ' '));
+    if (score !== null) parts.push('score ' + score);
+    if (drain.reason && !parts.length) parts.push(String(drain.reason));
+    return { state, score, action, routable: drain.routable, reason: drain.reason || '', text: parts.join(' · ') };
   };
   const money = (value) => value === null || value === undefined ? '' : '≈$' + Number(value).toFixed(3) + ' api-equiv';
   const card = (agent, compact = false) => {
@@ -1126,7 +1199,18 @@ fn quota_dashboard_script() -> &'static str {
     headline.textContent = agent.headline || '—';
     const detail = document.createElement('p');
     detail.className = 'quota-detail';
-    detail.textContent = agent.detail || '';
+    const drain = drainSummary(agent);
+    if (compact) {
+      const compactBits = [
+        agent.detail || '',
+        agent.tokens !== null && agent.tokens !== undefined && !String(agent.detail || '').includes('tok') ? compactTok(agent.tokens) : '',
+        agent.age_s !== null && agent.age_s !== undefined && !String(agent.detail || '').includes('ago') ? ageText(agent.age_s) : '',
+        drain.text
+      ].filter(Boolean);
+      detail.textContent = compactBits.join(' · ');
+    } else {
+      detail.textContent = [agent.detail || '', drain.text].filter(Boolean).join(' · ');
+    }
     headline.hidden = compact;
     article.append(head, headline, detail);
     const bars = document.createElement('div');
@@ -1138,21 +1222,23 @@ fn quota_dashboard_script() -> &'static str {
       label.textContent = bar.label || bar.id;
       const track = document.createElement('div');
       track.className = 'quota-track';
-      track.dataset.level = bar.level || 'unknown';
+      const ratio = typeof bar.ratio === 'number' ? Math.max(0, Math.min(1, bar.ratio)) : 0;
+      const derivedLevel = bar.level || (typeof bar.ratio === 'number' ? (ratio >= 0.9 ? 'blocked' : ratio >= 0.75 ? 'warn' : 'ok') : 'unknown');
+      track.dataset.level = derivedLevel;
       const fill = document.createElement('div');
       fill.className = 'quota-fill';
-      const ratio = typeof bar.ratio === 'number' ? Math.max(0, Math.min(1, bar.ratio)) : 0;
       fill.style.setProperty('--ratio', String(ratio));
       track.append(fill);
       const text = document.createElement('span');
-      text.textContent = (bar.text || '') + (bar.stale ? ' · stale' : '');
+      const remPct = typeof bar.remaining_ratio === 'number' ? Math.round(bar.remaining_ratio * 100) + '% left' : '';
+      text.textContent = (bar.text || remPct) + (bar.stale ? ' · stale' : '');
       row.append(label, track, text);
       bars.append(row);
       {
         const reset = document.createElement('small');
         reset.className = 'quota-reset';
         reset.hidden = !bar.resets_at;
-        reset.textContent = bar.resets_at ? 'Resets ' + new Date(bar.resets_at * 1000).toLocaleString() : '';
+        reset.textContent = bar.resets_at ? countdownText(bar.resets_at) : '';
         bars.append(reset);
       }
     }
@@ -1162,7 +1248,7 @@ fn quota_dashboard_script() -> &'static str {
     meta.className = 'quota-meta';
     const scope = agent.scope || {};
     const scoped = [scope.pool && 'pool ' + scope.pool, scope.account && 'account ' + scope.account, scope.model && 'model ' + scope.model, scope.limit_id && 'limit ' + scope.limit_id, scope.plan_type && 'plan ' + scope.plan_type].filter(Boolean).join(' ');
-    const bits = [scoped, agent.model, agent.tokens !== null && agent.tokens !== undefined ? String(agent.tokens) + ' tok' : '', money(agent.cost_usd), ageText(agent.age_s), agent.source].filter(Boolean);
+    const bits = [scoped, agent.model, agent.tokens !== null && agent.tokens !== undefined ? compactTok(agent.tokens) : '', money(agent.cost_usd), ageText(agent.age_s), agent.source].filter(Boolean);
     meta.textContent = bits.join(' · ');
     const diagnostics = document.createElement('details');
     diagnostics.className = 'quota-source-details';
@@ -1184,8 +1270,20 @@ fn quota_dashboard_script() -> &'static str {
   };
   const render = (payload) => {
     const focused = document.activeElement;
-    const measuredCards = [], missingCards = [], seen = new Set();
+    const measuredCards = [], missingCards = [], alerts = [], seen = new Set();
     let measured = 0, missing = 0, stale = 0;
+    const serverAlerts = Array.isArray(payload.draining_alerts) ? payload.draining_alerts : [];
+    for (const alert of serverAlerts) {
+      const summary = alert.reason
+        ? [alert.recommended_action ? String(alert.recommended_action).replace(/_/g, ' ') : '', alert.reason].filter(Boolean).join(' · ')
+        : [
+            alert.drain_state || alert.severity,
+            Number.isFinite(Number(alert.remaining_ratio)) ? Math.round(Number(alert.remaining_ratio) * 100) + '% left' : '',
+            Number.isFinite(Number(alert.burn_rate_pct_per_hour)) && Number(alert.burn_rate_pct_per_hour) > 0 ? Number(alert.burn_rate_pct_per_hour).toFixed(1) + '%/h' : '',
+            alert.recommended_action ? String(alert.recommended_action).replace(/_/g, ' ') : ''
+          ].filter(Boolean).join(' · ');
+      alerts.push((alert.agent || 'provider') + ': ' + summary);
+    }
     for (const agent of payload.agents || []) {
       // Native token counters are usage. A remaining limit needs an actual
       // window ratio, or an authoritative fresh exhausted observation.
@@ -1197,19 +1295,37 @@ fn quota_dashboard_script() -> &'static str {
       const next = card(agent, !available);
       if (!article) { article = next; retainedCards.set(key, article); }
       else patch(article, next);
-      if (available) { measuredCards.push(article); measured++; }
-      else {
+      const drain = drainSummary(agent);
+      if (available) {
+        measuredCards.push(article); measured++;
+        if (!serverAlerts.length) {
+          const lowBar = (agent.bars || []).find((bar) => Number.isFinite(bar.ratio) && bar.ratio >= 0.75);
+          if (agent.state === 'exhausted' || ['elevated', 'draining', 'critical', 'exhausted', 'warn', 'high'].includes(drain.state) || lowBar) {
+            const pctLeft = lowBar ? Math.round((1 - lowBar.ratio) * 100) + '% left' : (agent.headline || agent.state);
+            alerts.push((agent.name || agent.id) + ': ' + [pctLeft, drain.text].filter(Boolean).join(' · '));
+          }
+        }
+      } else {
         // Keep an explicitly opened source visible when its provider moves
         // from measured to stale/unavailable; later manual closing is kept.
         if (article.parentElement === host && article.querySelector('details[open]') && unmeasured) {
           const group = unmeasured.closest('details'); if (group) group.open = true;
         }
         missingCards.push(article); missing++; if (agent.stale) stale++;
+        if (!serverAlerts.length && ['draining', 'critical', 'exhausted', 'high'].includes(drain.state)) {
+          alerts.push((agent.name || agent.id) + ': ' + drain.text);
+        }
       }
     }
     synchronize(host, measuredCards); synchronize(unmeasured, missingCards);
     if (focused && focused !== document.activeElement && root.contains(focused)) focused.focus({ preventScroll: true });
     for (const key of retainedCards.keys()) if (!seen.has(key)) retainedCards.delete(key);
+    const banner = document.getElementById('quota-drain-banner');
+    if (banner) {
+      const hasAlerts = alerts.length > 0;
+      banner.hidden = !hasAlerts;
+      if (hasAlerts) text(banner, 'Quota / drain attention — ' + alerts.join('  |  '));
+    }
     const empty = document.getElementById('quota-empty');
     if (empty) empty.hidden = measured !== 0;
     host.hidden = measured === 0;
@@ -1218,6 +1334,42 @@ fn quota_dashboard_script() -> &'static str {
     const stamp = payload.generated_at ? 'Updated ' + payload.generated_at : 'local monitors';
     text(status, [measured + ' measured window source(s)', stamp, refreshText(payload.refresh)].filter(Boolean).join(' · '));
   };
+  const routingStrip = document.getElementById('quota-routing-strip');
+  const routingBody = document.getElementById('quota-routing-body');
+  let activeRoutingClass = 'medium';
+  const loadRouting = async () => {
+    if (!routingStrip || !routingBody || document.hidden) return;
+    try {
+      const response = await fetch('/api/usage/routing?task_class=' + encodeURIComponent(activeRoutingClass), { credentials: 'same-origin', cache: 'no-store' });
+      if (!response.ok) { routingStrip.hidden = true; return; }
+      const data = await response.json();
+      if (!data || !data.recommended_agent) { routingStrip.hidden = true; return; }
+      const chain = (data.fallback_chain || []).join(' → ');
+      const top = (data.candidates || []).find((c) => c.agent === data.recommended_agent);
+      const meta = top ? [
+        Number.isFinite(Number(top.routing_score)) ? 'score ' + Math.round(Number(top.routing_score)) : '',
+        Number.isFinite(Number(top.remaining_ratio)) ? Math.round(Number(top.remaining_ratio) * 100) + '% left' : '',
+        top.drain_state || '',
+        top.recommended_action ? String(top.recommended_action).replace(/_/g, ' ') : '',
+        top.reason || ''
+      ].filter(Boolean).join(' · ') : '';
+      text(routingBody, 'Recommended: ' + data.recommended_agent + (meta ? ' (' + meta + ')' : '') + (chain ? '  |  Fallback: ' + chain : ''));
+      routingStrip.hidden = false;
+    } catch (_) {
+      routingStrip.hidden = true;
+    }
+  };
+  root.querySelectorAll('[data-routing-class]').forEach((button) => {
+    button.addEventListener('click', () => {
+      activeRoutingClass = button.getAttribute('data-routing-class') || 'medium';
+      root.querySelectorAll('[data-routing-class]').forEach((item) => {
+        const on = item === button;
+        item.classList.toggle('is-active', on);
+        item.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      loadRouting();
+    });
+  });
   const load = async () => {
     if (document.hidden) return;
     try {
@@ -1225,6 +1377,7 @@ fn quota_dashboard_script() -> &'static str {
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || ('HTTP ' + response.status));
       render(payload);
+      loadRouting();
     } catch (error) {
       status.textContent = 'Live quota unavailable: ' + error.message;
     }
@@ -1283,7 +1436,13 @@ fn usage_dashboard_script() -> &'static str {
   const reason = (value) => unknown(value) && value.reason ? value.reason : '';
   const costText = (cost) => {
     if (!cost || unknown(cost.amount)) return 'unknown';
-    return label(cost.amount) + ' ' + (cost.unit || cost.currency || 'USD');
+    const text = label(cost.amount) + ' ' + (cost.unit || cost.currency || 'USD');
+    return String(cost.source || '').startsWith('estimated') ? '~' + text : text;
+  };
+  const costTitle = (cost) => {
+    if (!cost || unknown(cost.amount)) return cost ? reason(cost.amount) : '';
+    if (String(cost.source || '').startsWith('estimated')) return 'Estimated from list prices, not a provider bill';
+    return reason(cost.amount);
   };
   const costsText = (values) => {
     const entries = Object.entries(values || {});
@@ -1316,10 +1475,37 @@ fn usage_dashboard_script() -> &'static str {
   };
   const dimensionRows = new Map(), retainedRows = new Map(), pickerStates = new Map();
   const chartStates = new Map();
-  let lastChartReport = null, availableSnapshot = null;
+  let lastChartReport = null, availableSnapshot = null, activeChartMetric = 'cost';
+  const applyButton = form ? form.querySelector('button[type="submit"]') : null;
+  const serializedFormQuery = () => {
+    const query = new URLSearchParams(new FormData(form));
+    for (const [key, value] of [...query.entries()]) if (!String(value).trim()) query.delete(key);
+    return query.toString();
+  };
+  const syncDirtyApply = () => {
+    if (!applyButton || appliedQuery === null) return;
+    const dirty = serializedFormQuery() !== appliedQuery;
+    applyButton.classList.toggle('is-dirty', dirty);
+    text(applyButton, dirty ? 'Apply*' : 'Apply');
+  };
+  if (form) {
+    form.addEventListener('change', syncDirtyApply);
+    form.addEventListener('input', syncDirtyApply);
+  }
+  root.querySelectorAll('[data-chart-metric]').forEach((button) => {
+    button.addEventListener('click', () => {
+      activeChartMetric = button.getAttribute('data-chart-metric') || 'cost';
+      root.querySelectorAll('[data-chart-metric]').forEach((item) => {
+        const on = item === button;
+        item.classList.toggle('is-active', on);
+        item.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      if (lastChartReport) drawCharts(lastChartReport);
+    });
+  });
   const renderLocalSources = (sources, failureReasons) => {
     const bits = (sources || []).map((item) => {
-      const detail = item.source === 'scan_cache' || item.source === 'archive'
+      const detail = item.source === 'ccusage' || item.source === 'scan_cache' || item.source === 'archive'
         ? item.counted + ' local' + (item.matched_vc ? ' · ' + item.matched_vc + ' already in VC runs' : '') + (item.withheld_days ? ' · ' + item.withheld_days + ' day(s) withheld' : '')
         : item.source + (item.note ? ' (' + item.note + ')' : '');
       const state = (item.refreshing ? ' · updating' : '') + (item.stale ? ' · previous measurements' : '') + (item.error ? ' · ' + item.error : '');
@@ -1421,7 +1607,7 @@ fn usage_dashboard_script() -> &'static str {
       text(identity, label(run.provider) + ' / ' + label(run.agent) + (run.origin === 'local' ? ' · local' : ''));
       text(model, label(run.model)); attribute(model, 'title', reason(run.model));
       text(tokens, label(run.tokens && run.tokens.tokens_total)); attribute(tokens, 'title', run.tokens && reason(run.tokens.tokens_total));
-      text(cost, costText(run.cost)); attribute(cost, 'title', run.cost && reason(run.cost.amount));
+      text(cost, costText(run.cost)); attribute(cost, 'title', costTitle(run.cost));
       attribute(tokens, 'data-stale', previousFields.includes('usage') ? 'true' : null); attribute(cost, 'data-stale', previousFields.includes('cost') ? 'true' : null);
       if (previousFields.includes('usage')) attribute(tokens, 'title', 'Previous measured tokens; current transcript evidence is incomplete or updating');
       if (previousFields.includes('cost')) attribute(cost, 'title', 'Previous measured cost; current transcript evidence is incomplete or updating');
@@ -1493,6 +1679,40 @@ fn usage_dashboard_script() -> &'static str {
     const amount = Number(cost.amount);
     return Number.isFinite(amount) ? amount : null;
   };
+  const knownTokens = (run) => {
+    const raw = run && run.tokens && run.tokens.tokens_total;
+    if (unknown(raw) || raw === null || raw === undefined || raw === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  };
+  const compactNumber = (value) => {
+    const n = Number(value) || 0;
+    const abs = Math.abs(n);
+    if (abs >= 1e9) return (n / 1e9).toFixed(abs >= 1e10 ? 1 : 2) + 'B';
+    if (abs >= 1e6) return (n / 1e6).toFixed(abs >= 1e7 ? 1 : 2) + 'M';
+    if (abs >= 1e3) return (n / 1e3).toFixed(abs >= 1e4 ? 0 : 1) + 'k';
+    return String(Math.round(n));
+  };
+  const formatMetric = (value, mode, unit) => {
+    const n = Number(value) || 0;
+    if (mode === 'cost') {
+      const prefix = unit === 'USD' ? '$' : '';
+      const suffix = unit && unit !== 'USD' ? ' ' + unit : '';
+      if (n === 0) return prefix + '0' + suffix;
+      if (n < 0.01) return prefix + n.toFixed(4) + suffix;
+      if (n < 10) return prefix + n.toFixed(2) + suffix;
+      return prefix + n.toFixed(n < 100 ? 1 : 0) + suffix;
+    }
+    if (mode === 'rate') return compactNumber(n) + '/h';
+    return compactNumber(n);
+  };
+  const niceCeil = (peak) => {
+    if (!Number.isFinite(peak) || peak <= 0) return 1;
+    const exp = Math.pow(10, Math.floor(Math.log10(peak)));
+    const frac = peak / exp;
+    const nice = frac <= 1 ? 1 : frac <= 1.5 ? 1.5 : frac <= 2 ? 2 : frac <= 2.5 ? 2.5 : frac <= 3 ? 3 : frac <= 4 ? 4 : frac <= 5 ? 5 : frac <= 6 ? 6 : frac <= 8 ? 8 : 10;
+    return nice * exp;
+  };
   const stampOf = (run) => {
     const ms = Date.parse(run.recorded_at || '');
     return Number.isFinite(ms) ? ms : null;
@@ -1512,14 +1732,14 @@ fn usage_dashboard_script() -> &'static str {
     const mo = String(date.getUTCMonth() + 1).padStart(2, '0');
     return grain === 'hour' ? dd + ' ' + hh + ':00' : mo + '-' + dd;
   };
-  const bucketSeries = (rows, since, pick) => {
+  const bucketSeries = (rows, since, pick, scaleDivisor = 1) => {
     const grain = grainFor(since);
     const points = [];
     for (const run of rows) {
       const ms = stampOf(run);
       const value = pick(run);
       if (ms == null || value == null) continue;
-      points.push({ ms, value });
+      points.push({ ms, value, tokens: knownTokens(run) || 0, cost: knownAmount(run.cost) || 0 });
     }
     if (!points.length) return null;
     let min = bucketStart(points[0].ms, grain);
@@ -1531,23 +1751,31 @@ fn usage_dashboard_script() -> &'static str {
     }
     const width = stepMs(grain);
     const buckets = [];
-    for (let at = min; at <= max; at += width) buckets.push({ t: at, value: 0, measured: false });
+    for (let at = min; at <= max; at += width) buckets.push({ t: at, value: 0, runs: 0, tokens: 0, cost: 0, measured: false });
     const index = new Map(buckets.map((bucket, i) => [bucket.t, i]));
     for (const point of points) {
       const slot = index.get(bucketStart(point.ms, grain));
       if (slot != null) {
-        buckets[slot].value += point.value;
+        buckets[slot].value += point.value / scaleDivisor;
+        buckets[slot].runs += 1;
+        buckets[slot].tokens += point.tokens;
+        buckets[slot].cost += point.cost;
         buckets[slot].measured = true;
       }
     }
     return { grain, buckets };
   };
-  const paintChart = (plotId, titleId, caption, built, color) => {
+  const ensureTooltip = (host) => {
+    const figure = host && host.closest && host.closest('.usage-chart');
+    return (figure && figure.querySelector('.usage-chart-tooltip')) || host.querySelector('.usage-chart-tooltip');
+  };
+  const paintChart = (plotId, titleId, caption, built, color, mode, unit) => {
     const host = byId(plotId);
     const title = byId(titleId);
     text(title, caption);
     if (!host) return;
-    const key = JSON.stringify([caption, built, color]);
+    const light = document.documentElement.dataset.theme === 'light';
+    const key = JSON.stringify([light, caption, built, color, mode, unit]);
     if (chartStates.get(plotId) === key) return;
     chartStates.set(plotId, key);
     const measured = built ? built.buckets.filter((bucket) => bucket.measured) : [];
@@ -1558,45 +1786,180 @@ fn usage_dashboard_script() -> &'static str {
       host.replaceChildren(note);
       return;
     }
-    const w = 640;
-    const h = 148;
-    const pad = 10;
-    const peak = Math.max(...measured.map((bucket) => bucket.value));
-    const scale = peak > 0 ? peak : 1;
+    const w = 640, h = 204;
+    const padL = 62, padR = 14, padT = 14, padB = 30;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const rawPeak = Math.max(...measured.map((bucket) => bucket.value));
+    const scale = niceCeil(rawPeak);
     const n = built.buckets.length;
-    const xAt = (i) => n === 1 ? w / 2 : pad + (i / (n - 1)) * (w - pad * 2);
-    const yAt = (value) => h - pad - (value / scale) * (h - pad * 2);
+    const xAt = (i) => n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW;
+    const yAt = (value) => padT + plotH - (Math.max(0, value) / scale) * plotH;
     const coords = [];
-    let firstMeasured = 0;
-    let lastMeasured = 0;
+    let firstMeasured = 0, lastMeasured = 0, peakBucket = measured[0], totalRuns = 0, totalVal = 0;
     built.buckets.forEach((bucket, i) => {
       if (!bucket.measured) return;
       if (!coords.length) firstMeasured = i;
       lastMeasured = i;
+      totalRuns += bucket.runs;
+      totalVal += bucket.value;
+      if (bucket.value >= peakBucket.value) peakBucket = bucket;
       coords.push(xAt(i).toFixed(1) + ',' + yAt(bucket.value).toFixed(1));
     });
+    const gridColor = light ? 'rgba(0,0,0,0.09)' : 'rgba(255,255,255,0.09)';
+    const labelColor = light ? '#575757' : '#8d8d8d';
     let svg = host.querySelector('svg');
     if (!svg) { svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); host.replaceChildren(svg); }
+    const ns = svg.namespaceURI;
     attribute(svg, 'viewBox', '0 0 ' + w + ' ' + h);
     svg.setAttribute('role', 'img');
-    let area = svg.querySelector('polygon'); if (!area) { area = document.createElementNS(svg.namespaceURI, 'polygon'); svg.append(area); }
-    area.setAttribute('points', xAt(firstMeasured).toFixed(1) + ',' + (h - pad) + ' ' + coords.join(' ') + ' ' + xAt(lastMeasured).toFixed(1) + ',' + (h - pad));
+    svg.setAttribute('aria-label', caption);
+    let grid = svg.querySelector('g.usage-chart-grid');
+    if (!grid) { grid = document.createElementNS(ns, 'g'); grid.setAttribute('class', 'usage-chart-grid'); svg.append(grid); }
+    const gridNodes = [];
+    for (let step = 0; step <= 4; step++) {
+      const frac = step / 4;
+      const val = scale * frac;
+      const y = yAt(val);
+      const gl = document.createElementNS(ns, 'line');
+      gl.setAttribute('x1', String(padL)); gl.setAttribute('x2', String(w - padR));
+      gl.setAttribute('y1', y.toFixed(1)); gl.setAttribute('y2', y.toFixed(1));
+      gl.setAttribute('stroke', gridColor);
+      gl.setAttribute('stroke-width', '1');
+      if (step > 0) gl.setAttribute('stroke-dasharray', '3 3');
+      gridNodes.push(gl);
+      const tl = document.createElementNS(ns, 'text');
+      tl.setAttribute('x', String(padL - 8)); tl.setAttribute('y', (y + 3.5).toFixed(1));
+      tl.setAttribute('text-anchor', 'end'); tl.setAttribute('fill', labelColor);
+      tl.setAttribute('font-size', '10'); tl.setAttribute('font-family', 'var(--font-mono, monospace)');
+      tl.textContent = formatMetric(val, mode, unit);
+      gridNodes.push(tl);
+    }
+    grid.replaceChildren(...gridNodes);
+    let xticks = svg.querySelector('g.usage-chart-xticks');
+    if (!xticks) { xticks = document.createElementNS(ns, 'g'); xticks.setAttribute('class', 'usage-chart-xticks'); svg.append(xticks); }
+    const xNodes = [];
+    const tickCount = Math.min(5, n);
+    const tickIndices = new Set();
+    if (tickCount === 1) tickIndices.add(0);
+    else for (let k = 0; k < tickCount; k++) tickIndices.add(Math.round((k / (tickCount - 1)) * (n - 1)));
+    for (const idx of tickIndices) {
+      const x = xAt(idx);
+      const tk = document.createElementNS(ns, 'line');
+      tk.setAttribute('x1', x.toFixed(1)); tk.setAttribute('x2', x.toFixed(1));
+      tk.setAttribute('y1', String(padT + plotH)); tk.setAttribute('y2', String(padT + plotH + 4));
+      tk.setAttribute('stroke', labelColor); tk.setAttribute('stroke-width', '1');
+      xNodes.push(tk);
+      const xl = document.createElementNS(ns, 'text');
+      xl.setAttribute('x', x.toFixed(1)); xl.setAttribute('y', String(h - 8));
+      xl.setAttribute('text-anchor', idx === 0 ? 'start' : idx === n - 1 ? 'end' : 'middle');
+      xl.setAttribute('fill', labelColor); xl.setAttribute('font-size', '10');
+      xl.setAttribute('font-family', 'var(--font-mono, monospace)');
+      xl.textContent = axisLabel(built.buckets[idx].t, built.grain);
+      xNodes.push(xl);
+    }
+    xticks.replaceChildren(...xNodes);
+    let area = svg.querySelector('polygon'); if (!area) { area = document.createElementNS(ns, 'polygon'); svg.append(area); }
+    area.setAttribute('points', xAt(firstMeasured).toFixed(1) + ',' + (padT + plotH).toFixed(1) + ' ' + coords.join(' ') + ' ' + xAt(lastMeasured).toFixed(1) + ',' + (padT + plotH).toFixed(1));
     area.setAttribute('fill', color);
-    area.setAttribute('fill-opacity', '0.16');
-    let line = svg.querySelector('polyline'); if (!line) { line = document.createElementNS(svg.namespaceURI, 'polyline'); svg.append(line); }
+    area.setAttribute('fill-opacity', '0.18');
+    let line = svg.querySelector('polyline'); if (!line) { line = document.createElementNS(ns, 'polyline'); svg.append(line); }
     line.setAttribute('points', coords.join(' '));
     line.setAttribute('fill', 'none');
     line.setAttribute('stroke', color);
-    line.setAttribute('stroke-width', '1.5');
+    line.setAttribute('stroke-width', '2');
+    let pts = svg.querySelector('g.usage-chart-points');
+    if (!pts) { pts = document.createElementNS(ns, 'g'); pts.setAttribute('class', 'usage-chart-points'); svg.append(pts); }
+    const ptNodes = [];
+    if (measured.length <= 64) {
+      built.buckets.forEach((bucket, i) => {
+        if (!bucket.measured) return;
+        const c = document.createElementNS(ns, 'circle');
+        c.setAttribute('cx', xAt(i).toFixed(1)); c.setAttribute('cy', yAt(bucket.value).toFixed(1));
+        c.setAttribute('r', measured.length > 24 ? '2.2' : '3');
+        c.setAttribute('fill', color);
+        ptNodes.push(c);
+      });
+    }
+    pts.replaceChildren(...ptNodes);
+    let hover = svg.querySelector('g.usage-chart-hover');
+    if (!hover) {
+      hover = document.createElementNS(ns, 'g'); hover.setAttribute('class', 'usage-chart-hover'); hover.setAttribute('visibility', 'hidden');
+      const hl = document.createElementNS(ns, 'line');
+      hl.setAttribute('y1', String(padT)); hl.setAttribute('y2', String(padT + plotH));
+      hl.setAttribute('stroke', labelColor); hl.setAttribute('stroke-width', '1'); hl.setAttribute('stroke-dasharray', '2 2');
+      const hc = document.createElementNS(ns, 'circle');
+      hc.setAttribute('r', '4.5'); hc.setAttribute('stroke', light ? '#ffffff' : '#141414'); hc.setAttribute('stroke-width', '1.5');
+      hover.append(hl, hc);
+      svg.append(hover);
+    }
+    host.__chartData = { built, w, h, padL, padR, padT, plotW, plotH, scale, mode, unit, color };
+    if (!host.__chartHoverBound) {
+      host.__chartHoverBound = true;
+      host.addEventListener('mousemove', (event) => {
+        const data = host.__chartData;
+        const svgEl = host.querySelector('svg');
+        if (!data || !svgEl) return;
+        const rect = svgEl.getBoundingClientRect();
+        if (!rect.width) return;
+        const relX = ((event.clientX - rect.left) / rect.width) * data.w;
+        const frac = Math.max(0, Math.min(1, (relX - data.padL) / data.plotW));
+        const len = data.built.buckets.length;
+        const idx = len === 1 ? 0 : Math.round(frac * (len - 1));
+        const bucket = data.built.buckets[idx];
+        if (!bucket) return;
+        const bx = len === 1 ? data.padL + data.plotW / 2 : data.padL + (idx / (len - 1)) * data.plotW;
+        const by = data.padT + data.plotH - (Math.max(0, bucket.value) / data.scale) * data.plotH;
+        const hg = svgEl.querySelector('g.usage-chart-hover');
+        if (hg) {
+          hg.setAttribute('visibility', 'visible');
+          const [hl, hc] = hg.children;
+          hl.setAttribute('x1', bx.toFixed(1)); hl.setAttribute('x2', bx.toFixed(1));
+          hc.setAttribute('cx', bx.toFixed(1)); hc.setAttribute('cy', by.toFixed(1));
+          hc.setAttribute('fill', data.color);
+        }
+        const tip = ensureTooltip(host);
+        if (tip) {
+          const grainLabel = data.built.grain === 'hour' ? 'UTC hour' : 'UTC day';
+          const burnTokMin = bucket.tokens / (data.built.grain === 'hour' ? 60 : 1440);
+          const costStr = formatMetric(bucket.cost, 'cost', data.unit || 'USD');
+          tip.textContent = axisLabel(bucket.t, data.built.grain) + ' (' + grainLabel + ')  ·  '
+            + formatMetric(bucket.value, data.mode, data.unit) + '  |  '
+            + bucket.runs + ' runs · ' + compactNumber(bucket.tokens) + ' tok · ' + costStr
+            + (burnTokMin >= 1 ? ' · ' + compactNumber(burnTokMin) + ' tok/min' : '');
+          tip.hidden = false;
+        }
+      });
+      host.addEventListener('mouseleave', () => {
+        const svgEl = host.querySelector('svg');
+        const hg = svgEl && svgEl.querySelector('g.usage-chart-hover');
+        if (hg) hg.setAttribute('visibility', 'hidden');
+        const tip = ensureTooltip(host);
+        if (tip) tip.hidden = true;
+      });
+    }
     let axis = host.querySelector('.usage-chart-axis');
     if (!axis) { axis = document.createElement('p'); axis.className = 'usage-chart-axis'; host.append(axis); }
     const first = built.buckets[0];
     const last = built.buckets[built.buckets.length - 1];
-    text(axis, axisLabel(first.t, built.grain) + '  ·  ' + axisLabel(last.t, built.grain));
+    const avg = totalVal / Math.max(1, measured.length);
+    const perUnit = built.grain === 'hour' ? '/h' : '/day';
+    text(
+      axis,
+      axisLabel(first.t, built.grain) + ' → ' + axisLabel(last.t, built.grain)
+        + '  ·  Peak ' + formatMetric(peakBucket.value, mode, unit) + ' @ ' + axisLabel(peakBucket.t, built.grain)
+        + '  ·  Avg ' + formatMetric(avg, mode, unit) + (mode === 'rate' ? '' : perUnit)
+        + '  ·  ' + number.format(totalRuns) + ' runs'
+    );
   };
   const dayStart = (ms) => {
     const date = new Date(ms);
     return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+  };
+  const hourStart = (ms) => {
+    const date = new Date(ms);
+    date.setUTCMinutes(0, 0, 0);
+    return date.getTime();
   };
   const windowDays = (since, generated, rows) => {
     const end = dayStart(Date.parse(generated) || Date.now());
@@ -1615,84 +1978,218 @@ fn usage_dashboard_script() -> &'static str {
     for (let at = start; at <= end; at += 86400000) days.push(at);
     return days;
   };
-  const paintHeat = (rows, since, generated) => {
+  const paintHeat = (rows, since, generated, series) => {
     const host = byId('usage-chart-heat-plot');
     const title = byId('usage-chart-heat-title');
+    const legend = byId('usage-chart-heat-legend');
     const windowName = since || 'window';
-    text(title, 'Days · ' + windowName);
+    const isHourly = since === '24h';
+    text(title, (isHourly ? 'Hourly activity · ' : 'Days · ') + windowName);
     if (!host) return;
-    const days = windowDays(since, generated, rows);
-    const counts = new Map(days.map((day) => [day, 0]));
-    for (const run of rows) {
-      const ms = stampOf(run);
-      if (ms == null) continue;
-      const day = dayStart(ms);
-      if (counts.has(day)) counts.set(day, counts.get(day) + 1);
-    }
     const light = document.documentElement.dataset.theme === 'light';
     const emptyFill = light ? '#d5d5d5' : '#242424';
     const active = light ? '#2f6b32' : '#90a959';
-    const key = JSON.stringify([light, since, days, [...counts.values()]]);
-    if (chartStates.get('heat') === key) return;
-    chartStates.set('heat', key);
-    const max = Math.max(1, ...counts.values());
-    const cell = 11;
-    const gap = 3;
-    const labelH = 14;
-    const cols = [];
-    let column = [];
-    for (const day of days) {
-      const weekday = new Date(day).getUTCDay();
-      if (weekday === 0 && column.length) { cols.push(column); column = []; }
-      column.push(day);
-    }
-    if (column.length) cols.push(column);
-    const w = Math.max(cols.length, 1) * (cell + gap);
-    const h = labelH + 7 * (cell + gap);
-    let svg = host.querySelector('svg');
-    if (!svg) { svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); host.replaceChildren(svg); }
-    const retained = new Map([...svg.children].map((node) => [node.getAttribute('data-key'), node]));
-    const nodes = [];
-    svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
-    svg.setAttribute('role', 'img');
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    let lastMonth = -1;
-    cols.forEach((week, col) => {
-      const first = new Date(week[0]);
-      if (first.getUTCDate() <= 7 && first.getUTCMonth() !== lastMonth) {
-        lastMonth = first.getUTCMonth();
-        const id = 'month-' + week[0];
-        const label = retained.get(id) || document.createElementNS(svg.namespaceURI, 'text');
-        attribute(label, 'data-key', id);
-        label.setAttribute('x', String(col * (cell + gap)));
-        label.setAttribute('y', '9');
-        label.setAttribute('fill', light ? '#6b6b6b' : '#6b6b6b');
-        label.setAttribute('font-size', '9');
-        label.textContent = months[lastMonth];
-        nodes.push(label);
+    const labelColor = light ? '#575757' : '#8d8d8d';
+    const stats = new Map();
+    if (isHourly) {
+      const hours = [];
+      if (series && Array.isArray(series.buckets) && series.buckets.length === 24 && Number(series.bucket_seconds) === 3600) {
+        for (const b of series.buckets) {
+          const at = hourStart(Date.parse(b.start || '') || Date.now());
+          hours.push(at);
+          stats.set(at, { runs: Number(b.runs) || 0, tokens: Number(b.tokens_total) || 0, cost: Number(b.cost_usd) || 0 });
+        }
+      } else {
+        const endH = hourStart(Date.parse(generated) || Date.now());
+        for (let i = 23; i >= 0; i--) {
+          const at = endH - i * 3600000;
+          hours.push(at);
+          stats.set(at, { runs: 0, tokens: 0, cost: 0 });
+        }
+        for (const run of rows) {
+          const ms = stampOf(run);
+          if (ms == null) continue;
+          const h = hourStart(ms);
+          const s = stats.get(h);
+          if (s) { s.runs += 1; s.tokens += knownTokens(run) || 0; s.cost += knownAmount(run.cost) || 0; }
+        }
       }
-      week.forEach((day) => {
-        const count = counts.get(day) || 0;
-        const id = 'day-' + day;
-        const rect = retained.get(id) || document.createElementNS(svg.namespaceURI, 'rect');
+      const countsArr = hours.map((h) => stats.get(h).runs);
+      const key = JSON.stringify([light, '24h', hours, countsArr]);
+      if (chartStates.get('heat') === key) return;
+      chartStates.set('heat', key);
+      const max = Math.max(1, ...countsArr);
+      const activeHours = countsArr.filter((c) => c > 0).length;
+      text(legend, activeHours + '/24h active · peak ' + max + ' runs/h');
+      const w = 640, h = 132;
+      const padL = 34, padR = 8, padT = 14, padB = 26;
+      const barSpan = (w - padL - padR) / 24;
+      const barW = Math.max(10, barSpan - 4);
+      const plotH = h - padT - padB;
+      let svg = host.querySelector('svg');
+      if (!svg) { svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); host.replaceChildren(svg); }
+      const ns = svg.namespaceURI;
+      const retained = new Map([...svg.children].map((node) => [node.getAttribute('data-key'), node]));
+      const nodes = [];
+      svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+      svg.setAttribute('role', 'img');
+      for (let step = 0; step <= 2; step++) {
+        const val = Math.round((max * step) / 2);
+        const y = padT + plotH - (step / 2) * plotH;
+        const id = 'hgrid-' + step;
+        const gl = retained.get(id) || document.createElementNS(ns, 'line');
+        attribute(gl, 'data-key', id);
+        gl.setAttribute('x1', String(padL)); gl.setAttribute('x2', String(w - padR));
+        gl.setAttribute('y1', y.toFixed(1)); gl.setAttribute('y2', y.toFixed(1));
+        gl.setAttribute('stroke', light ? 'rgba(0,0,0,0.09)' : 'rgba(255,255,255,0.09)');
+        gl.setAttribute('stroke-width', '1');
+        nodes.push(gl);
+        const lid = 'hylab-' + step;
+        const yl = retained.get(lid) || document.createElementNS(ns, 'text');
+        attribute(yl, 'data-key', lid);
+        yl.setAttribute('x', String(padL - 6)); yl.setAttribute('y', (y + 3.5).toFixed(1));
+        yl.setAttribute('text-anchor', 'end'); yl.setAttribute('fill', labelColor);
+        yl.setAttribute('font-size', '9'); yl.setAttribute('font-family', 'var(--font-mono, monospace)');
+        yl.textContent = String(val);
+        nodes.push(yl);
+      }
+      hours.forEach((at, i) => {
+        const s = stats.get(at);
+        const count = s.runs;
+        const id = 'hour-' + at;
+        const rect = retained.get(id) || document.createElementNS(ns, 'rect');
         attribute(rect, 'data-key', id);
-        const row = new Date(day).getUTCDay();
-        rect.setAttribute('x', String(col * (cell + gap)));
-        rect.setAttribute('y', String(labelH + row * (cell + gap)));
-        rect.setAttribute('width', String(cell));
-        rect.setAttribute('height', String(cell));
+        const barH = count === 0 ? 4 : Math.max(8, (count / max) * plotH);
+        rect.setAttribute('x', (padL + i * barSpan + 2).toFixed(1));
+        rect.setAttribute('y', (padT + plotH - barH).toFixed(1));
+        rect.setAttribute('width', barW.toFixed(1));
+        rect.setAttribute('height', barH.toFixed(1));
         rect.setAttribute('rx', '2');
         if (count === 0) { attribute(rect, 'fill', emptyFill); attribute(rect, 'fill-opacity', null); }
-        else {
-          rect.setAttribute('fill', active);
-          rect.setAttribute('fill-opacity', String(0.35 + 0.65 * (count / max)));
-        }
-        const stamp = new Date(day).toISOString().slice(0, 10);
-        rect.setAttribute('title', stamp + ' · ' + count);
+        else { rect.setAttribute('fill', active); rect.setAttribute('fill-opacity', String(0.35 + 0.65 * (count / max))); }
+        const stamp = axisLabel(at, 'hour') + ' UTC';
+        const tipText = stamp + ' · ' + count + ' runs · ' + compactNumber(s.tokens) + ' tok · ' + formatMetric(s.cost, 'cost', 'USD');
+        rect.setAttribute('title', tipText);
+        rect.setAttribute('data-tip', tipText);
         nodes.push(rect);
+        if (i % 4 === 0 || i === 23) {
+          const tid = 'hxlab-' + at;
+          const xl = retained.get(tid) || document.createElementNS(ns, 'text');
+          attribute(xl, 'data-key', tid);
+          xl.setAttribute('x', (padL + i * barSpan + 2 + barW / 2).toFixed(1));
+          xl.setAttribute('y', String(h - 7));
+          xl.setAttribute('text-anchor', 'middle'); xl.setAttribute('fill', labelColor);
+          xl.setAttribute('font-size', '9'); xl.setAttribute('font-family', 'var(--font-mono, monospace)');
+          xl.textContent = String(new Date(at).getUTCHours()).padStart(2, '0') + 'h';
+          nodes.push(xl);
+        }
       });
-    });
-    synchronize(svg, nodes);
+      synchronize(svg, nodes);
+    } else {
+      const days = windowDays(since, generated, rows);
+      for (const day of days) stats.set(day, { runs: 0, tokens: 0, cost: 0 });
+      for (const run of rows) {
+        const ms = stampOf(run);
+        if (ms == null) continue;
+        const day = dayStart(ms);
+        const s = stats.get(day);
+        if (s) { s.runs += 1; s.tokens += knownTokens(run) || 0; s.cost += knownAmount(run.cost) || 0; }
+      }
+      const countsArr = days.map((d) => stats.get(d).runs);
+      const key = JSON.stringify([light, since, days, countsArr]);
+      if (chartStates.get('heat') === key) return;
+      chartStates.set('heat', key);
+      const max = Math.max(1, ...countsArr);
+      const activeDays = countsArr.filter((c) => c > 0).length;
+      text(legend, activeDays + '/' + days.length + 'd active · peak ' + max + ' runs/day');
+      const cell = 11, gap = 3, labelH = 15, dayLabelW = 24;
+      const cols = [];
+      let column = [];
+      for (const day of days) {
+        const weekday = new Date(day).getUTCDay();
+        if (weekday === 0 && column.length) { cols.push(column); column = []; }
+        column.push(day);
+      }
+      if (column.length) cols.push(column);
+      const w = dayLabelW + Math.max(cols.length, 1) * (cell + gap);
+      const h = labelH + 7 * (cell + gap);
+      let svg = host.querySelector('svg');
+      if (!svg) { svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); host.replaceChildren(svg); }
+      const ns = svg.namespaceURI;
+      const retained = new Map([...svg.children].map((node) => [node.getAttribute('data-key'), node]));
+      const nodes = [];
+      svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+      svg.setAttribute('role', 'img');
+      for (const [rowIdx, dayName] of [[1, 'Mon'], [3, 'Wed'], [5, 'Fri']]) {
+        const id = 'wday-' + rowIdx;
+        const dl = retained.get(id) || document.createElementNS(ns, 'text');
+        attribute(dl, 'data-key', id);
+        dl.setAttribute('x', '0');
+        dl.setAttribute('y', String(labelH + rowIdx * (cell + gap) + 9));
+        dl.setAttribute('fill', labelColor);
+        dl.setAttribute('font-size', '8.5');
+        dl.setAttribute('font-family', 'var(--font-mono, monospace)');
+        dl.textContent = dayName;
+        nodes.push(dl);
+      }
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      let lastMonth = -1;
+      cols.forEach((week, col) => {
+        const first = new Date(week[0]);
+        if ((col === 0 || first.getUTCDate() <= 7) && first.getUTCMonth() !== lastMonth) {
+          lastMonth = first.getUTCMonth();
+          const id = 'month-' + week[0];
+          const label = retained.get(id) || document.createElementNS(ns, 'text');
+          attribute(label, 'data-key', id);
+          label.setAttribute('x', String(dayLabelW + col * (cell + gap)));
+          label.setAttribute('y', '10');
+          label.setAttribute('fill', labelColor);
+          label.setAttribute('font-size', '9');
+          label.setAttribute('font-family', 'var(--font-mono, monospace)');
+          label.textContent = months[lastMonth];
+          nodes.push(label);
+        }
+        week.forEach((day) => {
+          const s = stats.get(day);
+          const count = s.runs;
+          const id = 'day-' + day;
+          const rect = retained.get(id) || document.createElementNS(ns, 'rect');
+          attribute(rect, 'data-key', id);
+          const row = new Date(day).getUTCDay();
+          rect.setAttribute('x', String(dayLabelW + col * (cell + gap)));
+          rect.setAttribute('y', String(labelH + row * (cell + gap)));
+          rect.setAttribute('width', String(cell));
+          rect.setAttribute('height', String(cell));
+          rect.setAttribute('rx', '2');
+          if (count === 0) { attribute(rect, 'fill', emptyFill); attribute(rect, 'fill-opacity', null); }
+          else {
+            rect.setAttribute('fill', active);
+            rect.setAttribute('fill-opacity', String(0.35 + 0.65 * (count / max)));
+          }
+          const stamp = new Date(day).toISOString().slice(0, 10);
+          const tipText = stamp + ' · ' + count + ' runs · ' + compactNumber(s.tokens) + ' tok · ' + formatMetric(s.cost, 'cost', 'USD');
+          rect.setAttribute('title', tipText);
+          rect.setAttribute('data-tip', tipText);
+          nodes.push(rect);
+        });
+      });
+      synchronize(svg, nodes);
+    }
+    if (!host.__heatHoverBound) {
+      host.__heatHoverBound = true;
+      host.addEventListener('mousemove', (event) => {
+        const rect = event.target && event.target.closest && event.target.closest('rect[data-tip]');
+        const tip = ensureTooltip(host);
+        if (!tip) return;
+        if (!rect) { tip.hidden = true; return; }
+        tip.textContent = rect.getAttribute('data-tip') || '';
+        tip.hidden = false;
+      });
+      host.addEventListener('mouseleave', () => {
+        const tip = ensureTooltip(host);
+        if (tip) tip.hidden = true;
+      });
+    }
   };
   const drawCharts = (report) => {
     const rows = report.runs || [];
@@ -1706,7 +2203,7 @@ fn usage_dashboard_script() -> &'static str {
     if (!runs) caption = windowName + ' · no runs';
     else if (tokenUnknown === runs) caption = number.format(tokenUnknown) + ' runs · token totals not recorded';
     set('usage-hero-caption', caption);
-    paintHeat(rows, since, report.generated_at || '');
+    paintHeat(rows, since, report.generated_at || '', report.series);
     const byUnit = new Map();
     for (const run of rows) {
       const amount = knownAmount(run.cost);
@@ -1723,14 +2220,41 @@ fn usage_dashboard_script() -> &'static str {
       const sum = list.reduce((total, run) => total + knownAmount(run.cost), 0);
       if (sum > bestSum) { bestSum = sum; bestUnit = unit; bestRows = list; }
     }
-    const costBuilt = bestRows.length ? bucketSeries(bestRows, since, (run) => knownAmount(run.cost)) : null;
-    paintChart(
-      'usage-chart-cost-plot',
-      'usage-chart-cost-title',
-      bestUnit ? 'Cost · ' + bestUnit + ' · ' + windowName : 'Cost · ' + windowName,
-      costBuilt,
-      '#6a9fb5'
-    );
+    const fromBackendSeries = (series, metric) => {
+      if (!series || !Array.isArray(series.buckets) || !series.buckets.length) return null;
+      const bucketSec = Number(series.bucket_seconds) || 3600;
+      const grain = bucketSec <= 21600 ? 'hour' : 'day';
+      const hoursPerBucket = Math.max(1 / 60, bucketSec / 3600);
+      const buckets = series.buckets.map((b) => {
+        const ms = Date.parse(b.start || '') || Date.now();
+        const tokens = Number(b.tokens_total) || 0;
+        const cost = Number(b.cost_usd) || 0;
+        const runsCount = Number(b.runs) || 0;
+        const val = metric === 'cost' ? cost : metric === 'rate' ? tokens / hoursPerBucket : tokens;
+        return { t: ms, value: val, runs: runsCount, tokens, cost, measured: runsCount > 0 || val > 0 };
+      });
+      return { grain, buckets };
+    };
+    if (activeChartMetric === 'tokens') {
+      const tokBuilt = fromBackendSeries(report.series, 'tokens') || bucketSeries(rows, since, (run) => knownTokens(run));
+      paintChart('usage-chart-cost-plot', 'usage-chart-cost-title', 'Tokens · ' + windowName, tokBuilt, '#90a959', 'tokens', '');
+    } else if (activeChartMetric === 'rate') {
+      const hoursPerBucket = grainFor(since) === 'hour' ? 1 : 24;
+      const rateBuilt = fromBackendSeries(report.series, 'rate') || bucketSeries(rows, since, (run) => knownTokens(run), hoursPerBucket);
+      paintChart('usage-chart-cost-plot', 'usage-chart-cost-title', 'Burn rate · tok/h · ' + windowName, rateBuilt, '#d99b43', 'rate', '');
+    } else {
+      const costBuilt = fromBackendSeries(report.series, 'cost') || (bestRows.length ? bucketSeries(bestRows, since, (run) => knownAmount(run.cost)) : null);
+      const unitLabel = bestUnit || (report.series && Number(report.series.total_cost_usd) > 0 ? 'USD' : '');
+      paintChart(
+        'usage-chart-cost-plot',
+        'usage-chart-cost-title',
+        unitLabel ? 'Cost · ' + unitLabel + ' · ' + windowName : 'Cost · ' + windowName,
+        costBuilt,
+        '#6a9fb5',
+        'cost',
+        unitLabel || 'USD'
+      );
+    }
   };
   new MutationObserver(() => { if (lastChartReport) drawCharts(lastChartReport); }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   let activeRequest = null, activeExplicit = false, requestVersion = 0, recoveryTimer = null, recoveryPolls = 0, hasMeasurements = false, appliedQuery = null;
@@ -1753,6 +2277,7 @@ fn usage_dashboard_script() -> &'static str {
       if (version !== requestVersion) return;
       if (!response.ok) throw new Error(payload.error || ('HTTP ' + response.status));
       appliedQuery = query.toString();
+      syncDirtyApply();
       if (location.search !== '?' + appliedQuery) history.replaceState(null, '', '/usage?' + appliedQuery);
       render(payload, query.toString());
       hasMeasurements = true;

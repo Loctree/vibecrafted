@@ -278,6 +278,7 @@ def test_quota_only_refresh_never_runs_token_scanner_or_archive(tmp_path, monkey
     def forbidden(*a, **k):
         raise AssertionError("quota refresh replayed usage history")
 
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", "")
     monkeypatch.setattr(engine, "scan_file", forbidden)
     monkeypatch.setattr(engine, "annotate_archive", forbidden)
     assert engine.refresh_native_quota("codex", store, root)

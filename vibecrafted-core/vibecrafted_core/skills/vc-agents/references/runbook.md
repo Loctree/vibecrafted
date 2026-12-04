@@ -43,11 +43,16 @@ env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CLAUDE_CODE_CHILD_SESSION 
   zsh -lc 'vibecrafted workflow <agent> ...'
 ```
 
-Companion verbs: `vibecrafted await <agent> --run-id <id>` (arm immediately),
-`observe` (transcript tail), `stop` (TERM by process group),
-`usage [--run-id ...]` (per-run tokens + provider-reported cost — quote it in
-every settle). If these tools are unavailable, stop pretending spawn is
-correctly configured and say so explicitly.
+Companion verbs (and `vc-*` CLI shortcuts in `~/.local/bin`, surfaced in every
+launch receipt's `next_commands`): `vc-await <agent> --run-id <id>` /
+`vibecrafted await <agent> --run-id <id>` (arm immediately in background; MCP
+`vc_await_run` blocks the turn synchronously), `vc-observe <agent> --run-id <id> --tail 25`
+(bounded transcript tail), `vc-stop <agent> --run-id <id>` (TERM by process
+group), `usage [--run-id ...]` (per-run tokens + provider-reported cost — quote
+it in every settle). Before pinning an `agy` model, inspect live IDs via
+`agy models` — native `invoke_subagent(Model="flash_lite")` resolves to
+`gemini-3.5-flash-lite`, **not** `gemini-4-hydrogen-*`. If these tools are
+unavailable, stop pretending spawn is correctly configured and say so explicitly.
 
 ## Output convention
 
@@ -129,7 +134,7 @@ makes it fast is the PLAN QUALITY, not ceremony:
 3. **One snap, one cut**: `vibecrafted workflow <agent> --model <founder's
 cost pick> --worktree true --prompt "Implementation plan follows. …
 $(cat plan.md)"` — text prefix BEFORE the plan body (frontmatter at prompt
-   start trips the provider-conflict guard), env scrubbed of CLAUDE_*
+   start trips the provider-conflict guard), env scrubbed of CLAUDE\_\*
    session variables. Arm `vibecrafted await` immediately.
 4. **Integrator gate on return**: re-run the worker's tests yourself in its
    worktree (clean PATH), live-probe the product surface from the worktree

@@ -1412,19 +1412,32 @@ def snapshot_for(
     return snapshot, records, cache
 
 
+def _recent_tokens_24h(snapshot: dict) -> int:
+    metrics = snapshot.get("metrics")
+    if isinstance(metrics, dict):
+        return _as_int(metrics.get("processed_total"))
+    return 0
+
+
 def _attach_native_quota(agent: str, snapshot: dict, cache: dict) -> dict:
-    if agent == "codex":
-        observation = native_quota.collect_codex(
-            _discovered_paths(cache), _file_cache(cache)
-        )
+    observation = native_quota.collect_agent_quota(
+        agent, _discovered_paths(cache), _file_cache(cache)
+    )
+    if agent == "codex" or observation.get("windows"):
         snapshot["quota"].pop("reason", None)
         snapshot["quota"].update(observation)
+    windows = snapshot["quota"].get("windows")
+    snapshot["quota"]["drain"] = native_quota.compute_drain_metrics(
+        agent,
+        windows if isinstance(windows, list) else [],
+        tokens_recent_24h=_recent_tokens_24h(snapshot),
+    )
     return snapshot
 
 
 def refresh_native_quota(agent: str, store: Path, quota_root: Path) -> bool:
     """Nonblocking quota publication; busy is distinct from unavailable."""
-    if agent != "codex":
+    if agent not in FLEET_AGENTS:
         return False
     with publication_lease(quota_root):
         return _refresh_native_quota_locked(agent, store, quota_root)
@@ -1436,18 +1449,22 @@ def _refresh_native_quota_locked(agent: str, store: Path, quota_root: Path) -> b
     This bounded local path never backfills token histories or the archive.
     The server's explicit quota refresh can use it without launching providers.
     """
-    if agent != "codex":
+    if agent not in FLEET_AGENTS:
         return False
     cache = _load_json(_cache_path(agent, quota_root))
-    observation = native_quota.collect_codex(
-        discover_files(agent, store), _file_cache(cache)
-    )
+    paths = discover_files(agent, store) if agent == "codex" else []
+    observation = native_quota.collect_agent_quota(agent, paths, _file_cache(cache))
+    if agent != "codex" and not observation.get("windows"):
+        # No new observation: an explicit refresh must not restamp the
+        # projection's `generated_at`, or an old snapshot would pose as fresh.
+        _write_cache(agent, quota_root, cache)
+        return False
     snapshot = _load_json(_quota_path(quota_root))
     if snapshot.get("agent") != agent:
         snapshot = {
             "agent": agent,
-            "status": "ok",
-            "reason": None,
+            "status": "ok" if observation.get("windows") else "unavailable",
+            "reason": None if observation.get("windows") else observation.get("reason"),
             "metrics": None,
             "last_session": None,
             "cache_semantics": cache_semantics(agent),
@@ -1459,10 +1476,16 @@ def _refresh_native_quota_locked(agent: str, store: Path, quota_root: Path) -> b
         if isinstance(previous, dict) and key in previous
     }
     snapshot["quota"].update(observation)
+    windows = snapshot["quota"].get("windows")
+    snapshot["quota"]["drain"] = native_quota.compute_drain_metrics(
+        agent,
+        windows if isinstance(windows, list) else [],
+        tokens_recent_24h=_recent_tokens_24h(snapshot),
+    )
     snapshot["generated_at"] = _now_iso()
     _write_cache(agent, quota_root, cache)
     atomic_write_json(_quota_path(quota_root), snapshot)
-    return bool(observation["windows"])
+    return bool(observation.get("windows"))
 
 
 def _cache_path(agent: str, quota_root: Path) -> Path:

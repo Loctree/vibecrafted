@@ -196,20 +196,19 @@ rule — tiers per `vc-delegate` → Native Delegation Policy).
 ## Runbook — current launcher grammar
 
 Agents: `claude · codex · agy · junie · grok · cursor · kimi · copilot · omp`.
-Full grammar, composed-prompt idioms (plan-from-file with a text prefix,
-injecting a live CLI's `--help` into the mission), the Claude-session env
-scrub, and companion verbs (`await`/`observe`/`stop`/`usage`) live in
-[references/runbook.md](references/runbook.md). The shape to remember:
+Full grammar, env scrub, and companion verbs (`await`/`observe`/`stop`/`usage`)
+live in [references/runbook.md](references/runbook.md):
 
 ```bash
 vibecrafted <launcher> <agent> --repo "$(pwd)" --model <founder's cost pick> \
   [--effort <tier>] --worktree true --prompt "Plan follows.\n\n$(cat "$PLAN")"
 ```
 
-Arm `vibecrafted await <agent> --run-id <id>` immediately after dispatch and
-quote `vibecrafted usage --run-id <id>` (provider-reported cost) in every
-settle. If these tools are unavailable, stop pretending spawn is correctly
-configured and say so explicitly.
+Check `agy models` before pinning `agy` (`invoke_subagent(Model="flash_lite")`
+is `gemini-3.5-flash-lite`, NOT `gemini-4-hydrogen-*`). Arm background
+`vc-await <agent> --run-id <id>` immediately, tail with
+`vc-observe <agent> --run-id <id> --tail 25`, and quote `vibecrafted usage --run-id <id>`
+at settle. If unavailable, report it explicitly.
 
 ## Output convention & observation
 

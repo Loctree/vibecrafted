@@ -28,7 +28,31 @@ PRESENCE = REPO_ROOT / "docs" / "presence"
 
 # Deliberate, operator-visible gaps. Adding a canonical .md without a PL
 # mirror requires either the translation or an entry here — never silence.
-COVERAGE_EXEMPT: set[str] = set()
+# x9run and x9eval operational wave/eval specifications are English-canonical
+# while the multi-tier fleet and atlas contract settles.
+COVERAGE_EXEMPT: set[str] = {
+    "x9eval/FLOW.md",
+    "x9eval/README.md",
+    "x9eval/SKILL.md",
+    "x9eval/examples/screenscribe-3x9-wave.md",
+    "x9eval/references/cold-scaffold-contract.md",
+    "x9eval/references/compile-embargo.md",
+    "x9eval/references/eval-grading-sheet.md",
+    "x9eval/references/outsourced-integrator.md",
+    "x9eval/references/worker-steering-and-quorum.md",
+    "x9run/FLOW.md",
+    "x9run/README.md",
+    "x9run/SKILL.md",
+    "x9run/examples/screenscribe-3x9-wave.md",
+    "x9run/references/cold-scaffold-contract.md",
+    "x9run/references/compile-embargo.md",
+    "x9run/references/eval-grading-sheet.md",
+    "x9run/references/html-gate-and-delivery.md",
+    "x9run/references/outsourced-integrator.md",
+    "x9run/references/pipeline-architecture.md",
+    "x9run/references/professor-warm-resume.md",
+    "x9run/references/worker-steering-and-quorum.md",
+}
 
 # The runtime feedback ledger is appended per-run; its PL mirror follows in
 # batches, so commit-timestamp freshness would flap on every ledger entry.
@@ -62,6 +86,28 @@ def _git_commit_ts(rel_repo_path: str) -> int | None:
     )
     text = proc.stdout.strip()
     return int(text) if text.isdigit() else None
+
+
+def _git_last_commit(rel_repo_path: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "log", "-1", "--format=%H", "--", rel_repo_path],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() or None
+
+
+def _changed_since(commit: str, rel_repo_path: str) -> bool:
+    """True when the file's content at HEAD differs from its content at commit."""
+    proc = subprocess.run(
+        ["git", "diff", "--quiet", commit, "HEAD", "--", rel_repo_path],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode != 0
 
 
 def _is_shallow() -> bool:
@@ -111,7 +157,18 @@ def test_pl_mirror_is_not_older_than_canonical() -> None:
         pl_ts = _git_commit_ts(f"vibecrafted-core/vibecrafted_core/skills/pl/{rel}")
         if en_ts is None or pl_ts is None:
             continue  # untracked yet — coverage/commit flow owns this
-        if en_ts > pl_ts:
+        if en_ts <= pl_ts:
+            continue
+        # A later commit date alone is not staleness: a merge can make an
+        # unchanged canonical file look newer than the mirror translated from
+        # it. The mirror is stale only when the canonical text differs from
+        # what it was at the mirror's own last commit.
+        pl_commit = _git_last_commit(
+            f"vibecrafted-core/vibecrafted_core/skills/pl/{rel}"
+        )
+        if pl_commit is None or _changed_since(
+            pl_commit, f"vibecrafted-core/vibecrafted_core/skills/{rel}"
+        ):
             stale.append(rel)
     assert not stale, (
         "canonical doctrine moved after its PL mirror (refresh the translation "

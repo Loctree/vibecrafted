@@ -81,6 +81,33 @@ pub struct UsageReport {
     /// immediately; legacy recovery never blocks the projection or writes runs.
     #[serde(default)]
     pub recovery: UsageRecovery,
+    /// Pre-bucketed time series matching the active filter window so chart
+    /// consumers render accurate X/Y axes, scales and tooltips without guessing.
+    #[serde(default)]
+    pub series: UsageTimeSeries,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageTimeSeries {
+    pub window: String,
+    pub bucket_seconds: i64,
+    pub window_start: String,
+    pub window_end: String,
+    pub peak_tokens: u64,
+    pub peak_cost_usd: f64,
+    pub total_cost_usd: f64,
+    pub buckets: Vec<UsageSeriesBucket>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageSeriesBucket {
+    pub start: String,
+    pub end: String,
+    pub label: String,
+    pub tokens_total: u64,
+    pub cost_usd: f64,
+    pub runs: usize,
+    pub runs_failed: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -243,6 +270,7 @@ impl ControlPlane {
             agents: dimensions(&runs, |run| display_value(&run.agent)),
             models: dimensions(&runs, |run| display_value(&run.model)),
         };
+        let series = build_series(now, &filter.since_label, &runs);
         UsageReport {
             schema: USAGE_REPORT_SCHEMA.to_string(),
             generated_at: now.to_rfc3339(),
@@ -263,7 +291,106 @@ impl ControlPlane {
             dimensions,
             local_sources: local.sources,
             recovery,
+            series,
         }
+    }
+}
+
+fn build_series(now: DateTime<Utc>, since_label: &str, runs: &[UsageRun]) -> UsageTimeSeries {
+    let now_s = now.timestamp();
+    let (bucket_seconds, bucket_count, is_hourly): (i64, usize, bool) = match since_label {
+        "24h" => (3600, 24, true),
+        "7d" => (86_400, 7, false),
+        "30d" => (86_400, 30, false),
+        _ => {
+            let earliest_s = runs
+                .iter()
+                .filter_map(|run| parse_timestamp(&run.recorded_at).map(|dt| dt.timestamp()))
+                .min()
+                .unwrap_or(now_s - 29 * 86_400);
+            let span_days = ((now_s - earliest_s).max(0) / 86_400) as usize + 1;
+            (86_400, span_days.clamp(7, 90), false)
+        }
+    };
+    let end_aligned = ((now_s / bucket_seconds) + 1) * bucket_seconds;
+    let start_aligned = end_aligned - (bucket_count as i64) * bucket_seconds;
+
+    let mut buckets = (0..bucket_count)
+        .map(|idx| {
+            let b_start = start_aligned + (idx as i64) * bucket_seconds;
+            let b_end = b_start + bucket_seconds;
+            let dt_start = DateTime::from_timestamp(b_start, 0).unwrap_or(now);
+            let dt_end = DateTime::from_timestamp(b_end, 0).unwrap_or(now);
+            let label = if is_hourly {
+                dt_start.format("%d %H:00").to_string()
+            } else {
+                dt_start.format("%m-%d").to_string()
+            };
+            UsageSeriesBucket {
+                start: dt_start.to_rfc3339(),
+                end: dt_end.to_rfc3339(),
+                label,
+                tokens_total: 0,
+                cost_usd: 0.0,
+                runs: 0,
+                runs_failed: 0,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    for run in runs {
+        let Some(stamp) = parse_timestamp(&run.recorded_at) else {
+            continue;
+        };
+        let ts = stamp.timestamp();
+        if ts < start_aligned || ts >= end_aligned {
+            continue;
+        }
+        let idx = ((ts - start_aligned) / bucket_seconds) as usize;
+        if let Some(bucket) = buckets.get_mut(idx) {
+            bucket.runs += 1;
+            if run.status != "ok" && run.status != "completed" && run.status != "success" {
+                bucket.runs_failed += 1;
+            }
+            if let Some(toks) = run.tokens.tokens_total.as_u64() {
+                bucket.tokens_total = bucket.tokens_total.saturating_add(toks);
+            }
+            if let Some(cost) = run
+                .cost
+                .amount
+                .as_f64()
+                .filter(|c| c.is_finite() && *c >= 0.0)
+            {
+                bucket.cost_usd += cost;
+            }
+        }
+    }
+
+    let mut peak_tokens = 0u64;
+    let mut peak_cost_usd = 0.0f64;
+    let mut total_cost_usd = 0.0f64;
+    for bucket in &mut buckets {
+        bucket.cost_usd = (bucket.cost_usd * 1_000_000.0).round() / 1_000_000.0;
+        peak_tokens = peak_tokens.max(bucket.tokens_total);
+        if bucket.cost_usd > peak_cost_usd {
+            peak_cost_usd = bucket.cost_usd;
+        }
+        total_cost_usd += bucket.cost_usd;
+    }
+
+    UsageTimeSeries {
+        window: since_label.to_string(),
+        bucket_seconds,
+        window_start: DateTime::from_timestamp(start_aligned, 0)
+            .unwrap_or(now)
+            .to_rfc3339(),
+        window_end: DateTime::from_timestamp(end_aligned, 0)
+            .unwrap_or(now)
+            .to_rfc3339(),
+        peak_tokens,
+        peak_cost_usd,
+        total_cost_usd: (total_cost_usd * 1_000_000.0).round() / 1_000_000.0,
+        buckets,
     }
 }
 
@@ -295,6 +422,7 @@ fn read_usage_run(run_dir: &Path) -> Option<UsageRun> {
         .and_then(|stamp| parse_timestamp(stamp).map(|parsed| parsed.to_rfc3339()))?;
 
     let usage = object.get("usage").and_then(Value::as_object);
+    let measured = object.get("measured_usage").and_then(Value::as_object);
     let cost = object.get("cost").and_then(Value::as_object);
     let failure = object.get("failure").and_then(Value::as_object);
     let agent = value_or_unknown(object.get("agent"), "agent not recorded");
@@ -305,23 +433,48 @@ fn read_usage_run(run_dir: &Path) -> Option<UsageRun> {
         .filter(|value| !value.is_null() && value.as_str().is_none_or(|text| !text.is_empty()))
         .cloned()
         .unwrap_or_else(|| agent.clone());
-    let model = value_or_unknown(
-        object.get("agent_model").or_else(|| object.get("model")),
-        "model not reported by provider stream",
-    );
+    let model = recorded_model(object);
+    let tokens = if usage.is_some() {
+        usage_from(usage)
+    } else if let Some(measured) = measured {
+        tokens_from_measured(object, measured)
+    } else {
+        usage_from(None)
+    };
+    let (cost, priced_unpriced) = if cost.is_some() {
+        (cost_from(cost), Vec::new())
+    } else if usage.is_none() && measured.is_some() {
+        price_measured(&model, &tokens)
+    } else {
+        (cost_from(None), Vec::new())
+    };
+    let mut unpriced_models = object
+        .get("unpricedModels")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for name in priced_unpriced {
+        if !unpriced_models.contains(&name) {
+            unpriced_models.push(name);
+        }
+    }
+    let recorded_blocks = object.get("usage").is_some_and(Value::is_object)
+        || object.get("cost").is_some_and(Value::is_object)
+        || measured.is_some();
+    let telemetry_source = if recorded_blocks {
+        "meta"
+    } else {
+        "meta(legacy-uninstrumented)"
+    };
 
     Some(UsageRun {
-        unpriced_models: object
-            .get("unpricedModels")
-            .and_then(Value::as_array)
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        unpriced_models,
         run_id,
         provider,
         agent,
@@ -329,8 +482,8 @@ fn read_usage_run(run_dir: &Path) -> Option<UsageRun> {
         status: text(object, "status").unwrap_or("unknown").to_string(),
         exit_code: integer(object.get("exit_code")),
         recorded_at,
-        tokens: usage_from(usage),
-        cost: cost_from(cost),
+        tokens,
+        cost,
         failure_kind: failure
             .and_then(|block| text(block, "kind"))
             .map(str::to_string),
@@ -341,13 +494,118 @@ fn read_usage_run(run_dir: &Path) -> Option<UsageRun> {
             object.get("provider_session_id"),
             "provider emitted no session id",
         ),
-        telemetry_source: if usage.is_some() || cost.is_some() {
-            "meta".to_string()
-        } else {
-            "meta(legacy-uninstrumented)".to_string()
-        },
+        telemetry_source: telemetry_source.to_string(),
         origin: origin_vc(),
     })
+}
+
+fn recorded_model(object: &Map<String, Value>) -> Value {
+    for key in ["model_effective", "model_requested", "agent_model", "model"] {
+        if let Some(name) = object.get(key).and_then(Value::as_str)
+            && valid_model_name(name)
+        {
+            return json!(name);
+        }
+    }
+    unknown("model not reported by provider stream")
+}
+
+/// Same acceptance rule as `is_model_name` in `vibecrafted_core.telemetry`.
+pub(crate) fn valid_model_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let folded = trimmed.to_ascii_lowercase();
+    if matches!(folded.as_str(), "none" | "null" | "unknown" | "pending")
+        || folded.ends_with("-cli-default")
+        || folded.contains("_source:")
+    {
+        return false;
+    }
+    !trimmed.contains(['<', '>', '&', '(', ')', '{', '}'])
+}
+
+fn tokens_from_measured(meta: &Map<String, Value>, measured: &Map<String, Value>) -> UsageTokens {
+    let source = meta
+        .get("usage_measurement")
+        .and_then(Value::as_object)
+        .and_then(|block| text(block, "source"))
+        .unwrap_or("unknown");
+    let field = |key: &str| {
+        measured
+            .get(key)
+            .cloned()
+            .filter(|value| value.as_u64().is_some())
+            .unwrap_or_else(|| unknown("measured usage omitted this token field"))
+    };
+    UsageTokens {
+        schema: "vibecrafted.usage.v1".to_string(),
+        unit: "tokens".to_string(),
+        source: source.to_string(),
+        events: measured
+            .get("messages")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        tokens_input: field("input_tokens"),
+        tokens_cached_input: field("cache_read_input_tokens"),
+        tokens_cache_write: field("cache_creation_input_tokens"),
+        tokens_output: field("output_tokens"),
+        tokens_total: field("total_tokens"),
+        semantics: BTreeMap::new(),
+    }
+}
+
+fn price_measured(model: &Value, tokens: &UsageTokens) -> (UsageCost, Vec<String>) {
+    let Some(name) = model.as_str().filter(|name| valid_model_name(name)) else {
+        return (
+            UsageCost {
+                amount: unknown("model not reported by provider stream"),
+                currency: None,
+                unit: Some("USD".to_string()),
+                source: "estimated:ccusage".to_string(),
+            },
+            Vec::new(),
+        );
+    };
+    // A field that is not a count is not zero. Pricing the other fields
+    // would publish a dollar amount beside an unmeasured input.
+    let (Some(input), Some(cache_read), Some(cache_write), Some(output)) = (
+        tokens.tokens_input.as_u64(),
+        tokens.tokens_cached_input.as_u64(),
+        tokens.tokens_cache_write.as_u64(),
+        tokens.tokens_output.as_u64(),
+    ) else {
+        return (
+            UsageCost {
+                amount: unknown("measured usage omitted a priced token field"),
+                currency: None,
+                unit: Some("USD".to_string()),
+                source: "estimated:ccusage".to_string(),
+            },
+            Vec::new(),
+        );
+    };
+    match crate::usage_ccusage::price_base(name, input, cache_read, cache_write, output) {
+        Some(amount) => (
+            UsageCost {
+                amount: json!(amount),
+                currency: Some("USD".to_string()),
+                unit: Some("USD".to_string()),
+                source: "estimated:ccusage".to_string(),
+            },
+            Vec::new(),
+        ),
+        None => (
+            UsageCost {
+                amount: unknown("no price for this model"),
+                currency: None,
+                unit: Some("USD".to_string()),
+                source: "estimated:ccusage".to_string(),
+            },
+            vec![name.to_string()],
+        ),
+    }
 }
 
 fn usage_from(block: Option<&Map<String, Value>>) -> UsageTokens {
@@ -482,7 +740,7 @@ fn totals(runs: &[UsageRun]) -> UsageTotals {
                 .or(run.cost.currency.as_deref())
                 .unwrap_or("USD");
             let sum = result.cost_by_unit.entry(unit.to_string()).or_default();
-            *sum = round_six(*sum + amount);
+            *sum = round_cost(*sum + amount);
         } else {
             result.runs_cost_unknown += 1;
         }
@@ -546,41 +804,54 @@ pub(crate) fn unknown(reason: &str) -> Value {
     json!({"value": "unknown", "reason": reason})
 }
 
-fn round_six(value: f64) -> f64 {
-    (value * 1_000_000.0).round() / 1_000_000.0
+fn round_cost(value: f64) -> f64 {
+    // Six places turns the measured sum 13.9189558 into 13.918956.
+    (value * 1_000_000_000.0).round() / 1_000_000_000.0
 }
 
 fn apply_lazy_telemetry(run: &mut UsageRun, telemetry: &Map<String, Value>) {
-    if let Some(models) = telemetry.get("unpricedModels").and_then(Value::as_array) {
+    let model_name = telemetry
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|name| valid_model_name(name));
+    let usage = telemetry.get("usage").and_then(Value::as_object);
+    let measured_tokens = usage
+        .and_then(|usage| usage.get("tokens_total"))
+        .and_then(Value::as_u64)
+        .is_some_and(|total| total > 0);
+    // A transcript that produced neither a real model nor a positive token
+    // count did not measure a cost. Prose such as `cost_usd: 0.0` must stay
+    // unknown.
+    let accept = model_name.is_some() || measured_tokens;
+    if accept
+        && run.tokens.tokens_total.as_u64().is_none()
+        && let Some(usage) = usage
+    {
+        run.tokens = usage_from(Some(usage));
+    }
+    if accept
+        && run.cost.amount.as_f64().is_none()
+        && let Some(cost) = telemetry.get("cost").and_then(Value::as_object)
+    {
+        run.cost = cost_from(Some(cost));
+    }
+    if accept && let Some(models) = telemetry.get("unpricedModels").and_then(Value::as_array) {
         run.unpriced_models = models
             .iter()
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect();
     }
-    if run.tokens.tokens_total.as_u64().is_none()
-        && let Some(usage) = telemetry.get("usage").and_then(Value::as_object)
-    {
-        run.tokens = usage_from(Some(usage));
-    }
-    if run.cost.amount.as_f64().is_none()
-        && let Some(cost) = telemetry.get("cost").and_then(Value::as_object)
-    {
-        run.cost = cost_from(Some(cost));
-    }
-    if let Some(source) = telemetry
-        .get("telemetry_source")
-        .and_then(Value::as_str)
-        .filter(|source| !source.is_empty())
+    if accept
+        && let Some(source) = telemetry
+            .get("telemetry_source")
+            .and_then(Value::as_str)
+            .filter(|source| !source.is_empty())
     {
         run.telemetry_source = source.to_string();
     }
-    if let Some(model) = telemetry.get("model") {
-        let usable =
-            model.as_str().is_some_and(|text| !text.is_empty()) || model.get("value").is_some();
-        if usable {
-            run.model = model.clone();
-        }
+    if let Some(name) = model_name {
+        run.model = json!(name);
     }
 }
 

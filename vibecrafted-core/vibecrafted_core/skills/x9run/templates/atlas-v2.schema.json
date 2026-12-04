@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vibecrafted Extraction Atlas V2 Input Schema",
+  "type": "object",
+  "required": ["meta", "bands"],
+  "properties": {
+    "meta": {
+      "type": "object",
+      "required": ["project", "title", "subtitle", "hero_heading", "hero_lead", "baseline_ref"],
+      "properties": {
+        "project": { "type": "string" },
+        "title": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "hero_heading": { "type": "string" },
+        "hero_lead": { "type": "string" },
+        "baseline_ref": { "type": "string" },
+        "donor_ref": { "type": "string" },
+        "storage_key": { "type": "string" },
+        "kpis": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["value", "label"],
+            "properties": {
+              "value": { "type": "string" },
+              "label": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "lead": { "type": "string" },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["task", "alias", "target", "local", "policy"],
+            "properties": {
+              "task": { "type": "string" },
+              "alias": { "type": "string" },
+              "env": { "type": "string" },
+              "target": { "type": "string" },
+              "fallback": { "type": "string" },
+              "local": { "type": "string" },
+              "policy": { "type": "string" }
+            }
+          }
+        },
+        "contract_points": { "type": "array", "items": { "type": "string" } },
+        "p0_alert": { "type": "string" }
+      }
+    },
+    "engine_audit": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "lead": { "type": "string" },
+        "strengths_title": { "type": "string" },
+        "strengths": { "type": "array", "items": { "type": "string" } },
+        "limits_title": { "type": "string" },
+        "limits": { "type": "array", "items": { "type": "string" } },
+        "verdict": { "type": "string" }
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "question", "recommendation", "options"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "question": { "type": "string" },
+          "recommendation": { "type": "string" },
+          "options": { "type": "array", "minItems": 2, "items": { "type": "string" } }
+        }
+      }
+    },
+    "bands": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "wave", "slots_rec", "summary", "keep_redesign", "drop", "cuts"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "wave": { "type": "string" },
+          "slots_rec": { "type": "string" },
+          "routing": { "type": "string" },
+          "summary": { "type": "string" },
+          "keep_redesign": { "type": "array", "items": { "type": "string" } },
+          "drop": { "type": "array", "items": { "type": "string" } },
+          "cuts": { "type": "array", "items": { "type": "string" } },
+          "bugs_count": { "type": "integer", "minimum": 0 },
+          "bugs_preview": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}
