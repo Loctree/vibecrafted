@@ -23,9 +23,16 @@ Config priority (first existing standalone file wins, no merging):
 1. `--config PATH`
 2. `X9RUN_CONFIG`
 3. `X9EVAL_CONFIG`
-4. `~/.config/x9run/config.toml`
-5. `~/.config/x9run/x9eval.toml` (backward-compatible user fleet file)
-6. Shipped [config.default.toml](config.default.toml)
+4. `x9run.toml` inside `--plan-dir` (the run's own file)
+5. `~/.config/x9run/config.toml`
+6. `~/.config/x9run/x9eval.toml` (backward-compatible user fleet file)
+7. Shipped [config.default.toml](config.default.toml)
+
+The files under `~/.config/x9run/` are the user's default fleets, shared by every
+run on the machine. An agent that needs other settings never edits them: it copies
+what it needs into `x9run.toml` beside its plans (or passes `--config PATH`), so two
+runs with different settings cannot overwrite each other. With `--manifest`, the
+wave records the path and SHA-256 of the config it used and the resolved slots.
 
 Define custom tiers (`student`, `absolwent`, `magister`, `doktor`, `profesor`, `frontier`, etc.) under `[fleets.<name>].slots` without changing code. Use `--dry-run` to inspect resolved slots and provider availability before launch.
 

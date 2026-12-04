@@ -48,7 +48,7 @@ x9run wave [SELECTION] (--prompt TEXT | --file PATH ... | --plan-dir DIR) [optio
 
 A comma list combines `[fleets]`, `[agents]`, and `agent:model[:effort]` pins (e.g. `magister`, `doktor`, `xai`, `x12`, `claude,codex,agy`, `grok:grok-4.7:xhigh`).
 
-Config priority (standalone file, no merging): `--config PATH` → `X9RUN_CONFIG` → `X9EVAL_CONFIG` → `~/.config/x9run/config.toml` → `~/.config/x9run/x9eval.toml` → [config.default.toml](config.default.toml). Use `--dry-run` to verify slot expansion and provider availability before launch. See [README](README.md).
+Config priority (standalone file, no merging): `--config PATH` → `X9RUN_CONFIG` → `X9EVAL_CONFIG` → `x9run.toml` in `--plan-dir` → `~/.config/x9run/config.toml` → `~/.config/x9run/x9eval.toml` → [config.default.toml](config.default.toml). Never edit the files in `~/.config/x9run/`: they are the user's fleets, shared by every run. Settings for one run go into `x9run.toml` beside its plans; the manifest records the config path and SHA-256. Use `--dry-run` to verify slot expansion and provider availability before launch. See [README](README.md).
 
 ## The 6-Stage Pipeline
 
