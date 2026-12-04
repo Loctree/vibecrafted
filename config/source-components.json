@@ -4,12 +4,12 @@
     "vc-frame": {
       "repository": "https://github.com/Loctree/vc-frame.git",
       "version": "4.6.1",
-      "revision": "4aff54bab448ebbc101b18d8942e260d1e867765"
+      "revision": "ab2ca5e2eee04a072cc2eca0484d96e739afb129"
     },
     "vc-terminal": {
       "repository": "https://github.com/Loctree/vc-terminal.git",
       "version": "0.18.0",
-      "revision": "83df7ac9107ab1a6ef9eef4e8ed8bdf0b7373f8d"
+      "revision": "c095ab1d3f57fb1c59ef55be8c833d3adee964d6"
     }
   }
 }
