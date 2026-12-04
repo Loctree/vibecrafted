@@ -62,11 +62,17 @@ def _sign(key: Path, path: Path) -> None:
     )
 
 
-def _carrier(directory: Path, key: Path, *, platform: str = "linux-x64") -> Path:
+def _carrier(
+    directory: Path,
+    key: Path,
+    *,
+    platform: str = "linux-x64",
+    extra_padding: int = 0,
+) -> Path:
     architecture = "x64" if platform == "linux-x64" else "arm64"
     name = f"Vibecrafted_RuntimePack_4.6.0-20261124-{SOURCE[:8]}-{platform}.tar.gz"
     pack = directory / name
-    provenance = {
+    provenance: dict[str, object] = {
         "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
         "version": "4.6.0",
         "platform": platform,
@@ -78,6 +84,8 @@ def _carrier(directory: Path, key: Path, *, platform: str = "linux-x64") -> Path
             "vc-frame": FRAME,
         },
     }
+    if extra_padding > 0:
+        provenance["padding"] = "x" * extra_padding
     body = json.dumps(provenance).encode()
     with tarfile.open(pack, "w:gz") as archive:
         member = tarfile.TarInfo("VibecraftedRuntime/runtime-pack-provenance.json")
@@ -198,3 +206,24 @@ def test_install_linux_workflow_publishes_x64_and_keeps_arm64_optional():
         "No prebuilt Runtime Pack available for $platform on channel $ref" in installer
     )
     assert 'runtime_pack_unavailable_message "$channel_platform"' in installer
+    # Linux x64 Runtime Pack provenance exceeded 2 MB once 4.6.1 added x9run/x9eval.
+    assert "manifests[0].size > 16_000_000" in installer
+
+
+def test_linux_release_manifest_accepts_over_2mb_provenance_and_caps_at_16mb(
+    tmp_path, signing
+):
+    key, public = signing
+    over_2mb_dir = tmp_path / "over-2mb"
+    over_2mb_dir.mkdir()
+    _carrier(over_2mb_dir, key, extra_padding=2_100_000)
+    manifest = _manifest(over_2mb_dir, public)
+    assert manifest["product"]["platform"] == "linux-x64"
+
+    over_16mb_dir = tmp_path / "over-16mb"
+    over_16mb_dir.mkdir()
+    _carrier(over_16mb_dir, key, extra_padding=16_100_000)
+    with pytest.raises(
+        ValueError, match="missing or ambiguous Runtime Pack provenance"
+    ):
+        _manifest(over_16mb_dir, public)
