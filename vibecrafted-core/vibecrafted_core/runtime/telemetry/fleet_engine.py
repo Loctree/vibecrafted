@@ -1454,6 +1454,11 @@ def _refresh_native_quota_locked(agent: str, store: Path, quota_root: Path) -> b
     cache = _load_json(_cache_path(agent, quota_root))
     paths = discover_files(agent, store) if agent == "codex" else []
     observation = native_quota.collect_agent_quota(agent, paths, _file_cache(cache))
+    if agent != "codex" and not observation.get("windows"):
+        # No new observation: an explicit refresh must not restamp the
+        # projection's `generated_at`, or an old snapshot would pose as fresh.
+        _write_cache(agent, quota_root, cache)
+        return False
     snapshot = _load_json(_quota_path(quota_root))
     if snapshot.get("agent") != agent:
         snapshot = {
@@ -1470,20 +1475,7 @@ def _refresh_native_quota_locked(agent: str, store: Path, quota_root: Path) -> b
         for key in ("fleet_native", "fleet_stale")
         if isinstance(previous, dict) and key in previous
     }
-    if agent == "codex" or observation.get("windows"):
-        snapshot["quota"].update(observation)
-    elif isinstance(previous, dict):
-        for key in (
-            "status",
-            "reason",
-            "windows",
-            "observed_at",
-            "source",
-            "provenance",
-            "scope",
-        ):
-            if key in previous:
-                snapshot["quota"][key] = previous[key]
+    snapshot["quota"].update(observation)
     windows = snapshot["quota"].get("windows")
     snapshot["quota"]["drain"] = native_quota.compute_drain_metrics(
         agent,

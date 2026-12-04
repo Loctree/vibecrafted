@@ -88,6 +88,28 @@ def _git_commit_ts(rel_repo_path: str) -> int | None:
     return int(text) if text.isdigit() else None
 
 
+def _git_last_commit(rel_repo_path: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "log", "-1", "--format=%H", "--", rel_repo_path],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() or None
+
+
+def _changed_since(commit: str, rel_repo_path: str) -> bool:
+    """True when the file's content at HEAD differs from its content at commit."""
+    proc = subprocess.run(
+        ["git", "diff", "--quiet", commit, "HEAD", "--", rel_repo_path],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode != 0
+
+
 def _is_shallow() -> bool:
     proc = subprocess.run(
         ["git", "rev-parse", "--is-shallow-repository"],
@@ -135,7 +157,18 @@ def test_pl_mirror_is_not_older_than_canonical() -> None:
         pl_ts = _git_commit_ts(f"vibecrafted-core/vibecrafted_core/skills/pl/{rel}")
         if en_ts is None or pl_ts is None:
             continue  # untracked yet — coverage/commit flow owns this
-        if en_ts > pl_ts:
+        if en_ts <= pl_ts:
+            continue
+        # A later commit date alone is not staleness: a merge can make an
+        # unchanged canonical file look newer than the mirror translated from
+        # it. The mirror is stale only when the canonical text differs from
+        # what it was at the mirror's own last commit.
+        pl_commit = _git_last_commit(
+            f"vibecrafted-core/vibecrafted_core/skills/pl/{rel}"
+        )
+        if pl_commit is None or _changed_since(
+            pl_commit, f"vibecrafted-core/vibecrafted_core/skills/{rel}"
+        ):
             stale.append(rel)
     assert not stale, (
         "canonical doctrine moved after its PL mirror (refresh the translation "
