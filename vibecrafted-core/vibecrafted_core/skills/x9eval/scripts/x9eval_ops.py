@@ -146,7 +146,7 @@ _MINOR_EMBARGO_RE = re.compile(
 
 # Full forbidden compilation / typechecking / testing / execution commands.
 _MAJOR_EMBARGO_RE = re.compile(
-    r"(?:^|[;&|]\s*)(?:env\s+\S+=\S+\s+)*(?:"
+    r"(?:^|[;&|]\s*)(?:env\s+[^\s=]+=\S+\s+)*(?:"
     r"swift\s+(?:build|test|run)\b"
     r"|swiftc\b"
     r"|xcodebuild\b"
