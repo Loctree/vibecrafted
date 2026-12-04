@@ -11,7 +11,8 @@ dependencies and zero lifecycle hooks.
 1. Land this workflow on the protected `main` branch of `Loctree/vibecrafted`.
    In GitHub, create the `npm-publish` environment. Allow deployments only
    from the branch `main`, require a release reviewer, and disable bypass of
-   protection rules. Keep reviewed changes required on `main`.
+   protection rules. Keep reviewed changes required on `main`. The workflow
+   checks the environment's reviewer and branch policies before granting OIDC.
 2. If the name has never been published, bootstrap it once from the reviewed
    stable tag with the npm maintainer's interactive 2FA. Run
    `npm pack --ignore-scripts` in `distribution/npm` at that tag, inspect the

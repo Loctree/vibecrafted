@@ -212,3 +212,63 @@ def test_publish_packs_main_and_rejects_merged_side_branch_tip(
         assert result.returncode == 1
         assert "first-parent commit on main" in result.stdout
         assert not tarball.exists()
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None or sys.platform == "win32",
+    reason="POSIX Node required for the publish preflight",
+)
+@pytest.mark.parametrize(
+    ("reviewers", "branch", "accepted"),
+    [
+        (None, "main", False),
+        ([], "main", False),
+        ([{}], "release/*", False),
+        ([{}], "main", True),
+    ],
+)
+def test_publish_preflight_requires_a_reviewed_main_environment(
+    tmp_path: Path, reviewers: list[dict] | None, branch: str, accepted: bool
+) -> None:
+    workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["verify-and-pack"]["steps"]
+    recipe = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "Require the npm deployment review gate"
+    )
+    curl = tmp_path / "curl"
+    curl.write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        '  */npm-publish/deployment-branch-policies) printf "%s" "$POLICIES" ;;\n'
+        '  */npm-publish) test -n "$ENVIRONMENT" && printf "%s" "$ENVIRONMENT" ;;\n'
+        "  *) exit 2 ;;\nesac\n"
+    )
+    curl.chmod(0o755)
+    environment = (
+        json.dumps(
+            {
+                "protection_rules": [
+                    {"type": "required_reviewers", "reviewers": reviewers}
+                ]
+            }
+        )
+        if reviewers is not None
+        else ""
+    )
+    policies = json.dumps(
+        {"total_count": 1, "branch_policies": [{"name": branch, "type": "branch"}]}
+    )
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", recipe],
+        env=dict(
+            os.environ,
+            PATH=f"{tmp_path}:{os.environ['PATH']}",
+            ENVIRONMENT=environment,
+            POLICIES=policies,
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) is accepted, result.stdout + result.stderr
