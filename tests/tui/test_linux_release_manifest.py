@@ -160,7 +160,13 @@ def test_wrong_key_and_wrong_repository_are_refused(signing, tmp_path):
     Path(f"{pack}.sig").unlink()
     _sign(key, pack)
     with pytest.raises(ValueError, match="workflow identity"):
-        _manifest(tmp_path, public, repository="Loctree/vibecrafted")
+        _manifest(tmp_path, public, repository="someone/vibecrafted")
+    assert (
+        _manifest(tmp_path, public, repository="Loctree/vibecrafted")["workflow"][
+            "repository"
+        ]
+        == "Loctree/vibecrafted"
+    )
 
 
 def test_install_linux_workflow_publishes_x64_and_keeps_arm64_optional():
