@@ -172,6 +172,11 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          # This job executes the caller-chosen source_sha. setup-uv defaults to a
+          # shared GitHub cache on hosted runners; a dispatch run would save it into
+          # the default-branch scope. Never write that cache from this job.
+          enable-cache: false
 
       - name: Build and sign the exact-source CI carrier
         id: build
@@ -328,6 +333,11 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          # This job executes the caller-chosen source_sha. setup-uv defaults to a
+          # shared GitHub cache on hosted runners; a dispatch run would save it into
+          # the default-branch scope. Never write that cache from this job.
+          enable-cache: false
 
       - name: Download the exact-source Runtime Pack
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -753,6 +763,11 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          # This job executes the caller-chosen source_sha. setup-uv defaults to a
+          # shared GitHub cache on hosted runners; a dispatch run would save it into
+          # the default-branch scope. Never write that cache from this job.
+          enable-cache: false
 
       - name: Install Runtime Pack build prerequisites
         run: |
@@ -868,6 +883,11 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          # This job executes the caller-chosen source_sha. setup-uv defaults to a
+          # shared GitHub cache on hosted runners; a dispatch run would save it into
+          # the default-branch scope. Never write that cache from this job.
+          enable-cache: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
