@@ -130,7 +130,7 @@ def build_manifest(
         if (
             len(manifests) != 1
             or not manifests[0].isfile()
-            or not 0 < manifests[0].size <= 8_000_000
+            or not 0 < manifests[0].size <= 16_000_000
         ):
             raise ValueError("missing or ambiguous Runtime Pack provenance")
         extracted = archive.extractfile(manifests[0])
