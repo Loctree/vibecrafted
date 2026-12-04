@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tomllib
 from argparse import Namespace
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,35 @@ REPO = Path(__file__).resolve().parents[2]
 SKILLS = REPO / "vibecrafted-core/vibecrafted_core/skills"
 SKILL = SKILLS / "vc-intents"
 CLI = SKILL / "scripts/intents_cli.py"
+
+
+class _ScriptBlocks(HTMLParser):
+    """Collect `<script>` elements with a real HTML parser (any case, attributes)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.blocks: list[tuple[dict[str, str | None], str]] = []
+        self._open: tuple[dict[str, str | None], list[str]] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "script":
+            self._open = (dict(attrs), [])
+
+    def handle_data(self, data: str) -> None:
+        if self._open is not None:
+            self._open[1].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script" and self._open is not None:
+            self.blocks.append((self._open[0], "".join(self._open[1])))
+            self._open = None
+
+
+def _script_blocks(html: str) -> list[tuple[dict[str, str | None], str]]:
+    parser = _ScriptBlocks()
+    parser.feed(html)
+    parser.close()
+    return parser.blocks
 
 
 @pytest.fixture
@@ -394,13 +424,19 @@ def test_locale_renders_review_ledger_and_queue_without_translating_evidence(
     ) in queue
     for body in (html, ledger, queue):
         assert quote in body
-    data = re.search(
-        r'<script id="data" type="application/json">(.*?)</script>', html, re.DOTALL
-    )
-    assert json.loads(data.group(1))[0]["quote"] == quote
+    blocks = _script_blocks(html)
+    data = [
+        body
+        for attrs, body in blocks
+        if attrs.get("id") == "data" and attrs.get("type") == "application/json"
+    ]
+    assert len(data) == 1
+    assert json.loads(data[0])[0]["quote"] == quote
     node = shutil.which("node")
     assert node, "Node is required to validate the generated shared review script"
-    script = re.search(r"<script>(.*?)</script>", html, re.DOTALL).group(1)
+    scripts = [body for attrs, body in blocks if not attrs]
+    assert len(scripts) == 1
+    script = scripts[0]
     checked = subprocess.run(
         [node, "--check"], input=script, capture_output=True, text=True, check=False
     )
