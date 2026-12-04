@@ -125,8 +125,8 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" || ( "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$VC_REQUEST_SIGNING" == "true" ) ]]; then
             sign=true
           fi
-          if [[ "$sign" == "true" && "$GITHUB_REPOSITORY" != "vetcoders/vibecrafted" ]]; then
-            echo "product-signed Linux releases run in vetcoders/vibecrafted" >&2
+          if [[ "$sign" == "true" && "$GITHUB_REPOSITORY" != "Loctree/vibecrafted" && "$GITHUB_REPOSITORY" != "vetcoders/vibecrafted" ]]; then
+            echo "product-signed Linux releases run in the product repository" >&2
             exit 1
           fi
           {
@@ -731,8 +731,8 @@ jobs:
           [[ "$VC_REQUEST_TERMINAL" =~ ^[0-9a-f]{40}$ ]] || exit 1
           [[ "$VC_REQUEST_FRAME" =~ ^[0-9a-f]{40}$ ]] || exit 1
           [[ "$VC_REQUEST_ID" =~ ^[0-9a-f]{24}$ ]] || exit 1
-          if [[ "$GITHUB_REPOSITORY" != "vetcoders/vibecrafted" ]]; then
-            echo "product-signed Linux releases run in vetcoders/vibecrafted" >&2
+          if [[ "$GITHUB_REPOSITORY" != "Loctree/vibecrafted" && "$GITHUB_REPOSITORY" != "vetcoders/vibecrafted" ]]; then
+            echo "product-signed Linux releases run in the product repository" >&2
             exit 1
           fi
           {

@@ -1404,6 +1404,48 @@ def test_archive_atomically_replaces_existing_regular_output_only_after_success(
         )
 
 
+def test_archive_ignores_host_metadata_stamped_into_its_own_staging_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finder writes .DS_Store into the staging tree while the archive is built."""
+    _clear_source_provenance_environment(monkeypatch)
+    source = tmp_path / "source"
+    archive_path = tmp_path / "out" / "vibecrafted-9.8.7.tar.gz"
+    _minimal_payload(source)
+    _write_source_provenance(source)
+    copy_included = manifest._copy_included
+
+    def copy_then_stamp(source_root, item, destination, **options):
+        copy_included(source_root, item, destination, **options)
+        parent = destination.parent
+        for directory in (parent, parent.parent, parent.parent.parent):
+            (directory / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+        if destination.is_dir():
+            (destination / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+
+    monkeypatch.setattr(manifest, "_copy_included", copy_then_stamp)
+
+    manifest.create_archive(
+        source,
+        archive_path,
+        root_name="vibecrafted-9.8.7",
+        owner_repo=SOURCE_OWNER_REPO,
+        source_revision=SOURCE_REVISION,
+    )
+
+    with tarfile.open(archive_path, "r:gz") as archive:
+        assert not any(name.endswith(".DS_Store") for name in archive.getnames())
+    # The tolerance ends with the archive: a staged payload still refuses it.
+    payload = tmp_path / "payload"
+    with pytest.raises(manifest.ManifestError, match="forbidden path"):
+        manifest.stage_payload(source, tmp_path / "stamped")
+    monkeypatch.setattr(manifest, "_copy_included", copy_included)
+    manifest.stage_payload(source, payload)
+    (payload / "scripts" / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+    with pytest.raises(manifest.ManifestError, match="forbidden path"):
+        manifest.validate_payload(payload)
+
+
 def test_archive_has_one_safe_root_and_validated_payload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
