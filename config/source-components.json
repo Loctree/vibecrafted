@@ -4,7 +4,7 @@
     "vc-frame": {
       "repository": "https://github.com/Loctree/vc-frame.git",
       "version": "4.6.1",
-      "revision": "ab2ca5e2eee04a072cc2eca0484d96e739afb129"
+      "revision": "f4c61ede1d0a6fd79fc1e9bb54b221433794601e"
     },
     "vc-terminal": {
       "repository": "https://github.com/Loctree/vc-terminal.git",
