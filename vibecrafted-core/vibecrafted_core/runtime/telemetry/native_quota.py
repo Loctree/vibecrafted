@@ -11,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,7 +22,19 @@ MAX_LIMITS = 16
 MAX_RECORD_BYTES = 16 * 1024
 MAX_TAIL_BYTES = 512 * 1024
 STALE_SECONDS = 300
+OMP_HISTORY_STALE_SECONDS = 24 * 3600
 SOURCE = "codex.native.token_count.rate_limits"
+OMP_HISTORY_SOURCE = "omp.agent_db.usage_history"
+
+OMP_PROVIDER_MAP: dict[str, tuple[str, str]] = {
+    "codex": ("openai-codex", "openai"),
+    "claude": ("anthropic", "anthropic"),
+    "cursor": ("cursor", "anysphere"),
+    "copilot": ("github-copilot", "github"),
+    "agy": ("google-antigravity", "google"),
+    "grok": ("xai-oauth", "xai"),
+    "kimi": ("kimi-code", "moonshot"),
+}
 
 
 def _timestamp(value: object) -> float | None:
@@ -356,3 +370,440 @@ def collect_codex(
         "provenance": "native_local_rate_limits",
         "scope": scope,
     }
+
+
+def _omp_db_path(db_path: Path | None = None) -> Path | None:
+    if db_path is not None:
+        return db_path
+    if "VIBECRAFTED_OMP_AGENT_DB" in os.environ:
+        raw = os.environ["VIBECRAFTED_OMP_AGENT_DB"].strip()
+        if not raw or raw.lower() == "none":
+            return None
+        return Path(raw).expanduser()
+    override = os.environ.get("OMP_AGENT_DB", "").strip()
+    if override:
+        if override.lower() == "none":
+            return None
+        return Path(override).expanduser()
+    return Path.home() / ".omp" / "agent" / "agent.db"
+
+
+def _window_minutes_from_label(window_label: str | None, label: str | None) -> int:
+    text = f"{window_label or ''} {label or ''}".lower()
+    if "5 hour" in text or "5h" in text:
+        return 300
+    if "7 day" in text or "weekly" in text:
+        return 10080
+    if "month" in text or "30 day" in text:
+        return 43200
+    if "24 hour" in text or "daily" in text or "1 day" in text:
+        return 1440
+    return 0
+
+
+def _iso_from_epoch(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, tz=UTC).isoformat(timespec="seconds")
+
+
+def _compute_window_burn_rate(
+    conn: sqlite3.Connection,
+    provider: str,
+    account_key: str,
+    limit_id: str,
+    latest_ts_ms: int,
+    latest_used: float,
+    resets_at_s: int | None,
+    window_minutes: int,
+) -> float | None:
+    """Estimate %/hour burn rate from recent usage_history deltas or elapsed window pace."""
+    cutoff_ms = latest_ts_ms - 24 * 3600 * 1000
+    try:
+        rows = conn.execute(
+            """
+            SELECT recorded_at, used_fraction
+            FROM usage_history
+            WHERE provider = ? AND account_key = ? AND limit_id = ?
+              AND used_fraction IS NOT NULL AND recorded_at >= ? AND recorded_at < ?
+            ORDER BY recorded_at ASC
+            LIMIT 64
+            """,
+            (provider, account_key, limit_id, cutoff_ms, latest_ts_ms),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+
+    for rec_ms, prev_used in rows:
+        if prev_used is None:
+            continue
+        dt_hours = (latest_ts_ms - int(rec_ms)) / 3_600_000.0
+        delta_used = latest_used - float(prev_used)
+        if dt_hours >= 0.05 and delta_used > 0.0005:
+            return round((delta_used * 100.0) / dt_hours, 3)
+
+    # Fallback: average pace across elapsed fraction of the active window
+    if resets_at_s and window_minutes > 0 and latest_used >= 0.02:
+        window_seconds = window_minutes * 60
+        window_start_s = resets_at_s - window_seconds
+        elapsed_hours = ((latest_ts_ms / 1000.0) - window_start_s) / 3600.0
+        if elapsed_hours >= 0.25:
+            return round((latest_used * 100.0) / elapsed_hours, 3)
+    return None
+
+
+def collect_omp_usage_history(
+    agent: str,
+    *,
+    db_path: Path | None = None,
+    now: float | None = None,
+) -> dict:
+    """Read-only native quota window projection from local ~/.omp/agent/agent.db usage_history."""
+    mapping = OMP_PROVIDER_MAP.get(agent)
+    if mapping is None:
+        return {
+            "status": "unavailable",
+            "reason": f"No OMP usage_history provider mapping for {agent}",
+            "windows": [],
+            "source": OMP_HISTORY_SOURCE,
+            "provenance": "omp_local_usage_history",
+            "scope": {"pool": agent},
+        }
+    provider, pool = mapping
+    path = _omp_db_path(db_path)
+    if path is None or not path.is_file():
+        return {
+            "status": "unavailable",
+            "reason": "Local OMP usage_history database not present",
+            "windows": [],
+            "source": OMP_HISTORY_SOURCE,
+            "provenance": "omp_local_usage_history",
+            "scope": {"pool": pool},
+        }
+
+    now_s = datetime.now(UTC).timestamp() if now is None else now
+    try:
+        conn = sqlite3.connect(
+            f"file:{path}?mode=ro", uri=True, timeout=1.5, check_same_thread=False
+        )
+    except sqlite3.Error:
+        return {
+            "status": "unavailable",
+            "reason": "Could not open local OMP usage_history database",
+            "windows": [],
+            "source": OMP_HISTORY_SOURCE,
+            "provenance": "omp_local_usage_history",
+            "scope": {"pool": pool},
+        }
+
+    try:
+        rows = conn.execute(
+            """
+            SELECT u.recorded_at, u.account_key, u.email, u.account_id,
+                   u.limit_id, u.label, u.window_label, u.used_fraction,
+                   u.status, u.resets_at
+            FROM usage_history u
+            INNER JOIN (
+                SELECT account_key, limit_id, MAX(recorded_at) AS max_rec
+                FROM usage_history
+                WHERE provider = ?
+                GROUP BY account_key, limit_id
+            ) latest
+              ON u.provider = ?
+             AND u.account_key = latest.account_key
+             AND u.limit_id = latest.limit_id
+             AND u.recorded_at = latest.max_rec
+            ORDER BY u.recorded_at DESC
+            LIMIT 24
+            """,
+            (provider, provider),
+        ).fetchall()
+
+        if not rows:
+            return {
+                "status": "unavailable",
+                "reason": f"No usage_history rows found for {provider}",
+                "windows": [],
+                "source": OMP_HISTORY_SOURCE,
+                "provenance": "omp_local_usage_history",
+                "scope": {"pool": pool},
+            }
+
+        # Deduplicate by (label, window_label) preferring the newest non-expired row.
+        seen_keys: set[tuple[str, str]] = set()
+        windows: list[dict] = []
+        primary_account: str | None = None
+
+        for (
+            recorded_ms,
+            account_key,
+            email,
+            account_id,
+            limit_id,
+            label,
+            window_label,
+            used_fraction,
+            row_status,
+            resets_ms,
+        ) in rows:
+            rec_s = float(recorded_ms) / 1000.0
+            resets_s = int(resets_ms // 1000) if resets_ms else None
+            used = _number(used_fraction)
+            if used is None:
+                # Some rows (e.g. GitHub Copilot monthly status=ok) omit used_fraction.
+                if str(row_status or "").lower() == "ok":
+                    used = 0.0
+                elif str(row_status or "").lower() == "exhausted":
+                    used = 1.0
+                else:
+                    continue
+            used_clamped = max(0.0, min(1.0, used))
+            dedup = (str(label or limit_id), str(window_label or ""))
+            if dedup in seen_keys:
+                continue
+            seen_keys.add(dedup)
+
+            acct = _text(email) or _text(account_id)
+            if primary_account is None and acct:
+                primary_account = acct
+            w_minutes = _window_minutes_from_label(window_label, label)
+            expired = resets_s is not None and resets_s <= now_s
+            age_s = max(0, int(now_s - rec_s))
+            stale = expired or age_s > OMP_HISTORY_STALE_SECONDS
+            burn_pct_h = _compute_window_burn_rate(
+                conn,
+                provider,
+                str(account_key or ""),
+                str(limit_id or ""),
+                int(recorded_ms),
+                used_clamped,
+                resets_s,
+                w_minutes,
+            )
+            remaining = max(0.0, 1.0 - used_clamped)
+            eta_s: int | None = None
+            if burn_pct_h and burn_pct_h > 0 and remaining > 0:
+                eta_s = int((remaining * 100.0 / burn_pct_h) * 3600.0)
+
+            w_scope: dict[str, str] = {"pool": pool}
+            if acct:
+                w_scope["account"] = acct
+            if _text(limit_id):
+                w_scope["limit_id"] = str(limit_id)
+
+            win_label = (
+                f"{label} ({window_label})"
+                if label and window_label and window_label.lower() not in label.lower()
+                else str(label or window_label or limit_id)
+            )
+            windows.append(
+                {
+                    "id": str(limit_id or win_label),
+                    "label": win_label,
+                    "used_ratio": round(used_clamped, 4),
+                    "remaining_ratio": round(remaining, 4),
+                    "window_minutes": w_minutes,
+                    "resets_at": resets_s,
+                    "observed_at": _iso_from_epoch(rec_s),
+                    "source": OMP_HISTORY_SOURCE,
+                    "scope": w_scope,
+                    "age_s": age_s,
+                    "stale": stale,
+                    "burn_rate_pct_per_hour": burn_pct_h,
+                    "eta_exhaustion_seconds": eta_s,
+                }
+            )
+    except sqlite3.Error:
+        return {
+            "status": "unavailable",
+            "reason": "Failed reading local OMP usage_history",
+            "windows": [],
+            "source": OMP_HISTORY_SOURCE,
+            "provenance": "omp_local_usage_history",
+            "scope": {"pool": pool},
+        }
+    finally:
+        conn.close()
+
+    if not windows:
+        return {
+            "status": "unavailable",
+            "reason": f"No usable quota windows in usage_history for {provider}",
+            "windows": [],
+            "source": OMP_HISTORY_SOURCE,
+            "provenance": "omp_local_usage_history",
+            "scope": {"pool": pool},
+        }
+
+    # Prefer non-stale windows if any exist alongside old expired historical ones.
+    fresh_windows = [w for w in windows if not w["stale"]]
+    selected = fresh_windows if fresh_windows else windows[:4]
+    scope: dict[str, str] = {"pool": pool}
+    if primary_account:
+        scope["account"] = primary_account
+    newest_observed = max(
+        selected, key=lambda item: _timestamp(item["observed_at"]) or 0.0
+    )["observed_at"]
+    return {
+        "status": "stale" if all(w["stale"] for w in selected) else "observed",
+        "windows": selected[:6],
+        "observed_at": newest_observed,
+        "source": OMP_HISTORY_SOURCE,
+        "provenance": "omp_local_usage_history",
+        "scope": scope,
+    }
+
+
+def compute_drain_metrics(
+    agent: str,
+    windows: list[dict],
+    *,
+    tokens_recent_24h: int = 0,
+    now: float | None = None,
+) -> dict:
+    """Compute standardized drain state, burn velocity, and routing score for an agent."""
+    now_s = datetime.now(UTC).timestamp() if now is None else now
+    active = [w for w in windows if isinstance(w, dict) and not w.get("stale")]
+    pool_windows = active if active else [w for w in windows if isinstance(w, dict)]
+    burn_tokens_per_hour = round(max(0, tokens_recent_24h) / 24.0, 1)
+
+    if not pool_windows:
+        if tokens_recent_24h >= 100_000_000:
+            state, score, action = "elevated", 62, "prefer_cheap"
+            reason = f"{tokens_recent_24h:,} tokens in 24h (no provider quota window)"
+        elif tokens_recent_24h > 0:
+            state, score, action = "steady", 72, "use"
+            reason = f"{tokens_recent_24h:,} tokens in 24h (local counter only)"
+        else:
+            state, score, action = "idle", 75, "use"
+            reason = "No active drain detected (unmeasured provider window)"
+        return {
+            "state": state,
+            "burn_rate_tokens_per_hour": burn_tokens_per_hour,
+            "burn_rate_pct_per_hour": None,
+            "eta_exhaustion_seconds": None,
+            "routable": True,
+            "routing_score": score,
+            "recommended_action": action,
+            "reason": reason,
+        }
+
+    # Prefer timed subscription windows over auxiliary prepaid/extra-credit buckets
+    # so an exhausted optional add-on (e.g. Cursor prepaid credit) does not mask
+    # a 100%-available primary weekly subscription window.
+    timed = [
+        w
+        for w in pool_windows
+        if (w.get("window_minutes") or 0) > 0
+        or w.get("resets_at") is not None
+        or "prepaid" not in str(w.get("label") or w.get("id") or "").lower()
+    ]
+    eval_windows = timed if timed else pool_windows
+
+    # Tightest window (lowest remaining_ratio) governs draining risk.
+    tightest = min(
+        eval_windows,
+        key=lambda w: float(w.get("remaining_ratio", 1.0)),
+    )
+    remaining = max(0.0, min(1.0, float(tightest.get("remaining_ratio", 1.0))))
+    used_pct = round((1.0 - remaining) * 100.0, 1)
+    burn_pct_h = _number(tightest.get("burn_rate_pct_per_hour"))
+    eta_s = tightest.get("eta_exhaustion_seconds")
+    resets_at = tightest.get("resets_at")
+    hours_to_reset = (
+        max(0.0, (float(resets_at) - now_s) / 3600.0)
+        if isinstance(resets_at, (int, float)) and resets_at > now_s
+        else None
+    )
+
+    if remaining <= 0.01:
+        drain_state = "exhausted"
+        routable = False
+        score = 0
+        action = "hold_until_reset"
+    elif remaining <= 0.10 or (
+        isinstance(eta_s, (int, float))
+        and hours_to_reset is not None
+        and (eta_s / 3600.0) < max(1.0, hours_to_reset * 0.25)
+        and remaining <= 0.25
+    ):
+        drain_state = "critical"
+        routable = True
+        score = max(5, int(remaining * 100))
+        action = "reroute"
+    elif remaining <= 0.25 or (
+        burn_pct_h is not None and burn_pct_h >= 5.0 and remaining <= 0.50
+    ):
+        drain_state = "draining"
+        routable = True
+        score = max(15, int(remaining * 100) + 10)
+        action = "throttle"
+    elif remaining <= 0.50:
+        drain_state = "elevated"
+        routable = True
+        score = max(45, int(remaining * 100) + 15)
+        action = "prefer_cheap"
+    elif remaining < 0.95:
+        drain_state = "steady"
+        routable = True
+        score = min(95, int(remaining * 100))
+        action = "use"
+    else:
+        drain_state = "idle"
+        routable = True
+        score = 98
+        action = "use"
+
+    parts = [f"{used_pct:.0f}% used"]
+    if hours_to_reset is not None:
+        parts.append(f"resets in {hours_to_reset:.1f}h")
+    if burn_pct_h is not None and burn_pct_h > 0:
+        parts.append(f"burn {burn_pct_h:.2f}%/h")
+    if isinstance(eta_s, (int, float)) and eta_s > 0:
+        parts.append(f"ETA {eta_s / 3600.0:.1f}h")
+    if all(w.get("stale") for w in pool_windows):
+        parts.append("stale window")
+        score = max(10, score - 15)
+
+    return {
+        "state": drain_state,
+        "burn_rate_tokens_per_hour": burn_tokens_per_hour,
+        "burn_rate_pct_per_hour": burn_pct_h,
+        "eta_exhaustion_seconds": int(eta_s)
+        if isinstance(eta_s, (int, float))
+        else None,
+        "routable": routable,
+        "routing_score": max(0, min(100, score)),
+        "recommended_action": action,
+        "reason": " · ".join(parts),
+    }
+
+
+def collect_agent_quota(
+    agent: str,
+    paths: list[Path],
+    file_cache: dict,
+    *,
+    db_path: Path | None = None,
+    now: float | None = None,
+) -> dict:
+    """Unified local native quota collector across all agents."""
+    if agent == "codex":
+        native_obs = collect_codex(paths, file_cache, now=now)
+        omp_obs = collect_omp_usage_history("codex", db_path=db_path, now=now)
+        native_ts = _timestamp(native_obs.get("observed_at")) or 0.0
+        omp_ts = _timestamp(omp_obs.get("observed_at")) or 0.0
+        if omp_obs.get("windows") and omp_ts > native_ts:
+            return omp_obs
+        # Enrich Codex native windows with burn-rate from OMP history if available.
+        if native_obs.get("windows") and omp_obs.get("windows"):
+            omp_burn = omp_obs["windows"][0].get("burn_rate_pct_per_hour")
+            if omp_burn is not None:
+                for win in native_obs["windows"]:
+                    if win.get("burn_rate_pct_per_hour") is None:
+                        win["burn_rate_pct_per_hour"] = omp_burn
+                        rem = float(win.get("remaining_ratio", 0.0))
+                        if omp_burn > 0 and rem > 0:
+                            win["eta_exhaustion_seconds"] = int(
+                                (rem * 100.0 / omp_burn) * 3600.0
+                            )
+        return native_obs
+    return collect_omp_usage_history(agent, db_path=db_path, now=now)

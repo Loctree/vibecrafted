@@ -6,6 +6,14 @@
       "bars": [],
       "cost_usd": null,
       "detail": "gemini-3.1-pro-high · stale",
+      "drain": {
+        "burn_rate_tokens_per_hour": 0.0,
+        "reason": "Stale observation; local counters only",
+        "recommended_action": "use",
+        "routable": true,
+        "routing_score": 55,
+        "state": "idle"
+      },
       "headline": "EXHAUSTED",
       "id": "agy",
       "model": "gemini-3.1-pro-high",
@@ -39,6 +47,14 @@
       ],
       "cost_usd": null,
       "detail": "limit 97%",
+      "drain": {
+        "burn_rate_tokens_per_hour": 0.0,
+        "reason": "Unmeasured provider window; local counters active",
+        "recommended_action": "use",
+        "routable": true,
+        "routing_score": 72,
+        "state": "idle"
+      },
       "headline": "97%",
       "id": "claude",
       "model": null,
@@ -65,6 +81,15 @@
       "bars": [],
       "cost_usd": null,
       "detail": "quota exhausted",
+      "drain": {
+        "burn_rate_tokens_per_hour": 0.0,
+        "eta_exhaustion_seconds": 0,
+        "reason": "Provider quota exhausted",
+        "recommended_action": "hold_until_reset",
+        "routable": false,
+        "routing_score": 0,
+        "state": "exhausted"
+      },
       "headline": "EXHAUSTED",
       "id": "codex",
       "model": null,
@@ -90,6 +115,14 @@
       "bars": [],
       "cost_usd": null,
       "detail": "invalid quota JSON: key must be a string at line 1 column 3",
+      "drain": {
+        "burn_rate_tokens_per_hour": 0.0,
+        "reason": "Unreadable quota snapshot",
+        "recommended_action": "prefer_cheap",
+        "routable": true,
+        "routing_score": 50,
+        "state": "idle"
+      },
       "headline": "unreadable",
       "id": "copilot",
       "model": null,
@@ -114,6 +147,14 @@
       "bars": [],
       "cost_usd": null,
       "detail": "usage lives in Cursor cloud · unmeasured quota",
+      "drain": {
+        "burn_rate_tokens_per_hour": 0.0,
+        "reason": "Unmeasured provider window; local counters active",
+        "recommended_action": "use",
+        "routable": true,
+        "routing_score": 72,
+        "state": "idle"
+      },
       "headline": "cloud-only",
       "id": "cursor",
       "model": null,
@@ -139,6 +180,14 @@
       "bars": [],
       "cost_usd": null,
       "detail": "quota exhausted · stale",
+      "drain": {
+        "burn_rate_tokens_per_hour": 0.0,
+        "reason": "Stale observation; local counters only",
+        "recommended_action": "use",
+        "routable": true,
+        "routing_score": 55,
+        "state": "idle"
+      },
       "headline": "EXHAUSTED",
       "id": "grok",
       "model": null,
@@ -164,6 +213,14 @@
       "bars": [],
       "cost_usd": null,
       "detail": "99000.0M tok · unmeasured quota",
+      "drain": {
+        "burn_rate_tokens_per_hour": 4125000000.0,
+        "reason": "Unmeasured provider window; local counters active",
+        "recommended_action": "use",
+        "routable": true,
+        "routing_score": 72,
+        "state": "steady"
+      },
       "headline": "unmeasured",
       "id": "junie",
       "model": null,
@@ -197,6 +254,14 @@
       ],
       "cost_usd": null,
       "detail": "5h —",
+      "drain": {
+        "burn_rate_tokens_per_hour": 0.0,
+        "reason": "Unmeasured provider window; local counters active",
+        "recommended_action": "use",
+        "routable": true,
+        "routing_score": 72,
+        "state": "idle"
+      },
       "headline": "—",
       "id": "kimi",
       "model": "Coding",
@@ -215,6 +280,16 @@
       "state": "unknown",
       "status": "unknown",
       "tokens": null
+    }
+  ],
+  "draining_alerts": [
+    {
+      "agent": "codex",
+      "drain_state": "exhausted",
+      "eta_exhaustion_seconds": 0,
+      "reason": "Provider quota exhausted",
+      "recommended_action": "hold_until_reset",
+      "severity": "blocked"
     }
   ],
   "generated_at": "<generated_at>",

@@ -168,6 +168,7 @@ def python_owned_commands() -> frozenset[str]:
             "control-plane-revalidate",
             "dispatch",
             "doctor",
+            "drain",
             "fork-source",
             "fork-session",
             "frame",
@@ -176,6 +177,7 @@ def python_owned_commands() -> frozenset[str]:
             "reap",
             "receipt",
             "reinstall",
+            "route",
             "session-source",
             "sessions",
             "settle",
@@ -526,6 +528,38 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sessions_cmd.add_argument("--limit", type=int, default=20)
     sessions_cmd.add_argument("--json", action="store_true")
+    route_p = sub.add_parser(
+        "route",
+        help="quota-aware fleet routing recommendation and draining alerts",
+    )
+    route_p.add_argument(
+        "--task-class",
+        default="medium",
+        choices=("light", "medium", "heavy", "architect"),
+        help="task weight class for headroom-aware agent ranking",
+    )
+    route_p.add_argument(
+        "--candidates",
+        default="",
+        help="comma-separated allowlist of candidate agents",
+    )
+    route_p.add_argument(
+        "--exclude",
+        default="",
+        help="comma-separated agents to exclude from routing",
+    )
+    route_p.add_argument(
+        "--refresh",
+        action="store_true",
+        help="request fresh provider quota refresh before ranking",
+    )
+    route_p.add_argument("--json", action="store_true")
+    drain_p = sub.add_parser(
+        "drain",
+        help="automated quota draining status and burn-rate alerts across all providers",
+    )
+    drain_p.add_argument("--refresh", action="store_true")
+    drain_p.add_argument("--json", action="store_true")
     config = sub.add_parser(
         "config",
         help="product configuration ownership and explicit shell onboarding",
@@ -3062,6 +3096,67 @@ def main(argv: Sequence[str] | None = None) -> int:
             for item in sessions_payload.get("sessions") or []:
                 print(
                     f"{item.get('agent', '')}\t{item.get('session_id', '')}\t{item.get('title', '')}"
+                )
+        return 0
+    if args.command == "route":
+        from .routing import evaluate_fleet_routing
+
+        candidates = [
+            item.strip()
+            for item in str(args.candidates or "").split(",")
+            if item.strip()
+        ] or None
+        exclude = [
+            item.strip() for item in str(args.exclude or "").split(",") if item.strip()
+        ] or None
+        decision = evaluate_fleet_routing(
+            task_class=args.task_class,
+            candidates=candidates,
+            exclude=exclude,
+            refresh=bool(args.refresh),
+        )
+        if args.json:
+            print(json.dumps(decision, ensure_ascii=False, indent=2))
+        else:
+            rec = decision.get("recommended_agent") or "none"
+            chain = " -> ".join(decision.get("fallback_chain") or []) or "none"
+            print(f"recommended: {rec} (task_class={decision['task_class']})")
+            print(f"fallback_chain: {chain}")
+            for alert in decision.get("draining_alerts") or []:
+                print(
+                    f"DRAIN [{alert['severity'].upper()}] {alert['agent']}: "
+                    f"{alert['reason']} -> {alert['recommended_action']}"
+                )
+            for cand in decision.get("candidates") or []:
+                rem = (
+                    f"{cand['remaining_ratio'] * 100:.0f}% left"
+                    if cand.get("remaining_ratio") is not None
+                    else "unmeasured"
+                )
+                print(
+                    f"  {cand['agent']:<8} score={cand['routing_score']:>3} "
+                    f"drain={cand['drain_state']:<9} {rem:<12} {cand['reason']}"
+                )
+        return 0
+    if args.command == "drain":
+        from .routing import drain_report
+
+        report = drain_report(refresh=bool(args.refresh))
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            alerts = report.get("draining_alerts") or []
+            print(f"draining_alerts: {len(alerts)}")
+            for alert in alerts:
+                print(
+                    f"  [{alert['severity'].upper()}] {alert['agent']}: "
+                    f"{alert['reason']} -> {alert['recommended_action']}"
+                )
+            for row in report.get("agents") or []:
+                d = row["drain"]
+                print(
+                    f"  {row['agent']:<8} state={d['state']:<9} "
+                    f"score={d['routing_score']:>3} action={d['recommended_action']:<16} {d['reason']}"
                 )
         return 0
     if args.command == "message":
