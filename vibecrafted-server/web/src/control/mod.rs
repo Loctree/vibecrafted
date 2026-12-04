@@ -168,6 +168,7 @@ pub mod api {
             .route("/api/control/caretaker", get(caretaker))
             .route("/api/control/observability", get(observability))
             .route("/api/usage/quota", get(quota))
+            .route("/api/usage/routing", get(super::quota::routing))
             .route("/api/usage", get(usage))
             .layer(Extension(pace))
             .layer(Extension(plane))
