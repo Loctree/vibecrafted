@@ -324,14 +324,23 @@ def _minimal_v2_source(
 
 
 def _run_with_tty(
-    command: str, *, response: str | None = None, timeout: float = 10.0
+    command: str,
+    *,
+    response: str | None = None,
+    followup_responses: tuple[tuple[str, str], ...] = (),
+    timeout: float = 10.0,
 ) -> tuple[int, str]:
     pid, fd = pty.fork()
     if pid == 0:
         os.execlp("bash", "bash", "-lc", command)
 
     output = bytearray()
-    sent_response = response is None
+    responses = iter(
+        ((("Proceed? [y/N]", response),) if response is not None else ())
+        + followup_responses
+    )
+    pending = next(responses, None)
+    prompt_offset = 0
     deadline = time.monotonic() + timeout
     wait_status: int | None = None
 
@@ -361,9 +370,13 @@ def _run_with_tty(
             continue
 
         output.extend(chunk)
-        if not sent_response and b"Proceed? [y/N]" in output:
-            os.write(fd, f"{response}\n".encode())
-            sent_response = True
+        if pending is not None:
+            prompt, answer = pending
+            found = output.find(prompt.encode(), prompt_offset)
+            if found >= 0:
+                os.write(fd, f"{answer}\n".encode())
+                prompt_offset = found + len(prompt.encode())
+                pending = next(responses, None)
 
     while True:
         try:
@@ -1331,6 +1344,7 @@ def test_install_sh_attended_pipe_requires_explicit_yes_before_staging(
             f"export HOME={shlex.quote(str(home))}",
             f"export XDG_CONFIG_HOME={shlex.quote(str(home / '.config'))}",
             f"export VIBECRAFTED_HOME={shlex.quote(str(home / '.vibecrafted'))}",
+            "unset CI VIBECRAFTED_INSTALL_NONINTERACTIVE",
             "export PATH=/usr/bin:/bin:/usr/sbin:/sbin",
             (
                 f"printf '' | bash {shlex.quote(str(INSTALL_SH))}"
