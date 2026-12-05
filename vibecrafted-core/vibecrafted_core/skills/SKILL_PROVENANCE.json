@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-04",
+  "generated_at": "2026-12-05",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5556,6 +5556,7 @@
         ],
         "scripts/atlas_gen.py": [
           "06f876fd604c15bdbfa44873d26c05115b25c4e2",
+          "5a2c1f351fcd145f8dd4ca56242c95e2e9fcb951",
           "c1b17c93251933bc10826af8a0af620b2d6376fc",
           "f274db5487edabab9556f9e496a97e742da80b77"
         ],
@@ -5577,6 +5578,7 @@
           "d48c9e438bb52741866fb83c44a8ef9773dda59b"
         ],
         "tests/test_atlas_gen.py": [
+          "0562889801cf9fa4d80d0d6d1b59a39cd981b489",
           "568d851da8251ffba4eec3d29041dcd8e77e4b88",
           "94b9623ba5017423a38e31d9b16dc642f85559f9",
           "c590c22da4202c6a907ed6b73b9dbd4315b22938"
