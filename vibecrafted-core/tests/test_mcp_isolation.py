@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from vibecrafted_core.mcp_isolation import prepare_isolated_mcp, validate_mcp_config
 
-_SECRET = "private-worker-token-never-in-argv"
+_PRIVATE_CANARY = "private-worker-canary-never-in-argv"
 
 
 def _profile(path: Path, servers: dict | None = None) -> Path:
@@ -24,7 +24,7 @@ def _profile(path: Path, servers: dict | None = None) -> Path:
                     "private-mock": {
                         "type": "http",
                         "url": "https://mock.example/mcp",
-                        "headers": {"Authorization": "Bearer " + _SECRET},
+                        "headers": {"Authorization": "Bearer " + _PRIVATE_CANARY},
                     }
                 }
             }
@@ -133,7 +133,7 @@ url = "https://inherited.example"
     assert set(config["mcp_servers"]) == {"private-mock"}
     assert (
         config["mcp_servers"]["private-mock"]["http_headers"]["Authorization"]
-        == "Bearer " + _SECRET
+        == "Bearer " + _PRIVATE_CANARY
     )
     assert config["model"] == "pinned-model"
     assert config["model_provider"] == "private-provider"
@@ -175,7 +175,7 @@ def test_agy_native_gemini_dir_excludes_registry_without_home_or_auth_copy(
     assert set(payload["mcpServers"]) == {"private-mock"}
     assert payload["mcpServers"]["private-mock"] == {
         "serverUrl": "https://mock.example/mcp",
-        "headers": {"Authorization": "Bearer " + _SECRET},
+        "headers": {"Authorization": "Bearer " + _PRIVATE_CANARY},
         "disabled": False,
     }
     assert not (gemini / "jetski-standalone-oauth-token").exists()
@@ -187,15 +187,15 @@ def test_agy_native_gemini_dir_excludes_registry_without_home_or_auth_copy(
 
 
 @pytest.mark.parametrize("agent", ["claude", "codex", "agy"])
-def test_secret_only_in_private_profile_not_argv_receipt_or_repr(
+def test_canary_only_in_private_profile_not_argv_receipt_or_repr(
     tmp_path: Path, agent: str
 ) -> None:
     result = _prepare(tmp_path, agent)
-    assert _SECRET not in json.dumps(result.command)
-    assert _SECRET not in json.dumps(result.receipt)
-    assert _SECRET not in repr(result)
+    assert _PRIVATE_CANARY not in json.dumps(result.command)
+    assert _PRIVATE_CANARY not in json.dumps(result.receipt)
+    assert _PRIVATE_CANARY not in repr(result)
     config = Path(result.receipt["config_path"])
-    assert _SECRET in config.read_text()
+    assert _PRIVATE_CANARY in config.read_text()
     assert result.receipt["server_names"] == ["private-mock"]
     assert result.receipt["sha256"] == hashlib.sha256(config.read_bytes()).hexdigest()
     assert stat.S_IMODE(config.stat().st_mode) == 0o600
@@ -216,18 +216,18 @@ def test_secret_only_in_private_profile_not_argv_receipt_or_repr(
 @pytest.mark.parametrize(
     "contents",
     [
-        "not-json-private-worker-token-never-in-argv",
+        "not-json-private-worker-canary-never-in-argv",
         "[]",
         "{}",
         '{"mcpServers":[]}',
-        '{"mcpServers":{},"extra":"private-worker-token-never-in-argv"}',
+        '{"mcpServers":{},"extra":"private-worker-canary-never-in-argv"}',
         '{"mcpServers":{},"mcpServers":{}}',
         '{"mcpServers":{"bad.name":{"type":"http","url":"https://mock.example"}}}',
         '{"mcpServers":{"mock":{"type":"stdio","command":"echo"}}}',
         '{"mcpServers":{"mock":{"type":"http","url":"https://mock.example","oauth":{}}}}',
         '{"mcpServers":{"mock":{"type":"http","url":"https://mock.example","headers":{"Authorization":4}}}}',
         '{"mcpServers":{"mock":{"type":"http","url":"https://mock.example","headers":{"X-Test":"${SECRET}"}}}}',
-        '{"mcpServers":{"mock":{"type":"http","url":"https://user:private-worker-token-never-in-argv@mock.example"}}}',
+        '{"mcpServers":{"mock":{"type":"http","url":"https://user:private-worker-canary-never-in-argv@mock.example"}}}',
     ],
 )
 def test_malformed_profiles_fail_closed_before_private_files_created(
@@ -244,13 +244,13 @@ def test_malformed_profiles_fail_closed_before_private_files_created(
             run_dir=run,
             environment={"HOME": str(tmp_path)},
         )
-    assert _SECRET not in str(error.value)
+    assert _PRIVATE_CANARY not in str(error.value)
     assert not run.exists()
 
 
 def test_missing_and_unsupported_profiles_have_sanitized_errors(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="readable"):
-        validate_mcp_config(tmp_path / (_SECRET + ".json"), agent="claude")
+        validate_mcp_config(tmp_path / (_PRIVATE_CANARY + ".json"), agent="claude")
     profile = _profile(tmp_path / "input.json")
     with pytest.raises(ValueError, match="unsupported"):
         validate_mcp_config(profile, agent="junie")
@@ -334,10 +334,10 @@ def test_malformed_native_routing_is_not_silently_discarded(tmp_path: Path) -> N
     home = tmp_path / "home"
     source = home / ".codex"
     source.mkdir(parents=True)
-    (source / "config.toml").write_text("bad syntax " + _SECRET)
+    (source / "config.toml").write_text("bad syntax " + _PRIVATE_CANARY)
     with pytest.raises(ValueError, match="routing") as error:
         _prepare(tmp_path, "codex", environment={"HOME": str(home)})
-    assert _SECRET not in str(error.value)
+    assert _PRIVATE_CANARY not in str(error.value)
 
 
 def test_keyring_only_codex_auth_is_explicitly_refused_not_silently_lost(
@@ -414,7 +414,7 @@ def test_continuation_refuses_changed_consumed_registry_without_resetting_sessio
     if change == "missing":
         native.unlink()
     elif change == "malformed":
-        native.write_text("malformed " + _SECRET)
+        native.write_text("malformed " + _PRIVATE_CANARY)
     elif agent == "codex":
         contents = native.read_text()
         if change == "additional-server":
@@ -430,7 +430,7 @@ def test_continuation_refuses_changed_consumed_registry_without_resetting_sessio
         elif change == "wrong-type":
             contents = contents.replace('"enabled" = true', '"enabled" = 1')
         else:
-            contents = contents.replace(_SECRET, "unexpected-auth")
+            contents = contents.replace(_PRIVATE_CANARY, "unexpected-auth")
         native.write_text(contents)
     else:
         contents = json.loads(native.read_text())
@@ -458,7 +458,7 @@ def test_continuation_refuses_changed_consumed_registry_without_resetting_sessio
             run_dir=tmp_path / "continuation",
             environment={"HOME": str(tmp_path / "real-home")},
         )
-    assert _SECRET not in str(error.value)
+    assert _PRIVATE_CANARY not in str(error.value)
     assert state.read_text() == "existing-native-session"
     assert provider_state.read_text() == "existing-provider-auth-state"
     assert (profile_dir / "config.json").read_bytes() == frozen

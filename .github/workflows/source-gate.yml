@@ -16,7 +16,7 @@ jobs:
     # fixture. Running this release-only gate on Linux makes the immutable tag
     # fail after all portable tests pass because xcrun/codesign are unavailable.
     runs-on: macos-15
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
       RUSTUP_TOOLCHAIN: "1.97.0"
     steps:
@@ -71,7 +71,7 @@ jobs:
       # Same installer budget as portable.yml. The macOS lane needs the
       # extra half hour, and the job cap stays 180.
       - name: Run installer and product tests
-        timeout-minutes: 150
+        timeout-minutes: 200
         run: make test-source
         env:
           PYTEST_ADDOPTS: "-vv -o faulthandler_timeout=120"

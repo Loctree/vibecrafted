@@ -38,6 +38,35 @@ SCHEMA_PATH = (
 )
 
 
+@pytest.mark.parametrize(
+    ("version_line", "accepted"),
+    [
+        (b"vc-terminal 4.6.1 (4e3c5c02)", True),
+        (b"alacritty 0.18.0 (c095ab1d)", True),
+        (b"vc-terminal 4.6.1", True),
+        (b"unrelated executable (alacritty)", False),
+        (b"vc-terminal 4.6.1\nextra output", False),
+    ],
+)
+def test_bundled_console_probe_checks_terminal_version_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version_line: bytes, accepted: bool
+) -> None:
+    scenario = Namespace(launchers=tmp_path)
+
+    def command(_scenario, argv):
+        assert argv == [scenario.launchers / "vc-terminal", "--version"]
+        return subprocess.CompletedProcess(argv, 0, stdout=version_line + b"\n")
+
+    monkeypatch.setattr(contract, "_scenario_command", command)
+    if accepted:
+        assert contract._scenario_bundled_console(scenario) == {
+            "bundled_console_reachable": version_line
+        }
+    else:
+        with pytest.raises(RuntimeError, match="did not identify its terminal host"):
+            contract._scenario_bundled_console(scenario)
+
+
 @pytest.mark.parametrize("tab_name", ["Launchpad", "Start here"])
 def test_onboarding_probe_requires_launchpad_layout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tab_name: str
