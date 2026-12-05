@@ -45,8 +45,18 @@ def test_env_allowlist_preserves_x9bus_launch_ticket() -> None:
     assert "UNRELATED_SECRET" not in filtered
 
 
+@pytest.mark.parametrize(
+    ("terminal_line", "terminal_version"),
+    [
+        ("alacritty 0.18.0 (c095ab1d)\n", "0.18.0"),
+        ("vc-terminal 4.6.1 (4e3c5c02)\n", "4.6.1"),
+    ],
+)
 def test_external_products_capabilities_reads_build_info_background_cols(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    terminal_line: str,
+    terminal_version: str,
 ) -> None:
     fake_frame = tmp_path / "vc-frame"
     fake_frame.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -71,7 +81,7 @@ def test_external_products_capabilities_reads_build_info_background_cols(
                 ),
             )
         if argv[0] == str(fake_term) and argv[1] == "--version":
-            return SimpleNamespace(returncode=0, stdout="vc-terminal 0.18.0\n")
+            return SimpleNamespace(returncode=0, stdout=terminal_line)
         return SimpleNamespace(returncode=1, stdout="")
 
     monkeypatch.setattr(external_products.subprocess, "run", _fake_run)
@@ -80,7 +90,7 @@ def test_external_products_capabilities_reads_build_info_background_cols(
     assert caps["vc-frame"]["version"] == "4.6.1+g1234abcd"
     assert caps["vc-frame"]["background_cols_default"] == 120
     assert caps["vc-terminal"]["available"] is True
-    assert caps["vc-terminal"]["version"] == "0.18.0"
+    assert caps["vc-terminal"]["version"] == terminal_version
 
 
 def test_workflow_capabilities_advertises_ticket_handoff_and_headless(

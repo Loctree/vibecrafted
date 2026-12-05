@@ -38,6 +38,29 @@ RAW_LATEX_PATTERNS = (
     r"\\implies\b",
 )
 
+# Inline script blocks: any case, optional attributes, and an end tag that may
+# carry trailing whitespace (`</script >`), as the HTML parser accepts them.
+SCRIPT_BLOCK_PATTERN = re.compile(
+    r"<script\b([^>]*)>([\s\S]*?)</script\s*>", re.IGNORECASE
+)
+_SCRIPT_SRC_ATTR = re.compile(r"\bsrc\s*=", re.IGNORECASE)
+_SCRIPT_TYPE_ATTR = re.compile(r"""\btype\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
+
+
+def _is_inline_javascript(attrs: str, body: str) -> bool:
+    """True when a script block is inline JS that `node --check` can parse."""
+    if _SCRIPT_SRC_ATTR.search(attrs) or not body.strip():
+        return False
+    kind = _SCRIPT_TYPE_ATTR.search(attrs)
+    if kind is None:
+        return True
+    return kind.group(1).lower() in {
+        "module",
+        "text/javascript",
+        "application/javascript",
+    }
+
+
 EXTERNAL_ASSET_PATTERN = re.compile(
     r"""(?:src|href)\s*=\s*["']https?://|@import\s+url\(\s*["']?https?://""",
     re.IGNORECASE,
@@ -325,7 +348,7 @@ def validate_html_content(html_text: str) -> dict[str, Any]:
         )
 
     # Check raw LaTeX leaks outside <script>
-    no_script = re.sub(r"<script>[\s\S]*?</script>", "", html_text)
+    no_script = SCRIPT_BLOCK_PATTERN.sub("", html_text)
     leaked_latex = [pat for pat in RAW_LATEX_PATTERNS if re.search(pat, no_script)]
     if leaked_latex:
         errors.append(f"Raw LaTeX leaked into rendered HTML: {leaked_latex}")
@@ -334,7 +357,11 @@ def validate_html_content(html_text: str) -> dict[str, Any]:
         if f'data-shade="{shade}"' not in html_text:
             errors.append(f"Missing required mineral shade: {shade}")
 
-    scripts = re.findall(r"<script>([\s\S]*?)</script>", html_text)
+    scripts = [
+        body
+        for attrs, body in SCRIPT_BLOCK_PATTERN.findall(html_text)
+        if _is_inline_javascript(attrs, body)
+    ]
     js_checked = False
     if scripts:
         node = shutil.which("node")

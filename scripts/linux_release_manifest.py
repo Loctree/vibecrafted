@@ -23,6 +23,9 @@ _PLATFORMS = {
     "linux-x64": "x64",
     "linux-arm64": "arm64",
 }
+# Same rule as windows_release_manifest.py: the product repository moved from
+# vetcoders to Loctree, and a receipt binds the repository the workflow ran in.
+PRODUCT_REPOSITORIES = frozenset({"Loctree/vibecrafted", "vetcoders/vibecrafted"})
 _GATES = {
     "linux-x64": {"ubuntu_native": "success", "debian_12": "success"},
     "linux-arm64": {"native_install": "success"},
@@ -82,7 +85,7 @@ def build_manifest(
     for value in (source_sha, terminal_sha, frame_sha, controller_sha):
         if not _SHA.fullmatch(value):
             raise ValueError("release revisions must be full lowercase Git SHAs")
-    if repository != "vetcoders/vibecrafted" or run_id < 1 or run_attempt < 1:
+    if repository not in PRODUCT_REPOSITORIES or run_id < 1 or run_attempt < 1:
         raise ValueError("invalid workflow identity")
     if not re.fullmatch(r"[0-9a-f]{24}", request_id):
         raise ValueError("release request_id must be 24 lowercase hex characters")
@@ -127,7 +130,7 @@ def build_manifest(
         if (
             len(manifests) != 1
             or not manifests[0].isfile()
-            or not 0 < manifests[0].size <= 8_000_000
+            or not 0 < manifests[0].size <= 16_000_000
         ):
             raise ValueError("missing or ambiguous Runtime Pack provenance")
         extracted = archive.extractfile(manifests[0])

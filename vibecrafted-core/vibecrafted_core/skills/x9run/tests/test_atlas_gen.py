@@ -124,6 +124,29 @@ class TestAtlasGen(unittest.TestCase):
         self.assertFalse(res_latex["ok"])
         self.assertTrue(any("LaTeX" in e for e in res_latex["errors"]))
 
+    def test_script_block_pattern_is_case_attribute_and_end_tag_tolerant(self) -> None:
+        shades = (
+            'data-shade="travertine" data-shade="limestone" '
+            'data-shade="soft-graphite" data-shade="warm-charcoal"'
+        )
+        for opening, closing in (
+            ("<script>", "</script>"),
+            ("<SCRIPT>", "</SCRIPT>"),
+            ('<script type="module">', "</script >"),
+            ("<ScRiPt\n>", "</script\t>"),
+        ):
+            # A LaTeX-looking string inside a script must not count as a leak.
+            doc = f"<div {shades}>{opening}var a = '\\frac{{1}}{{2}}';{closing}</div>"
+            res = atlas_gen.validate_html_content(doc)
+            self.assertFalse(
+                any("LaTeX" in e for e in res["errors"]), (opening, closing, res)
+            )
+        # Non-JS typed blocks are skipped by the node syntax check.
+        json_doc = (
+            f'<div {shades}><script type="application/json">{{"a": 1}}</script></div>'
+        )
+        self.assertFalse(atlas_gen.validate_html_content(json_doc)["errors"])
+
     def test_validate_cli_subcommand_writes_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)

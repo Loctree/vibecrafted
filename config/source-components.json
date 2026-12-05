@@ -8,8 +8,8 @@
     },
     "vc-terminal": {
       "repository": "https://github.com/Loctree/vc-terminal.git",
-      "version": "0.18.0",
-      "revision": "c095ab1d3f57fb1c59ef55be8c833d3adee964d6"
+      "version": "4.6.1",
+      "revision": "4e3c5c02e739bc4d3640b2f25e17e4db644f8006"
     }
   }
 }

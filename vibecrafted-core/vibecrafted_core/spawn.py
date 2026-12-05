@@ -5430,7 +5430,15 @@ _TIMESTAMPED_MODEL_PATTERN = re.compile(
     r"(?m)^[^\S\r\n]*\[[0-9]{2}:[0-9]{2}:[0-9]{2}\]\s+model:[ \t]*([^\r\n]*)$",
     re.IGNORECASE,
 )
-_MODEL_OBJECT_KEYS = ("model", "model_id", "modelId", "model_name", "modelName")
+_MODEL_OBJECT_KEYS = (
+    "model",
+    "model_id",
+    "modelId",
+    "model_name",
+    "modelName",
+    "primaryModelId",
+    "current_model_id",
+)
 # `cost_usd` is a total only when it is a JSON key. The YAML footer this
 # runtime writes (`cost_usd: 0.03`) is not a provider cost.
 _COST_TOTAL_KEYS = ("total_cost_usd", "totalCostUsd", "total_cost", "cost_usd")

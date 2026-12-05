@@ -3754,9 +3754,15 @@ def _scenario_bundled_console(
     result = _scenario_command(
         scenario, [scenario.launchers / "vc-terminal", "--version"]
     )
-    if b"alacritty" not in result.stdout.lower():
+    version_line = result.stdout.strip()
+    # macOS can resolve an independently installed, compatible legacy terminal.
+    if not re.fullmatch(
+        rb"(?:vc-terminal|alacritty) [0-9]+\.[0-9]+\.[0-9]+"
+        rb"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?: \([0-9a-f]{4,40}\))?",
+        version_line,
+    ):
         raise RuntimeError("bundled console did not identify its terminal host")
-    return {"bundled_console_reachable": result.stdout.strip()}
+    return {"bundled_console_reachable": version_line}
 
 
 _WORKSHOP_ROUTE_TIMEOUT = 20.0
