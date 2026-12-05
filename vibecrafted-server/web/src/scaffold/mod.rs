@@ -5,8 +5,8 @@ pub mod api {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
-    use axum::extract::{Form, Query};
-    use axum::http::{StatusCode, header};
+    use axum::extract::{DefaultBodyLimit, Form, Query};
+    use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::{Html, IntoResponse, Response};
     use axum::routing::{get, post};
     use axum::{Json, Router};
@@ -16,6 +16,7 @@ pub mod api {
         ScaffoldStatusPatch, ScaffoldWorkspace, vibecrafted_home,
     };
     use serde::Deserialize;
+    use serde::de::DeserializeOwned;
 
     use crate::chrome::{ServerDocument, ServerSection, render_document};
 
@@ -83,6 +84,9 @@ pub mod api {
         reviewable: bool,
     }
 
+    // Keep the existing 2 MiB limit even if an enclosing router allows larger bodies.
+    const ACTION_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
     pub fn scaffold_routes() -> Router<leptos::config::LeptosOptions> {
         Router::<leptos::config::LeptosOptions>::new()
             .route("/scaffold", get(editor))
@@ -96,8 +100,14 @@ pub mod api {
             .route("/api/scaffold/changes", get(changes))
             .route("/api/scaffold/artifact", post(save_artifact))
             .route("/api/scaffold/checkpoint", post(save_checkpoint))
-            .route("/api/scaffold/status", post(save_status))
-            .route("/api/scaffold/dispatch", post(dispatch_plan))
+            .route(
+                "/api/scaffold/status",
+                post(save_status).layer(DefaultBodyLimit::max(ACTION_BODY_LIMIT)),
+            )
+            .route(
+                "/api/scaffold/dispatch",
+                post(dispatch_plan).layer(DefaultBodyLimit::max(ACTION_BODY_LIMIT)),
+            )
     }
 
     async fn editor(Query(mut query): Query<ScaffoldQuery>) -> impl IntoResponse {
@@ -275,35 +285,35 @@ pub mod api {
         )
     }
 
-    async fn save_status(headers: axum::http::HeaderMap, body: String) -> impl IntoResponse {
+    fn decode_scaffold_action<T: DeserializeOwned>(
+        headers: &HeaderMap,
+        body: &str,
+    ) -> Result<(T, bool), (StatusCode, Json<serde_json::Value>)> {
         let is_json = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|ct| ct.contains("application/json"))
             .unwrap_or(false);
 
-        let form: SaveStatusForm = if is_json {
-            match serde_json::from_str(&body) {
-                Ok(form) => form,
-                Err(error) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": error.to_string() })),
-                    )
-                        .into_response();
-                }
-            }
+        let form = if is_json {
+            Json::<T>::from_bytes(body.as_bytes())
+                .map(|Json(form)| form)
+                .map_err(|error| error.body_text())
         } else {
-            match serde_urlencoded::from_str(&body) {
-                Ok(form) => form,
-                Err(error) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": error.to_string() })),
-                    )
-                        .into_response();
-                }
-            }
+            serde_urlencoded::from_str(body).map_err(|error| error.to_string())
+        };
+        form.map(|form| (form, is_json)).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+        })
+    }
+
+    async fn save_status(headers: HeaderMap, body: String) -> impl IntoResponse {
+        let (form, is_json) = match decode_scaffold_action::<SaveStatusForm>(&headers, &body) {
+            Ok(action) => action,
+            Err(error) => return error.into_response(),
         };
 
         let store = ScaffoldArtifactStore::new(vibecrafted_home());
@@ -344,34 +354,10 @@ pub mod api {
     const DISPATCH_BOOTSTRAP: &str =
         "from vibecrafted_core.cli import main; import sys; raise SystemExit(main(sys.argv[1:]))";
 
-    async fn dispatch_plan(headers: axum::http::HeaderMap, body: String) -> impl IntoResponse {
-        let is_json = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(|content_type| content_type.contains("application/json"))
-            .unwrap_or(false);
-        let form: DispatchForm = if is_json {
-            match serde_json::from_str(&body) {
-                Ok(form) => form,
-                Err(error) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": error.to_string() })),
-                    )
-                        .into_response();
-                }
-            }
-        } else {
-            match serde_urlencoded::from_str(&body) {
-                Ok(form) => form,
-                Err(error) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": error.to_string() })),
-                    )
-                        .into_response();
-                }
-            }
+    async fn dispatch_plan(headers: HeaderMap, body: String) -> impl IntoResponse {
+        let (form, _) = match decode_scaffold_action::<DispatchForm>(&headers, &body) {
+            Ok(action) => action,
+            Err(error) => return error.into_response(),
         };
 
         let store = ScaffoldArtifactStore::new(vibecrafted_home());
