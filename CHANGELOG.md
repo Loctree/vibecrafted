@@ -5,6 +5,47 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [4.6.1] - 2026-12-05
+
+### Changed
+
+- This runtime pins vc-frame 4.6.1.
+- Costs & usage has new charts and scales, live quota for several providers,
+  drain alerts and a routing advisor.
+- Launch receipts and the MCP tool hints name the next commands to run.
+- Every workflow help that shows `--model` also shows `--effort`.
+- `x9run` and `x9eval` run under their own names in Activity Monitor.
+- Each `x9run` wave keeps its own config beside its plans.
+
+### Fixed
+
+- Upgrading from the terminal no longer stops at step 2/3 when your
+  `terminal-policy.toml` differs from the new defaults. The installer shows the
+  conflict and the saved copy of your settings. With a terminal it asks once
+  per file and keeps your settings by default. Without one, or with `--yes`, it
+  keeps them and finishes the install.
+- A failed install step names its cause, or points to the log when it has none
+  to show.
+- The Kimi and Antigravity quota monitor installers no longer write the
+  Vibecrafted runtime `python3` into their launch agent, where it could only
+  fail and restart without limit. They use a host Python 3.11 or newer, refuse
+  when there is none, and repair an existing agent when run again.
+- A Linux Runtime Pack with a provenance file above 2 MB installs; the limit is
+  16 MB.
+- `START_HERE.md` lists shortcuts and model pins that exist.
+- Grok workers recover their model id when it is followed by a quote.
+- Observing an Antigravity worker shows its tool calls while they run.
+
+### Security
+
+- The server binds the usage endpoint to its own state and limits the size of
+  scaffold actions to 2 MiB.
+- Script end tags with characters before `>` are treated as end tags when the
+  x9run atlas is generated.
+- A pattern in the x9run embargo check that could take exponential time on
+  crafted input is replaced.
+- CI jobs that build a requested commit no longer write to the shared cache.
+
 ## [4.6.0] - 2026-11-20
 
 ### Changed
