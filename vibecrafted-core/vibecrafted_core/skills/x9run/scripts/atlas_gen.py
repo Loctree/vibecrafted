@@ -39,9 +39,10 @@ RAW_LATEX_PATTERNS = (
 )
 
 # Inline script blocks: any case, optional attributes, and an end tag that may
-# carry trailing whitespace (`</script >`), as the HTML parser accepts them.
+# carry whitespace or junk before its `>` (`</script >`, `</script\t\n bar>`),
+# as the HTML parser accepts them.
 SCRIPT_BLOCK_PATTERN = re.compile(
-    r"<script\b([^>]*)>([\s\S]*?)</script\s*>", re.IGNORECASE
+    r"<script\b([^>]*)>([\s\S]*?)</script\b[^>]*>", re.IGNORECASE
 )
 _SCRIPT_SRC_ATTR = re.compile(r"\bsrc\s*=", re.IGNORECASE)
 _SCRIPT_TYPE_ATTR = re.compile(r"""\btype\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
