@@ -335,15 +335,16 @@ def _fenced(command: list[str]) -> list[str]:
     return command
 
 
-def _run_cold(install: Path, env: dict[str, str]):
+def _run_cold(install: Path, env: dict[str, str], *, yes: bool = True):
     return subprocess.run(
-        _fenced(["/bin/bash", str(install), "--yes"]),
+        _fenced(["/bin/bash", str(install), *(["--yes"] if yes else [])]),
         env=env,
         check=False,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
         stdin=subprocess.DEVNULL,
+        start_new_session=True,
     )
 
 
@@ -386,8 +387,10 @@ def test_no_host_python_or_swift_cold_channel_install(
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS native payload fixture")
+@pytest.mark.parametrize("upgrade", ["fresh", "headless", "keep", "use-incoming"])
 def test_cold_channel_runs_real_runtime_pack_publication(
     tmp_path: Path,
+    upgrade: str,
 ) -> None:
     """Real pack signature/inventory/install/resolve from the cold channel.
 
@@ -423,45 +426,53 @@ def test_cold_channel_runs_real_runtime_pack_publication(
     _write_executable(
         tmp_path / "external-bin/vc-frame", '#!/bin/sh\necho "vc-frame 4.6.0"\n'
     )
-    payload = private_runtime_pack_seed(terminal, fixture_root=tmp_path)(
-        tmp_path / "payload",
-        version="9.9.9+cold",
-        before_source_seal=_write_carrier_python,
-    )
-    _seal_runtime_pack_for_admission(payload)
     pack_name = "Vibecrafted_RuntimePack_rescue-fixture-darwin-arm64.tar.gz"
-    pack_provenance = payload / "runtime-pack-provenance.json"
-    pack_record = json.loads(pack_provenance.read_text())
-    pack_record["carrier_basename"] = pack_name
-    pack_provenance.write_text(
-        json.dumps(pack_record, ensure_ascii=True, sort_keys=True, indent=2) + "\n"
-    )
-    pack = server / pack_name
-    with tarfile.open(pack, "w:gz") as archive:
-        archive.add(payload, arcname="VibecraftedRuntime")
-    public = app / "Contents/Resources/runtime-pack/vibecrafted-signing-v1.pub"
-    subprocess.run(
-        [
-            "openssl",
-            "dgst",
-            "-sha256",
-            "-sign",
-            str(tmp_path / "fixture.key"),
-            "-out",
-            str(pack) + ".sig",
-            str(pack),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    Path(str(pack) + ".sha256").write_text(
-        f"{hashlib.sha256(pack.read_bytes()).hexdigest()}  {pack.name}\n"
-    )
-    pack_dir = public.parent
-    for old in pack_dir.glob("*.tar.gz"):
-        old.unlink()
-    for suffix in ("", ".sig", ".sha256"):
-        shutil.copy2(str(pack) + suffix, str(pack_dir / pack_name) + suffix)
+    pack_dir = app / "Contents/Resources/runtime-pack"
+    public = pack_dir / "vibecrafted-signing-v1.pub"
+
+    def prepare_pack(version: str, policy: str | None = None) -> None:
+        payload = private_runtime_pack_seed(terminal, fixture_root=tmp_path)(
+            tmp_path / version,
+            version=version,
+            terminal_policy=policy,
+            before_source_seal=_write_carrier_python,
+        )
+        _seal_runtime_pack_for_admission(payload)
+        pack_provenance = payload / "runtime-pack-provenance.json"
+        pack_record = json.loads(pack_provenance.read_text())
+        pack_record["carrier_basename"] = pack_name
+        pack_provenance.write_text(
+            json.dumps(pack_record, ensure_ascii=True, sort_keys=True, indent=2) + "\n"
+        )
+        pack = server / pack_name
+        with tarfile.open(pack, "w:gz") as archive:
+            archive.add(payload, arcname="VibecraftedRuntime")
+        subprocess.run(
+            [
+                "openssl",
+                "dgst",
+                "-sha256",
+                "-sign",
+                str(tmp_path / "fixture.key"),
+                "-out",
+                str(pack) + ".sig",
+                str(pack),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        Path(str(pack) + ".sha256").write_text(
+            f"{hashlib.sha256(pack.read_bytes()).hexdigest()}  {pack.name}\n"
+        )
+        for old in pack_dir.glob("*.tar.gz"):
+            old.unlink()
+        for suffix in ("", ".sig", ".sha256"):
+            shutil.copy2(str(pack) + suffix, str(pack_dir / pack_name) + suffix)
+        # The DMG App carries the runtime only; its interpreter is the carrier.
+        runtime = app / "Contents/Resources/runtime"
+        shutil.rmtree(runtime)
+        shutil.copytree(payload, runtime)
+
     for scripts in (source / "scripts", pack_dir):
         shutil.copy2(ROOT / "scripts/install-runtime-pack.sh", scripts)
         shutil.copytree(
@@ -472,10 +483,6 @@ def test_cold_channel_runs_real_runtime_pack_publication(
         )
         if scripts != pack_dir:
             shutil.copy2(public, scripts / "vibecrafted-signing-v1.pub")
-    # The DMG App carries the runtime only; its interpreter is the carrier.
-    runtime = app / "Contents/Resources/runtime"
-    shutil.rmtree(runtime)
-    shutil.copytree(payload, runtime)
     _write_distribution_manifest_stub(source)
     provenance = source / "source-provenance.json"
     record = json.loads(provenance.read_text())
@@ -510,8 +517,49 @@ def test_cold_channel_runs_real_runtime_pack_publication(
         Path(env["HOME"]) / ".local/share/vibecrafted"
     )
     env["VIBECRAFTED_LAUNCHER_BIN"] = str(Path(env["HOME"]) / ".local/bin")
-    result = _run_cold(install, env)
-    assert result.returncode == 0, result.stdout + result.stderr
+    product = Path(env["XDG_CONFIG_HOME"]) / "vibecrafted"
+    preference = product / "terminal-policy.toml"
+    relative = Path("config/vc-terminal/vibecrafted.toml")
+    incoming = (ROOT / relative).read_text(encoding="utf-8")
+    previous = incoming.replace('program = "/bin/sh"', 'program = "/bin/zsh"', 1)
+    user = previous.replace('program = "/bin/zsh"', 'program = "/bin/bash"', 1)
+    if upgrade != "fresh":
+        assert len({incoming, previous, user}) == 3
+        prepare_pack("9.9.8+cold", previous)
+        prior = _run_cold(install, env)
+        assert prior.returncode == 0, prior.stdout + prior.stderr
+        preference.write_bytes(user.encode("utf-8"))
+
+    prepare_pack("9.9.9+cold", incoming)
+    if upgrade in {"keep", "use-incoming"}:
+        env.pop("CI", None)
+        env.pop("VIBECRAFTED_INSTALL_NONINTERACTIVE", None)
+        command = (
+            shlex.join(
+                _fenced(
+                    ["env", "-i", *(f"{k}={v}" for k, v in env.items()), "/bin/bash"]
+                )
+            )
+            + " < "
+            + shlex.quote(str(install))
+        )
+        status, output = _run_with_tty(
+            command,
+            response="y",
+            followup_responses=(
+                (
+                    "Use incoming defaults? [y/N]",
+                    "y" if upgrade == "use-incoming" else "",
+                ),
+            ),
+            timeout=60,
+        )
+        assert output.count("Use incoming defaults? [y/N]") == 1, output
+    else:
+        result = _run_cold(install, env, yes=False)
+        status, output = result.returncode, result.stdout + result.stderr
+        assert "Use incoming defaults?" not in output
+    assert status == 0, output
     runtime_home = Path(env["VIBECRAFTED_RUNTIME_HOME"])
     pointer = json.loads((runtime_home / "active.json").read_text())
     assert pointer["version"] == "9.9.9+cold"
@@ -519,6 +567,20 @@ def test_cold_channel_runs_real_runtime_pack_publication(
     receipt = json.loads((runtime_home / "install-receipt.json").read_text())
     assert receipt["schema"] == "vibecrafted.runtime-install.v1"
     assert not receipt.get("install_pending")
+    if upgrade != "fresh":
+        print(output)
+        assert (
+            "Your terminal-policy.toml overlaps the new defaults on terminal.shell."
+            in output
+        )
+        assert "The previously verified runtime is still selected." in output
+        assert "Saved copy of current settings:" in output
+        defaults = Path(pointer["runtime_root"]) / relative
+        assert str(defaults) in output
+        assert defaults.read_bytes() == incoming.encode("utf-8")
+        expected = incoming if upgrade == "use-incoming" else user
+        assert preference.read_bytes() == expected.encode("utf-8")
+        assert "Installation stopped at:" not in output
     # Runtime only: no App transaction, nothing published to /Applications.
     assert not destination.exists()
     assert not list(Path(env["VIBECRAFTED_HOME"]).rglob("receipt.json"))
@@ -530,6 +592,8 @@ def test_attended_cancel_fetches_no_dmg_or_carrier_code(
     install, destination, env = _cold_fixture(tmp_path)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("VIBECRAFTED_INSTALL_NONINTERACTIVE", raising=False)
     command = (
         "env PATH="
         + shlex.quote(env["PATH"])

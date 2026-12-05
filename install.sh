@@ -9,7 +9,7 @@ Verify a local 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. source snapshot, th
 from that private candidate. The installer publishes into $HOME/.local/share/vibecrafted/tools.
 
 Use `--gui` when you want the browser-based guided installer.
-Use `--yes` to skip the attended bootstrap confirmation prompt.
+Use `--yes` to skip confirmation and keep current settings on Runtime Pack conflicts.
 Use `--runtime <horse>` to install and activate a lab runtime: wezterm, vc-apprt, locterm, microsandbox, or none.
 `--archive-url` and `--archive-file` require the closed
 `source-provenance.json` carrier. Create local archives with
@@ -261,12 +261,16 @@ installer_free_fd() {
   return 1
 }
 
-installer_collect() {
+installer_read_snapshot() {
   local reader="$1" size
   size="$(stat -Lc %s "/dev/fd/$reader" 2>/dev/null || stat -Lf %z "/dev/fd/$reader")" || return 1
   [[ "$size" != "0" ]] || return 0
   # A snapshot bound prevents a detached writer from extending this read forever.
-  head -c "$size" <&"$reader" | installer_redact "${2:-log}" >&"$installer_log_fd"
+  head -c "$size" <&"$reader"
+}
+
+installer_collect() {
+  installer_read_snapshot "$1" | installer_redact "${2:-log}" >&"$installer_log_fd"
 }
 
 installer_capture() {
@@ -276,6 +280,7 @@ installer_capture() {
     return $?
   fi
   [[ "${VERBOSE:-0}" != "1" ]] || mode="verbose"
+  installer_log_line "command · begin"
   installer_capture_index=$((installer_capture_index + 1))
   spool="$installer_output_dir/command-$installer_capture_index"
   (umask 077; : >"$spool") || die "Cannot prepare private installer diagnostics"
@@ -366,24 +371,48 @@ import sys
 
 prefix = "[" + sys.argv[2] + "] "
 last = ""
+backup = ""
+error_text = re.compile(
+    r"\b(error|fatal|fail\w*|refus\w*|missing|cannot|permission|mismatch|invalid|"
+    r"unsafe|integrity|unavailable|denied|corrupt\w*|ambiguous|not found|"
+    r"no space left|read-only file system|timed out)\b",
+    re.I,
+)
 with open(sys.argv[1], encoding="utf-8", errors="replace") as stream:
     for line in stream:
         if not line.startswith(prefix):
             continue
         text = line[len(prefix):].strip()
-        if text.startswith("{"):
+        if text == "command · begin":
+            last = backup = ""
+        elif text.startswith("{"):
             try:
                 record = json.loads(text)
             except ValueError:
                 continue
             if isinstance(record, dict) and str(record.get("schema", "")).startswith("vibecrafted."):
                 reason = record.get("reason")
+                saved = ""
+                if record.get("schema") == "vibecrafted.preference-conflict.v1":
+                    files = record.get("files") or []
+                    item = files[0] if isinstance(files, list) and files else {}
+                    reason = record.get("message", "")
+                    if isinstance(item, dict) and isinstance(reason, str):
+                        # The changed file's refusal is useful on a failed retry.
+                        detail = item.get("reason")
+                        if isinstance(detail, str) and detail:
+                            reason += " " + detail
+                        saved = item.get("backup")
                 if isinstance(reason, str) and reason:
                     last = reason
-        elif re.search(r"error|fail|refus|missing|cannot|permission|mismatch|invalid|unsafe|integrity|unavailable|denied|corrupt|ambiguous", text, re.I):
+                    backup = saved if isinstance(saved, str) and saved.isprintable() else ""
+        elif not text.startswith("source:") and error_text.search(text) and not re.match(r"(?:g?make)(?:\[\d+\])?: \*\*\*", text):
             last = text
+            backup = ""
 if last:
     print(last[:300])
+if backup:
+    print("  Saved copy of current settings: " + backup)
 PY_INSTALL_DIAGNOSTIC
 }
 
@@ -441,8 +470,10 @@ on_bootstrap_exit() {
         [[ -z "$cause" ]] || printf '  Cause: %s\n' "$cause"
         if [[ "$status" == "130" || "$status" == "143" ]]; then
           printf '  Next: rerun the installer when ready; completed steps may remain.\n'
-        else
+        elif [[ -n "$detail" ]]; then
           printf '  Next: correct the reported issue, then retry the same installer.\n'
+        else
+          printf '  Next: see the installer log for details before retrying.\n'
         fi
         printf '  Details: %s\n' "$installer_log"
       } | installer_redact display >&"$installer_stderr_fd"
@@ -1404,6 +1435,14 @@ has_attended_tty() {
   return 1
 }
 
+installer_can_prompt() {
+  [[ "$auto_yes" != "1" && "${VIBECRAFTED_INSTALL_NONINTERACTIVE:-0}" != "1" ]] || return 1
+  case "${CI:-}" in
+    ""|0|false|FALSE) has_attended_tty ;;
+    *) return 1 ;;
+  esac
+}
+
 # >>> scripts/lib/runtime-roots.sh (verbatim copy — install.sh is the curl|bash bootstrap; parity test pins it)
 is_interactive_session() {
   [[ -t 0 && -t 1 ]]
@@ -1525,8 +1564,7 @@ bootstrap_next_step() {
 prompt_attended_consent() {
   local source_description next_step response
 
-  [[ "$auto_yes" == "1" ]] && return 0
-  has_attended_tty || return 0
+  installer_can_prompt || return 0
   installer_progress_stop "·"
 
   if [[ -n "$archive_file" ]]; then
@@ -2091,28 +2129,133 @@ run_candidate_command() {
   if [[ "$installer_output" == "1" ]]; then
     installer_stage 2 "Install Vibecrafted and command-line tools"
   fi
-  installer_capture "$@" || status=$?
+  if [[ "$1" == "--runtime-pack" ]]; then
+    install_selected_runtime_pack || status=$?
+  else
+    installer_capture "$@" || status=$?
+  fi
   exit "$status"
 }
+
+installer_conflict_fields() {
+  "$bootstrap_python" -I -S - "$@" <<'PY_PREFERENCE_CONFLICT'
+import json
+import re
+import sys
+
+result_path, *handled = sys.argv[1:]
+with open(result_path, "rb") as stream:
+    data = stream.read(256 * 1024 + 1)
+if len(data) > 256 * 1024:
+    sys.exit(1)
+record = None
+for line in data.splitlines():
+    if not line.lstrip().startswith(b"{"):
+        continue
+    try:
+        candidate = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(candidate, dict) and str(candidate.get("schema", "")).startswith("vibecrafted."):
+        record = candidate
+if not record or (record.get("schema"), record.get("status")) != (
+    "vibecrafted.preference-conflict.v1", "conflict"
+):
+    sys.exit(1)
+
+files = record.get("files")
+if not isinstance(files, list) or not files or not all(isinstance(item, dict) for item in files):
+    sys.exit(1)
+# A file that comes back after a choice was bound has refused that choice.
+# Stop immediately instead of silently rebinding it to potentially new bytes.
+if any(item.get("path") in handled for item in files):
+    sys.exit(1)
+item = files[0]
+choice_fields = [item.get(key) for key in ("path", "current_sha256", "incoming_sha256", "backup", "incoming_defaults")]
+path, current, incoming, backup, defaults = choice_fields
+message = record.get("message")
+choices = item.get("choices")
+if not all(isinstance(value, str) and (not value or value.isprintable()) for value in [message, *choice_fields]):
+    sys.exit(1)
+if not (message and path.startswith("/") and defaults.startswith("/")
+        and re.fullmatch(r"[a-f0-9]{64}", current)
+        and re.fullmatch(r"[a-f0-9]{64}", incoming)
+        and isinstance(choices, list) and "keep-current" in choices and "use-incoming" in choices):
+    sys.exit(1)
+print(message, *choice_fields, sep="\n")
+PY_PREFERENCE_CONFLICT
+}
+
+# Invoked through installer_capture's command argv.
+# shellcheck disable=SC2317,SC2329
+run_runtime_pack_attempt() (
+  local result="$1" status=0
+  shift
+  # Stdout carries the machine envelope. Keep it separate from stderr, then
+  # forward the snapshot through the same redaction as other diagnostics.
+  "$@" > "$result" || status=$?
+  installer_read_snapshot 0 < "$result" || return 1
+  return "$status"
+)
 
 # The verified candidate's carrier installer is the single orchestration owner:
 # it provisions external products and publishes the pack. The bootstrap never
 # quits, replaces or relaunches /Applications/Vibecrafted.app; starting a new
 # App generation stays with the App's own Upgrade. Additional command-line
 # foundations are installed only after that handoff.
-# Invoked through run_candidate_command "$@", which shellcheck cannot follow:
-# newer releases flag the function (SC2329), older ones its body (SC2317).
-# shellcheck disable=SC2317,SC2329
 install_selected_runtime_pack() {
   local foundations=(loctree aicx prview screenscribe vc-frame)
-  (cd "$candidate_root" \
-    && VIBECRAFTED_RUNTIME_PACK="$selected_runtime_pack" \
-      bash scripts/install-runtime-pack.sh \
-      --expected-source-revision "$expected_revision") || return $?
+  local result status message path current incoming backup defaults
+  local answer choice attended
+  local handled=() resolution=()
+  local pack_command=(bash scripts/install-runtime-pack.sh --expected-source-revision "$expected_revision")
+  cd "$candidate_root" || return $?
+  while true; do
+    status=0
+    result="$(mktemp "$tmpdir/runtime-pack-result.XXXXXX")" \
+      || die "Cannot prepare private Runtime Pack diagnostics"
+    installer_capture run_runtime_pack_attempt "$result" \
+      env VIBECRAFTED_RUNTIME_PACK="$selected_runtime_pack" \
+      "${pack_command[@]}" ${resolution[@]+"${resolution[@]}"} || status=$?
+    [[ "$status" != "0" ]] || break
+    [[ "$status" == "2" && -z "$installer_failure" ]] || return "$status"
+    if ! {
+      IFS= read -r message && IFS= read -r path && IFS= read -r current &&
+      IFS= read -r incoming && IFS= read -r backup && IFS= read -r defaults
+    } < <(installer_conflict_fields "$result" ${handled[@]+"${handled[@]}"}); then
+      return "$status"
+    fi
+
+    installer_progress_stop "·"
+    installer_line "  $message"
+    if [[ -n "$backup" ]]; then installer_line "  Saved copy of current settings: $backup"; fi
+    choice=keep-current
+    attended=0
+    if installer_can_prompt; then
+      attended=1
+      installer_line "  Incoming defaults: $defaults"
+      printf '  %s' "${path##*/}: Use incoming defaults? [y/N] " > /dev/tty
+      IFS= read -r answer < /dev/tty || answer=""
+      case "$answer" in
+        [yY]|[yY][eE][sS]|use-incoming) choice=use-incoming ;;
+      esac
+    fi
+    if [[ "$attended" == "0" ]]; then
+      installer_line "  Keeping current settings for ${path##*/}. Incoming defaults: $defaults"
+    elif [[ "$choice" == "keep-current" ]]; then
+      installer_line "  Keeping current settings for ${path##*/}."
+    else
+      installer_line "  Using incoming values for conflicting settings in ${path##*/}."
+    fi
+    handled+=("$path")
+    resolution=(
+      --resolve-preference "$choice" --preference-path "$path"
+      --preference-current-sha256 "$current" --preference-incoming-sha256 "$incoming"
+    )
+    installer_progress_start || true
+  done
   if [[ "$PLATFORM_OS" == "macos" ]]; then foundations+=(vc-terminal); fi
-  (cd "$candidate_root" \
-    && bash scripts/install-foundations.sh "${foundations[@]}") \
-    || return $?
+  installer_capture bash scripts/install-foundations.sh "${foundations[@]}"
 }
 
 extract_root="$tmpdir/extract"
@@ -2376,7 +2519,7 @@ if [[ "$target" == "vibecrafted" ]] && { ! is_interactive_session || [[ "$PLATFO
 
   export VIBECRAFTED_RUNTIME="$runtime"
   if [[ -n "$selected_runtime_pack" ]]; then
-    run_candidate_command install_selected_runtime_pack
+    run_candidate_command --runtime-pack
   fi
   run_candidate_command make --no-print-directory -C "$candidate_root" install-auto \
     RUNTIME="$runtime"
@@ -2427,7 +2570,7 @@ fi
 post_install_banner
 if [[ -n "$selected_runtime_pack" ]] && pack_install_target "$target"; then
   info "▸ Installing the verified Runtime Pack…"
-  run_candidate_command install_selected_runtime_pack
+  run_candidate_command --runtime-pack
 fi
 info "▸ Running make ${target}…"
 # An explicit make target still installs the Runtime Pack this bootstrap

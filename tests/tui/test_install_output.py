@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
 import stat
 import subprocess
@@ -124,6 +125,78 @@ def test_failure_keeps_exit_and_full_diagnostics_without_raw_console_dump(tmp_pa
     log = fixture["home"] / ".vibecrafted/install.log"
     assert "Traceback: complete private diagnostic\n" in log.read_text()
     assert "internal frame" in log.read_text()
+
+
+def test_phase_failure_surfaces_a_plain_operating_system_error(tmp_path):
+    _, env, command = _fixture(
+        tmp_path,
+        body="printf 'No space left on device\n' >&2\nexit 28\n",
+    )
+    result = _run(command, env, capture_output=True)
+    print(result.stderr)
+    assert result.returncode == 28
+    assert "No space left on device" in result.stderr
+
+
+def test_refused_preference_retry_does_not_rebind_to_changed_settings(tmp_path):
+    options = ["keep-current", "use-incoming"]
+    preference = {
+        "path": str(tmp_path / "custom config/terminal-policy.toml"),
+        "incoming_defaults": str(tmp_path / "runtime/defaults.toml"),
+        "backup": str(tmp_path / "backup.toml"),
+        "current_sha256": "a" * 64,
+        "incoming_sha256": "b" * 64,
+        "choices": options,
+    }
+
+    def envelope(details):
+        return shlex.quote(
+            json.dumps(
+                {
+                    "schema": "vibecrafted.preference-conflict.v1",
+                    "status": "conflict",
+                    "message": "Your terminal-policy.toml overlaps the new defaults.",
+                    "files": [details],
+                }
+            )
+        )
+
+    initial = envelope(preference)
+    refused = envelope(
+        {
+            **preference,
+            "current_sha256": "c" * 64,
+            "reason": "preference changed during retry; concurrent edit refused",
+        }
+    )
+    _, env, command = _fixture(
+        tmp_path,
+        body=(
+            'if [[ "$#" -gt 2 ]]; then\n'
+            '  printf "%s\\n" "$@" >> "$PACK_CAPTURE"\n'
+            f"  printf '%s\\n' {refused}\n"
+            "else\n"
+            f"  printf '%s\\n' {initial}\n"
+            "fi\n"
+            "exit 2\n"
+        ),
+    )
+    result = _run(command, env, capture_output=True)
+    assert result.returncode == 2
+    assert (
+        result.stdout.count("Keeping current settings for terminal-policy.toml.") == 1
+    )
+    assert "preference changed during retry; concurrent edit refused" in result.stderr
+    assert Path(env["PACK_CAPTURE"]).read_text().splitlines()[-8:] == [
+        "--resolve-preference",
+        "keep-current",
+        "--preference-path",
+        preference["path"],
+        "--preference-current-sha256",
+        preference["current_sha256"],
+        "--preference-incoming-sha256",
+        preference["incoming_sha256"],
+    ]
 
 
 def test_redirected_combined_failure_has_one_block_and_no_terminal_sequences(tmp_path):
