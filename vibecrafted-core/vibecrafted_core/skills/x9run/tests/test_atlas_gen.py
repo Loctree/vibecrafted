@@ -134,6 +134,7 @@ class TestAtlasGen(unittest.TestCase):
             ("<SCRIPT>", "</SCRIPT>"),
             ('<script type="module">', "</script >"),
             ("<ScRiPt\n>", "</script\t>"),
+            ("<script>", "</script\t\n bar>"),
         ):
             # A LaTeX-looking string inside a script must not count as a leak.
             doc = f"<div {shades}>{opening}var a = '\\frac{{1}}{{2}}';{closing}</div>"
