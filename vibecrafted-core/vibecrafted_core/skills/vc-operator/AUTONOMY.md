@@ -30,7 +30,7 @@ the current session, you **are not allowed** to perform any of these:
 - `gh pr merge` / `gh pr close`
 - `git tag -d` / `git push --delete`
 - `git rebase --interactive`, `git reset --hard`, `git stash drop`
-- branch deletion (local or remote)
+- deleting unintegrated / unmerged branches containing unlanded commits (local or remote), or deleting trunk / `release/*` branches
 
 ### External surfaces
 
@@ -91,12 +91,14 @@ Inside operator mode you may freely:
   small bounded research within a slice
 - Commit work _you_ personally authored (close-out reports, backlog entries,
   doctrine updates) in your own attribution
+- Create clean feature or integration branches from trunk (`git checkout -b <feat/…>`), and remove tracked obsolete/junk files on your feature branch (`git rm <path>`) as part of a verified cut
 - Non-destructive remote push of the current feature branch
-  (`git push`, `git push -u origin HEAD`, `git push origin <feat/…>`).
-  After a commit you authored, this is a duty, not a courtesy. Force,
+  (`git push`, `git push -u origin HEAD`, `git push origin <feat/…>`), and opening a pull request (`gh pr create`) for the pushed branch so reviewable evidence is already on the table before stopping at the merge button.
+  After a commit you authored, pushing the feature branch is a duty, not a courtesy. Force,
   `--delete`, `--mirror`/`--all`/`--tags`, dest-is-trunk (`main` /
   `master` / `develop` / `trunk` / `release/*` / version tags) stay
   buttons.
+- Clean provably landed local branches and completed/merged worktrees (`vc-git branches cleanup`, `vc-git worktrees cleanup` when every commit is already an ancestor of trunk; never delete branches or worktrees holding unlanded commits)
 - Read session extracts, artifact reports, git logs
 - Schedule heartbeat wake-ups for await tracking
 - Cancel a stalled background task and replace it with a recovery dispatch
@@ -160,7 +162,8 @@ their declaration>
 ### 5) One-step button press
 
 ```bash
-gh pr create --base develop --title "..." --body-file ...
+# PR #<N> is already open and pushed (free move); press the button to land or deploy:
+gh pr merge <N> --merge
 ```
 
 ### 6) Open risks (worth a glance before pressing)
