@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-05",
+  "generated_at": "2026-12-06",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -3454,6 +3454,8 @@
           "808cdfa35bcbd1946c3d3097056eb2339d577c7d",
           "a6161e361c773bb23059ed5f0e0e3be15dfe6427",
           "b291c38cc61a5f599bf5566743b62d9012ca292b",
+          "c1470783d4f890ad7b0d90fc778e60b68953c266",
+          "c4a9cfb28a1d490144ae10b4b83551b4bbb3f930",
           "df5e791b284ac32d33abdee14c8cedaa5bbcd140"
         ],
         "AWAIT.md": [
@@ -5421,20 +5423,27 @@
       "sha256": [
         "10c2e0b6e74f47b10e17f27126c4eb254c437d860cbc814322dbbd4deef3946a",
         "7df86dbc396395afe69360cc2f673b6bac9b6822d53c3c8e539b9624a40d8dd2",
-        "a74ec4c449d7c31506f2d67a90fa2a49d8a7cc859ffa3b5acb3b56c79d6fac52"
+        "8684834228803c6c923c4181e4ade69fd557ecc37dcf5c4b74d60d4bf2aaf8ad",
+        "a74ec4c449d7c31506f2d67a90fa2a49d8a7cc859ffa3b5acb3b56c79d6fac52",
+        "ebb6f0533322910c07a4b03d3e0fb526ac666e5e734fdb9ad5c57e2e227f13ed"
       ],
       "files": {
         "FLOW.md": [
-          "61ec91970428749b70225dfc1527b3f358061724"
+          "61ec91970428749b70225dfc1527b3f358061724",
+          "98a0460e2229a4fb6c473456f6f3b671d0777323",
+          "b75de7627b5619d8d15657d5f170ad1024324ecb"
         ],
         "README.md": [
           "4ce152f2020bb7eb103f85cf5ed88deb405c43fd",
-          "f59608902c419416a2d64e03d3c3c8af0404847e"
+          "f59608902c419416a2d64e03d3c3c8af0404847e",
+          "fa29beb78a477ac5aeb3d4675965b352f3718e29"
         ],
         "SKILL.md": [
           "56dc64eb65a743eca9555d59e6a17886d644bd9f",
           "5abd5917f1d348a8fa0972b290ff21a076e614c4",
-          "8c8c25acbbd4d9023e0792670cf64d5732908fe7"
+          "8c8c25acbbd4d9023e0792670cf64d5732908fe7",
+          "8d64b756e6bc912d8251bb00b7a95dccc0fb930a",
+          "bedd9a529178498b07256a7c47a3b05e759c241c"
         ],
         "config.default.toml": [
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
@@ -5447,7 +5456,8 @@
         ],
         "references/cold-scaffold-contract.md": [
           "bf6cfbe8fd2a119ce44c7095bf45afe90e2050e2",
-          "c200b66159dd82881e51a7bae7cdda577e87abac"
+          "c200b66159dd82881e51a7bae7cdda577e87abac",
+          "ff9b9d368b6fea281c1b3729404425d19165d6c3"
         ],
         "references/compile-embargo.md": [
           "09c0ca4f39331f716f7373e8a8b132bc1bdd409e",
@@ -5458,33 +5468,43 @@
           "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
         ],
         "references/outsourced-integrator.md": [
+          "0ea98582b95766b25930cdad0bf5f871090c8fdd",
           "988bcbc4b133bcf406704781d03a922b3762ba77",
           "db09d58275c22ae49b3df4a5febc1ffed3e0cb08"
         ],
         "references/worker-steering-and-quorum.md": [
           "0fa31edb3a8901cefdc29efb4f5134555e8c7fda",
+          "69d4e58e3ec2bf748ac68a527aa7107452065a63",
           "f2869a33dd7d689d80dff2a2d62ce29c421308a2"
         ],
         "scripts/atlas_gen.py": [
           "c92e90b0640155c9d837f2834e27a0d763bcbc07"
         ],
         "scripts/x9eval": [
+          "9af91e3023a5fb74996192cde487dc0b7129faea",
           "9dc37d18416fda03af691e037092bd469b14fc5c",
+          "aa2c5ebdce9d3d39c1b61e7f8b12f5229f319268",
+          "bb0a25aef47cfe4c4afb554d91fd377b361cc469",
           "d78ef3df06db2936d05fe08988f12c0aa34c22b7"
         ],
         "scripts/x9eval_ops.py": [
           "021cef9c59cdea9df0d110d84f74b4a6fc25c7dc",
           "42c52198cd66c6178889bf9cd91ad07e639c3e6e",
-          "95355356800c2ce25ce8f5fe5ced111f076411ee"
+          "56111892f79196f9eabb5864f850cf4ca4d3c974",
+          "95355356800c2ce25ce8f5fe5ced111f076411ee",
+          "eae39879d25e50f9ab7578221782f542f0721453"
         ],
         "tests/test_x9eval.py": [
+          "1a9a5b4e03d75744499be898df036f399a7eac09",
           "40a6d2ac8e67890898fa80b940cce6cf4cdfcd6b",
           "ed5783db1a0b1b34506231fd5bc646bec348a84c"
         ],
         "tests/test_x9eval_ops.py": [
           "2a246512609a5e878a93cd2d1b7283beb3dc5db7",
           "768afea6cd82c50c64580ac114161a3ac6fe4e21",
-          "ac5abdc889ae7d631573b005f06da7fd4b101a5b"
+          "76ae8e6788d0148fc4f4ae570a217b4edaebe9af",
+          "ac5abdc889ae7d631573b005f06da7fd4b101a5b",
+          "de6b8e5759f81e63a71917d7dee240103f5e2a04"
         ]
       }
     },
@@ -5494,25 +5514,33 @@
         "533802cacd515bfa0bc692f75de4a98bbaf8cb1ecdf0383095aa5edef6932c1b",
         "75fe4b94682077b0b5f7ac10498d598c0b985842705f100c80cdd55da284e07f",
         "760b49aee73b1293d29b805fe37feb66afeddfbea38d876202f36cefba1ed5d3",
+        "81862ded621c47e2de5287fc8db0cde74a4b02bd23990cbc9434c4e83b8b0a88",
+        "8ae0b33d1550e87ce96308951b87b89f1a0502cab1b0d16f2ba4dd7cc5c844d8",
         "ef63ce1f6c71d6027d6ed1a2a76a5123f303454956759d4d1d009198a6d82ce7"
       ],
       "files": {
         "FLOW.md": [
+          "122a0b4f9735708a3f6871cc79901ece37d6bde5",
+          "63d0ae26b48e251c69cacc84515287ae24a20631",
           "b14b1799ffa18ccddd0fd8836d66b8a1e2c2a825"
         ],
         "README.md": [
           "20ea2c60f271a92ea4a0b590e13628dd01e7979e",
           "8d1bf3eded997fad46d80d25de927588270b6923",
-          "8e19398c659b7749029a70bc3c574a0508cb14d5"
+          "8e19398c659b7749029a70bc3c574a0508cb14d5",
+          "a311625f07ee453277c1b993f0b8e03439846f48"
         ],
         "SKILL.md": [
           "3db81fff7158522e3aa11763140aced353b9626e",
+          "4b6ff5652d4529e06493dce8cde570be9c75d1bc",
           "98fd9b8fbd3314394a1086f42fa28c2841a305ab",
           "9f2cdb459ca99d1f012e3fb2870f98d0bc5ff557",
+          "c47c0567ab7f0fc255072575343c11a352a8b397",
           "e93e753f2642bf4a392bc88ae90ceeaab088f42a",
           "ef987b86a2005a7218fe5d5a84db0b395a1baf4a"
         ],
         "config.default.toml": [
+          "303ecbc92ae1ad1d20db5970bf9bfe1e07dd28e8",
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
         ],
         "examples/sample-atlas.json": [
@@ -5525,6 +5553,7 @@
           "126cf85b583970a73d8f2e7a42c7b22132031bb8"
         ],
         "references/cold-scaffold-contract.md": [
+          "8a7525476a4c05a2fb7567854e894367aa4c7f3c",
           "c200b66159dd82881e51a7bae7cdda577e87abac"
         ],
         "references/compile-embargo.md": [
@@ -5539,6 +5568,7 @@
           "36c1b54178168fafc17599a6a0bbc883046941be"
         ],
         "references/outsourced-integrator.md": [
+          "25e41604f2ed2b1623180472d216e64c03b35e47",
           "988bcbc4b133bcf406704781d03a922b3762ba77"
         ],
         "references/pipeline-architecture.md": [
@@ -5548,11 +5578,13 @@
         ],
         "references/professor-warm-resume.md": [
           "6c0b3a52ca4805336c1f8ba3796f7805d539d283",
+          "7319e7f483cd2aee5157cad409705570d74b663c",
           "9600e574c9fdf83cfdcb1e9409318aad65aa02e7",
           "f847cb4e1117ae03d18252bc1ca07e038557a6f1"
         ],
         "references/worker-steering-and-quorum.md": [
-          "0fa31edb3a8901cefdc29efb4f5134555e8c7fda"
+          "0fa31edb3a8901cefdc29efb4f5134555e8c7fda",
+          "6dbbcc6b756ded90e2352aa6fcb96c79d055511d"
         ],
         "scripts/atlas_gen.py": [
           "06f876fd604c15bdbfa44873d26c05115b25c4e2",
@@ -5562,10 +5594,14 @@
         ],
         "scripts/x9run_ops.py": [
           "42c52198cd66c6178889bf9cd91ad07e639c3e6e",
-          "95355356800c2ce25ce8f5fe5ced111f076411ee"
+          "56111892f79196f9eabb5864f850cf4ca4d3c974",
+          "95355356800c2ce25ce8f5fe5ced111f076411ee",
+          "eae39879d25e50f9ab7578221782f542f0721453"
         ],
         "scripts/x9run_wave.py": [
+          "4fa40f13dc6a771c51a6789a0df48479666dbcb8",
           "7f44845cf51e178ad54875db558fa35fa9d47ead",
+          "f30ff37755b07a11b74d873150e1004f43c03bd1",
           "f6d67ac2384af8af129a45dfd69e7174759beb8b"
         ],
         "templates/atlas-editorial.base.html": [
@@ -5585,11 +5621,15 @@
         ],
         "tests/test_x9run_ops.py": [
           "8702587549dac74d36574bada135ceee4b92b604",
+          "9747e875bfad9f1c39a70fdfcb4dc95b92db62e8",
           "9db72fc3da96477c73a891817288260647e4f1e6",
+          "dd49c89ffb044b256906aaf12357be95c9b849fe",
           "fbcee51bf217e8aea3c2957d74b821c909fe07a1"
         ],
         "tests/test_x9run_wave.py": [
           "22e1869236eca2f900963cbe8d24a4222293e42c",
+          "3863b56bfcbd3b71ffa0cc8a89a8d6e8694c83f1",
+          "785425b35d93113300049a667f42168164778f8c",
           "a8319dfd0896ba63601176e3dfdc8d43d7a34eb7"
         ]
       }
