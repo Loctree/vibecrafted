@@ -21,8 +21,9 @@ metadata:
 > | Path             | Literal                                                                                                     | Notes                                                                                                                                       |
 > | ---------------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 > | Interactive      | `/x9eval` (load `~/.agents/skills/x9eval/SKILL.md`)                                                         | Current agent becomes the sole **Designated Integrator** or **Blind Eval Grader**. Never invent a fake `vibecrafted x9eval <agent>` worker. |
-> | Classic Launcher | `x9eval --file <plan.md> --repo <path> --base <SHA> --manifest <json>`                                      | Classic 3×3 matrix (`--only`, `--claude-only`, `--c1..--g3`). Auto-resolves `x9run` → `vc-workflow` / `vibecrafted`.                        |
-> | Integrator Ops   | `uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py <subcommand>`                                         | `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                                                    |
+> | Classic Launcher | `x9eval [--auto-reroute] --file <plan.md> --repo <path> --base <SHA> --manifest <json>`                     | Classic 3×3 matrix gated by live + historical telemetry (`--only`, `--claude-only`, `--c1..--g3`).                                          |
+> | Telemetry Route  | `x9eval route [x9] [--json]`                                                                                | Also `uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py route ...`. Ranks & gates slots from telemetry.                                  |
+> | Integrator Ops   | `uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py <subcommand>`                                         | `route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                                           |
 > | Grading Sheet    | `uv run ~/.agents/skills/x9eval/scripts/atlas_gen.py render-eval --input <eval.json> --output <sheet.html>` | Shared offline HTML engine (4 mineral shades, LaTeX→HTML, 0 CDN).                                                                           |
 >
 > For TOML multi-tier fleets (`student..profesor`, `x3`/`x6`/`x12`, `xai`) and Phase 0.5 HTML Decision Atlases, use `/x9run` (`x9run wave`). Reference: [Delegation Matrix](../DELEGATION_MATRIX.md).
@@ -50,10 +51,12 @@ metadata:
 
 1. Resolve open architectural branches with `vc-grill` and write **`SHARED_WIRE_CONTRACT.md`** + disjoint per-band seed specs ([Cold Scaffold Contract](references/cold-scaffold-contract.md)).
 2. Dispatch independent `vc-scaffold` scouts across families; every brief must **omit `agent:`** in YAML frontmatter, declare `COMPILE_EMBARGO`, and include the turn-0 `watch-inbox` megaphone block.
-3. Run preflight (`errors: 0`):
+3. **Telemetry-first preflight (`errors: 0`):** Policy follows telemetry, never static pet-model dogma (`claude-fable-*`, retired aliases). Gate candidate slots against live quota/drain windows, `runtime_runs` completion rates, W2 wave-audit survival, and Blind Eval scorecards before launching:
    ```bash
+   x9eval route x9 --repo /path/to/repo
    uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py preflight \
-     --repo /path/to/repo --plans /path/to/plans/band-1 --output /tmp/x9eval-preflight.json
+     --repo /path/to/repo --plans /path/to/plans/band-1 \
+     --selection claude,codex,agy --strict-telemetry --output /tmp/x9eval-preflight.json
    ```
 
 ### Phase 2 — W0 Preregistration & Classic 3×3 Launch (`COMPILE_EMBARGO` ON)
@@ -61,9 +64,9 @@ metadata:
 `COMPILE_EMBARGO` is **ON by default** for architectural purity and host survival (opt out via `--no-embargo` only on explicit Founder instruction or pure `READ-only` waves; see [COMPILE_EMBARGO](references/compile-embargo.md)).
 
 1. Pin `BASE_SHA`, create recovery ref `embargo/<wave-slug>`, log W0 in `.vibecrafted/THE_JOURNAL.md`.
-2. Launch with classic flags (`--only claude,codex,agy`, `--claude-only`, `--codex-only`, `--agy-only`, `--c1..--c3`, `--o1..--o3`, `--g1..--g3`, or env overrides `C/O/G/C1..G3`):
+2. Launch with classic flags (`--only claude,codex,agy`, `--claude-only`, `--codex-only`, `--agy-only`, `--c1..--c3`, `--o1..--o3`, `--g1..--g3`, `--auto-reroute`, or env overrides `C/O/G/C1..G3`). Quota-blocked slots refuse launch upfront unless `--auto-reroute` substitutes telemetry-verified peers:
    ```bash
-   x9eval --file /path/to/briefs/w1-01.md \
+   x9eval --auto-reroute --file /path/to/briefs/w1-01.md \
      --repo /path/to/repo --base <BASE_SHA> --manifest /path/to/artifacts/wave1_manifest.json
    ```
 
@@ -71,7 +74,7 @@ metadata:
 
 Headless workers use `$VIBECRAFTED_RUN_ID` control-plane inbox (`vibecrafted message` / `x9run message`), never `x9bus` channels 1–9 ([Worker Steering & Quorum](references/worker-steering-and-quorum.md)):
 
-- Worker turn-0 background watcher: `uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py watch-inbox --run-id "$VIBECRAFTED_RUN_ID" --until-event`
+- Worker turn-0 background watcher (bounded timeout + closed stdin; auto-exits when the worker terminates so stdout pipes never wedge): `uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py watch-inbox --run-id "$VIBECRAFTED_RUN_ID" --until-event --timeout 1800 </dev/null`
 - Minor embargo slip → **1 fair warning** via `warn-worker --run-id <ID> --reason "<reason>" --output /tmp/warn.json --apply`; 2nd violation disqualifies (`exit 2`).
 
 ### Phase 4 — Integrator W2 (Audit & Tests) → W3 (First Compile) → W4 (Gates & Handoff)
