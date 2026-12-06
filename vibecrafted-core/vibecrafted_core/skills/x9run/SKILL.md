@@ -20,12 +20,13 @@ metadata:
 
 > **Invocation for `x9run` (Meta / Multi-Stage Fleet Orchestration skill)**
 >
-> | Path          | Literal                                                                  | Notes                                                                                                            |
-> | ------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-> | Interactive   | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                        | Current agent acts as Conductor / Designated Integrator. Never invent a fake `vibecrafted x9run <agent>` worker. |
-> | Wave Launcher | `x9run wave [SELECTION] --file <plan.md> --manifest <json>`              | TOML-configured fleets (`x3`/`x6`/`x9`/`x12`/`xai`/custom tiers).                                                |
-> | HTML Engine   | `x9run atlas <init-atlas\|render-atlas\|render-eval\|validate\|deliver>` | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. Stdlib-only, 0 CDN, 4 mineral shades.             |
-> | Wave Ops      | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`        | `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                         |
+> | Path            | Literal                                                                      | Notes                                                                                                             |
+> | --------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+> | Interactive     | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                            | Current agent acts as Conductor / Designated Integrator. Never invent a fake `vibecrafted x9run <agent>` worker.  |
+> | Wave Launcher   | `x9run wave [SELECTION] [--auto-reroute] --file <plan.md> --manifest <json>` | TOML-configured fleets gated by live + historical telemetry (`x3`/`x6`/`x9`/`x12`/`xai`/tiers).                   |
+> | Telemetry Route | `x9run route --tier <tier> [--json]`                                         | Also `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py route <selection>`. Ranks & gates models from telemetry. |
+> | HTML Engine     | `x9run atlas <init-atlas\|render-atlas\|render-eval\|validate\|deliver>`     | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. Stdlib-only, 0 CDN, 4 mineral shades.              |
+> | Wave Ops        | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`            | `route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                 |
 >
 > Classic fixed 3×3 9-model waves & Blind Domain Evals live in `/x9eval`. Reference: [Delegation Matrix](../DELEGATION_MATRIX.md).
 
@@ -40,15 +41,16 @@ Turns large legacy ports, multi-band rewrites, and complex product cuts into **F
 - **Decline waves for small tasks:** If the change touches ~1–3 files with no contested seams and finishes inline in **<= 10 min**, skip `x9run` and route to direct delivery, `vc-justdo`, or `vc-delegate`.
 - **Fresh orientation:** Load `vc-init` evidence (`vc-git`, `loctree-mcp`/`loct`, `aicx intents`/`search`) before writing specs. Keep any legacy donor repo strictly **READ-ONLY** and check Upstream Freshness.
 
-## Fleet Selection & TOML Config
+## Telemetry-First Model Routing & TOML Config
+
+**Routing policy follows telemetry — never static model dogma.** Never hardcode pet models (`claude-fable-*`, retired aliases) in prompts or briefs; TOML tiers (`student`, `absolwent`, `magister`, `doktor`, `profesor`, `x3`, `x6`, `x9`, `x12`, `xai`) are candidate catalogs gated against live provider/sub-provider quota windows, `runtime_runs` completion rates, `audit-wave` W2 eligibility & cherry-pick survival, and Blind Eval rubric scores:
 
 ```bash
-x9run wave [SELECTION] (--prompt TEXT | --file PATH ... | --plan-dir DIR) [options]
+x9run route --tier profesor --repo /path/to/repo
+x9run wave [SELECTION] [--auto-reroute] (--prompt TEXT | --file PATH ... | --plan-dir DIR) [options]
 ```
 
-A comma list combines `[fleets]`, `[agents]`, and `agent:model[:effort]` pins (e.g. `magister`, `doktor`, `xai`, `x12`, `claude,codex,agy`, `grok:grok-4.7:xhigh`).
-
-Config priority (standalone file, no merging): `--config PATH` → `X9RUN_CONFIG` → `X9EVAL_CONFIG` → `x9run.toml` in `--plan-dir` → `~/.config/x9run/config.toml` → `~/.config/x9run/x9eval.toml` → [config.default.toml](config.default.toml). Never edit the files in `~/.config/x9run/`: they are the user's fleets, shared by every run. Settings for one run go into `x9run.toml` beside its plans; the manifest records the config path and SHA-256. Use `--dry-run` to verify slot expansion and provider availability before launch. See [README](README.md).
+Quota-exhausted or locked slots are **blocked** before spawning worktrees (`--auto-reroute` substitutes the highest-ranked eligible peer); low-completion or chronic embargo-violating models are **demoted**. Config priority (standalone file, no merging): `--config PATH` → `X9RUN_CONFIG` → `X9EVAL_CONFIG` → `x9run.toml` in `--plan-dir` → `~/.config/x9run/config.toml` → `~/.config/x9run/x9eval.toml` → [config.default.toml](config.default.toml). Never edit `~/.config/x9run/`: per-run overrides belong in `x9run.toml` beside the plans. Use `--dry-run` to inspect telemetry status/scores before launch. See [README](README.md).
 
 ## The 6-Stage Pipeline
 
@@ -92,19 +94,19 @@ Deep references:
 ### Phase 1 & 1.5 — Conceptual Specs & Warm-Resumed Cold-Eyes Professors
 
 1. Write lean per-band conceptual specs: Founder doctrine, user outcomes, read-only donor pointers, target seams, hard invariants, explicit OUT-of-scope cuts. **Forbidden:** pre-coding Rust/TS structs, interfaces, or internal filenames.
-2. Dispatch **all 3 independent `vc-scaffold` Professors across model families** (Claude, Codex, AGY — e.g. `claude-fable-5-2:medium`, `gpt-6.2-astra:medium`, `gemini-4-neon-high`) where **each Professor analyzes ALL bands in full** into its own output folder (`scaffolds/prof-{claude,codex,agy}/`), never splitting bands 1-per-Professor. Record every `run_id` + `provider_native_session_id` in `scaffolds/professor_sessions.json`, then synthesize the strongest cross-family seams into `briefs/`.
+2. Select the top telemetry-verified Professor slots (`x9run route --tier profesor`) and dispatch **3+ independent `vc-scaffold` Professors across model families** (`x9run wave profesor --auto-reroute --skill scaffold --no-embargo ...` — e.g. `claude-opus-5-5:high`, `gpt-6.2-astra:high`, `gemini-4-neon-high`, `grok-4.7:high`) where **each Professor analyzes ALL bands in full** into its own output folder (`scaffolds/prof-{claude,codex,agy,...}/`), never splitting bands 1-per-Professor. Record every `run_id` + `provider_native_session_id` in `scaffolds/professor_sessions.json`, then synthesize the strongest cross-family seams into `briefs/`.
 3. **Warm-Session Resume:** After Founder corrections on the HTML gate, resume the Professor via `--session <provider_native_session_id>` (preserving prompt cache instead of cold restarts).
 4. Require every brief to: define **3–4 coarse cherry-pickable Atomic Cut commits** (Core/IPC, Store, UI, Tests), **omit `agent:`** in YAML frontmatter, include `COMPILE_EMBARGO`, and include the 1-way megaphone watcher.
-5. Pass `x9run_ops.py preflight` (`errors: 0`) before launch.
+5. Pass `x9run_ops.py preflight --selection <tier> --strict-telemetry` (`errors: 0`) before launch.
 
 ### Phase 2–3 — 2-Wave Launch (`COMPILE_EMBARGO` ON) & Megaphone Steering
 
 - **Deliberate 2-wave scheduling & slot sizing:** Run Wave A (foundations + independents) → verify & merge baseline → Wave B (dependents on real Wave A SHA). Size slots consciously (`x9`/`x12` flagship/foundations, `x6` moderate ambiguity, `x3` contained standalone modules, or named TOML tiers).
 - Pin `BASE_SHA`, log W0 in `.vibecrafted/THE_JOURNAL.md`, and launch with `--manifest`:
   ```bash
-  x9run wave magister --file /path/to/briefs/band-1.md --repo /path/to/repo --base <SHA> --manifest /path/to/wave.json
+  x9run wave magister --auto-reroute --file /path/to/briefs/band-1.md --repo /path/to/repo --base <SHA> --manifest /path/to/wave.json
   ```
-- **1-way megaphone (`$VIBECRAFTED_RUN_ID`):** Workers start `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py watch-inbox --run-id "$VIBECRAFTED_RUN_ID" --until-event` on turn 0 and ACK via `x9run message --run-id ... --ack <ID>`. On minor embargo slips, send **1 fair warning** via `warn-worker --apply`; a 2nd slip disqualifies (`exit 2`).
+- **1-way megaphone (`$VIBECRAFTED_RUN_ID`):** Workers start `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py watch-inbox --run-id "$VIBECRAFTED_RUN_ID" --until-event --timeout 1800 </dev/null` on turn 0 (`watch-inbox` auto-exits when the worker terminates so stdout pipes never wedge) and ACK via `x9run message --run-id ... --ack <ID>`. On minor embargo slips, send **1 fair warning** via `warn-worker --apply`; a 2nd slip disqualifies (`exit 2`).
 
 ### Phase 4 — Zero-Winner-Takes-All W2 → W3 Telemetry → W4 Gates
 

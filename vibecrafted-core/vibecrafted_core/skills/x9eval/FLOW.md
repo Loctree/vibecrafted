@@ -23,11 +23,12 @@ flowchart TD
 
 ## Routes
 
-| Entry                                  | Args                                              | Produces                                      | Exit            |
-| -------------------------------------- | ------------------------------------------------- | --------------------------------------------- | --------------- |
-| `x9eval <brief>`                       | `--only`, `--claude-only`, `--c1..--g3`, `--repo` | 9-model candidate worktrees and wave manifest | `0` on dispatch |
-| `x9eval_ops.py preflight`              | manifest / brief paths                            | validation report (`errors: 0` gate)          | `0` when clean  |
-| `atlas_gen.py render-eval <spec.json>` | `--out <dir>`                                     | offline HTML blind grading sheet + markdown   | `0` on render   |
+| Entry                                  | Args                                               | Produces                                      | Exit            |
+| -------------------------------------- | -------------------------------------------------- | --------------------------------------------- | --------------- |
+| `x9eval route [selection]`             | `--repo`, `--config`, `--json`                     | telemetry-scored slot ranking & replacements  | `0` when ready  |
+| `x9eval <brief>`                       | `--auto-reroute`, `--only`, `--c1..--g3`, `--repo` | 9-model candidate worktrees and wave manifest | `0` on dispatch |
+| `x9eval_ops.py preflight`              | manifest / brief paths                             | validation report (`errors: 0` gate)          | `0` when clean  |
+| `atlas_gen.py render-eval <spec.json>` | `--out <dir>`                                      | offline HTML blind grading sheet + markdown   | `0` on render   |
 
 ### Escalation edges
 
