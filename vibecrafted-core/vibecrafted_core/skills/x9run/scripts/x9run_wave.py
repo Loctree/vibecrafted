@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -390,6 +391,21 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, str | None, list[st
         action="store_true",
         help="show the resolved slot table and runner commands",
     )
+    parser.add_argument(
+        "--auto-reroute",
+        action="store_true",
+        help="automatically substitute telemetry-blocked or demoted slots with top-ranked eligible peers",
+    )
+    parser.add_argument(
+        "--ignore-telemetry-blocks",
+        action="store_true",
+        help="launch even when live/historical telemetry marks a slot blocked",
+    )
+    parser.add_argument(
+        "--telemetry-snapshot",
+        default="",
+        help="optional telemetry snapshot JSON path (or set X9RUN_TELEMETRY_FILE)",
+    )
     args = list(argv)
     selection = args.pop(0) if args and not args[0].startswith("-") else None
     separator = args.index("--") if "--" in args else len(args)
@@ -578,6 +594,130 @@ def print_runner_output(output: str) -> None:
         print(output, end="" if output.endswith("\n") else "\n", flush=True)
 
 
+def _load_ops_engine():
+    ops_path = Path(__file__).resolve().with_name("x9run_ops.py")
+    spec = importlib.util.spec_from_file_location("x9run_ops_wave", ops_path)
+    if spec is None or spec.loader is None:
+        raise WaveError(f"Could not load telemetry engine: {ops_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def apply_telemetry_policy(
+    groups: list[list[Slot]],
+    *,
+    config: Config,
+    selection: str,
+    repo: str,
+    args: argparse.Namespace,
+) -> tuple[list[list[Slot]], dict, dict[tuple[str, str, str], dict]]:
+    ops = _load_ops_engine()
+    slot_dicts = [
+        {
+            "agent": slot.agent,
+            "model": slot.model,
+            "effort": slot.effort,
+            "source": slot.source,
+        }
+        for group in groups
+        for slot in group
+    ]
+    decision = ops.evaluate_model_routing(
+        selection=selection,
+        slots=slot_dicts,
+        config_path=str(config.path),
+        repo=repo,
+        telemetry_snapshot=args.telemetry_snapshot or None,
+    )
+    by_key = {
+        (r["agent"], r["model"], r["effort"]): r for r in decision.get("slots") or []
+    }
+
+    if args.auto_reroute:
+        rerouted_groups: list[list[Slot]] = []
+        for group in groups:
+            new_group: list[Slot] = []
+            for slot in group:
+                row = by_key.get((slot.agent, slot.model, slot.effort))
+                repl = row.get("replacement") if row else None
+                if row and row["status"] in {"blocked", "demoted"} and repl:
+                    new_slot = Slot(
+                        repl["agent"],
+                        repl["model"],
+                        repl["effort"],
+                        f"{slot.source} [rerouted:{row['status']}->{repl['slot']}]",
+                    )
+                    print(
+                        f"[telemetry] Rerouted {row['slot']} ({row['status']}: {'; '.join(row['reasons'])}) -> {repl['slot']}",
+                        file=sys.stderr,
+                    )
+                    by_key[(new_slot.agent, new_slot.model, new_slot.effort)] = {
+                        **repl,
+                        "status": "eligible",
+                        "telemetry_state": "verified",
+                    }
+                    new_group.append(new_slot)
+                else:
+                    new_group.append(slot)
+            rerouted_groups.append(new_group)
+        groups = rerouted_groups
+        verify_agents(groups)
+
+    remaining_blocked: list[str] = []
+    for group in groups:
+        for slot in group:
+            row = by_key.get((slot.agent, slot.model, slot.effort))
+            if not row:
+                continue
+            if row["status"] == "blocked":
+                repl_hint = (
+                    f" -> {row['replacement']['slot']}"
+                    if row.get("replacement")
+                    else ""
+                )
+                remaining_blocked.append(
+                    f"{row['slot']} ({'; '.join(row['reasons'])}{repl_hint})"
+                )
+            elif row["status"] == "demoted":
+                repl_hint = (
+                    f" (recommended: {row['replacement']['slot']})"
+                    if row.get("replacement")
+                    else ""
+                )
+                print(
+                    f"[warn] Telemetry demoted {row['slot']}: {'; '.join(row['reasons'])}{repl_hint}",
+                    file=sys.stderr,
+                )
+
+    if remaining_blocked:
+        if args.ignore_telemetry_blocks:
+            print(
+                f"[warn] Launching despite telemetry-blocked slot(s): {', '.join(remaining_blocked)}",
+                file=sys.stderr,
+            )
+        else:
+            raise WaveError(
+                "Telemetry policy blocked slot(s): "
+                + ", ".join(remaining_blocked)
+                + ". Pass --auto-reroute to substitute telemetry-verified peers, update config, or pass --ignore-telemetry-blocks."
+            )
+
+    policy_summary = {
+        "schema": decision["schema"],
+        "ready": len(remaining_blocked) == 0,
+        "auto_reroute": bool(args.auto_reroute),
+        "ignore_telemetry_blocks": bool(args.ignore_telemetry_blocks),
+        "blocked_slots": decision["blocked_slots"],
+        "demoted_slots": decision["demoted_slots"],
+        "recommended_selection": decision["recommended_selection"],
+        "evidence_sources": decision["evidence_sources"],
+        "slots": decision["slots"],
+    }
+    return groups, policy_summary, by_key
+
+
 def run_wave(args: argparse.Namespace, selection: str | None, extra: list[str]) -> int:
     config = load_config(config_path(args.config, args.plan_dir))
     selection = config.selection if selection is None else selection
@@ -593,6 +733,9 @@ def run_wave(args: argparse.Namespace, selection: str | None, extra: list[str]) 
     tasks = resolve_tasks(args)
     repo, base = resolve_target(args)
     verify_agents(groups)
+    groups, telemetry_policy, slot_telemetry = apply_telemetry_policy(
+        groups, config=config, selection=selection, repo=repo, args=args
+    )
     runner = resolve_runner(skill)
     common = ["--repo", repo]
     if base:
@@ -619,6 +762,7 @@ def run_wave(args: argparse.Namespace, selection: str | None, extra: list[str]) 
             for group in groups
             for slot in group
         ],
+        "telemetry_policy": telemetry_policy,
         "dry_run": args.dry_run,
         "finalized": False,
         "runs": receipts,
@@ -632,9 +776,14 @@ def run_wave(args: argparse.Namespace, selection: str | None, extra: list[str]) 
         print("AGENT\tMODEL\tEFFORT\tSOURCE ENTRY")
         for group in groups:
             for slot in group:
-                print(
-                    f"{slot.agent}\t{slot.model} (unverified)\t{slot.effort or '(default)'} (unverified)\t{slot.source}"
-                )
+                row = slot_telemetry.get((slot.agent, slot.model, slot.effort))
+                if not row or row.get("telemetry_state") == "unverified":
+                    model_col = f"{slot.model} (unverified)"
+                    effort_col = f"{slot.effort or '(default)'} (unverified)"
+                else:
+                    model_col = f"{slot.model} ({row['status']}:{row['score']})"
+                    effort_col = slot.effort or "(default)"
+                print(f"{slot.agent}\t{model_col}\t{effort_col}\t{slot.source}")
 
     remaining = sum(map(len, groups)) * len(tasks)
     rc = 0

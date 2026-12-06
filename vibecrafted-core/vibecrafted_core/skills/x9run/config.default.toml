@@ -1,3 +1,8 @@
+# Default candidate catalog for x9run.
+# Policy follows telemetry, never static model dogma: `x9run route --tier <tier>`
+# and `x9run wave` evaluate live quota/health + historical W2/eval telemetry
+# before dispatching any slot.
+
 [defaults]
 fleets = "claude,codex,agy"
 skill = "workflow"
@@ -5,13 +10,44 @@ embargo = true
 max_slots = 12
 
 [agents.claude]
-models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]
+models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
 
 [agents.codex]
 models = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"]
 
 [agents.agy]
-models = ["gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon", "gemini-4-hydrogen-xhigh"]
+models = ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"]
+
+[fleets.student]
+slots = ["claude:claude-haiku-5-5", "codex:gpt-6.1-terra", "agy:gemini-4-hydrogen-high"]
+
+[fleets.absolwent]
+slots = ["claude:claude-sonnet-5-5", "codex:gpt-6.2-sol", "agy:gemini-4-carbon-high"]
+
+[fleets.magister]
+slots = ["claude:claude-sonnet-5-5:high", "codex:gpt-6.2-sol:high", "agy:gemini-4-neon-high"]
+
+[fleets.doktor]
+slots = ["claude:claude-opus-5-5", "codex:gpt-6.2-astra:high", "agy:gemini-4-neon-high", "grok:grok-4.7:high"]
+
+[fleets.profesor]
+slots = ["claude:claude-opus-5-5:high", "codex:gpt-6.2-astra:high", "agy:gemini-4-neon-high", "grok:grok-4.7:high"]
+
+[fleets.x3]
+slots = ["claude:claude-opus-5-5:high", "codex:gpt-6.2-astra:high", "agy:gemini-4-neon-high"]
+
+[fleets.x6]
+slots = [
+  "claude:claude-opus-5-5",
+  "claude:claude-sonnet-5-5",
+  "codex:gpt-6.2-astra",
+  "codex:gpt-6.2-sol",
+  "agy:gemini-4-neon-high",
+  "agy:gemini-4-carbon-high",
+]
+
+[fleets.x9]
+slots = ["claude", "codex", "agy"]
 
 [fleets.xai]
 slots = ["grok:grok-4.7:xhigh", "cursor:cursor-grok-4.6-high-fast", "cursor:composer-2.5"]
