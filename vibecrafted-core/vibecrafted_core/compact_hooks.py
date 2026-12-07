@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from .clock import utc_now_z
 from .runtime_paths import vibecrafted_home
 
 AICX_EXTRACT_TIMEOUT_SECONDS = 90.0
+_CHANNEL_BUS_RE = re.compile(r"^channel-([A-Za-z0-9_-]+)\.jsonl$")
 
 
 def load_hook_input(stdin: str) -> dict[str, object]:
@@ -411,10 +413,99 @@ def clean_context(text: str) -> str:
     return "".join(ch for ch in text if ch == "\n" or ch == "\t" or ord(ch) >= 32)
 
 
+def _heartbeat_score(data: dict[str, object]) -> tuple[float, str]:
+    raw_heartbeat = data.get("heartbeat_unix")
+    try:
+        heartbeat = float(raw_heartbeat) if raw_heartbeat is not None else 0.0
+    except (ValueError, TypeError):
+        heartbeat = 0.0
+    return (heartbeat, str(data.get("updated_at") or ""))
+
+
+def _find_active_x9bus_lease(session_id: str) -> dict[str, str] | None:
+    """Return metadata for the freshest active x9bus lease matching session_id."""
+    normalized_session = str(session_id or "").strip()
+    if not normalized_session:
+        return None
+    bridge_override = str(os.environ.get("X9BUS_BRIDGE_HOME") or "").strip()
+    bridge_home = (
+        Path(bridge_override).expanduser()
+        if bridge_override
+        else Path.home() / ".x9bus" / "agent-bridge"
+    )
+    leases_dir = bridge_home / "leases"
+    if not leases_dir.is_dir():
+        return None
+
+    best_score: tuple[float, str] | None = None
+    best_meta: dict[str, str] | None = None
+    for lease_file in sorted(leases_dir.glob("*.json")):
+        try:
+            data = json.loads(lease_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(data, dict) or data.get("active") is not True:
+            continue
+        if str(data.get("provider_session_id") or "").strip() != normalized_session:
+            continue
+        score = _heartbeat_score(data)
+        if best_score is not None and score <= best_score:
+            continue
+        bus_name = Path(str(data.get("bus") or "")).name
+        channel_match = _CHANNEL_BUS_RE.match(bus_name)
+        channel = channel_match.group(1) if channel_match else ""
+        best_score = score
+        best_meta = {
+            "channel": channel,
+            "provider": str(data.get("provider") or "").strip(),
+            "lease_id": str(data.get("lease_id") or "").strip(),
+            "display_name": str(
+                data.get("display_name") or data.get("name") or ""
+            ).strip(),
+        }
+    return best_meta
+
+
+def _x9bus_postcompact_lines(session_id: str) -> list[str]:
+    """Build x9bus channel recovery guidance tailored to an active lease when found."""
+    lease = _find_active_x9bus_lease(session_id)
+    if lease and lease["channel"]:
+        channel = lease["channel"]
+        lease_id = lease["lease_id"] or "<unknown>"
+        display_name = lease["display_name"] or "agent"
+        flags = (
+            f"--provider {lease['provider']} --session {session_id}"
+            if lease["provider"]
+            else f"--session {session_id}"
+        )
+        return [
+            (
+                f"- x9bus continuity (channel {channel}, lease {lease_id}, {display_name}): "
+                f"drain pending messages (`x9bus --read-pending {flags}` and `--ack`) "
+                f"and re-read full channel history from the start (`x9bus --history --channel {channel}` "
+                "without `--since`; delegate to cheap parallel scouts if >1,000 lines) "
+                "before relying on compacted memory."
+            ),
+            (
+                f"- Re-arm `x9bus --watch --until-event {flags}` "
+                "and verify `watch_armed: true` before yielding."
+            ),
+        ]
+    return [
+        (
+            "- If attached to x9bus: drain `x9bus --read-pending` + `--ack`, "
+            "re-read full channel history from the start (`x9bus --history --channel <N>` "
+            "without `--since`; use cheap parallel scouts if >1,000 lines), "
+            "and verify `watch_armed: true`."
+        ),
+    ]
+
+
 def fallback(
     reason: str,
     extract_path: Path | None = None,
     output_format: str = "json",
+    session_id: str = "",
 ) -> str:
     """Build the degraded-recall PostCompact context: names the reason and points
     the agent at manual loctree/aicx recovery commands instead of pretending
@@ -433,6 +524,7 @@ def fallback(
                 "- fallback: aicx search --no-semantic -p <project> 'recent intent agent claims verified outcomes unresolved human decisions'",
                 "- run: vibecrafted loop status",
                 "- for active workers: use vibecrafted await <agent> --run-id <id> and vibecrafted observe <agent> --run-id <id>; do not hand-roll sleep/ps/stat probes",
+                *_x9bus_postcompact_lines(session_id),
                 "",
                 "Do not treat the lossy compact summary as full temporal truth.",
             ]
@@ -475,6 +567,7 @@ def postcompact(stdin: str, output_format: str | None = None) -> int:
                 ),
                 candidates[0],
                 output_format,
+                session_id=session_id,
             )
         )
         return 0
@@ -483,7 +576,9 @@ def postcompact(stdin: str, output_format: str | None = None) -> int:
         keepends=True
     )
     if not raw_lines:
-        print(fallback("extract is empty", extract, output_format))
+        print(
+            fallback("extract is empty", extract, output_format, session_id=session_id)
+        )
         return 0
 
     project_dir = hook_project_dir(payload)
@@ -518,6 +613,7 @@ def postcompact(stdin: str, output_format: str | None = None) -> int:
                     "Context discipline after compaction:",
                     "- Keep continuity through AICX, not lossy compact memory.",
                     "- Dispatcher continuity: use vibecrafted await <agent> --run-id <id> and vibecrafted observe <agent> --run-id <id>; never replace them with manual sleep/ps/stat/git probes.",
+                    *_x9bus_postcompact_lines(session_id),
                     f"- Full raw extract remains available: {extract}",
                     f"- Cursor: raw lines {previous_count}..{current_count} for project {project_dir or '<unknown>'}.",
                 ]
@@ -530,7 +626,14 @@ def postcompact(stdin: str, output_format: str | None = None) -> int:
                 encoding="utf-8",
             )
     except OSError as exc:
-        print(fallback(f"could not build recall chunks: {exc}", extract, output_format))
+        print(
+            fallback(
+                f"could not build recall chunks: {exc}",
+                extract,
+                output_format,
+                session_id=session_id,
+            )
+        )
         return 0
 
     reduction_pct = 0
@@ -545,6 +648,7 @@ def postcompact(stdin: str, output_format: str | None = None) -> int:
             "- LOOP is the foundation: run or inspect vibecrafted loop status before claiming continuity.",
             "- Loctree + AICX are the constant context: refresh with loct context --full --markdown and aicx intents/search when earlier turns matter.",
             "- Dispatcher continuity: use vibecrafted await <agent> --run-id <id> and vibecrafted observe <agent> --run-id <id>; never replace them with manual sleep/ps/stat/git probes.",
+            *_x9bus_postcompact_lines(session_id),
             f"- Delta cursor: raw lines {previous_count}..{current_count} for project {project_dir or '<unknown>'}.",
             f"- Delta recall chunks: {chunk_dir}/chunk-000 through {last_chunk} ({len(chunks)} chunks, skill-stripped + deduped, {reduction_pct}% smaller).",
             f"- Full raw extract: {extract}",

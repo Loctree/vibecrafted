@@ -488,7 +488,15 @@ def compose_interactive_task_prompt(
         lines.extend(
             [
                 "No operator-supplied implementation task. Do not invent one from",
-                "journals, settlements, or prior sessions.",
+                "journals, settlements, or prior sessions. Orient yourself before asking:",
+                "run `aicx continuity show` in the repository root when aicx is installed.",
+                "If this session belongs on an x9bus channel (or takes over a prior lease",
+                "with `--takeover`), restore or take over the channel, drain and ack",
+                "pending deliveries (`--read-pending --lease` + `--ack --lease`), read the",
+                "predecessor's `aicx extract` when taking over, and read the full channel",
+                "history from the start (`x9bus --history --channel <N>`, without `--since`;",
+                "use cheap parallel scouts if >1,000 lines) before declaring readiness or",
+                "asking what to do next.",
                 "",
             ]
         )

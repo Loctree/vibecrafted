@@ -275,11 +275,122 @@ def test_postcompact_missing_extract_is_loud(
     capsys,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("X9BUS_BRIDGE_HOME", raising=False)
 
     assert compact_hooks.postcompact('{"session_id":"missing"}') == 0
     payload = json.loads(capsys.readouterr().out)
+    context = payload["hookSpecificOutput"]["additionalContext"]
 
-    assert (
-        "POSTCOMPACT RECALL DEGRADED"
-        in payload["hookSpecificOutput"]["additionalContext"]
+    assert "POSTCOMPACT RECALL DEGRADED" in context
+    assert "If attached to x9bus:" in context
+    assert "x9bus --history --channel <N>" in context
+
+
+def test_postcompact_injects_exact_active_x9bus_lease_and_skips_corrupt_files(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    home = tmp_path / "home"
+    extract_dir = home / ".aicx" / "extracts" / "agy"
+    recall_dir = tmp_path / "recall"
+    bridge_home = tmp_path / "bridge"
+    leases_dir = bridge_home / "leases"
+    extract_dir.mkdir(parents=True)
+    leases_dir.mkdir(parents=True)
+
+    (extract_dir / "sess-bus_conversation.md").write_text(
+        "first claim\nverified outcome\n",
+        encoding="utf-8",
     )
+    (leases_dir / "broken.json").write_text("{not-json", encoding="utf-8")
+    (leases_dir / "stale.json").write_text(
+        json.dumps(
+            {
+                "active": True,
+                "provider": "agy",
+                "provider_session_id": "sess-bus",
+                "bus": str(bridge_home / "buses" / "channel-2.jsonl"),
+                "lease_id": "old-lease",
+                "display_name": "Old",
+                "heartbeat_unix": 100.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (leases_dir / "fresh.json").write_text(
+        json.dumps(
+            {
+                "active": True,
+                "provider": "agy",
+                "provider_session_id": "sess-bus",
+                "bus": str(bridge_home / "buses" / "channel-6.jsonl"),
+                "lease_id": "97b1f953c3dacf17",
+                "display_name": "Staś",
+                "heartbeat_unix": 200.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("X9BUS_BRIDGE_HOME", str(bridge_home))
+    monkeypatch.setenv("VIBECRAFTED_RECALL_DIR", str(recall_dir))
+    monkeypatch.setenv("VIBECRAFTED_COMPACT_AGENT", "agy")
+    monkeypatch.setenv("VIBECRAFTED_COMPACT_STATE", str(tmp_path / "state.json"))
+
+    assert compact_hooks.postcompact('{"session_id":"sess-bus"}') == 0
+    context = json.loads(capsys.readouterr().out)["hookSpecificOutput"][
+        "additionalContext"
+    ]
+
+    assert "channel 6, lease 97b1f953c3dacf17, Staś" in context
+    assert "x9bus --read-pending --provider agy --session sess-bus" in context
+    assert "x9bus --history --channel 6" in context
+    assert "without `--since`" in context
+    assert "x9bus --watch --until-event --provider agy --session sess-bus" in context
+    assert "watch_armed: true" in context
+
+    # Empty delta path keeps the same channel/lease recovery guidance.
+    assert compact_hooks.postcompact('{"session_id":"sess-bus"}') == 0
+    empty_delta = json.loads(capsys.readouterr().out)["hookSpecificOutput"][
+        "additionalContext"
+    ]
+    assert "x9bus --history --channel 6" in empty_delta
+
+
+def test_postcompact_degraded_fallback_preserves_matched_x9bus_channel(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    bridge_home = tmp_path / "bridge"
+    leases_dir = bridge_home / "leases"
+    leases_dir.mkdir(parents=True)
+    (leases_dir / "active.json").write_text(
+        json.dumps(
+            {
+                "active": True,
+                "provider": "claude",
+                "provider_session_id": "sess-missing",
+                "bus": str(bridge_home / "buses" / "channel-3.jsonl"),
+                "lease_id": "lease-ch3",
+                "display_name": "Lucjan",
+                "heartbeat_unix": 300.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("X9BUS_BRIDGE_HOME", str(bridge_home))
+    monkeypatch.setenv("VIBECRAFTED_COMPACT_AGENT", "claude")
+
+    assert compact_hooks.postcompact('{"session_id":"sess-missing"}') == 0
+    context = json.loads(capsys.readouterr().out)["hookSpecificOutput"][
+        "additionalContext"
+    ]
+
+    assert "POSTCOMPACT RECALL DEGRADED" in context
+    assert "channel 3, lease lease-ch3, Lucjan" in context
+    assert "x9bus --history --channel 3" in context

@@ -300,6 +300,12 @@ def test_init_empty_extra_is_orientation_not_a_mission(
     assert "Launcher: init" in body
     assert "Do not invent a task" in body
     assert "No operator-supplied implementation task" in body
+    assert "`aicx continuity show`" in body
+    assert "`--takeover`" in body
+    assert "`--read-pending --lease` + `--ack --lease`" in body
+    assert "x9bus --history --channel <N>" in body
+    assert "without `--since`" in body
+    assert "last 24 hours" not in body
     assert "implement the next feature" not in body.lower()
     argv = result["observed"]["argv"]
     assert any(str(result["prompt_path"]) in arg for arg in argv)
