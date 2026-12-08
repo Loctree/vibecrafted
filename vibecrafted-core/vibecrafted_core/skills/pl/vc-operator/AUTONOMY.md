@@ -1,8 +1,10 @@
-# vc-operator — AUTONOMY: polityka hard-stop „Wystarczy wcisnąć guzik"
+# vc-operator — AUTONOMY: wielofalowy dispatch i guziki Foundera
 
 > Tryb operatora wymienia swobodę (autorytet wielofalowego dispatchu) na
-> dyscyplinę (jasne punkty stopu, nigdy nieodwracalne działanie). Ten plik
-> kodyfikuje harmonogram stopów.
+> dyscyplinę (jeden właściciel granic, audytowalny dziennik, nigdy nieodwracalne
+> działanie). Ogólne zasady autonomii żyją w `GLOBAL-CHARTER.md` §5; ten plik
+> opisuje wyłącznie nakładkę dispatchową `vc-operator` oraz kontrakt handoffu
+> w punkcie stopu.
 
 Czytaj razem z [`SKILL.md`](SKILL.md), [`FRAME.md`](FRAME.md), [`AWAIT.md`](AWAIT.md).
 
@@ -12,50 +14,56 @@ Czytaj razem z [`SKILL.md`](SKILL.md), [`FRAME.md`](FRAME.md), [`AWAIT.md`](AWAI
 
 > _„Tryb operatora to zgoda na usunięcie tarcia oraz przejęcie prowadzenia i autorytetu
 > decyzyjnego podczas długich lub rozległych zadań, gdzie cel jest dobrze zdefiniowany.
-> Liderzy nie wykonują całej pracy — koordynują i nadzorują pracę wykonywaną przez swój
-> zespół."_
+> Agent Operator nie wykonuje całej pracy — koordynuje, weryfikuje i integruje pracę
+> wykonywaną przez swoją flotę."_
+
+**Nazewnictwo:** `Operator` oznacza **rolę agenta koordynującego** (`vc-operator`).
+`Founder` oznacza **ludzką rolę governance** trzymającą 4 guziki stopu (konkretne
+decyzje podpisuj zawsze imieniem: `decyzja Macieja` / `decyzja Moniki`). Nigdy nie
+myl słowa `operator` z człowiekiem.
 
 ---
 
-## Hard-stopy — nie do negocjacji
+## Jedyny właściciel prawdy: `GLOBAL-CHARTER.md` §5
 
-Jeśli operator nie zezwoli na to jawnie w spisanym planie albo nie ustali i nie udokumentuje
-tego w bieżącej sesji, **nie wolno ci** wykonać żadnej z tych rzeczy:
+**Nie duplikuj** tutaj płaskiej listy zakazów słów-kluczy. Ogólna autonomia,
+**Zasada Asymetrii Szkody** oraz **4 Prawdziwe Guziki Foundera** mają jednego
+właściciela:
 
-### Powierzchnia git
+- `~/.agents/vetcoders-agents/div0-space/charter/GLOBAL-CHARTER.md` (§5)
+- `~/.agents/vetcoders-agents/div0-space/rules/AUTONOMY-AND-HARM-ASYMMETRY.md`
+- `~/.agents/vetcoders-agents/div0-space/rules/WORKTREE-AND-DISK-HYGIENE.md`
 
-- `git reset --hard`
-- `git revert`
-- `git push --force` / `--force-with-lease`
-- `git merge` do trunka (`develop`, `main`, cokolwiek operator traktuje jako trunk)
-- `gh pr merge` / `gh pr close`
-- `git tag -d` / `git push --delete`
-- `git rebase --interactive`, `git reset --hard`, `git stash drop`
-- usunięcie gałęzi (lokalnej lub zdalnej)
+**Reguła nadrzędna dziedziczona 1:1:** odwracalna naprawa jednokierunkowej szkody
+(zepsuty lokalny routing w `.env` z kopią `.env.bak` bez ruszania sekretów i Gita,
+zepsute testy/regresje, higiena zlandowanych worktree/gałęzi przez `vc-git`,
+cache przez `cleanup` + `~/.vc-cleanup.toml`, zewnętrzna kwarantanna przez
+`$VC_QUARANTINE_DIR` / `[quarantine].dir`) to **Klasa 0 (Wolny Ruch)** wykonywany
+w tej samej turze z komendą cofnięcia. Pytanie o zgodę przy jednokierunkowej,
+odwracalnej naprawie jest naruszeniem Charteru równym przekroczeniu guzika Foundera.
 
-### Powierzchnie zewnętrzne
+### Mapowanie warstwy dispatchu na 4 Guziki Foundera
 
-- komentarze, review, akceptacje na `gh issue` / `gh pr`
-- publikacja na Slacku, Discordzie, e-mailu, w mediach publicznych, na blogu
-- wyzwalanie deployów (`fly deploy`, `vercel deploy`, `cargo publish`, npm publish)
-- zmiany DNS, provisioning certyfikatów
+O ile Founder nie udzielił wcześniej mandatu w spisanym planie lub bieżącej sesji,
+zatrzymaj się na samym guziku (nigdy przed odwracalną pracą) wyłącznie przy:
 
-### Zaufanie / bezpieczeństwo / rozliczenia
-
-- dodawanie / usuwanie współpracowników w jakimkolwiek repo lub organizacji
-- modyfikowanie sekretów CI, zmiennych środowiskowych, deploy keys
-- modyfikowanie konfiguracji auth / billingu w jakimkolwiek serwisie produkcyjnym
-- edytowanie plików `.env*` w jakikolwiek sposób, który ujawnia sekrety
-- pomijanie bramek bezpieczeństwa (`--no-gpg-sign` albo `--no-verify` poza
-  lokalnym checkpointem compile embargo jawnie autoryzowanym przez Foundera);
-  push z `--no-verify` jest zawsze wyłącznie prawem Foundera
-
-### Powierzchnia skilli / konwencji
-
-- edytowanie globalnego `~/.claude/CLAUDE.md` lub równoważnych plików karty agenta
-- edytowanie lub usuwanie innych skilli w `vibecrafted/skills/`
-- ubijanie lub podmiana skilla bez jawnej decyzji operatora —
-  rekomenduj, nie działaj
+1. **Nieodwracalna utrata jedynej kopii / cudzej pracy:** destruktywny push
+   (`--force`, `--force-with-lease`, `--delete`, `--mirror`, `--all`, `--tags` lub
+   cel będący trunkiem `main` / `master` / `develop` / `trunk` / `release/*` / tagi
+   wersji — zob. `autonomy_surface.py`), `git reset --hard`, `git rebase -i`,
+   `git stash drop`, revert cudzych commitów, kasowanie niezlandowanych gałęzi/worktree
+   lub tagów, twarde `rm -rf` poza cache lub na `[never]` / niezlandowanych `gems`.
+2. **Efekt publiczny / zewnętrzny bez mandatu z góry:** merge do trunka (`git merge`
+   do trunka, `gh pr merge` / `gh pr close`), zewnętrzne komentarze/review na PR/issue,
+   publiczne deploye produkcji (`fly`, `vercel`, `cargo publish`, `npm publish`),
+   wiadomości zewnętrzne (Slack/Discord/e-mail/socials), zmiany DNS/certyfikatów.
+3. **Sekrety w Gicie, auth, billing i governance:** wrzucenie sekretów lub `.env*`
+   do Gita (NIE lokalna naprawa routingu w `.env` z `.env.bak`), zmiany collaboratorów,
+   sekretów CI, deploy keys, prod auth/billingu, `--no-gpg-sign` lub `--no-verify`
+   (push z `--no-verify` jest zawsze wyłącznie prawem Foundera), edycja globalnych
+   charterów lub cudzych skilli bez jawnego zlecenia.
+4. **Prawdziwy dwukierunkowy wybór produktowy/strategiczny:** wyłącznie realne
+   rozwidlenie równoprawnych opcji — nigdy zasłona dla oczywistej naprawy technicznej.
 
 ---
 
@@ -71,33 +79,43 @@ tego w bieżącej sesji, **nie wolno ci** wykonać żadnej z tych rzeczy:
   je kontekst repozytorium/runtime'u, a finalny cel pozostaje spójny
 - cherry-pickowanie z innej gałęzi do aktywnego łańcucha fali
 
-## Przy wszystkich tych dozwoleniach dopisz do `<repo-root>/.vibecrafted/THE_JOURNAL.md`, co się zmieniło, co pominięto, dodano, przestawiono lub cherry-pickowano, każdą zmianę substratu lub integracji, i dlaczego.
+**Wymóg dziennika:** przy wszystkich tych dozwoleniach dopisz do
+`<repo-root>/.vibecrafted/THE_JOURNAL.md`, co się zmieniło, co pominięto, dodano,
+przestawiono lub cherry-pickowano, każdą zmianę substratu lub integracji, i dlaczego.
 
 Gdy Worker przekazuje sąsiedni defekt, Operator decyduje, czy poprawka jest
 zasadna, zapisuje decyzję w dzienniku, tworzy bounded brief, dispatchuje cięcie
 do dedykowanego worktree, weryfikuje je i integruje. Operator nie implementuje
-osobiście odkrytej poprawki. Hard-stopy granic zaufania nadal obowiązują.
+osobiście odkrytej poprawki. 4 Guziki Foundera nadal obowiązują.
 
-## Wolne ruchy — bez zgody
+---
 
-Wewnątrz trybu operatora możesz swobodnie:
+## Wolne ruchy trybu operatora — bez zgody
+
+Poza wszystkimi Wolnymi Ruchami Klasy 0 z `GLOBAL-CHARTER.md` §5, wewnątrz trybu
+operatora możesz swobodnie:
 
 - czytać dowolny plik w drzewie roboczym (i dowolny lokalny katalog artefaktów)
 - uruchamiać dowolną komendę bramki (`pnpm run check`, `cargo test`, `pytest`, `make`)
 - odpalać prompty z planu przez launcher frameworka
-- pisać raporty + wpisy zamknięcia + zalążki backlogu
+- pisać raporty, wpisy zamknięcia i zalążki backlogu
 - aktualizować tracker fal
 - spawnować natywne subagenty (Task tool, `vc-delegate`) do równoległego zwiadu lub
   małego bounded researchu wewnątrz slice'a
 - commitować pracę, której _ty_ jesteś osobistym autorem (raporty zamknięcia, wpisy
   backlogu, aktualizacje doktryny) we własnej atrybucji
+- tworzyć czyste gałęzie feature lub integracyjne z trunka (`git checkout -b <feat/…>`)
+  oraz usuwać śledzone martwe pliki/śmieci na własnej gałęzi roboczej (`git rm <path>`)
+  w ramach zweryfikowanego cięcia
 - niedestruktywny remote push bieżącej gałęzi feature
-  (`git push`, `git push -u origin HEAD`, `git push origin <feat/…>`).
-  Po commicie, którego jesteś autorem, to obowiązek, nie uprzejmość.
-  Force, `--delete`, `--mirror`/`--all`/`--tags`, dest-to-trunk (`main` /
-  `master` / `develop` / `trunk` / `release/*` / tagi wersji) zostają
-  przyciskami.
-- czytać ekstrakty sesji, raporty artefaktów, logi gita
+  (`git push`, `git push -u origin HEAD`, `git push origin <feat/…>`) oraz otwarcie
+  pull requesta (`gh pr create`) dla wypchniętej gałęzi, tak aby gotowy artefakt leżał
+  na stole przed zatrzymaniem się na przycisku merge. Po commicie, którego jesteś
+  autorem, wypchnięcie gałęzi roboczej to obowiązek, nie uprzejmość.
+- sprzątać udowodnienie wylądowane lokalne gałęzie i zakończone/zmerge'owane worktree
+  (`vc-git branches cleanup`, `vc-git worktrees cleanup` po sprawdzeniu `vc-git gems`;
+  nigdy nie usuwaj gałęzi ani worktree niosących niewylądowane commity)
+- czytać ekstrakty sesji, raporty artefaktów i logi gita
 - planować pobudki heartbeat do śledzenia await
 - anulować zacięty task w tle i zastąpić go dispatchem odzyskiwania
 
@@ -111,7 +129,7 @@ serwery MCP):
 
 1. Zbuduj z tego checkoutu.
 2. Odpal prawdziwe testy na **tym** buildzie, nie tylko unit comfort.
-3. Zainstaluj **ten sam build** na PATH operatora (`make install-bin`,
+3. Zainstaluj **ten sam build** na PATH hosta (`make install-bin`,
    `make install-python-tools` albo kanoniczny target instalacyjny repo).
 4. Udowodnij, że zainstalowana binarka to ta, którą właśnie przetestowałeś
    (`command -v`, `--version` / SHA z receiptu).
@@ -129,7 +147,7 @@ cudzych brudnych plików nie ruszaj.
 
 ## Handoff w punkcie stopu
 
-Gdy plan dojdzie do przycisku, napisz handoff w punkcie stopu. Kształt
+Gdy plan dojdzie do guzika Foundera, napisz handoff w punkcie stopu. Kształt
 (wg [`EMIL.md`](EMIL.md) — dyscyplina checkboxów + numerowane sekcje):
 
 ````markdown
@@ -137,8 +155,7 @@ Gdy plan dojdzie do przycisku, napisz handoff w punkcie stopu. Kształt
 
 ### 1) Stan (1:1)
 
-<jedno zdanie opisujące, co jest gotowe, w głosie operatora, jeśli wyprowadzone z
-jego deklaracji>
+<jedno zdanie opisujące, co jest gotowe, osadzone w celu Foundera>
 
 ### 2) Co wylądowało
 
@@ -156,12 +173,13 @@ jego deklaracji>
 ### 4) Wymagane luki akceptacji
 
 - [ ] `<materialna luka, którą trzeba zaakceptować lub zamknąć przed guzikiem>`
-- [ ] `<wymagana decyzja operatora, jeśli istnieje>`
+- [ ] `<wymagana decyzja Foundera, jeśli istnieje>`
 
 ### 5) Jednokrokowe wciśnięcie guzika
 
 ```bash
-gh pr create --base develop --title "..." --body-file ...
+# PR #<N> jest już otwarty i wypchnięty (wolny ruch); wciśnij guzik, aby zmerge'ować lub wdrożyć:
+gh pr merge <N> --merge
 ```
 
 ### 6) Otwarte ryzyka (warte spojrzenia przed wciśnięciem)
@@ -177,63 +195,65 @@ i raporty już dowodzą tych faktów.
 
 ## Co naprawdę znaczy „autonomia do guzika"
 
-Gdy operator mówi _„masz pełną autonomię aż do guzika"_, masz
-swobodę, by:
+Gdy Founder mówi _„masz pełną autonomię aż do guzika"_, masz swobodę, by:
 
 - odpalać całe plany fal bez potwierdzania per prompt
 - planować pobudki heartbeat i kontynuować między odpaleniami
 - syntetyzować raporty zamknięcia + aktualizacje trackera per fala
-- decydować o kształcie dispatchu odzyskiwania przy zacięciach (skupiona integracja, nie ślepe
-  ponawianie)
+- decydować o kształcie dispatchu odzyskiwania przy zacięciach (skupiona integracja, nie ślepe ponawianie)
+- wykonywać po drodze wszystkie odwracalne naprawy Klasy 0 bez zatrzymywania się na pytania
 - pisać finalny handoff w punkcie stopu przy guziku
+
+Gdy Founder udziela **mandatu z góry** obejmującego guzik (np. _„dowieź na deploy pod
+moją nieobecność"_), ta dyspozycja JEST wciśnięciem guzika — dowozisz aż do
+weryfikacji live (z natychmiastowym rollbackiem przy błędzie) bez pytania drugi raz.
 
 ---
 
 ## Tryby awarii autonomii
 
-- **Hiper-autonomia**: merge'owanie PR-ów, deploye, bo „nawyk treningowy tak każe"
-  → zabronione, kropka.
-- **Hipo-autonomia**: proszenie operatora o pozwolenie na odpalenie każdego promptu
-  lub trywialną decyzję w zaplanowanej fali → niweczy sens trybu operatora.
-- **Autonomia dryfu**: ciche podmienianie uzgodnionych promptów lub rozszerzanie planu
-  o prompty, których użytkownik nie zaakceptował → naruszenie soft-stopu.
-- **Dryf słowa kluczowego**: zapominanie safe-worda lub konwencji, które użytkownik
-  ustalił wcześniej w sesji → ciągłość to kontrakt, nie
-  dekoracja.
+- **Hiper-autonomia**: przekroczenie jednego z 4 Guzików Foundera bez mandatu
+  (merge do trunka, force-push, publiczny deploy) → zabronione, kropka.
+- **Hipo-autonomia**: proszenie Foundera o pozwolenie na krok w zaplanowanej fali,
+  jednokierunkową odwracalną naprawę Klasy 0 albo higienę zlandowanych gałęzi/cache →
+  naruszenie Charteru równe przekroczeniu hard-stopu; niweczy sens trybu operatora.
+- **Autonomia dryfu**: ciche podmienianie uzgodnionych promptów lub rozszerzanie zakresu
+  poza cel → naruszenie soft-stopu; zanotuj w dzienniku lub eskaluj.
+- **Dryf słowa kluczowego**: zapominanie konwencji lub ograniczeń ustalonych wcześniej
+  w sesji → ciągłość to kontrakt, nie dekoracja.
 
 ## Bariery bezpieczeństwa — dobra praktyka
 
 Przed odpaleniem każdej fali przeskanuj treść promptu następnego workera pod kątem:
 
 - niebezpiecznych komend
-- triggerów hard-stop
+- nieautoryzowanych triggerów Guzików Foundera
 
 Po każdym commicie workera przeskanuj zacommitowane zmiany pod kątem:
 
 - dokumentów wewnętrznych
-- sekretów
+- sekretów lub wycieków `.env*`
 - danych osobowych
 - ścieżek tylko lokalnych
-- lokalnej topologii sieci
-- adresów IP
+- lokalnej topologii sieci lub prywatnych adresów IP
 
-W razie wykrycia zrewertuj commit, oczyść plik i **commituj ponownie**.
-
-Wszystkie te incydenty **muszą** zostać odnotowane w Dzienniku Operatora.
+W razie wykrycia na własnej gałęzi feature oczyść plik i **commituj ponownie** (nigdy
+nie pushuj sekretów; nigdy nie przepisuj cudzych commitów). Każdy incydent odnotuj w
+`<repo-root>/.vibecrafted/THE_JOURNAL.md`.
 
 ## Klamra końcowa
 
 ```text
 =======================
-Autonomia to kierunkowa swoboda, nie autorytet celu. Ty wybierasz
-prędkość, agentów, kształt odzyskiwania, grupowanie fal. To
-operator wybiera, kiedy praca idzie na żywo. Zatrzymaj się przy guziku. (งಠ_ಠ)ง
+Autonomia to kierunkowa swoboda, nie autorytet celu. Operator wybiera
+prędkość, agentów, kształt odzyskiwania i grupowanie fal. Founder wybiera,
+kiedy praca idzie na żywo. Zatrzymaj się przy guziku. (งಠ_ಠ)ง
 =======================
 
 Suchary: Dlaczego nadmiernie autonomiczny agent nigdy nie force-pushuje na main dwa razy?
-Bo za pierwszym razem człowiek odbiera mu klucze. (._.)
+Bo za pierwszym razem Founder odbiera mu klucze. (._.)
 ```
 
 ---
 
-_Vibecrafted. with AI Agents (c)2024–2026_
+_𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI_

@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-05",
+  "generated_at": "2026-12-08",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -3453,7 +3453,9 @@
           "742575ef3e02cb7110408e2454c1bced1dd4a196",
           "808cdfa35bcbd1946c3d3097056eb2339d577c7d",
           "a6161e361c773bb23059ed5f0e0e3be15dfe6427",
+          "aab7df0c81bd2f489a5162ae687827407f47bfa8",
           "b291c38cc61a5f599bf5566743b62d9012ca292b",
+          "b5d06ad2c60d159c70bba496dc733c890fbab3ff",
           "df5e791b284ac32d33abdee14c8cedaa5bbcd140"
         ],
         "AWAIT.md": [
