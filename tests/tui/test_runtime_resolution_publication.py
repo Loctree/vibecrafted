@@ -3912,3 +3912,47 @@ def test_a_carried_preference_choice_lapses_when_the_user_file_changes(
     # The stale choice is not replayed onto new bytes; the file is asked again.
     assert _conflict_paths(third) == {files["kdl"]}
     assert b"edited again" in files["kdl"].read_bytes()
+
+
+def test_previous_manifest_missing_newer_required_hashes_merges_without_conflict(
+    installed, tmp_path, capsys
+):
+    paths, _, result = installed
+    old_root = Path(result["root"])
+    manifest_path = old_root / installer._RUNTIME_GENERATION_MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    # Simulate upgrading from 4.5.4 -> 4.6.1 where newer releases added
+    # external_products.py and terminal_host.py to _RUNTIME_GENERATION_REQUIRED_HASHES.
+    manifest["hashes"].pop(
+        "vibecrafted-core/vibecrafted_core/external_products.py", None
+    )
+    manifest["hashes"].pop("vibecrafted-core/vibecrafted_core/terminal_host.py", None)
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+    # Strict loader used for current/incoming generation validation must still reject.
+    strict_loaded, strict_error = installer._load_runtime_generation_manifest(old_root)
+    assert strict_loaded is None
+    assert "does not satisfy the runtime schema" in (strict_error or "")
+
+    # Previous-generation baseline loader accepts the valid older manifest.
+    prev_loaded, prev_error = installer._load_previous_runtime_generation_manifest(
+        old_root
+    )
+    assert prev_loaded is not None and prev_error is None
+
+    # Non-overlapping user preference edits merge cleanly with zero conflict prompts.
+    files = _user_preferences(paths)
+    payload_b = seed_runtime_pack(tmp_path / "pack-b", version="9.9.10+b")
+    _install(payload_b, capsys)
+    assert b"// my frame\n" in files["kdl"].read_bytes()
+    assert b"# my terminal\n" in files["policy"].read_bytes()
+    _resolve(paths, capsys, status="ready")
+
+    # A genuinely corrupt previous manifest missing core hashes still fails closed.
+    manifest["hashes"].pop("VERSION", None)
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    broken_loaded, broken_error = installer._load_previous_runtime_generation_manifest(
+        old_root
+    )
+    assert broken_loaded is None
+    assert "does not satisfy the runtime schema" in (broken_error or "")

@@ -3,13 +3,14 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF_USAGE'
-Usage: install.sh [--gui] [--yes] [--runtime <horse>] [--ref <branch>] [--archive-url <url> | --archive-file <path>] [--runtime-pack-url <url> | --runtime-pack-file <path>] [--tools-dir <dir>] [make-target]
+Usage: install.sh [--gui] [--yes] [--resolve-preference <keep-current|use-incoming>] [--runtime <horse>] [--ref <branch>] [--archive-url <url> | --archive-file <path>] [--runtime-pack-url <url> | --runtime-pack-file <path>] [--tools-dir <dir>] [make-target]
 
 Verify a local 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. source snapshot, then run the transactional installer
 from that private candidate. The installer publishes into $HOME/.local/share/vibecrafted/tools.
 
 Use `--gui` when you want the browser-based guided installer.
 Use `--yes` to skip the attended bootstrap confirmation prompt.
+Use `--resolve-preference <keep-current|use-incoming>` (or `VIBECRAFTED_PREFERENCE_CHOICE`) to resolve conflicting preference files without prompting.
 Use `--runtime <horse>` to install and activate a lab runtime: wezterm, vc-apprt, locterm, microsandbox, or none.
 `--archive-url` and `--archive-file` require the closed
 `source-provenance.json` carrier. Create local archives with
@@ -49,6 +50,9 @@ installer_log_ready=0
 installer_stderr_reader=""
 installer_phase="preparing the installation"
 installer_failure=""
+installer_conflict_files=""
+installer_next_hint=""
+installer_capture_mirror=""
 installer_attempt=""
 installer_output_dir=""
 installer_capture_index=0
@@ -67,7 +71,8 @@ installer_progress_owner_depth="${BASH_SUBSHELL:-0}"
 # durable log or echo an unfiltered child diagnostic onto the terminal.
 installer_redact() {
   awk -v prefix="${installer_attempt:-}" -v display="${1:-log}" \
-    -v console="/dev/fd/${installer_stdout_fd:-1}" '
+    -v console="/dev/fd/${installer_stdout_fd:-1}" \
+    -v mirror="${installer_capture_mirror:-}" '
   function literal(s, needle, replacement, p, out) {
     if (needle == "") return s
     out = ""
@@ -139,6 +144,7 @@ installer_redact() {
     if (display == "display") print line
     else {
       print "[" prefix "] " line
+      if (mirror != "") print line >> mirror
       if (display == "verbose") print line > console
     }
     fflush()
@@ -272,6 +278,10 @@ installer_collect() {
 installer_capture() {
   local status=0 mode="log" spool writer reader
   if [[ "$installer_output" != "1" ]]; then
+    if [[ -n "$installer_capture_mirror" ]]; then
+      "$@" >"$installer_capture_mirror" 2>&1 || status=$?
+      return "$status"
+    fi
     "$@"
     return $?
   fi
@@ -377,13 +387,23 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as stream:
             except ValueError:
                 continue
             if isinstance(record, dict) and str(record.get("schema", "")).startswith("vibecrafted."):
-                reason = record.get("reason")
-                if isinstance(reason, str) and reason:
-                    last = reason
+                if record.get("schema") == "vibecrafted.preference-conflict.v1":
+                    message = record.get("message")
+                    files = [
+                        str(item.get("path", "")).strip()
+                        for item in (record.get("files") or [])
+                        if isinstance(item, dict) and item.get("path")
+                    ]
+                    if isinstance(message, str) and message:
+                        last = message + (f" ({', '.join(files)})" if files else "")
+                else:
+                    reason = record.get("reason") or record.get("message")
+                    if isinstance(reason, str) and reason:
+                        last = reason
         elif re.search(r"error|fail|refus|missing|cannot|permission|mismatch|invalid|unsafe|integrity|unavailable|denied|corrupt|ambiguous", text, re.I):
             last = text
 if last:
-    print(last[:300])
+    print(last[:600])
 PY_INSTALL_DIAGNOSTIC
 }
 
@@ -438,8 +458,16 @@ on_bootstrap_exit() {
       {
         printf '\n✗ Installation stopped at: %s (exit %s).\n' "$installer_phase" "$status"
         [[ -z "$detail" ]] || printf '  %s\n' "$detail"
+        if [[ -n "$installer_conflict_files" ]]; then
+          printf '  Conflicting files:\n'
+          while IFS= read -r _conflict_line; do
+            [[ -z "$_conflict_line" ]] || printf '    - %s\n' "$_conflict_line"
+          done <<< "$installer_conflict_files"
+        fi
         [[ -z "$cause" ]] || printf '  Cause: %s\n' "$cause"
-        if [[ "$status" == "130" || "$status" == "143" ]]; then
+        if [[ -n "$installer_next_hint" ]]; then
+          printf '  Next: %s\n' "$installer_next_hint"
+        elif [[ "$status" == "130" || "$status" == "143" ]]; then
           printf '  Next: rerun the installer when ready; completed steps may remain.\n'
         else
           printf '  Next: correct the reported issue, then retry the same installer.\n'
@@ -1589,6 +1617,7 @@ tools_dir="$default_tools_dir"
 target="vibecrafted"
 use_gui=0
 auto_yes=0
+resolve_preference="${VIBECRAFTED_PREFERENCE_CHOICE:-}"
 runtime="none"
 
 while [[ $# -gt 0 ]]; do
@@ -1598,6 +1627,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --yes|-y)
       auto_yes=1
+      ;;
+    --resolve-preference)
+      shift
+      [[ $# -gt 0 ]] || die "Missing value for --resolve-preference"
+      resolve_preference="$1"
       ;;
     --runtime)
       shift
@@ -1661,6 +1695,12 @@ fi
 
 if [[ "$use_gui" == "1" && "$target" != "vibecrafted" ]]; then
   die "--gui can only be used with the default vibecrafted install target"
+fi
+if [[ -n "$resolve_preference" ]]; then
+  case "$resolve_preference" in
+    keep-current|use-incoming) ;;
+    *) die "Unsupported --resolve-preference value '$resolve_preference' (expected keep-current or use-incoming)" ;;
+  esac
 fi
 
 case "$runtime" in
@@ -2095,24 +2135,238 @@ run_candidate_command() {
   exit "$status"
 }
 
+# Invoked through installer_capture "$@", which shellcheck cannot follow:
+# newer releases flag the function (SC2329), older ones its body (SC2317).
+# shellcheck disable=SC2317,SC2329
+run_in_candidate_root() {
+  (cd "$candidate_root" && "$@")
+}
+
+parse_preference_conflict() {
+  local capture_file="$1"
+  [[ "$bootstrap_python_usable" == "1" && -f "$capture_file" ]] || return 1
+  "$bootstrap_python" -I -S - "$capture_file" <<'PY_PREF_CONFLICT'
+import json
+import sys
+
+def clean(value):
+    return " ".join(str(value or "").replace("\t", " ").splitlines()).strip()
+
+envelope = None
+with open(sys.argv[1], encoding="utf-8", errors="replace") as stream:
+    for line in stream:
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            record = json.loads(text)
+        except ValueError:
+            continue
+        if (
+            isinstance(record, dict)
+            and record.get("schema") == "vibecrafted.preference-conflict.v1"
+            and isinstance(record.get("files"), list)
+            and record["files"]
+        ):
+            envelope = record
+
+if envelope is None:
+    raise SystemExit(1)
+
+valid_files = []
+for item in envelope["files"]:
+    if not isinstance(item, dict):
+        continue
+    path = clean(item.get("path"))
+    current_sha = clean(item.get("current_sha256"))
+    incoming_sha = clean(item.get("incoming_sha256"))
+    reason = clean(item.get("reason"))
+    if path and current_sha and incoming_sha:
+        valid_files.append((path, current_sha, incoming_sha, reason))
+
+if not valid_files:
+    raise SystemExit(1)
+
+message = clean(envelope.get("message")) or "Configuration files conflict with incoming defaults."
+print(f"MESSAGE\t{message}")
+for path, current_sha, incoming_sha, reason in valid_files:
+    print(f"FILE\t{path}\t{current_sha}\t{incoming_sha}\t{reason}")
+PY_PREF_CONFLICT
+}
+
+prompted_preference_choice=""
+
+prompt_preference_conflict_choice() {
+  local message="$1"
+  local conflict_files="$2"
+  local response="" line=""
+  prompted_preference_choice=""
+  if [[ "$installer_output" == "1" ]]; then
+    installer_progress_stop "·"
+  fi
+  {
+    printf '\nConfiguration conflict:\n'
+    printf '  %s\n' "$message"
+    printf '  Conflicting files:\n'
+    while IFS= read -r line; do
+      [[ -z "$line" ]] || printf '    - %s\n' "$line"
+    done <<< "$conflict_files"
+  } > /dev/tty
+
+  while true; do
+    printf 'Resolve preference conflicts? [k]eep current / [u]se incoming / [a]bort: ' > /dev/tty
+    if ! IFS= read -r response < /dev/tty; then
+      printf '\n' > /dev/tty
+      return 1
+    fi
+    case "$response" in
+      k|K|keep|keep-current)
+        printf '\n' > /dev/tty
+        if [[ "$installer_output" == "1" ]]; then
+          installer_progress_start || true
+        fi
+        prompted_preference_choice="keep-current"
+        return 0
+        ;;
+      u|U|use|use-incoming)
+        printf '\n' > /dev/tty
+        if [[ "$installer_output" == "1" ]]; then
+          installer_progress_start || true
+        fi
+        prompted_preference_choice="use-incoming"
+        return 0
+        ;;
+      ""|a|A|abort|q|Q)
+        printf '\n' > /dev/tty
+        return 1
+        ;;
+      *)
+        printf 'Please enter k (keep current), u (use incoming), or a (abort).\n' > /dev/tty
+        ;;
+    esac
+  done
+}
+
 # The verified candidate's carrier installer is the single orchestration owner:
 # it provisions external products and publishes the pack. The bootstrap never
 # quits, replaces or relaunches /Applications/Vibecrafted.app; starting a new
 # App generation stays with the App's own Upgrade. Additional command-line
 # foundations are installed only after that handoff.
-# Invoked through run_candidate_command "$@", which shellcheck cannot follow:
-# newer releases flag the function (SC2329), older ones its body (SC2317).
-# shellcheck disable=SC2317,SC2329
 install_selected_runtime_pack() {
   local foundations=(loctree aicx prview screenscribe vc-frame)
-  (cd "$candidate_root" \
-    && VIBECRAFTED_RUNTIME_PACK="$selected_runtime_pack" \
+  local attempt=0 max_attempts=16 status=0
+  local active_choice="$resolve_preference"
+  local last_conflict_key="" conflict_key=""
+  local attempt_capture="" parsed="" kind="" col1="" col2="" col3="" col4=""
+  local conflict_message="" conflict_files_text=""
+  local first_path="" first_current_sha="" first_incoming_sha=""
+  local pack_args=()
+
+  while true; do
+    attempt=$((attempt + 1))
+    attempt_capture="$tmpdir/runtime-pack-attempt-${attempt}.log"
+    (umask 077; : >"$attempt_capture") || die "Cannot prepare preference diagnostics"
+    status=0
+    installer_capture_mirror="$attempt_capture"
+    installer_capture run_in_candidate_root \
+      env VIBECRAFTED_RUNTIME_PACK="$selected_runtime_pack" \
       bash scripts/install-runtime-pack.sh \
-      --expected-source-revision "$expected_revision") || return $?
+      --expected-source-revision "$expected_revision" \
+      ${pack_args[@]+"${pack_args[@]}"} || status=$?
+    installer_capture_mirror=""
+
+    if [[ "$status" == "0" ]]; then
+      if [[ "$installer_output" != "1" && -s "$attempt_capture" ]]; then
+        cat "$attempt_capture"
+      fi
+      break
+    fi
+
+    if [[ "$status" != "2" ]] || ! parsed="$(parse_preference_conflict "$attempt_capture")"; then
+      if [[ "$installer_output" != "1" && -s "$attempt_capture" ]]; then
+        cat "$attempt_capture" >&2
+      fi
+      return "$status"
+    fi
+
+    conflict_message=""
+    conflict_files_text=""
+    first_path=""
+    first_current_sha=""
+    first_incoming_sha=""
+    while IFS=$'\t' read -r kind col1 col2 col3 col4; do
+      if [[ "$kind" == "MESSAGE" ]]; then
+        conflict_message="$col1"
+      elif [[ "$kind" == "FILE" ]]; then
+        if [[ -z "$first_path" ]]; then
+          first_path="$col1"
+          first_current_sha="$col2"
+          first_incoming_sha="$col3"
+        fi
+        if [[ -n "$col4" ]]; then
+          conflict_files_text="${conflict_files_text}${conflict_files_text:+$'\n'}${col1} (${col4})"
+        else
+          conflict_files_text="${conflict_files_text}${conflict_files_text:+$'\n'}${col1}"
+        fi
+      fi
+    done <<< "$parsed"
+
+    if [[ -z "$active_choice" && "$auto_yes" != "1" && "${VIBECRAFTED_NONINTERACTIVE:-0}" != "1" && -z "${CI:-}" ]] && has_attended_tty; then
+      if prompt_preference_conflict_choice "$conflict_message" "$conflict_files_text"; then
+        active_choice="$prompted_preference_choice"
+      fi
+    fi
+
+    if [[ -z "$active_choice" ]]; then
+      installer_failure="$conflict_message"
+      installer_conflict_files="$conflict_files_text"
+      installer_next_hint="rerun with --resolve-preference keep-current (or use-incoming), e.g.: curl -fsSL https://vibecrafted.io/install.sh | bash -s -- --resolve-preference keep-current"
+      if [[ "$installer_output" != "1" ]]; then
+        {
+          printf '\nConfiguration conflict:\n'
+          printf '  %s\n' "$conflict_message"
+          printf '  Conflicting files:\n'
+          while IFS= read -r col1; do
+            [[ -z "$col1" ]] || printf '    - %s\n' "$col1"
+          done <<< "$conflict_files_text"
+          printf '  Next: %s\n' "$installer_next_hint"
+        } >&2
+      fi
+      return 2
+    fi
+
+    conflict_key="${first_path}|${first_current_sha}|${first_incoming_sha}"
+    if [[ "$conflict_key" == "$last_conflict_key" || "$attempt" -ge "$max_attempts" ]]; then
+      installer_failure="Preference conflict did not clear with --resolve-preference ${active_choice}: ${conflict_message}"
+      installer_conflict_files="$conflict_files_text"
+      installer_next_hint="inspect the conflicting files and retry with --resolve-preference keep-current or --resolve-preference use-incoming."
+      if [[ "$installer_output" != "1" ]]; then
+        printf 'Error: %s\n' "$installer_failure" >&2
+      fi
+      return 2
+    fi
+    last_conflict_key="$conflict_key"
+    pack_args=(
+      --resolve-preference "$active_choice"
+      --preference-path "$first_path"
+      --preference-current-sha256 "$first_current_sha"
+      --preference-incoming-sha256 "$first_incoming_sha"
+    )
+  done
+
   if [[ "$PLATFORM_OS" == "macos" ]]; then foundations+=(vc-terminal); fi
-  (cd "$candidate_root" \
-    && bash scripts/install-foundations.sh "${foundations[@]}") \
+  installer_capture run_in_candidate_root bash scripts/install-foundations.sh "${foundations[@]}" \
     || return $?
+}
+
+run_selected_runtime_pack() {
+  local status=0
+  bootstrap_handoff=1
+  if [[ "$installer_output" == "1" ]]; then
+    installer_stage 2 "Install Vibecrafted and command-line tools"
+  fi
+  install_selected_runtime_pack || status=$?
+  exit "$status"
 }
 
 extract_root="$tmpdir/extract"
@@ -2376,7 +2630,7 @@ if [[ "$target" == "vibecrafted" ]] && { ! is_interactive_session || [[ "$PLATFO
 
   export VIBECRAFTED_RUNTIME="$runtime"
   if [[ -n "$selected_runtime_pack" ]]; then
-    run_candidate_command install_selected_runtime_pack
+    run_selected_runtime_pack
   fi
   run_candidate_command make --no-print-directory -C "$candidate_root" install-auto \
     RUNTIME="$runtime"
@@ -2427,7 +2681,7 @@ fi
 post_install_banner
 if [[ -n "$selected_runtime_pack" ]] && pack_install_target "$target"; then
   info "▸ Installing the verified Runtime Pack…"
-  run_candidate_command install_selected_runtime_pack
+  run_selected_runtime_pack
 fi
 info "▸ Running make ${target}…"
 # An explicit make target still installs the Runtime Pack this bootstrap
