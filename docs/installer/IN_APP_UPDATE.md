@@ -230,16 +230,16 @@ These production surfaces do **not** exist yet:
    `scripts/build-vibecrafted-release.sh` writing `dist/release-output.json` +
    `.sig` + DMG + Runtime Pack, verified by
    `python -m vibecrafted_core.product_contract release-output` and the closed
-   tree in `scripts/distribution_manifest.py`. The Founder approved the existing
-   `vetcoders/vibecrafted` GitHub Releases channel on 2026-10-01:
-   `https://github.com/vetcoders/vibecrafted/releases/latest/download/release-output.json`.
+   tree in `scripts/distribution_manifest.py`. The live signed production
+   channel is served at `https://vibecrafted.io/release-output.json` (alongside
+   `release-output.json.sig` and the signed DMG / Runtime Pack assets).
    Canonical App packaging stamps that default as `VCUpdateFeedURL` before
    signing. AppDelegate reads the signed key (`resolveLiveUpdateChannel`);
    Policy validates the supplied HTTPS string (`resolveProductUpdateFeedURL`).
    Existing unprovisioned installs still show the bounded unavailable card.
    The default is a declaration, not proof that usable assets are published:
    the exact signed JSON and `.sig`, plus matching DMG and pack assets under
-   their signed relative names, must be available through `latest/download`.
+   their signed relative names, must be available at the feed base URL.
    Missing/outdated assets remain a channel delivery failure. The bundled
    `vibecrafted-signing-v1.pub` remains the trust root.
 2. A Founder-signed fixture tuple in this worktree (the private key is not
@@ -247,13 +247,9 @@ These production surfaces do **not** exist yet:
    on the SSD dist / archive paths. Negative signature tests use invalid
    bytes on purpose.
 
-Until (1) is provisioned, a normal install cannot download a production update.
-The mechanism, helper, verifier, installer wiring, and fixture seam are in
-source. Production discoverability remains open.
-
 ## Explicit channel packaging
 
-Normal canonical App releases use the approved GitHub URL automatically:
+Normal canonical App releases use the live `vibecrafted.io` update feed URL automatically:
 
 ```bash
 make release-local RELEASE_FLAGS=--snapshot-donors

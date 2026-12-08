@@ -195,9 +195,9 @@ if [[ "$MODE" != "notarize" ]]; then
   export DONOR_SNAPSHOT_OWNER
 fi
 
-# Bind the approved GitHub default or exact caller override once (Founder
-# approval 2026-10-01). The same arguments configure the unsigned
-# App and verify it after signing; notarize-only gets verification, never writes.
+# Bind the live signed vibecrafted.io channel default or exact caller override once.
+# The same arguments configure the unsigned App and verify it after signing;
+# notarize-only gets verification, never writes.
 # Runtime-Pack-only produces no App and therefore has no feed requirement.
 UPDATE_CHANNEL_ARGS=()
 validate_update_channel() {
@@ -210,7 +210,7 @@ validate_update_channel() {
   elif [[ "$MODE" == "runtime-pack" ]]; then
     return
   else
-    UPDATE_CHANNEL_ARGS=(--feed-url "${VIBECRAFTED_UPDATE_FEED_URL-https://github.com/vetcoders/vibecrafted/releases/latest/download/release-output.json}")
+    UPDATE_CHANNEL_ARGS=(--feed-url "${VIBECRAFTED_UPDATE_FEED_URL-https://vibecrafted.io/release-output.json}")
   fi
   PYTHONPATH="$REPO_ROOT/vibecrafted-core" "$REPO_ROOT/scripts/project-python" \
     "$REPO_ROOT/scripts/unified_product_manifest.py" update-channel \
