@@ -175,3 +175,75 @@ def test_branch_cleanup_touches_the_remote_only_when_asked(
         vc_git.main(["branches", "cleanup", str(repo), "--also-remote", "--yes"]) == 0
     )
     assert _git(origin, "branch", "--format=%(refname:short)").split() == ["main"]
+
+
+def test_worktree_cleanup_treats_unignored_regular_ds_store_as_regenerable(
+    repo: Path,
+) -> None:
+    first = _add(repo, "ds-first")
+    (first / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+    (first / "sub").mkdir()
+    (first / "sub" / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+
+    assert _verdicts(repo)["ds-first"] == "removable"
+    result = remove_worktrees(repo, [str(first)])
+    assert [Path(p).name for p in result["removed"]] == ["ds-first"]
+    assert not first.exists()
+
+
+def test_worktree_cleanup_recovers_finder_ds_store_rmdir_race_and_continues_batch(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibecrafted_core import git_worktrees
+
+    first = _add(repo, "race-one")
+    second = _add(repo, "race-two")
+    real_run = git_worktrees._run
+
+    def simulated_finder_race(
+        root: Path, *args: str, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("worktree", "remove") and Path(args[-1]).name == "race-one":
+            target = Path(args[-1])
+            for child in list(target.iterdir()):
+                if child.is_file():
+                    child.unlink()
+            nested = target / "nested"
+            nested.mkdir(exist_ok=True)
+            (target / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+            (nested / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+            return subprocess.CompletedProcess(
+                args=["git", *args],
+                returncode=128,
+                stdout="",
+                stderr=f"error: failed to delete '{target}': Directory not empty\n",
+            )
+        return real_run(root, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(git_worktrees, "_run", simulated_finder_race)
+
+    assert vc_git.main(["worktrees", "cleanup", str(repo), "--yes"]) == 0
+    assert not first.exists() and not second.exists()
+    registered = _git(repo, "worktree", "list")
+    assert str(first) not in registered and str(second) not in registered
+
+
+def test_worktree_cleanup_never_deletes_non_ds_store_leftovers_and_finishes_batch(
+    repo: Path,
+) -> None:
+    first = _add(repo, "late-dirty")
+    second = _add(repo, "clean-next")
+    view = worktree_cleanup_view(repo)
+    assert {Path(r["path"]).name: r["verdict"] for r in view["worktrees"]}[
+        "late-dirty"
+    ] == "removable"
+
+    # Simulate user work + Finder .DS_Store appearing right before removal.
+    (first / "unsaved.txt").write_text("keep me\n")
+    (first / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1")
+
+    result = remove_worktrees(repo, [str(first), str(second)])
+    assert [Path(p).name for p in result["removed"]] == ["clean-next"]
+    assert [Path(r["path"]).name for r in result["refused"]] == ["late-dirty"]
+    assert (first / "unsaved.txt").read_text() == "keep me\n"
+    assert not second.exists()
