@@ -1244,6 +1244,8 @@ def filesystem_entries(root: Path) -> tuple[bytes, dict[str, object], list[tuple
             fail(f"cannot scan extracted tree: {directory}: {exc}")
         children.sort(key=lambda entry: utf8(entry.name, label="filesystem path"))
         for child in children:
+            if child.name == ".DS_Store" and child.is_file(follow_symlinks=False):
+                continue
             relative = PurePosixPath(prefix, child.name).as_posix()
             validate_payload_path(relative)
             path = Path(child.path)
@@ -2554,6 +2556,7 @@ stage_args=(
   --destination "$candidate_root"
   --mirror
   --require-source-provenance
+  --transient-bootstrap
 )
 "$bootstrap_python" -I -S "$manifest_helper" "${stage_args[@]}" >/dev/null \
   || die "The verified source's distribution manifest refused to stage the candidate (details above)"
