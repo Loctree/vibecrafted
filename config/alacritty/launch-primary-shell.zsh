@@ -95,6 +95,14 @@ resolve_vc_start() {
     printf '%s\n' "$candidate"
     return 0
   fi
+  # Copied installed profiles launched from Dock/Finder inherit bare launchd
+  # PATH (/usr/bin:/bin:/usr/sbin:/sbin) without ~/.local/bin. Fall back to the
+  # canonical user launcher before refusing workspace entry.
+  candidate="${HOME}/.local/bin/vc-start"
+  if [[ -x "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
   return 1
 }
 

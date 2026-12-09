@@ -329,6 +329,48 @@ def test_primary_shell_resolves_own_release(
     assert not (state / "logs/terminal-startup.log").exists()
 
 
+def test_primary_shell_copied_profile_finds_home_local_bin_without_path(
+    tmp_path: Path,
+) -> None:
+    """Dock/Finder launches inherit bare launchd PATH and still find ~/.local/bin/vc-start."""
+    home = tmp_path / "home"
+    copied = home / ".config/vibecrafted/vc-terminal" / ENTRY.name
+    copied.parent.mkdir(parents=True)
+    shutil.copy2(ENTRY, copied)
+    local_bin = home / ".local/bin"
+    local_bin.mkdir(parents=True)
+    capture = tmp_path / "selected-entry"
+    launcher = local_bin / "vc-start"
+    launcher.write_text(
+        "#!/bin/sh\nprintf 'home-local-bin:%s\\n' \"$*\" > "
+        + shlex.quote(str(capture))
+        + "\n"
+    )
+    launcher.chmod(0o700)
+    state = tmp_path / "state"
+    env = {
+        "HOME": str(home),
+        "VIBECRAFTED_HOME": str(state),
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "TERM": "dumb",
+        "ENTRY": str(copied),
+    }
+    result = subprocess.run(
+        ["/bin/sh", "-c", 'exec "$ENTRY"'],
+        input="printf 'SHELL_%s\\n' READY; exit\n",
+        env=env,
+        cwd=home,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert capture.read_text() == "home-local-bin:resume\n"
+    assert "SHELL_READY" in result.stdout
+    assert not (state / "logs/terminal-startup.log").exists()
+
+
 def test_primary_shell_failure_log_has_timestamp_and_safe_context(
     tmp_path: Path,
 ) -> None:
