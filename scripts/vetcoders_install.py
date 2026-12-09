@@ -13212,10 +13212,39 @@ def _runtime_root_contract_findings() -> list[DoctorFinding]:
     return findings
 
 
-def _load_runtime_generation_manifest(
+_RUNTIME_GENERATION_CORE_HASHES = frozenset(
+    {
+        Path("VERSION").as_posix(),
+        Path("scripts/distribution_manifest.py").as_posix(),
+        Path("scripts/vibecrafted").as_posix(),
+        Path("scripts/vetcoders_install.py").as_posix(),
+        _RUNTIME_GENERATION_ENTRYPOINT.as_posix(),
+    }
+)
+
+
+def _is_safe_manifest_relative_path(relative: str) -> bool:
+    if not relative or relative.startswith("/") or "\\" in relative:
+        return False
+    parts = relative.split("/")
+    return all(part and part not in {".", ".."} for part in parts)
+
+
+def _parse_runtime_generation_manifest(
     generation: Path,
+    *,
+    strict_hashes: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Load the one closed runtime-generation manifest used by publish and doctor."""
+    """Load and validate a runtime-generation manifest.
+
+    Current and incoming generations require exact ``hashes`` key parity with
+    ``_RUNTIME_GENERATION_REQUIRED_HASHES`` (``strict_hashes=True``). Previously
+    installed generations validated solely for three-way preference baselines
+    may predate newly added required files (for example 4.5.4 -> 4.6.1 adding
+    ``external_products.py`` and ``terminal_host.py``); with
+    ``strict_hashes=False``, the manifest must still satisfy the closed schema,
+    version, provenance, core hash keys, and 64-hex SHA-256 format checks.
+    """
     manifest_path = generation / _RUNTIME_GENERATION_MANIFEST
     try:
         manifest_raw = _capture_runtime_bound_file(manifest_path)
@@ -13238,6 +13267,29 @@ def _load_runtime_generation_manifest(
     source_revision = loaded.get("source_revision")
     source_payload = loaded.get("source_payload")
     hashes = loaded.get("hashes")
+    required_hashes = {path.as_posix() for path in _RUNTIME_GENERATION_REQUIRED_HASHES}
+    hashes_valid = (
+        isinstance(hashes, dict)
+        and (
+            set(hashes) == required_hashes
+            if strict_hashes
+            else (
+                bool(hashes)
+                and _RUNTIME_GENERATION_CORE_HASHES.issubset(hashes)
+                and all(
+                    isinstance(relative, str)
+                    and _is_safe_manifest_relative_path(relative)
+                    for relative in hashes
+                )
+            )
+        )
+        and all(
+            isinstance(relative, str)
+            and isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+            for relative, digest in hashes.items()
+        )
+    )
     if (
         set(loaded) != _RUNTIME_GENERATION_MANIFEST_KEYS
         or loaded.get("schema") != _RUNTIME_GENERATION_MANIFEST_SCHEMA
@@ -13253,15 +13305,7 @@ def _load_runtime_generation_manifest(
         or not isinstance(source_revision, str)
         or not re.fullmatch(r"[0-9a-f]{40}", source_revision)
         or loaded.get("entrypoint") != _RUNTIME_GENERATION_ENTRYPOINT.as_posix()
-        or not isinstance(hashes, dict)
-        or set(hashes)
-        != {path.as_posix() for path in _RUNTIME_GENERATION_REQUIRED_HASHES}
-        or any(
-            not isinstance(relative, str)
-            or not isinstance(digest, str)
-            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-            for relative, digest in hashes.items()
-        )
+        or not hashes_valid
     ):
         return None, "installed generation manifest does not satisfy the runtime schema"
     try:
@@ -13277,6 +13321,37 @@ def _load_runtime_generation_manifest(
         return None, "installed generation manifest does not satisfy the runtime schema"
     loaded["source_payload"] = canonical_provenance["payload"]
     return loaded, None
+
+
+def _load_runtime_generation_manifest(
+    generation: Path,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Load the one closed runtime-generation manifest used by publish and doctor."""
+    return _parse_runtime_generation_manifest(generation, strict_hashes=True)
+
+
+_DEFAULT_LOAD_RUNTIME_GENERATION_MANIFEST = _load_runtime_generation_manifest
+
+
+def _load_previous_runtime_generation_manifest(
+    generation: Path,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Load a previously installed generation manifest for preference baselines.
+
+    Calls ``_load_runtime_generation_manifest`` first so strict current-schema
+    manifests and test monkeypatches behave identically. When the default loader
+    rejects an older generation solely because newer releases added required
+    hash entries, fall back to subset-tolerant hash validation while preserving
+    all schema, version, provenance, core hash, and digest checks.
+    """
+    manifest, manifest_error = _load_runtime_generation_manifest(generation)
+    if (
+        manifest is None
+        and _load_runtime_generation_manifest
+        is _DEFAULT_LOAD_RUNTIME_GENERATION_MANIFEST
+    ):
+        return _parse_runtime_generation_manifest(generation, strict_hashes=False)
+    return manifest, manifest_error
 
 
 def _doctor_generation_ignored_bytecode(relative: str) -> bool:
@@ -21273,7 +21348,9 @@ def _reconcile_runtime_preference(
                 elif choice not in PREFERENCE_CHOICES:
                     raise ValueError("previous shipped defaults are missing")
             else:
-                manifest, manifest_error = _load_runtime_generation_manifest(old_root)
+                manifest, manifest_error = _load_previous_runtime_generation_manifest(
+                    old_root
+                )
                 if manifest is None:
                     # An older generation's closed manifest predates this schema, so
                     # its bytes prove no baseline. That leaves the user's file

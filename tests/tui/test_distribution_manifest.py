@@ -1446,6 +1446,45 @@ def test_archive_ignores_host_metadata_stamped_into_its_own_staging_tree(
         manifest.validate_payload(payload)
 
 
+def test_stage_cli_transient_bootstrap_ignores_finder_ds_store_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finder writing .DS_Store into bootstrap $tmpdir mid-stage must not abort install.sh."""
+    _clear_source_provenance_environment(monkeypatch)
+    source = tmp_path / "extract" / "vibecrafted"
+    candidate = tmp_path / "candidate"
+    _minimal_payload(source)
+    _write_source_provenance(source)
+    (source / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+    (source / "scripts" / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+
+    copy_included = manifest._copy_included
+
+    def copy_then_stamp(source_root, item, destination, **options):
+        copy_included(source_root, item, destination, **options)
+        if destination.is_dir():
+            (destination / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+
+    monkeypatch.setattr(manifest, "_copy_included", copy_then_stamp)
+
+    assert (
+        manifest.main(
+            [
+                "stage",
+                "--source",
+                str(source),
+                "--destination",
+                str(candidate),
+                "--mirror",
+                "--require-source-provenance",
+                "--transient-bootstrap",
+            ]
+        )
+        == 0
+    )
+    assert (candidate / manifest.SOURCE_PROVENANCE_FILE).is_file()
+
+
 def test_archive_has_one_safe_root_and_validated_payload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

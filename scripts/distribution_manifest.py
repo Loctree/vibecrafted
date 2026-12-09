@@ -2320,6 +2320,7 @@ def _build_parser() -> argparse.ArgumentParser:
     stage.add_argument("--owner-repo")
     stage.add_argument("--source-revision")
     stage.add_argument("--require-source-provenance", action="store_true")
+    stage.add_argument("--transient-bootstrap", action="store_true")
 
     carrier = subparsers.add_parser(
         "carrier", help="Write a canonical source-provenance carrier"
@@ -2356,14 +2357,22 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"Payload valid: {args.root}")
         elif args.command == "stage":
-            stage_payload(
-                args.source,
-                args.destination,
-                mirror=args.mirror,
-                owner_repo=args.owner_repo,
-                source_revision=args.source_revision,
-                require_source_provenance=args.require_source_provenance,
-            )
+            with contextlib.ExitStack() as transient_scope:
+                if args.transient_bootstrap:
+                    transient_scope.enter_context(_own_transient_staging(args.source))
+                    transient_scope.enter_context(
+                        _own_transient_staging(
+                            Path(os.path.abspath(args.destination)).parent
+                        )
+                    )
+                stage_payload(
+                    args.source,
+                    args.destination,
+                    mirror=args.mirror,
+                    owner_repo=args.owner_repo,
+                    source_revision=args.source_revision,
+                    require_source_provenance=args.require_source_provenance,
+                )
             print(f"Payload staged: {args.destination}")
         elif args.command == "carrier":
             write_source_provenance_carrier(

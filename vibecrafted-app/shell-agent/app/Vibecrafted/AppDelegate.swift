@@ -2829,9 +2829,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     let source = signedCarrierRevisions?.source
     let appGeneration =
       source.map { productUpdateGenerationLabel(version: version, sourceRevision: $0) } ?? version
+    let observed = productUpdateObserveInstallerPublication(runtimeHome: currentRuntimeHome())
+    let livePackGeneration =
+      (observed.readable && !observed.generation.isEmpty)
+      ? observed.generation
+      : canonicalInstall?.root.lastPathComponent
     return ProductUpdateIdentity(
       appGeneration: appGeneration,
-      packGeneration: canonicalInstall?.root.lastPathComponent,
+      packGeneration: livePackGeneration,
       sourceRevision: source,
       terminalRevision: signedCarrierRevisions?.terminal,
       frameRevision: signedCarrierRevisions?.frame)
