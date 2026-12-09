@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-05",
+  "generated_at": "2026-12-09",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5494,7 +5494,8 @@
         "533802cacd515bfa0bc692f75de4a98bbaf8cb1ecdf0383095aa5edef6932c1b",
         "75fe4b94682077b0b5f7ac10498d598c0b985842705f100c80cdd55da284e07f",
         "760b49aee73b1293d29b805fe37feb66afeddfbea38d876202f36cefba1ed5d3",
-        "ef63ce1f6c71d6027d6ed1a2a76a5123f303454956759d4d1d009198a6d82ce7"
+        "ef63ce1f6c71d6027d6ed1a2a76a5123f303454956759d4d1d009198a6d82ce7",
+        "efe24b338bc60987317b0e9656d497d668821e01cf55b8b5555100dec255cb82"
       ],
       "files": {
         "FLOW.md": [
@@ -5510,7 +5511,8 @@
           "98fd9b8fbd3314394a1086f42fa28c2841a305ab",
           "9f2cdb459ca99d1f012e3fb2870f98d0bc5ff557",
           "e93e753f2642bf4a392bc88ae90ceeaab088f42a",
-          "ef987b86a2005a7218fe5d5a84db0b395a1baf4a"
+          "ef987b86a2005a7218fe5d5a84db0b395a1baf4a",
+          "f9b170c1a65d14c1884067dba6081d52ef2aa663"
         ],
         "config.default.toml": [
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
