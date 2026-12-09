@@ -1622,6 +1622,30 @@ struct ProductUpdatePolicyTests {
     }
   }
 
+  static func testInstalledLabelSurfacesAppAndRuntimePackMismatch() throws {
+    let matched = previousInstalled()
+    try require(
+      productUpdateInstalledLabel(matched) == previous,
+      "matching app and runtime pack should keep single generation label")
+    let appOnly = ProductUpdateIdentity(appGeneration: previous, packGeneration: nil)
+    try require(
+      productUpdateInstalledLabel(appOnly) == previous,
+      "missing runtime pack should fall back to app generation")
+    let drifted = ProductUpdateIdentity(
+      appGeneration: "4.5.4+g9af7de19",
+      packGeneration: "4.6.1+gd294698f",
+      sourceRevision: "9af7de1900000000000000000000000000000000")
+    let expected = "App 4.5.4+g9af7de19 / Runtime Pack 4.6.1+gd294698f"
+    try require(
+      productUpdateInstalledLabel(drifted) == expected,
+      "mismatched app and runtime pack did not surface both generations")
+    let progress = deriveProductUpdateProgress(
+      phase: .error, installed: drifted, candidate: nil, detail: "update feed returned HTTP 404")
+    try require(
+      progress.installedGeneration == expected,
+      "progress card hid live runtime pack generation behind stale app label")
+  }
+
   static func main() throws {
     try testDMGAttachCapabilityAndRefusal()
     try testStagedRelativePathRejectsBuildAuthority()
@@ -1673,6 +1697,7 @@ struct ProductUpdatePolicyTests {
     try testCoordinatorDoesNotCloseUIWhenHandoffWriteFails()
     try testCoordinatorDoesNotCloseUIWithoutReadyAdmission()
     try testProgressCopyHasNoArchitectureJargon()
+    try testInstalledLabelSurfacesAppAndRuntimePackMismatch()
     print("ProductUpdatePolicyTests passed")
   }
 }
