@@ -1,0 +1,115 @@
+name: Publish Vibecrafted npm launcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable product tag (vX.Y.Z) reachable from main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-trusted-publish
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify-and-pack:
+    if: github.repository == 'Loctree/vibecrafted' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      # GitHub can create a missing environment with no protection rules.
+      - name: Require the npm deployment review gate
+        run: |
+          api="https://api.github.com/repos/Loctree/vibecrafted/environments/npm-publish"
+          if ! environment=$(curl --fail --silent --show-error --max-time 10 "$api") ||
+             ! policies=$(curl --fail --silent --show-error --max-time 10 "$api/deployment-branch-policies"); then
+            echo "::error::Configure the npm-publish environment and its main-only branch policy before publishing."
+            exit 1
+          fi
+          node - "$environment" "$policies" <<'NODE'
+          const environment = JSON.parse(process.argv[2]);
+          const policies = JSON.parse(process.argv[3]);
+          const reviewers = environment.protection_rules?.find(rule => rule.type === "required_reviewers");
+          const policy = policies.branch_policies?.[0];
+          if (!reviewers?.reviewers?.length || policies.total_count !== 1 ||
+              policy?.name !== "main" || (policy.type && policy.type !== "branch")) {
+            throw new Error("npm-publish must require reviewers and allow only the main branch");
+          }
+          NODE
+
+      - name: Verify the release ref and pack its launcher
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Use a stable product tag vX.Y.Z."
+            exit 1
+          fi
+          revision=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          if ! git rev-list --first-parent "$GITHUB_SHA" | grep -Fx "$revision" >/dev/null; then
+            echo "::error::The tag must point to a first-parent commit on main."
+            exit 1
+          fi
+          version=${RELEASE_TAG#v}
+          if [[ "$(git show "${revision}:VERSION")" != "$version" || "$(cat VERSION)" != "$version" ]]; then
+            echo "::error::The release tag must match VERSION at the tag and on the dispatch revision."
+            exit 1
+          fi
+
+          source_dir=$(mktemp -d "$RUNNER_TEMP/npm-source.XXXXXX")
+          git archive "$revision" distribution/npm | tar -x -C "$source_dir"
+          git show "${revision}:LICENSE" | cmp - "$source_dir/distribution/npm/LICENSE"
+          cd "$source_dir/distribution/npm"
+          node - "$version" <<'NODE'
+          const manifest = require("./package.json");
+          if (manifest.name !== "vibecrafted" || manifest.version !== process.argv[2]) {
+            throw new Error("npm name or version does not match the release");
+          }
+          NODE
+          echo "Packing $RELEASE_TAG at $revision"
+          npm pack --ignore-scripts
+          mv "vibecrafted-${version}.tgz" "$RUNNER_TEMP/vibecrafted.tgz"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: vibecrafted-npm
+          path: ${{ runner.temp }}/vibecrafted.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: verify-and-pack
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: vibecrafted-npm
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org/
+
+      - name: Pin npm trusted-publishing client
+        run: npm install --global --ignore-scripts npm@11.17.0
+
+      - name: Publish the verified tarball using OIDC
+        run: npm publish ./vibecrafted.tgz --access public --ignore-scripts --provenance
