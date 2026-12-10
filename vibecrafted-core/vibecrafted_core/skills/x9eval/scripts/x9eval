@@ -17,6 +17,7 @@ use `x9run wave`.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -58,6 +59,9 @@ class ClassicOptions:
     plans: list[str]
     prompts: list[str]
     extra_args: list[str]
+    auto_reroute: bool = False
+    ignore_telemetry_blocks: bool = False
+    telemetry_snapshot: str = ""
 
 
 def _default_options() -> ClassicOptions:
@@ -69,7 +73,7 @@ def _default_options() -> ClassicOptions:
         c_models=[
             env.get("C1", "claude-opus-5-5"),
             env.get("C2", "claude-sonnet-5-5"),
-            env.get("C3", "claude-fable-5-2"),
+            env.get("C3", "claude-haiku-5-5"),
         ],
         o_models=[
             env.get("O1", "gpt-6.2-sol"),
@@ -77,9 +81,9 @@ def _default_options() -> ClassicOptions:
             env.get("O3", "gpt-6.2-astra"),
         ],
         g_models=[
-            env.get("G1", "gemini-pro-orchestrator-neon"),
-            env.get("G2", "gemini-pro-orchestrator-argon"),
-            env.get("G3", "gemini-4-hydrogen-xhigh"),
+            env.get("G1", "gemini-4-neon-high"),
+            env.get("G2", "gemini-4-carbon-high"),
+            env.get("G3", "gemini-4-hydrogen-high"),
         ],
         skill=env.get("SKILL", "workflow"),
         repo=env.get("REPO", ""),
@@ -155,6 +159,9 @@ Model & Fleet Flags (or set C/O/G, C1..C3, O1..O3, G1..G3 in env):
       --g1 / --g2 / --g3 <model> AGY tiers    ({opts.g_models[0]} / {opts.g_models[1]} / {opts.g_models[2]})
 
 Launcher Control:
+      --auto-reroute           Substitute telemetry-blocked/demoted slots with eligible peers
+      --ignore-telemetry-blocks Launch even if telemetry marks a slot blocked
+      --telemetry-snapshot <p> Optional JSON telemetry snapshot path
       --sleep <sec>            Seconds between launches (default: {opts.sleep_sec:g})
       --retries <n>            Contention retry attempts (default: {opts.retries})
       --retry-sleep <sec>      Seconds between retries (default: {opts.retry_sleep_sec:g})
@@ -228,7 +235,7 @@ def parse_args(argv: Sequence[str]) -> tuple[ClassicOptions, bool]:
                 idx += 1
         elif tok in ("--only", "--fleets"):
             opts.fleets, idx = _require_value(args, idx, tok)
-        elif tok.startswith("--only=") or tok.startswith("--fleets="):
+        elif tok.startswith(("--only=", "--fleets=")):
             opts.fleets = tok.split("=", 1)[1]
             idx += 1
         elif tok == "--claude-only":
@@ -276,6 +283,14 @@ def parse_args(argv: Sequence[str]) -> tuple[ClassicOptions, bool]:
         elif tok in ("-n", "--dry-run"):
             opts.dry_run = True
             idx += 1
+        elif tok == "--auto-reroute":
+            opts.auto_reroute = True
+            idx += 1
+        elif tok == "--ignore-telemetry-blocks":
+            opts.ignore_telemetry_blocks = True
+            idx += 1
+        elif tok == "--telemetry-snapshot":
+            opts.telemetry_snapshot, idx = _require_value(args, idx, tok)
         else:
             opts.extra_args.append(tok)
             idx += 1
@@ -285,7 +300,9 @@ def parse_args(argv: Sequence[str]) -> tuple[ClassicOptions, bool]:
 def resolve_runner(skill: str) -> list[str]:
     override = os.environ.get("X9_RUNNER", "").strip()
     if override:
-        binary = shutil.which(override) or (override if Path(override).is_file() else None)
+        binary = shutil.which(override) or (
+            override if Path(override).is_file() else None
+        )
         if not binary:
             raise ValueError(f"X9_RUNNER executable not found: {override}")
         return [binary, skill]
@@ -394,7 +411,9 @@ def parse_receipt(agent: str, model: str, plan_path: str, output: str, rc: int) 
 
 def resolve_fleets(opts: ClassicOptions) -> list[tuple[str, str, list[str]]]:
     groups: list[tuple[str, str, list[str]]] = []
-    for item in (part.strip().lower() for part in opts.fleets.split(",") if part.strip()):
+    for item in (
+        part.strip().lower() for part in opts.fleets.split(",") if part.strip()
+    ):
         if item in ("claude", "c"):
             groups.append(
                 (
@@ -428,6 +447,112 @@ def resolve_fleets(opts: ClassicOptions) -> list[tuple[str, str, list[str]]]:
     return groups
 
 
+def _load_ops_engine():
+    ops_path = Path(__file__).resolve().with_name("x9eval_ops.py")
+    spec = importlib.util.spec_from_file_location("x9eval_ops_launcher", ops_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Could not load telemetry engine: {ops_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _apply_classic_telemetry_policy(
+    groups: list[tuple[str, str, list[str]]],
+    *,
+    repo: str,
+    opts: ClassicOptions,
+) -> tuple[list[tuple[str, str, list[str]]], dict]:
+    ops = _load_ops_engine()
+    slot_dicts = [
+        {"agent": agent, "model": model, "effort": "", "source": label}
+        for agent, label, models in groups
+        for model in models
+    ]
+    decision = ops.evaluate_model_routing(
+        selection=opts.fleets,
+        slots=slot_dicts,
+        repo=repo,
+        telemetry_snapshot=opts.telemetry_snapshot or None,
+    )
+    by_pair = {(r["agent"], r["model"]): r for r in decision.get("slots") or []}
+
+    if opts.auto_reroute:
+        updated_groups: list[tuple[str, str, list[str]]] = []
+        for agent, label, models in groups:
+            new_models: list[str] = []
+            for model in models:
+                row = by_pair.get((agent.strip().lower(), model.strip()))
+                repl = row.get("replacement") if row else None
+                if (
+                    row
+                    and row["status"] in {"blocked", "demoted"}
+                    and repl
+                    and repl["agent"] == agent.strip().lower()
+                ):
+                    print(
+                        f"[telemetry] Rerouted {row['slot']} ({row['status']}: {'; '.join(row['reasons'])}) -> {repl['slot']}",
+                        file=sys.stderr,
+                    )
+                    by_pair[(agent.strip().lower(), repl["model"])] = {
+                        **repl,
+                        "status": "eligible",
+                    }
+                    new_models.append(repl["model"])
+                else:
+                    new_models.append(model)
+            prefix = label.split("(", 1)[0].strip()
+            updated_groups.append(
+                (agent, f"{prefix} ({' / '.join(new_models)})", new_models)
+            )
+        groups = updated_groups
+
+    blocked_msgs: list[str] = []
+    for agent, _, models in groups:
+        for model in models:
+            row = by_pair.get((agent.strip().lower(), model.strip()))
+            if not row:
+                continue
+            if row["status"] == "blocked":
+                repl_hint = (
+                    f" -> {row['replacement']['slot']}"
+                    if row.get("replacement")
+                    else ""
+                )
+                blocked_msgs.append(
+                    f"{row['slot']} ({'; '.join(row['reasons'])}{repl_hint})"
+                )
+            elif row["status"] == "demoted":
+                repl_hint = (
+                    f" (recommended: {row['replacement']['slot']})"
+                    if row.get("replacement")
+                    else ""
+                )
+                print(
+                    f"[warn] Telemetry demoted {row['slot']}: {'; '.join(row['reasons'])}{repl_hint}",
+                    file=sys.stderr,
+                )
+
+    if blocked_msgs and not opts.ignore_telemetry_blocks:
+        raise ValueError(
+            "Telemetry policy blocked slot(s): "
+            + ", ".join(blocked_msgs)
+            + ". Pass --auto-reroute, override model flags, or pass --ignore-telemetry-blocks."
+        )
+
+    return groups, {
+        "schema": decision["schema"],
+        "ready": len(blocked_msgs) == 0,
+        "auto_reroute": opts.auto_reroute,
+        "ignore_telemetry_blocks": opts.ignore_telemetry_blocks,
+        "blocked_slots": decision["blocked_slots"],
+        "demoted_slots": decision["demoted_slots"],
+        "recommended_selection": decision["recommended_selection"],
+        "evidence_sources": decision["evidence_sources"],
+    }
+
+
 def run_classic_wave(opts: ClassicOptions) -> int:
     runner_cmd = resolve_runner(opts.skill)
     plans = resolve_plans(opts)
@@ -441,6 +566,10 @@ def run_classic_wave(opts: ClassicOptions) -> int:
         if not base_sha:
             base_sha = _git_value("-C", repo, "rev-parse", "HEAD")
 
+    groups, telemetry_policy = _apply_classic_telemetry_policy(
+        groups, repo=repo, opts=opts
+    )
+
     manifest = (
         Path(opts.manifest_path).expanduser().resolve() if opts.manifest_path else None
     )
@@ -452,6 +581,7 @@ def run_classic_wave(opts: ClassicOptions) -> int:
         "base_sha": base_sha,
         "skill": opts.skill,
         "embargo": opts.embargo,
+        "telemetry_policy": telemetry_policy,
         "dry_run": opts.dry_run,
         "finalized": False,
         "runs": receipts,
@@ -518,7 +648,9 @@ def run_classic_wave(opts: ClassicOptions) -> int:
                         out = proc.stdout
                         rc = proc.returncode
                         if out:
-                            print(out, end="" if out.endswith("\n") else "\n", flush=True)
+                            print(
+                                out, end="" if out.endswith("\n") else "\n", flush=True
+                            )
                         receipt = parse_receipt(agent, model, plan, out, rc)
                     else:
                         proc = subprocess.run(cmd, check=False)
@@ -557,7 +689,9 @@ def run_classic_wave(opts: ClassicOptions) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
-        args = sys.argv[1:] if argv is None else argv
+        args = list(sys.argv[1:] if argv is None else argv)
+        if args and args[0] in {"route", "telemetry-route", "preflight"}:
+            return int(_load_ops_engine().main(args))
         opts, show_help = parse_args(args)
         if show_help:
             print(usage(opts), end="")

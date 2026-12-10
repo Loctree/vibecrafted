@@ -23,7 +23,7 @@ Conversely, dumping 9–27 raw worker worktrees onto an unguided worker wastes t
 
 ### Stage B — Outsourced Wire-Package Integrator (`1×` Tracked Worker)
 
-Dispatch one strong model (`claude-opus-5-5`, `gpt-6.2-sol`, or `gemini-pro-orchestrator-argon` — or a native `inherit` subagent driving a tracked Vibecrafted worktree) via the runtime:
+Dispatch one top telemetry-ranked model (`x9eval route x9` — e.g. `claude-opus-5-5`, `gpt-6.2-astra`, or `gemini-4-neon-high`, or a native `inherit` subagent driving a tracked Vibecrafted worktree) via the runtime:
 
 ```bash
 vc-workflow claude \

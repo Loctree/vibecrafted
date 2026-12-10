@@ -652,6 +652,14 @@ def collect_omp_usage_history(
     }
 
 
+def _is_auxiliary_credit_window(window: dict) -> bool:
+    """Return True for auxiliary prepaid / extra-usage buckets that must not mask primary timed subscriptions."""
+    text = f"{window.get('id') or ''} {window.get('label') or ''}".lower()
+    if any(tok in text for tok in ("prepaid", "extra usage", ":extra", "extra credit")):
+        return True
+    return (window.get("window_minutes") or 0) <= 0 and window.get("resets_at") is None
+
+
 def compute_drain_metrics(
     agent: str,
     windows: list[dict],
@@ -661,8 +669,10 @@ def compute_drain_metrics(
 ) -> dict:
     """Compute standardized drain state, burn velocity, and routing score for an agent."""
     now_s = datetime.now(UTC).timestamp() if now is None else now
-    active = [w for w in windows if isinstance(w, dict) and not w.get("stale")]
-    pool_windows = active if active else [w for w in windows if isinstance(w, dict)]
+    valid_windows = [w for w in windows if isinstance(w, dict)]
+    active = [w for w in valid_windows if not w.get("stale")]
+    all_stale = bool(valid_windows) and not active
+    pool_windows = active if active else valid_windows
     burn_tokens_per_hour = round(max(0, tokens_recent_24h) / 24.0, 1)
 
     if not pool_windows:
@@ -686,17 +696,11 @@ def compute_drain_metrics(
             "reason": reason,
         }
 
-    # Prefer timed subscription windows over auxiliary prepaid/extra-credit buckets
-    # so an exhausted optional add-on (e.g. Cursor prepaid credit) does not mask
-    # a 100%-available primary weekly subscription window.
-    timed = [
-        w
-        for w in pool_windows
-        if (w.get("window_minutes") or 0) > 0
-        or w.get("resets_at") is not None
-        or "prepaid" not in str(w.get("label") or w.get("id") or "").lower()
-    ]
-    eval_windows = timed if timed else pool_windows
+    # Prefer primary timed subscription windows over auxiliary prepaid/extra-credit
+    # buckets (e.g. Cursor prepaid credit or Claude Extra Usage) so an exhausted
+    # optional add-on never masks an available primary weekly/5h subscription window.
+    primary = [w for w in pool_windows if not _is_auxiliary_credit_window(w)]
+    eval_windows = primary if primary else pool_windows
 
     # Tightest window (lowest remaining_ratio) governs draining risk.
     tightest = min(
@@ -714,7 +718,15 @@ def compute_drain_metrics(
         else None
     )
 
-    if remaining <= 0.01:
+    # Stale observations (expired reset or >TTL old) are uncertainty, never proof
+    # of current exhaustion (aligned with dispatch/quota.py).
+    if all_stale:
+        drain_state = "stale"
+        routable = True
+        base_score = max(55, min(85, int(remaining * 85)))
+        score = max(45, base_score - 10)
+        action = "verify_or_use" if remaining <= 0.10 else "use"
+    elif remaining <= 0.01:
         drain_state = "exhausted"
         routable = False
         score = 0
@@ -759,9 +771,8 @@ def compute_drain_metrics(
         parts.append(f"burn {burn_pct_h:.2f}%/h")
     if isinstance(eta_s, (int, float)) and eta_s > 0:
         parts.append(f"ETA {eta_s / 3600.0:.1f}h")
-    if all(w.get("stale") for w in pool_windows):
+    if all_stale:
         parts.append("stale window")
-        score = max(10, score - 15)
 
     return {
         "state": drain_state,

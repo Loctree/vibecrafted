@@ -20,6 +20,7 @@ from typing import Any
 from vibecrafted_core.runtime.telemetry import native_quota
 
 ROUTING_SCHEMA = "vibecrafted.quota-routing.v1"
+MODEL_ROUTING_SCHEMA = "vibecrafted.model-routing.v1"
 DRAIN_SCHEMA = "vibecrafted.telemetry-drain.v1"
 
 DEFAULT_ROUTABLE_AGENTS: tuple[str, ...] = (
@@ -130,23 +131,31 @@ def _local_board(
             if isinstance(quota_block.get("windows"), list)
             else []
         )
-        if not windows and agent_id in native_quota.OMP_PROVIDER_MAP:
+        all_windows_stale = bool(windows) and all(
+            isinstance(w, dict) and w.get("stale") for w in windows
+        )
+        if (
+            not windows or all_windows_stale
+        ) and agent_id in native_quota.OMP_PROVIDER_MAP:
             omp_obs = native_quota.collect_omp_usage_history(
                 agent_id, db_path=omp_db_path
             )
-            if omp_obs.get("windows"):
-                windows = omp_obs["windows"]
+            omp_windows = omp_obs.get("windows")
+            if omp_windows and (
+                not windows or any(not w.get("stale") for w in omp_windows)
+            ):
+                windows = omp_windows
 
         metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
         tokens = int(
             metrics.get("processed_total") or metrics.get("estimated_tokens") or 0
         )
         drain = (
-            quota_block["drain"]
-            if isinstance(quota_block.get("drain"), dict)
-            else native_quota.compute_drain_metrics(
+            native_quota.compute_drain_metrics(
                 agent_id, windows, tokens_recent_24h=tokens
             )
+            if windows or not isinstance(quota_block.get("drain"), dict)
+            else quota_block["drain"]
         )
 
         bars = []
@@ -170,6 +179,8 @@ def _local_board(
             state = "exhausted"
         elif drain["state"] in {"critical", "draining"}:
             state = "low"
+        elif drain["state"] == "stale":
+            state = "stale"
         elif bars:
             state = "stale" if all(b.get("stale") for b in bars) else "ok"
         elif raw:
@@ -209,6 +220,20 @@ def fetch_quota_board(
     omp_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Fetch live quota board from vc-server, falling back to local files if unreachable."""
+    default_home = (Path.home() / ".vibecrafted").resolve()
+    custom_home_env = os.environ.get("VIBECRAFTED_HOME", "").strip()
+    isolated_home = home is not None or (
+        bool(custom_home_env)
+        and Path(custom_home_env).expanduser().resolve() != default_home
+    )
+    explicit_server = bool(
+        base_url
+        or os.environ.get("VIBECRAFTED_SERVER_URL", "").strip()
+        or os.environ.get("VIBECRAFTED_SERVER_PORT", "").strip()
+    )
+    if isolated_home and not explicit_server:
+        return _local_board(agents=agents, home=home, omp_db_path=omp_db_path)
+
     params: dict[str, str] = {}
     if refresh:
         params["refresh"] = "preflight"
@@ -252,28 +277,34 @@ def _tightest_bar(bars: list[dict[str, Any]]) -> dict[str, Any] | None:
         return None
     fresh = [b for b in valid if not b.get("stale")]
     pool = fresh if fresh else valid
-    timed = [
-        b
-        for b in pool
-        if (b.get("window_minutes") or 0) > 0
-        or b.get("resets_at") is not None
-        or "prepaid" not in str(b.get("label") or b.get("id") or "").lower()
-    ]
-    eval_pool = timed if timed else pool
+    primary = [b for b in pool if not native_quota._is_auxiliary_credit_window(b)]
+    eval_pool = primary if primary else pool
     return min(eval_pool, key=lambda b: float(b["remaining_ratio"]))
 
 
 def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
     existing = agent_row.get("drain")
+    bars = agent_row.get("bars") if isinstance(agent_row.get("bars"), list) else []
     if (
         isinstance(existing, dict)
         and "state" in existing
         and "routing_score" in existing
     ):
-        return existing
-    bars = agent_row.get("bars") if isinstance(agent_row.get("bars"), list) else []
+        if not bars or existing.get("state") != "exhausted":
+            return existing
+        tightest = _tightest_bar(bars)
+        all_bars_stale = all(b.get("stale") for b in bars if isinstance(b, dict))
+        if (
+            not all_bars_stale
+            and tightest is not None
+            and float(tightest.get("remaining_ratio", 0.0)) <= 0.01
+        ):
+            return existing
     windows = [
         {
+            "id": b.get("id"),
+            "label": b.get("label"),
+            "window_minutes": b.get("window_minutes"),
             "remaining_ratio": b.get("remaining_ratio"),
             "used_ratio": b.get("ratio"),
             "resets_at": b.get("resets_at"),
@@ -470,3 +501,44 @@ def drain_report(
         "draining_alerts": alerts,
         "agents": rows,
     }
+
+
+def evaluate_model_routing(
+    *,
+    tier: str | None = None,
+    selection: str | None = None,
+    config_path: str | Path | None = None,
+    repo: str | Path | None = None,
+    state_home: str | Path | None = None,
+    telemetry_snapshot: str | Path | None = None,
+    capabilities_file: str | Path | None = None,
+    audit_inputs: Sequence[str | Path] | None = None,
+    eval_inputs: Sequence[str | Path] | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Rank and gate concrete agent:model[:effort] slots from live + historical telemetry."""
+    from runpy import run_path
+
+    from .package_resources import resource_path
+
+    ops_script = resource_path("skills", "x9run", "scripts", "x9run_ops.py")
+    ns = run_path(str(ops_script))
+    board = (
+        fetch_quota_board(
+            refresh=refresh,
+            home=Path(state_home).expanduser() if state_home else None,
+        )
+        if telemetry_snapshot is None
+        else None
+    )
+    return ns["evaluate_model_routing"](
+        selection=selection or tier,
+        config_path=str(config_path) if config_path else None,
+        repo=str(repo) if repo else None,
+        state_home=str(state_home) if state_home else None,
+        telemetry_snapshot=str(telemetry_snapshot) if telemetry_snapshot else None,
+        quota_board=board,
+        capabilities_file=str(capabilities_file) if capabilities_file else None,
+        audit_inputs=[str(p) for p in (audit_inputs or ())],
+        eval_inputs=[str(p) for p in (eval_inputs or ())],
+    )

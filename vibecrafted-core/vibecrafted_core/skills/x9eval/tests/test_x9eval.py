@@ -72,6 +72,15 @@ print(json.dumps({
     stub.chmod(0o755)
     monkeypatch.setenv("X9_RUNNER", str(stub))
     monkeypatch.setenv("X9EVAL_CLASSIC_CALLS", str(calls))
+    state_dir = tmp_path / "vc-state"
+    state_dir.mkdir()
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(state_dir))
+    monkeypatch.setenv("X9EVAL_HOME", str(state_dir))
+    monkeypatch.setenv("X9RUN_HOME", str(state_dir))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("X9RUN_TELEMETRY_FILE", raising=False)
+    monkeypatch.delenv("X9EVAL_TELEMETRY_FILE", raising=False)
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -198,3 +207,83 @@ def test_x9eval_atlas_shim_renders_offline_grading_sheet(tmp_path: Path) -> None
     assert receipt["validation"]["ok"] is True
     assert html_out.is_file()
     assert md_out.is_file()
+
+
+def test_classic_telemetry_block_auto_reroute_and_route_subcommand(
+    classic_wave, tmp_path: Path
+) -> None:
+    run, calls, manifest = classic_wave
+    snap = tmp_path / "telemetry.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "claude:fable": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "anthropic:7d:fable",
+                    }
+                },
+                "providers": {
+                    "claude": {
+                        "remaining_ratio": 0.92,
+                        "stale": False,
+                        "window_id": "anthropic:7d",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    blocked = run(
+        "--claude-only",
+        "--c3",
+        "claude-fable-5-2",
+        "--telemetry-snapshot",
+        str(snap),
+        "-p",
+        "check",
+    )
+    assert blocked.returncode == 2
+    assert "Telemetry policy blocked slot(s)" in blocked.stderr
+    assert not calls.exists()
+
+    rerouted = run(
+        "--claude-only",
+        "--c3",
+        "claude-fable-5-2",
+        "--telemetry-snapshot",
+        str(snap),
+        "--auto-reroute",
+        "-p",
+        "check",
+        "--manifest",
+        str(manifest),
+    )
+    assert rerouted.returncode == 0, rerouted.stderr
+    entries = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert len(entries) == 3
+    assert all("claude-fable-5-2" not in e["argv"] for e in entries)
+
+    route_cp = subprocess.run(
+        [
+            sys.executable,
+            str(SKILL / "scripts/x9eval"),
+            "route",
+            "x9",
+            "--state-home",
+            str(tmp_path / "vc-state"),
+            "--telemetry-snapshot",
+            str(snap),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert route_cp.returncode == 0, route_cp.stderr
+    route_payload = json.loads(route_cp.stdout)
+    assert route_payload["schema"] == "vibecrafted.model-routing.v1"
+    assert len(route_payload["slots"]) == 9

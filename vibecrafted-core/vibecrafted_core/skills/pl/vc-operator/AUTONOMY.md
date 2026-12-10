@@ -31,7 +31,7 @@ tego w bieżącej sesji, **nie wolno ci** wykonać żadnej z tych rzeczy:
 - `gh pr merge` / `gh pr close`
 - `git tag -d` / `git push --delete`
 - `git rebase --interactive`, `git reset --hard`, `git stash drop`
-- usunięcie gałęzi (lokalnej lub zdalnej)
+- usunięcie niezintegrowanych / niezmerge'owanych gałęzi zawierających niewylądowane commity (lokalnych lub zdalnych) albo gałęzi trunk / `release/*`
 
 ### Powierzchnie zewnętrzne
 
@@ -91,12 +91,14 @@ Wewnątrz trybu operatora możesz swobodnie:
   małego bounded researchu wewnątrz slice'a
 - commitować pracę, której _ty_ jesteś osobistym autorem (raporty zamknięcia, wpisy
   backlogu, aktualizacje doktryny) we własnej atrybucji
+- tworzyć czyste gałęzie feature lub integracyjne z trunka (`git checkout -b <feat/…>`) oraz usuwać śledzone martwe pliki/śmieci na własnej gałęzi roboczej (`git rm <path>`) w ramach zweryfikowanego cięcia
 - niedestruktywny remote push bieżącej gałęzi feature
-  (`git push`, `git push -u origin HEAD`, `git push origin <feat/…>`).
-  Po commicie, którego jesteś autorem, to obowiązek, nie uprzejmość.
+  (`git push`, `git push -u origin HEAD`, `git push origin <feat/…>`) oraz otwarcie pull requesta (`gh pr create`) dla wypchniętej gałęzi, tak aby gotowy artefakt leżał na stole przed zatrzymaniem się na przycisku merge.
+  Po commicie, którego jesteś autorem, wypchnięcie gałęzi roboczej to obowiązek, nie uprzejmość.
   Force, `--delete`, `--mirror`/`--all`/`--tags`, dest-to-trunk (`main` /
   `master` / `develop` / `trunk` / `release/*` / tagi wersji) zostają
   przyciskami.
+- sprzątać udowodnienie wylądowane lokalne gałęzie i zakończone/zmerge'owane worktree (`vc-git branches cleanup`, `vc-git worktrees cleanup`, gdy każdy commit jest już przodkiem trunka; nigdy nie usuwaj gałęzi ani worktree niosących niewylądowane commity)
 - czytać ekstrakty sesji, raporty artefaktów, logi gita
 - planować pobudki heartbeat do śledzenia await
 - anulować zacięty task w tle i zastąpić go dispatchem odzyskiwania
@@ -161,7 +163,8 @@ jego deklaracji>
 ### 5) Jednokrokowe wciśnięcie guzika
 
 ```bash
-gh pr create --base develop --title "..." --body-file ...
+# PR #<N> jest już otwarty i wypchnięty (wolny ruch); wciśnij guzik, aby zmerge'ować lub wdrożyć:
+gh pr merge <N> --merge
 ```
 
 ### 6) Otwarte ryzyka (warte spojrzenia przed wciśnięciem)

@@ -24,11 +24,12 @@ flowchart TD
 
 ## Routes
 
-| Entry                                  | Args                                                  | Produces                                        | Exit            |
-| -------------------------------------- | ----------------------------------------------------- | ----------------------------------------------- | --------------- |
-| `x9run wave <fleet-or-tier>`           | `--skill`, `--file`, `--repo`, `--base`, `--worktree` | wave manifest, candidate worktrees, atomic cuts | `0` on dispatch |
-| `x9run atlas render-atlas <spec.json>` | `--out <dir>`                                         | offline HTML Decision Atlas + markdown mirror   | `0` on render   |
-| `x9run atlas render-eval <spec.json>`  | `--out <dir>`                                         | offline HTML blind grading sheet + markdown     | `0` on render   |
+| Entry                                  | Args                                            | Produces                                        | Exit            |
+| -------------------------------------- | ----------------------------------------------- | ----------------------------------------------- | --------------- |
+| `x9run route --tier <tier>`            | `--repo`, `--config`, `--json`                  | telemetry-scored slot ranking & replacements    | `0` when ready  |
+| `x9run wave <fleet-or-tier>`           | `--auto-reroute`, `--skill`, `--file`, `--repo` | wave manifest, candidate worktrees, atomic cuts | `0` on dispatch |
+| `x9run atlas render-atlas <spec.json>` | `--out <dir>`                                   | offline HTML Decision Atlas + markdown mirror   | `0` on render   |
+| `x9run atlas render-eval <spec.json>`  | `--out <dir>`                                   | offline HTML blind grading sheet + markdown     | `0` on render   |
 
 ### Escalation edges
 
