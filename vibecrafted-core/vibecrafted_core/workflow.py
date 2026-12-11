@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -473,6 +473,7 @@ def _runtime_script_exports(
     artifact_suffix: str = "",
     claim_digest: str = "",
     worker_session: str = "",
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build the env-var export map embedded in generated dispatcher/lane scripts."""
     pythonpath = os.pathsep.join(
@@ -518,8 +519,12 @@ def _runtime_script_exports(
         exports["VIBECRAFTED_OPERATOR_SESSION"] = worker_session
     if runtime in {"terminal", "visible"}:
         exports["VIBECRAFTED_TEE_OUTPUT"] = "1"
+    source_env = env or {}
     for bus_key in ("X9BUS_LAUNCH_TICKET", "X9BUS_BRIDGE_HOME"):
-        bus_val = str(os.environ.get(bus_key) or "").strip()
+        raw_val = (
+            source_env[bus_key] if bus_key in source_env else os.environ.get(bus_key)
+        )
+        bus_val = str(raw_val or "").strip()
         if bus_val:
             exports[bus_key] = bus_val
     return exports
@@ -547,6 +552,7 @@ def _write_research_lane_scripts(
     model_requested: str = "",
     claim_digest: str = "",
     worker_session: str = "",
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Path]:
     """Write one executable launcher script per selected research-lane agent."""
     scripts: dict[str, Path] = {}
@@ -582,6 +588,7 @@ def _write_research_lane_scripts(
             artifact_suffix=artifact_suffix,
             claim_digest=claim_digest,
             worker_session=worker_session,
+            env=env,
         )
         _write_command_script(path, command, exports, visible=True)
         scripts[agent] = path
@@ -933,6 +940,7 @@ def _launch_transport_command(
     research_selection: ResearchAgentSelection | None = None,
     provider_environment: dict[str, str] | None = None,
     provider_environment_unset: tuple[str, ...] = (),
+    env: Mapping[str, str] | None = None,
 ) -> tuple[list[str], str, Path | None]:
     """Build the transport-specific launch argv: headless dispatch or vc-frame host action.
 
@@ -974,6 +982,7 @@ def _launch_transport_command(
                 artifact_suffix=artifact_suffix,
                 claim_digest=spec.claim_digest,
                 worker_session=operator_session,
+                env=env,
             ),
             **(provider_environment or {}),
         },
@@ -1002,6 +1011,7 @@ def _launch_transport_command(
             model_requested=spec.model,
             claim_digest=spec.claim_digest,
             worker_session=operator_session,
+            env=env,
         )
         layout_file = _write_research_layout(
             path=launch_dir / f"{run_id}-research.kdl",
@@ -3807,6 +3817,7 @@ def launch_workflow(
         research_selection=research_selection,
         provider_environment=provider_environment,
         provider_environment_unset=provider_environment_unset,
+        env=merged_env,
     )
     if operator_session:
         merged_env["VIBECRAFTED_OPERATOR_SESSION"] = operator_session
