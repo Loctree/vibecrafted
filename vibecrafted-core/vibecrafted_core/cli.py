@@ -3398,6 +3398,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .workflow import manual_fork_session
 
         try:
+            bus_ticket = _validate_bus_ticket(getattr(args, "bus_ticket", ""))
+        except ValueError as exc:
+            parser.error(str(exc))
+        extra_env = {"X9BUS_LAUNCH_TICKET": bus_ticket} if bus_ticket else None
+        try:
             prompt = (
                 Path(args.file).expanduser().read_bytes().decode("utf-8")
                 if args.file
@@ -3417,6 +3422,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parent_run_id=args.parent_run_id,
                 permissions=args.permissions,
                 session_selection=args.session_selection,
+                env=extra_env,
             )
         except (ValueError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
