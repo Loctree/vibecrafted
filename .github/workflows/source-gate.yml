@@ -39,8 +39,8 @@ jobs:
           test "$(git cat-file -t "$release_tag_ref")" = "tag"
           test "$(git rev-list -n 1 "$release_tag_ref")" = "$GITHUB_SHA"
 
-      - name: Install shellcheck
-        run: brew install shellcheck
+      - name: Install pinned ShellCheck
+        run: bash scripts/lib/install-shellcheck.sh
 
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -85,7 +85,7 @@ jobs:
 
       # POSIX grep, not ripgrep: this job runs on the bare GitHub macos-15
       # image, which ships neither ripgrep nor shellcheck — the latter is
-      # why the `brew install shellcheck` step above exists. The earlier
+      # why the pinned ShellCheck install step above exists. The earlier
       # spelling forced a lookup of a real rg binary on PATH, so this step
       # would have failed the whole gate after every test had already
       # passed: the exact shape of the v4.0.0 xcrun death, four steps

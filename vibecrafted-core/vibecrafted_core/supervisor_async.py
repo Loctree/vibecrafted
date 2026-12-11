@@ -754,6 +754,8 @@ class AsyncRunHandle:
     operator_stopped: bool = False
     operator_stop_reason: str = ""
     bus_ticket_redeemed: bool = False
+    bus_launch_ticket: str = ""
+    bus_bridge_home: str = ""
 
     @property
     def state(self) -> RunState:
@@ -973,6 +975,10 @@ class AsyncSupervisor:
             },
             workspace_fields=dict(workspace_fields),
             operator_stop_cursor=operator_stop_cursor,
+            bus_launch_ticket=str(merged_env.get("X9BUS_LAUNCH_TICKET") or "")
+            .strip()
+            .lower(),
+            bus_bridge_home=str(merged_env.get("X9BUS_BRIDGE_HOME") or "").strip(),
         )
         try:
             handle.pgid = os.getpgid(process.pid)
@@ -1080,6 +1086,14 @@ class AsyncSupervisor:
                 )
             except (OSError, RunMetaMutationError, TypeError):
                 pass
+        if initial_agent_session_id and (
+            handle.bus_launch_ticket or os.environ.get("X9BUS_LAUNCH_TICKET")
+        ):
+            await asyncio.to_thread(
+                self._redeem_bus_launch_ticket,
+                handle,
+                initial_agent_session_id,
+            )
         await self._transition(
             handle,
             RunState.PROCESS_SPAWNED,
@@ -1734,10 +1748,16 @@ class AsyncSupervisor:
         """
         if handle.bus_ticket_redeemed or not session_id.strip():
             return
-        ticket = str(os.environ.get("X9BUS_LAUNCH_TICKET") or "").strip().lower()
+        ticket = (
+            str(handle.bus_launch_ticket or os.environ.get("X9BUS_LAUNCH_TICKET") or "")
+            .strip()
+            .lower()
+        )
         if not re.fullmatch(r"[0-9a-f]{24}", ticket):
             return
-        bridge_override = str(os.environ.get("X9BUS_BRIDGE_HOME") or "").strip()
+        bridge_override = str(
+            handle.bus_bridge_home or os.environ.get("X9BUS_BRIDGE_HOME") or ""
+        ).strip()
         bridge_home = (
             Path(bridge_override).expanduser()
             if bridge_override
