@@ -96,7 +96,7 @@ def test_shellcheck_spec_pins_tested_release() -> None:
 
 def test_ci_workflows_that_lint_shell_install_the_pin() -> None:
     helper = "scripts/lib/install-shellcheck.sh"
-    unpinned = "run: brew install shellcheck"
+    unpinned_brew = "run: brew install shellcheck"
     for rel in (
         ".github/workflows/source-gate.yml",
         ".github/workflows/portable.yml",
@@ -104,4 +104,7 @@ def test_ci_workflows_that_lint_shell_install_the_pin() -> None:
     ):
         text = (check_shell.REPO_ROOT / rel).read_text(encoding="utf-8")
         assert helper in text, rel
-        assert unpinned not in text, rel
+        assert unpinned_brew not in text, rel
+        for line in text.splitlines():
+            stripped = line.strip().rstrip("\\").strip()
+            assert stripped != "shellcheck", rel

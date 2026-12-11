@@ -44,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - name: Install shellcheck + protobuf on Linux
+      - name: Install protobuf and Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -64,8 +64,7 @@ jobs:
             protobuf-compiler \
             libgtk-3-dev \
             libxdo-dev \
-            libayatana-appindicator3-dev \
-            shellcheck
+            libayatana-appindicator3-dev
 
       - name: Install protobuf on macOS
         if: runner.os == 'macOS'

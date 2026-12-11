@@ -66,7 +66,7 @@ jobs:
           cargo binstall -y cargo-leptos
           lock_version="$(cargo tree --locked --manifest-path vibecrafted-server/Cargo.toml -p wasm-bindgen --depth 0 --prefix none | awk 'NR == 1 { sub(/^v/, "", $2); print $2 }')"
           cargo binstall -y "wasm-bindgen-cli@${lock_version}"
-      - name: Install shellcheck on Linux
+      - name: Install Linux build dependencies
         if: matrix.os == 'Linux'
         run: |
           sudo apt-get update
@@ -83,7 +83,6 @@ jobs:
             libayatana-appindicator3-dev \
             protobuf-compiler \
             rsync \
-            shellcheck \
             zsh
       - name: Install pinned ShellCheck
         run: bash scripts/lib/install-shellcheck.sh
