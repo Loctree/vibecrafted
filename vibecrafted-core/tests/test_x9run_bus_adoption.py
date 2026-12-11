@@ -592,3 +592,193 @@ def test_supervisor_spawn_redeems_bus_ticket_immediately_on_explicit_resume(
         ]
     ]
     assert handle.bus_ticket_redeemed is True
+
+
+@pytest.mark.parametrize(
+    ("ticket_argv", "expected_env"),
+    [
+        (
+            ["--bus-ticket", "fedcba9876543210fedcba98"],
+            {"X9BUS_LAUNCH_TICKET": "fedcba9876543210fedcba98"},
+        ),
+        ([], None),
+    ],
+    ids=["explicit", "absent"],
+)
+def test_cli_fork_session_bus_ticket_extra_env(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    ticket_argv: list[str],
+    expected_env: dict[str, str] | None,
+) -> None:
+    # Pre-fix 932f0ab0 dropped --bus-ticket before manual_fork_session, so the
+    # explicit case asserted env is None. Extra_env must not mutate os.environ.
+    monkeypatch.delenv("X9BUS_LAUNCH_TICKET", raising=False)
+    prompt = tmp_path / "task.md"
+    prompt.write_text("fork the parent task\n", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    def _fake_manual_fork(
+        agent: str, session: str, source_dir: object, **kwargs: object
+    ) -> dict[str, object]:
+        captured["env"] = kwargs.get("env")
+        captured["ambient"] = os.environ.get("X9BUS_LAUNCH_TICKET")
+        return {"accepted": True, "run_id": "fork-sess-1"}
+
+    monkeypatch.setattr(workflow, "manual_fork_session", _fake_manual_fork)
+    rc = cli.main(
+        [
+            "fork-session",
+            "grok",
+            "--session",
+            "source-native-parent",
+            "--root",
+            str(tmp_path),
+            "--file",
+            str(prompt),
+            *ticket_argv,
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == "fork-sess-1"
+    assert captured["env"] == expected_env
+    assert captured["ambient"] is None
+    assert "X9BUS_LAUNCH_TICKET" not in os.environ
+
+
+def test_manual_fork_session_forwards_ticket_without_adopting_source_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "baseline",
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(workflow, "find_run_for_identity_token", lambda _, **kw: None)
+    monkeypatch.setattr(workflow, "lookup_run", lambda _: None)
+    from vibecrafted_core.workflow_runtime import native_resume_argv
+
+    monkeypatch.setattr(
+        workflow,
+        "_verified_native_resume_command",
+        lambda agent, session, **_controls: (
+            native_resume_argv(agent, session),
+            "probe_confirmed",
+            "test",
+            workflow.resolve_execution_controls(agent),
+        ),
+    )
+    captured: dict[str, object] = {}
+
+    def launch(spec: object, source: object, **kwargs: object) -> dict[str, object]:
+        captured["env"] = kwargs["env"]
+        captured["argv"] = kwargs["worker_command_override"]
+        return {"accepted": True, "run_id": spec.run_id}
+
+    monkeypatch.setattr(workflow, "launch_workflow", launch)
+    ticket = "0123456789abcdef01234567"
+    result = workflow.manual_fork_session(
+        "grok",
+        "source-native",
+        tmp_path,
+        prompt="child work",
+        root=tmp_path,
+        env={
+            "X9BUS_LAUNCH_TICKET": ticket,
+            "VIBECRAFTED_AGENT_SESSION_ID": "source-native",
+        },
+    )
+    assert result["accepted"], result
+    env = captured["env"]
+    assert env["X9BUS_LAUNCH_TICKET"] == ticket
+    assert env["VIBECRAFTED_AGENT_SESSION_ID"] == ""
+    assert env["VIBECRAFTED_FORK_SOURCE_SESSION_ID"] == "source-native"
+    assert "--fork-session" in captured["argv"]
+
+
+def test_fork_ticket_redeems_only_against_isolated_child_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run_dir = tmp_path / "cp" / "runtime_runs" / "fork-ticket-child"
+    run_dir.mkdir(parents=True)
+    meta_path = run_dir / "meta.json"
+    parent_session = "source-native-parent"
+    child_session = "child-provider-uuid-42"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "run_id": "fork-ticket-child",
+                "agent": "grok",
+                "native_fork": True,
+                "fork_source_session_id": parent_session,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ticket = "0123456789abcdef01234567"
+    bridge_home = tmp_path / "bridge"
+    monkeypatch.setattr(
+        "vibecrafted_core.supervisor_async.control_plane_home", lambda: tmp_path / "cp"
+    )
+    monkeypatch.setattr(
+        "vibecrafted_core.supervisor_async.shutil.which",
+        lambda name: "/usr/local/bin/x9bus" if name == "x9bus" else None,
+    )
+    redeem_calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _fake_run(argv: list[str], **kw: object) -> object:
+        if argv and "--redeem-ticket" in argv:
+            redeem_calls.append(list(argv))
+            return SimpleNamespace(
+                returncode=0, stdout='{"state":"attached"}', stderr=""
+            )
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr("vibecrafted_core.supervisor_async.subprocess.run", _fake_run)
+    sup = AsyncSupervisor()
+    handle = AsyncRunHandle(
+        run_id="fork-ticket-child",
+        command=("grok",),
+        root=tmp_path,
+        process=MagicMock(),
+        started_at=MagicMock(),
+        meta_path=meta_path,
+        agent="grok",
+        stream_session_id=parent_session,
+        stream_session_source="provider_stream",
+        parent_sessions={"fork_source_session_id": parent_session},
+        bus_launch_ticket=ticket,
+        bus_bridge_home=str(bridge_home),
+    )
+    sup._publish_stream_session_identity(handle)
+    assert redeem_calls == []
+    handle.stream_session_id = child_session
+    sup._publish_stream_session_identity(handle)
+    assert redeem_calls == [
+        [
+            "/usr/local/bin/x9bus",
+            "--redeem-ticket",
+            ticket,
+            "--provider",
+            "grok",
+            "--session",
+            child_session,
+            "--bridge-home",
+            str(bridge_home),
+        ]
+    ]
+    assert handle.bus_ticket_redeemed is True
