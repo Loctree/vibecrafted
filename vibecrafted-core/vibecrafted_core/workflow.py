@@ -5715,6 +5715,7 @@ def manual_fork_session(
     parent_run_id: str = "",
     permissions: str = "",
     session_selection: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Admit a native task fork using the existing private tracked launcher."""
     source = resolve_session_selection(
@@ -5785,14 +5786,21 @@ def manual_fork_session(
             plan_source=prompt,
         )
         runtime_session = ensure_session_id()
-        return launch_workflow(
-            spec,
-            source_dir,
-            env={
+        # Caller extras (explicit --bus-ticket) ride into the child launch
+        # environment, but fork identity pins win so a ticket cannot smuggle
+        # the parent/native source session into the child's provider identity.
+        child_env = dict(env or {})
+        child_env.update(
+            {
                 "VIBECRAFTED_SESSION_ID": runtime_session,
                 "VIBECRAFTED_AGENT_SESSION_ID": "",
                 "VIBECRAFTED_FORK_SOURCE_SESSION_ID": session,
-            },
+            }
+        )
+        return launch_workflow(
+            spec,
+            source_dir,
+            env=child_env,
             worker_command_override=command,
             launch_meta={
                 "native_fork": True,
