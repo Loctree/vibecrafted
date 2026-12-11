@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 from scripts import check_shell
@@ -78,3 +79,29 @@ def test_build_shellcheck_command_keeps_repo_exclude_list(tmp_path: Path) -> Non
         ",".join(check_shell.SHELLCHECK_EXCLUDES),
     ]
     assert command[-1] == str(sample)
+
+
+def test_shellcheck_spec_pins_tested_release() -> None:
+    spec = subprocess.check_output(
+        ["bash", str(check_shell.REPO_ROOT / "scripts/lib/shellcheck-spec.sh")],
+        text=True,
+    ).strip()
+    assert spec == "shellcheck@0.11.0"
+    helper = (check_shell.REPO_ROOT / "scripts/lib/install-shellcheck.sh").read_text(
+        encoding="utf-8"
+    )
+    version = spec.split("@", 1)[1]
+    assert f"shellcheck-v{version}." in helper
+
+
+def test_ci_workflows_that_lint_shell_install_the_pin() -> None:
+    helper = "scripts/lib/install-shellcheck.sh"
+    unpinned = "run: brew install shellcheck"
+    for rel in (
+        ".github/workflows/source-gate.yml",
+        ".github/workflows/portable.yml",
+        ".github/workflows/skill-loader.yml",
+    ):
+        text = (check_shell.REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert helper in text, rel
+        assert unpinned not in text, rel

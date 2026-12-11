@@ -85,9 +85,8 @@ jobs:
             rsync \
             shellcheck \
             zsh
-      - name: Install shellcheck on macOS
-        if: matrix.os == 'macOS'
-        run: brew install shellcheck
+      - name: Install pinned ShellCheck
+        run: bash scripts/lib/install-shellcheck.sh
       - name: Run shell checks
         run: make check
       - name: Install uv
