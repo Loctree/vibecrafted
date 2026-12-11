@@ -27,8 +27,8 @@ INSTALL_PS1_SHA256 = "595ec587d69448419073efdc6d0d490d87c80c6149ba3cad658370b9fb
 # not. Measured 2026-08-18 against actions/runner-images
 # `images/macos/macos-15-Readme.md`: zero occurrences of either, and zero of
 # shellcheck — which this same workflow independently confirms by having to
-# brew install it. Calling one of these from a `run:` line is fatal at the
-# step, with no fallback.
+# install the pinned ShellCheck before it can lint. Calling one of these from
+# a `run:` line is fatal at the step, with no fallback.
 ABSENT_FROM_MACOS_RUNNER_IMAGE = ("rg", "fd")
 
 
@@ -922,7 +922,8 @@ def test_tag_workflow_is_a_read_only_source_gate() -> None:
     assert "run: make test-core" in workflow
     assert "run: make semgrep" in workflow
     assert "runs-on: macos-15" in workflow
-    assert "run: brew install shellcheck" in workflow
+    assert "scripts/lib/install-shellcheck.sh" in workflow
+    assert "run: brew install shellcheck" not in workflow
     assert "ubuntu-latest" not in workflow
     assert "apt-get" not in workflow
     assert "contents: write" not in workflow
@@ -943,8 +944,8 @@ def test_tag_gate_only_calls_tools_its_own_runner_provides() -> None:
     Measured 2026-08-18 against the published image manifest
     (actions/runner-images `images/macos/macos-15-Readme.md`): zero occurrences
     of ripgrep, and zero of shellcheck — which is independently corroborated by
-    this same workflow having to `brew install shellcheck` before it can lint.
-    shellcheck is checked separately at the bottom, because its absence
+    this same workflow having to install the pinned ShellCheck before it can
+    lint. shellcheck is checked separately at the bottom, because its absence
     degrades a step rather than failing it.
 
     That step arrived in ef700e52 and has never executed, because every tag
@@ -974,14 +975,17 @@ def test_tag_gate_only_calls_tools_its_own_runner_provides() -> None:
     assert run_lines, "no run: lines parsed out of the release workflow"
 
     # Read the installs out of the run lines, never out of the raw file: a
-    # comment mentioning `brew install shellcheck` would otherwise satisfy the
-    # allowance below without a single package being installed. Measured while
-    # writing this test — the first draft passed for exactly that reason.
+    # comment mentioning the pin helper would otherwise satisfy the allowance
+    # below without a binary being installed. Measured while writing the
+    # original brew-install check — the first draft passed for exactly that
+    # reason.
     installed = {
         match.group(1)
         for line in run_lines
         for match in re.finditer(r"brew install ([\w-]+)", line)
     }
+    if any("scripts/lib/install-shellcheck.sh" in line for line in run_lines):
+        installed.add("shellcheck")
 
     for tool in ABSENT_FROM_MACOS_RUNNER_IMAGE:
         if tool in installed:
@@ -997,12 +1001,12 @@ def test_tag_gate_only_calls_tools_its_own_runner_provides() -> None:
     # without it — `scripts/check_shell.py` falls back to `bash -n`, so the
     # release gate would keep reporting green while silently degrading from a
     # linter to a syntax check. That is worse than a hard failure, because
-    # nobody would ever see it. The brew install is what keeps the step honest.
+    # nobody would ever see it. The pin installer is what keeps the step honest.
     if any(line.strip() == "make check" for line in run_lines):
         assert "shellcheck" in installed, (
-            "release.yml runs `make check` without brew installing shellcheck; "
-            "check_shell.py would silently degrade to a syntax-only fallback "
-            "on the macos-15 image"
+            "release.yml runs `make check` without installing the pinned "
+            "ShellCheck; check_shell.py would silently degrade to a syntax-only "
+            "fallback on the macos-15 image"
         )
 
 

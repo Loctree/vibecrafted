@@ -67,12 +67,15 @@ jobs:
             libayatana-appindicator3-dev \
             shellcheck
 
-      - name: Install shellcheck + protobuf on macOS
+      - name: Install protobuf on macOS
         if: runner.os == 'macOS'
         run: |
           # protobuf is required by `cargo install aicx` (lance-encoding ->
           # prost-build -> protoc). brew install is idempotent.
-          brew install shellcheck protobuf
+          brew install protobuf
+
+      - name: Install pinned ShellCheck
+        run: bash scripts/lib/install-shellcheck.sh
 
       - name: Lint smoke script
         run: shellcheck tests/skill_loader_smoke.sh
