@@ -563,7 +563,7 @@ log "helper bash smoke"
 # shellcheck disable=SC2016
 env HOME="$home_dir" XDG_CONFIG_HOME="$config_dir" PATH="$home_dir/.local/bin:$fake_bin:$PATH" \
   bash -c 'source "${XDG_CONFIG_HOME:-$HOME/.config}/vibecrafted/shell/vc-skills.sh"; command -v codex-implement >/dev/null && command -v claude-implement >/dev/null && command -v agy-implement >/dev/null && command -v vc-marbles >/dev/null && command -v skills-sync >/dev/null && echo helper-ok' \
-  | grep -Fq 'helper-ok' || die 'bash helper layer not loaded'
+  | grep -F 'helper-ok' >/dev/null || die 'bash helper layer not loaded'
 log "skill helper telemetry smoke"
 # This value is literal source or output for a later shell, awk, or Xcode evaluator; expanding its
 # dollar expressions in the producing shell would change the emitted contract.
@@ -595,7 +595,7 @@ if command -v zsh >/dev/null 2>&1; then
   # shellcheck disable=SC2016
   env HOME="$home_dir" XDG_CONFIG_HOME="$config_dir" PATH="$home_dir/.local/bin:$fake_bin:$PATH" \
     zsh -c 'source "${XDG_CONFIG_HOME:-$HOME/.config}/vibecrafted/shell/vc-skills.sh"; command -v codex-implement >/dev/null && command -v claude-implement >/dev/null && command -v agy-implement >/dev/null && command -v vc-marbles >/dev/null && command -v skills-sync >/dev/null && echo helper-ok' \
-    | grep -Fq 'helper-ok' || die 'zsh helper layer not loaded'
+    | grep -F 'helper-ok' >/dev/null || die 'zsh helper layer not loaded'
 fi
 
 log "sync dry-run smoke"

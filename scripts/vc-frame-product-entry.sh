@@ -11,7 +11,7 @@ resolve_real_bin() {
   fi
   local candidate="$root/libexec/vc-frame"
   if [[ -f "$candidate" && ! -L "$candidate" && -x "$candidate" ]] \
-    && file -Lb "$candidate" 2>/dev/null | grep -Eqi 'Mach-O|ELF'; then
+    && file -Lb "$candidate" 2>/dev/null | grep -Ei 'Mach-O|ELF' >/dev/null; then
     printf '%s\n' "$candidate"
     return 0
   fi
