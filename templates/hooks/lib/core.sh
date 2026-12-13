@@ -121,7 +121,7 @@ husky_is_protected_branch() {
   local branch
   branch="$(husky_current_branch)"
   [ -n "$branch" ] || return 1
-  echo "$branch" | grep -Eq "$HUSKY_WARN_PROTECTED_BRANCHES"
+  echo "$branch" | grep -E "$HUSKY_WARN_PROTECTED_BRANCHES" >/dev/null
 }
 
 # WARN mode decision tree:

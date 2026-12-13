@@ -336,7 +336,7 @@ if [ "$DO_RDP" -eq 1 ]; then
     { [ "$RDP_USER" != root ] && $SUDO chown "$RDP_USER":"$RDP_USER" "${RDP_HOME}/.xsession" 2>/dev/null; }
   # xrdp's postinst generates the keys; ensure runtime dirs then bring it up.
   $SUDO mkdir -p /var/run/xrdp /var/run/dbus /var/log
-  if $SUDO ss -ltn 2>/dev/null | grep -q ':3389'; then
+  if $SUDO ss -ltn 2>/dev/null | grep ':3389' >/dev/null; then
     ok "xrdp already listening on :3389"
   elif $SUDO systemctl enable --now xrdp >/dev/null 2>&1 && \
        $SUDO systemctl enable --now xrdp-sesman >/dev/null 2>&1; then
@@ -352,7 +352,7 @@ if [ "$DO_RDP" -eq 1 ]; then
   fi
   bound=0
   for _ in 1 2 3 4 5 6; do
-    if $SUDO ss -ltn 2>/dev/null | grep -q ':3389'; then bound=1; break; fi
+    if $SUDO ss -ltn 2>/dev/null | grep ':3389' >/dev/null; then bound=1; break; fi
     sleep 1
   done
   if [ "$bound" -eq 1 ]; then
