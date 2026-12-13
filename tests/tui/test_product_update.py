@@ -3436,6 +3436,24 @@ def test_product_update_whole_tuple_recovery_interrupted_then_resumed(
         session.close()
 
 
+def test_tray_carrier_label_does_not_load_installer_receipt() -> None:
+    delegate = (APP / "AppDelegate.swift").read_text(encoding="utf-8")
+    carrier = delegate.split("private func carrierGeneration() -> String {", 1)[
+        1
+    ].split("\n  }", 1)[0]
+    identity = delegate.split("private func currentProductUpdateIdentity()", 1)[
+        1
+    ].split("\n  }", 1)[0]
+    assert "currentProductUpdateIdentity(" not in carrier
+    assert "productUpdateObserveInstallerPublication(" not in carrier
+    assert "productUpdateGenerationLabel(" in carrier
+    assert "carrierGeneration()" in identity
+    assert (
+        "productUpdateObserveInstallerPublication(runtimeHome: currentRuntimeHome())"
+        in identity
+    )
+
+
 def test_product_update_policy_swift_behavior(tmp_path: Path) -> None:
     if os.uname().sysname != "Darwin":
         pytest.skip("macOS native harness")
