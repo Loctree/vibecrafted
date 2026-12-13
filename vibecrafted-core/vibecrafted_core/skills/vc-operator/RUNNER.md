@@ -115,11 +115,8 @@ Tool call:
   W2-A of this reform wave; until it ships, fall back to the
   mermaid in `./GUIDE.md` and annotate `agent-lookup: provisional`)
 - Lookup key: `(task_kind, sensitivity) → agent`
-- Apply AGENT FAIRNESS rotation as the tiebreaker — equal
-  candidates → rotate Claude → Gemini → Codex across the wave
-- Apply AGENT MODEL PARITY as the hard floor — every worker runs
-  the operator-agent's tier (Opus parent → Opus worker, no
-  exceptions, no "cheap parallel scans")
+- [Model routing](../vc-delegate/references/model-routing-policy.md) — weigh risk, cost and availability. Break ties by tool fit
+  and current load. Check the actual model in the run metadata.
 
 Output: each prompt in `master-dispatch.md` has a non-empty
 `recommended_agent` with a one-line lookup rationale.
