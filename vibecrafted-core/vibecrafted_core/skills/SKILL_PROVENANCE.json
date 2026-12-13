@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-05",
+  "generated_at": "2026-12-13",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5494,6 +5494,7 @@
         "533802cacd515bfa0bc692f75de4a98bbaf8cb1ecdf0383095aa5edef6932c1b",
         "75fe4b94682077b0b5f7ac10498d598c0b985842705f100c80cdd55da284e07f",
         "760b49aee73b1293d29b805fe37feb66afeddfbea38d876202f36cefba1ed5d3",
+        "a1019fc10bfde2580ce4f4a64f41aca1b3223cd53a41f2fbac4321113671e1f3",
         "ef63ce1f6c71d6027d6ed1a2a76a5123f303454956759d4d1d009198a6d82ce7"
       ],
       "files": {
@@ -5506,6 +5507,7 @@
           "8e19398c659b7749029a70bc3c574a0508cb14d5"
         ],
         "SKILL.md": [
+          "17c300495910be29910c020da649d532b0836462",
           "3db81fff7158522e3aa11763140aced353b9626e",
           "98fd9b8fbd3314394a1086f42fa28c2841a305ab",
           "9f2cdb459ca99d1f012e3fb2870f98d0bc5ff557",
@@ -5520,6 +5522,9 @@
         ],
         "examples/sample-eval.json": [
           "5839855baecb0c7266b6425657cab50c5371e0b6"
+        ],
+        "examples/sample-report.json": [
+          "998d4c6f2ce4656b873ea1a6e1386cfe86357801"
         ],
         "examples/screenscribe-3x9-wave.md": [
           "126cf85b583970a73d8f2e7a42c7b22132031bb8"
@@ -5536,7 +5541,8 @@
         ],
         "references/html-gate-and-delivery.md": [
           "11a77868df230d0b09ab136d255762cdbab4da92",
-          "36c1b54178168fafc17599a6a0bbc883046941be"
+          "36c1b54178168fafc17599a6a0bbc883046941be",
+          "488830a69b6d04f1946d29143ef12b240745f9e1"
         ],
         "references/outsourced-integrator.md": [
           "988bcbc4b133bcf406704781d03a922b3762ba77"
@@ -5556,6 +5562,7 @@
         ],
         "scripts/atlas_gen.py": [
           "06f876fd604c15bdbfa44873d26c05115b25c4e2",
+          "360a1f633a523df17b850ec6d33d161866e86ff9",
           "5a2c1f351fcd145f8dd4ca56242c95e2e9fcb951",
           "c1b17c93251933bc10826af8a0af620b2d6376fc",
           "f274db5487edabab9556f9e496a97e742da80b77"
@@ -5569,6 +5576,7 @@
           "f6d67ac2384af8af129a45dfd69e7174759beb8b"
         ],
         "templates/atlas-editorial.base.html": [
+          "d4605f67bfea367a411575089b600d75965717f7",
           "e3d196d6652bf4344732f022dd5854328ebae35c"
         ],
         "templates/atlas-v2.schema.json": [
@@ -5581,6 +5589,7 @@
           "0562889801cf9fa4d80d0d6d1b59a39cd981b489",
           "568d851da8251ffba4eec3d29041dcd8e77e4b88",
           "94b9623ba5017423a38e31d9b16dc642f85559f9",
+          "9c449d93a54bfa0c5f8fda36b5d93e3109961b81",
           "c590c22da4202c6a907ed6b73b9dbd4315b22938"
         ],
         "tests/test_x9run_ops.py": [

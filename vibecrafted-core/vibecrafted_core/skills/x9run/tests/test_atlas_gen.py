@@ -1,5 +1,7 @@
+import base64
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,29 @@ import atlas_gen
 
 
 class TestAtlasGen(unittest.TestCase):
+    def test_copy_markdown_matches_twin_without_expanding_data_as_html(self):
+        for name, builder in (
+            ("report", atlas_gen.build_report),
+            ("atlas", atlas_gen.build_atlas),
+            ("eval", atlas_gen.build_eval),
+        ):
+            with self.subTest(name=name):
+                data = json.loads((EXAMPLES / f"sample-{name}.json").read_text())
+                if name == "report":
+                    data["lead"] = "Żółć 🌱 </script> {{SCRIPT_BODY}}"
+                page, md = builder(data)
+                self.assertEqual(page.count('id="copy-markdown"'), 1)
+                self.assertIn(">Copy as markdown</button>", page)
+                self.assertIn('id="copy-export"', page)
+                encoded = re.search(r'atob\("([^"]+)"\)', page)
+                self.assertIsNotNone(encoded)
+                self.assertEqual(base64.b64decode(encoded[1]).decode(), md)
+                if name == "report":
+                    self.assertIn(data["lead"], md)
+                    self.assertIn(data["sections"][2]["details"][0]["body"], md)
+                    self.assertNotIn(data["lead"], page)
+                    self.assertIn(data["decisions"][0]["question"], md)
+
     def test_init_and_render_atlas_produces_valid_offline_html_and_md(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)

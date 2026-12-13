@@ -3,6 +3,7 @@
 
 Subcommands:
   init-atlas    Write a starter atlas.json file.
+  render-report Render a narrative report with evidence and decision cards.
   render-atlas  Render a 100% offline 4-mineral-shade Extraction Atlas HTML (+ optional MD).
   render-eval   Render a 100% offline 4-mineral-shade Blind Eval Grading Sheet HTML (+ optional MD).
   validate      Check zero external CDNs, zero raw LaTeX leaks, valid inline JS (`node --check`).
@@ -14,6 +15,8 @@ All outputs are written to explicit file paths; stdout returns a concise JSON re
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import html
 import json
 import pathlib
@@ -320,9 +323,14 @@ def render_shell(
     extra_css: str,
     shade_key: str,
     script_body: str,
+    markdown: str,
 ) -> str:
     shell = BASE_TEMPLATE.read_text(encoding="utf-8")
     tokens = {
+        # Markdown is data, including literal HTML and template tokens in code examples.
+        "{{MARKDOWN_JSON}}": json.dumps(
+            base64.b64encode(markdown.encode()).decode("ascii")
+        ),
         "{{TITLE}}": html.escape(title),
         "{{TOPBAR_TITLE}}": html.escape(topbar_title),
         "{{TOPBAR_SUB}}": html.escape(topbar_sub),
@@ -334,9 +342,7 @@ def render_shell(
         "{{SHADE_KEY_JSON}}": json.dumps(shade_key),
         "{{SCRIPT_BODY}}": script_body,
     }
-    for key, val in tokens.items():
-        shell = shell.replace(key, val, 1)
-    return shell
+    return re.sub(r"\{\{[A-Z_]+\}\}", lambda m: tokens[m[0]], shell)
 
 
 def validate_html_content(html_text: str) -> dict[str, Any]:
@@ -504,10 +510,17 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         f"> **Baseline:** `{meta['baseline_ref']}`"
         + (f" · **Donor:** `{meta['donor_ref']}`" if meta.get("donor_ref") else ""),
         "",
+        meta["subtitle"],
+        "",
+        "## " + meta["hero_heading"],
+        "",
         meta["hero_lead"],
         "",
     ]
 
+    for kpi in meta.get("kpis") or []:
+        md.append(f"- **{kpi['value']}** {kpi['label']}")
+    md.append("")
     kpis_html = "".join(
         f'<div class="kpi"><div class="kpi-v">{html.escape(k["value"])}</div>'
         f'<div class="kpi-l">{html.escape(k["label"])}</div></div>'
@@ -525,6 +538,8 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         nav_links.append('<a class="nav-a" href="#routing">Routing AI</a>')
         rows_html = []
         md += [f"## {routing.get('title', 'Routing AI')}", ""]
+        if routing.get("lead"):
+            md += [routing["lead"], ""]
         md.append("| Zadanie | Alias | Target / Fallback | Lokalny | Zasada |")
         md.append("|---|---|---|---|---|")
         for r in routing["rows"]:
@@ -548,7 +563,9 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
                 "</tr>"
             )
             md.append(
-                f"| **{r['task']}** | `{r['alias']}` | `{r['target']}`"
+                f"| **{r['task']}** | `{r['alias']}`"
+                + (f" (`{r['env']}`)" if r.get("env") else "")
+                + f" | `{r['target']}`"
                 + (f" (fallback `{r['fallback']}`)" if r.get("fallback") else "")
                 + f" | {r['local']} | {r['policy']} |"
             )
@@ -606,6 +623,8 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             f"</div>{v_box}</section>"
         )
         md += [f"## {audit.get('title', 'Ocena silnika')}", ""]
+        if audit.get("lead"):
+            md += [audit["lead"], ""]
         md += [f"- **Mocne strony:** {'; '.join(audit.get('strengths') or [])}"]
         md += [f"- **Limity:** {'; '.join(audit.get('limits') or [])}"]
         if audit.get("verdict"):
@@ -639,6 +658,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             md.append(
                 f"- **{d['id']} — {d['title']}:** {d['question']} (*Rekomendacja:* {d['recommendation']})"
             )
+            md.extend(f"  - {option}" for option in d["options"])
         md.append("")
         sections.append(
             f'<section id="decisions"><div class="panel" style="margin-bottom:14px">'
@@ -696,6 +716,11 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             f"- **Fala / Sloty:** {b['wave']} · `{b['slots_rec']}`",
             f"- **Cel:** {b['summary']}",
         ]
+        if b.get("routing"):
+            md.append(f"- **Routing AI:** {b['routing']}")
+        if bugs_preview:
+            md.append(f"- **Bugi i luki P0 ({len(bugs_preview)} z {bugs_count})**")
+            md.extend(f"  - {bug}" for bug in bugs_preview)
         md += ["- **Bierzemy / Przebudowa:**"] + [
             f"  - {x}" for x in b["keep_redesign"]
         ]
@@ -767,7 +792,9 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
       applyBands();
     """
 
+    markdown = "\n".join(md) + "\n"
     html_doc = render_shell(
+        markdown=markdown,
         title=meta["title"],
         topbar_title=meta["title"],
         topbar_sub=meta["subtitle"],
@@ -784,7 +811,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         shade_key=f"{storage_key}_shade",
         script_body=script_body,
     )
-    return html_doc, "\n".join(md) + "\n"
+    return html_doc, markdown
 
 
 # ---------------------------------------------------------------------------
@@ -831,7 +858,7 @@ EVAL_EXTRA_CSS = """
     .grade-btn[data-grade="warn"].active { background: var(--accent); border-color: var(--accent); color: #fff; }
     .grade-btn[data-grade="fail"].active { background: var(--terra); border-color: var(--terra); color: #fff; }
     .case-grid { display: grid; grid-template-columns: minmax(300px, 37%) 1fr; }
-    @media (max-width: 960px) { .case-grid { grid-template-columns: 1fr; } .score-strip { min-width: 100%; } }
+    @media (max-width: 960px) { .case-grid { grid-template-columns: 1fr; } .score-strip { min-width: 0; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .rubric-col { padding: 16px 18px; border-right: 1px solid var(--border); background: var(--bg); }
     .block-label { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); margin: 0 0 6px; font-weight: 600; }
     .query-box, .rubric-box { padding: 12px 14px; border-radius: var(--radius-ctrl); background: var(--surface); border: 1px solid var(--border); margin-bottom: 12px; font-size: 13.5px; }
@@ -973,7 +1000,16 @@ def build_eval(data: dict[str, Any]) -> tuple[str, str]:
             md.append(
                 f"- **Ocena maszynowa:** `{mg['verdict']}` ({mg.get('score', '?')}/5) — {mg.get('note', '')}"
             )
-        md += [f"- **Pytanie:** {c['query']}", "", str(c["answer"]), ""]
+        md.append(f"- **Kategoria:** {cat}")
+        md.append(f"- **Pytanie:** {c['query']}")
+        for key in ("expected_focus", "required_warnings", "judge_notes"):
+            value = c.get(key)
+            if value:
+                md.append(
+                    f"- **{key}:** "
+                    + (", ".join(value) if isinstance(value, list) else str(value))
+                )
+        md += ["", str(c["answer"]), ""]
 
     caveats_html = ""
     if meta.get("caveats"):
@@ -1100,7 +1136,9 @@ def build_eval(data: dict[str, Any]) -> tuple[str, str]:
       refreshUI();
     """
 
+    markdown = "\n".join(md) + "\n"
     html_doc = render_shell(
+        markdown=markdown,
         title=meta["title"],
         topbar_title=meta["title"],
         topbar_sub=meta["subtitle"],
@@ -1112,12 +1150,108 @@ def build_eval(data: dict[str, Any]) -> tuple[str, str]:
         shade_key=f"{storage_key}_shade",
         script_body=script_body,
     )
-    return html_doc, "\n".join(md) + "\n"
+    return html_doc, markdown
 
 
 # ---------------------------------------------------------------------------
 # CLI subcommands
 # ---------------------------------------------------------------------------
+
+
+REPORT_CSS = """
+    .wrap { max-width: 970px; overflow-wrap: anywhere; }
+    .wrap h2, .wrap h3, .metrics strong { font-family: var(--font-display); line-height: 1.08; }
+    .wrap h2 { font-size: clamp(34px,6vw,67px); margin: 28px 0 16px; }
+    .wrap h3 { font-size: 30px; margin: 36px 0 12px; }
+    .wrap p, .wrap li { max-width: 78ch; line-height: 1.6; }
+    .wrap li { margin-bottom: 14px; }
+    .metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 1rem; margin: 2rem 0; }
+    .metrics div { border-top: 1px solid; padding-top: 1rem; }
+    .metrics strong { display: block; font-size: 2.3rem; }
+    summary { cursor: pointer; color: var(--teal); font-weight: bold; }
+    .md-table-wrap, .md-pre { overflow-x: auto; }
+    .md-table { border-collapse: collapse; }
+    .md-table td, .md-table th { padding: .5em; border: 1px solid var(--border); }
+    .decision { padding: 1em 0; border-top: 1px solid var(--border); }
+    .decision select, .decision textarea { font: inherit; margin-top: .75rem; }
+"""
+
+REPORT_JS = """
+      const cards = [...document.querySelectorAll(".decision")];
+      const copy = document.getElementById("copy-export");
+      copy.hidden = !cards.length;
+      for (const card of cards) {
+        for (const input of card.querySelectorAll("select, textarea")) {
+          const key = SHADE_KEY + ":" + card.id + ":" + input.tagName;
+          try { input.value = localStorage.getItem(key) ?? input.value; } catch {}
+          input.oninput = () => {
+            try { localStorage.setItem(key, input.value); }
+            catch { toast("Nie zapisano wyboru lokalnie"); }
+          };
+        }
+      }
+      copy.onclick = async () => {
+        const selected = cards.filter(c => c.querySelector("select").selectedIndex || c.querySelector("textarea").value.trim());
+        if (!selected.length) return toast("Wybierz decyzję albo wpisz uwagę");
+        const text = selected.map(c => [
+          "- " + c.querySelector("h3").textContent, c.querySelector("select").value,
+          c.querySelector("textarea").value.trim()
+        ].filter(Boolean).join(" — ")).join("\\n");
+        try { await navigator.clipboard.writeText(text); toast("Skopiowano decyzje"); }
+        catch { prompt("Skopiuj decyzje", text); }
+      };
+"""
+
+
+def build_report(data: dict[str, Any]) -> tuple[str, str]:
+    """Render the editorial reading layout. Keep personal notes out of the report."""
+    title, subtitle = data["title"], data["subtitle"]
+    if not data["sections"]:
+        raise ValueError("report requires at least one section")
+    md = ["# " + title, "", subtitle, "", data["lead"], ""]
+    body = [md_to_html(data["lead"]), '<div class="metrics">']
+    for kpi in data.get("kpis", []):
+        value, label = kpi["value"], kpi["label"]
+        body.append(
+            f"<div><strong>{html.escape(value)}</strong>{html.escape(label)}</div>"
+        )
+        md.append(f"- **{value}** {label}")
+    body.append("</div>")
+    for section in data["sections"]:
+        heading, text = section["heading"], section["body"]
+        body.extend([f"<h2>{html.escape(heading)}</h2>", md_to_html(text)])
+        md.extend(["", "## " + heading, "", text])
+        for item in section.get("details", []):
+            summary, evidence = item["summary"], item["body"]
+            body.append(
+                f"<details><summary>{html.escape(summary)}</summary>{md_to_html(evidence)}</details>"
+            )
+            md.extend(["", "### " + summary, "", evidence])
+    for n, card in enumerate(data.get("decisions", []), 1):
+        heading = f"D{n} · {card['title']}"
+        question = card["question"]
+        md.extend(["", "### " + heading, "", question])
+        body.append(
+            f'<article class="decision" id="D{n}"><h3>{html.escape(heading)}</h3>'
+            f'{md_to_html(question)}<select aria-label="Decyzja D{n}">'
+            "<option>Do rozmowy</option><option>Zatwierdzam</option>"
+            "<option>Z poprawką</option><option>Na później</option></select>"
+            f'<textarea class="note-input" aria-label="Uwagi D{n}" placeholder="Uwagi"></textarea></article>'
+        )
+    markdown = "\n".join(md) + "\n"
+    return render_shell(
+        title=title,
+        topbar_title=title,
+        topbar_sub=subtitle,
+        nav_links_html="",
+        export_label="Kopiuj decyzje",
+        main_html="\n".join(body),
+        footer_left="x9run · Mineral Editorial",
+        extra_css=REPORT_CSS,
+        shade_key="report_" + hashlib.sha256(markdown.encode()).hexdigest(),
+        script_body=REPORT_JS,
+        markdown=markdown,
+    ), markdown
 
 
 def cmd_init_atlas(args: argparse.Namespace) -> int:
@@ -1129,35 +1263,11 @@ def cmd_init_atlas(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_render_atlas(args: argparse.Namespace) -> int:
+def cmd_render(args: argparse.Namespace) -> int:
     inp = pathlib.Path(args.input).resolve()
     out_html = pathlib.Path(args.output).resolve()
     data = json.loads(inp.read_text(encoding="utf-8"))
-    html_doc, md_doc = build_atlas(data)
-    check = validate_html_content(html_doc)
-    if not check["ok"]:
-        print(
-            json.dumps({"ok": False, "validation": check}, ensure_ascii=False),
-            file=sys.stderr,
-        )
-        return 1
-    out_html.parent.mkdir(parents=True, exist_ok=True)
-    out_html.write_text(html_doc, encoding="utf-8")
-    receipt: dict[str, Any] = {"ok": True, "html": str(out_html), "validation": check}
-    if args.markdown:
-        out_md = pathlib.Path(args.markdown).resolve()
-        out_md.parent.mkdir(parents=True, exist_ok=True)
-        out_md.write_text(md_doc, encoding="utf-8")
-        receipt["markdown"] = str(out_md)
-    print(json.dumps(receipt, ensure_ascii=False))
-    return 0
-
-
-def cmd_render_eval(args: argparse.Namespace) -> int:
-    inp = pathlib.Path(args.input).resolve()
-    out_html = pathlib.Path(args.output).resolve()
-    data = json.loads(inp.read_text(encoding="utf-8"))
-    html_doc, md_doc = build_eval(data)
+    html_doc, md_doc = args.builder(data)
     check = validate_html_content(html_doc)
     if not check["ok"]:
         print(
@@ -1313,22 +1423,18 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--output", required=True, help="Destination JSON path")
     p_init.set_defaults(func=cmd_init_atlas)
 
-    p_atlas = sub.add_parser(
-        "render-atlas", help="Render offline Extraction Atlas HTML (+ optional MD)"
-    )
-    p_atlas.add_argument("--input", required=True, help="Atlas JSON input path")
-    p_atlas.add_argument("--output", required=True, help="Destination HTML path")
-    p_atlas.add_argument("--markdown", help="Optional destination Markdown twin path")
-    p_atlas.set_defaults(func=cmd_render_atlas)
-
-    p_eval = sub.add_parser(
-        "render-eval",
-        help="Render offline Blind Eval Grading Sheet HTML (+ optional MD)",
-    )
-    p_eval.add_argument("--input", required=True, help="Eval JSON input path")
-    p_eval.add_argument("--output", required=True, help="Destination HTML path")
-    p_eval.add_argument("--markdown", help="Optional destination Markdown twin path")
-    p_eval.set_defaults(func=cmd_render_eval)
+    for mode, builder in (
+        ("atlas", build_atlas),
+        ("report", build_report),
+        ("eval", build_eval),
+    ):
+        render = sub.add_parser(
+            "render-" + mode, help=f"Render offline {mode} HTML (+ optional MD)"
+        )
+        render.add_argument("--input", required=True, help="JSON input path")
+        render.add_argument("--output", required=True, help="Destination HTML path")
+        render.add_argument("--markdown", help="Optional Markdown twin path")
+        render.set_defaults(func=cmd_render, builder=builder)
 
     p_val = sub.add_parser("validate", help="Validate offline HTML artifact")
     p_val.add_argument("--html", required=True, help="HTML file to validate")

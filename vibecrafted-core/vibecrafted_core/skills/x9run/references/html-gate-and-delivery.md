@@ -45,3 +45,13 @@ Generating an HTML file on disk and mentioning a relative filename is **incomple
 1. **Browser focus:** `open /abs/path/to/ARTIFACT.html` (macOS) so the Founder sees it immediately.
 2. **Active channel reply (`x9say`):** Concise spoken/text summary containing the **exact full clickable absolute path** (invoked via `subprocess.run` argv array — never shell interpolation with backticks or double quotes!).
 3. **Founder Inbox pin (`x9bus --send --to 10`):** Persistent clickable absolute paths for both HTML and Markdown twins in Your Inbox (channel 10) so the Founder can re-open them hours later from the `x9bus` window.
+
+## Narrative reports · Koszt własnego kodu
+
+Use `render-report` for the single-column reading layout. Start with a human question,
+a verdict and four measured facts. Give each section a heading and Markdown body.
+Put optional evidence in details and actual product choices in decisions.
+Use the same offline shell for reports, atlases and evaluations. **Copy as markdown**
+copies the complete static Markdown twin even when evidence is collapsed or no
+sidecar was requested. Keep local notes and choices in the separate decision or
+verdict export. If the clipboard is unavailable, show selectable Markdown offline.

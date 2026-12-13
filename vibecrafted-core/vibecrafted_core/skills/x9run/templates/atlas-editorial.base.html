@@ -102,6 +102,12 @@
     .toast { position: fixed; bottom: 20px; right: 20px; z-index: 90; background: var(--primary); color: var(--on-primary); padding: 10px 16px; border-radius: var(--radius-pill); font-size: 13px; font-weight: 600; opacity: 0; transform: translateY(10px); transition: all 0.2s ease; pointer-events: none; }
     .toast.show { opacity: 1; transform: translateY(0); }
 
+    .shade-group { flex-wrap: wrap; }
+    .topbar-inner > * { min-width: 0; overflow-wrap: anywhere; }
+    #copy-markdown { background: var(--surface); color: var(--ink); border-color: var(--border-strong); }
+    #markdown-dialog { width: min(90vw, 760px); background: var(--surface); color: var(--ink); border: 1px solid var(--border); }
+    #markdown-dialog textarea { width: 100%; height: 50vh; font: 14px var(--font-mono); }
+    @media (max-width: 700px) { .topbar { position: static; } }
     {{EXTRA_CSS}}
   </style>
 </head>
@@ -120,6 +126,7 @@
           <button type="button" class="shade-btn" data-shade="soft-graphite">Miękki grafit</button>
           <button type="button" class="shade-btn" data-shade="warm-charcoal">Ciepły węgiel</button>
         </div>
+        <button type="button" class="export-btn" id="copy-markdown">Copy as markdown</button>
         <button type="button" class="export-btn" id="copy-export">{{EXPORT_LABEL}}</button>
       </div>
     </div>
@@ -133,17 +140,37 @@
     </footer>
   </main>
 
+  <dialog id="markdown-dialog" aria-label="Copy as markdown">
+    <p>Skopiuj zaznaczony tekst (⌘C lub Ctrl+C).</p>
+    <textarea readonly aria-label="Markdown"></textarea>
+    <form method="dialog"><button class="export-btn">Zamknij</button></form>
+  </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script>
     (function () {
+      const markdown = new TextDecoder().decode(Uint8Array.from(atob({{MARKDOWN_JSON}}), c => c.charCodeAt(0)));
+      document.getElementById("copy-markdown").addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(markdown);
+          toast("Skopiowano raport w formacie Markdown");
+        } catch {
+          const dialog = document.getElementById("markdown-dialog");
+          const field = dialog.querySelector("textarea");
+          field.value = markdown;
+          dialog.showModal();
+          field.focus();
+          field.select();
+        }
+      });
       const SHADE_KEY = {{SHADE_KEY_JSON}};
       function setShade(shade) {
         document.documentElement.setAttribute("data-shade", shade);
-        localStorage.setItem(SHADE_KEY, shade);
+        try { localStorage.setItem(SHADE_KEY, shade); } catch {}
         document.querySelectorAll(".shade-btn").forEach((b) => b.classList.toggle("active", b.dataset.shade === shade));
       }
-      const savedShade = localStorage.getItem(SHADE_KEY);
+      let savedShade;
+      try { savedShade = localStorage.getItem(SHADE_KEY); } catch {}
       if (savedShade) setShade(savedShade);
       document.querySelectorAll(".shade-btn").forEach((b) => b.addEventListener("click", () => setShade(b.dataset.shade)));
 

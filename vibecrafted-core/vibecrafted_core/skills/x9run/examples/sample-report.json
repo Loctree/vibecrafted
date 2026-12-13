@@ -1,0 +1,38 @@
+{
+  "title": "Koszt własnego kodu",
+  "subtitle": "Studium przypadku · przykład",
+  "lead": "**Najpierw sprawdź, kto już utrzymuje trudną część rozwiązania.**",
+  "kpis": [
+    { "value": "2", "label": "porównane warianty" },
+    { "value": "9", "label": "prób składni" },
+    { "value": "1", "label": "przypadek graniczny" },
+    { "value": "0", "label": "zmian w produkcji" }
+  ],
+  "sections": [
+    {
+      "heading": "01 · Jak prototyp staje się obowiązkiem",
+      "body": "Kolejna poprawka parsera wygląda na małą. Po kilku takich zmianach odpowiadamy za cały język poleceń."
+    },
+    {
+      "heading": "02 · Co istnieje",
+      "body": "Biblioteka używana w sąsiednim module obsługuje podpolecenia i separator argumentów."
+    },
+    {
+      "heading": "03 · Próba",
+      "body": "Czy wyszukiwanie tekstu `--version` uruchamia pomoc?",
+      "details": [
+        {
+          "summary": "Dowód i zakres wnioskowania",
+          "body": "Sprawdź także przypadek z separatorem.\n\n```sh\nloct find --literal -- --version\n```"
+        }
+      ]
+    },
+    {
+      "heading": "04 · Rekomendacja",
+      "body": "Porównaj oba warianty na rzeczywistych skryptach użytkowników."
+    }
+  ],
+  "decisions": [
+    { "title": "Zgodność", "question": "Czy zachować dotychczasowe skróty?" }
+  ]
+}

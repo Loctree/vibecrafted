@@ -20,12 +20,12 @@ metadata:
 
 > **Invocation for `x9run` (Meta / Multi-Stage Fleet Orchestration skill)**
 >
-> | Path          | Literal                                                                  | Notes                                                                                                            |
-> | ------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-> | Interactive   | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                        | Current agent acts as Conductor / Designated Integrator. Never invent a fake `vibecrafted x9run <agent>` worker. |
-> | Wave Launcher | `x9run wave [SELECTION] --file <plan.md> --manifest <json>`              | TOML-configured fleets (`x3`/`x6`/`x9`/`x12`/`xai`/custom tiers).                                                |
-> | HTML Engine   | `x9run atlas <init-atlas\|render-atlas\|render-eval\|validate\|deliver>` | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. Stdlib-only, 0 CDN, 4 mineral shades.             |
-> | Wave Ops      | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`        | `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                         |
+> | Path          | Literal                                                                                 | Notes                                                                                                            |
+> | ------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+> | Interactive   | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                                       | Current agent acts as Conductor / Designated Integrator. Never invent a fake `vibecrafted x9run <agent>` worker. |
+> | Wave Launcher | `x9run wave [SELECTION] --file <plan.md> --manifest <json>`                             | TOML-configured fleets (`x3`/`x6`/`x9`/`x12`/`xai`/custom tiers).                                                |
+> | HTML Engine   | `x9run atlas <init-atlas\|render-report\|render-atlas\|render-eval\|validate\|deliver>` | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. Stdlib-only, 0 CDN, 4 mineral shades.             |
+> | Wave Ops      | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`                       | `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                         |
 >
 > Classic fixed 3×3 9-model waves & Blind Domain Evals live in `/x9eval`. Reference: [Delegation Matrix](../DELEGATION_MATRIX.md).
 
@@ -118,3 +118,11 @@ Deep references:
 Apply [VERIFICATION_RULE.md](../VERIFICATION_RULE.md) and [LIVING_TREE_RULE.md](../LIVING_TREE_RULE.md): HTML passes `x9run atlas validate`, fresh gates pass on final HEAD SHA, `vc-git` is clean, and W0–W4 receipts live in `.vibecrafted/THE_JOURNAL.md`. Worked reference: [Screenscribe 3×9 Wave](examples/screenscribe-3x9-wave.md).
 
 _𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI_
+
+### Editorial reports
+
+Use the Mineral Editorial reading layout for case studies, audits and briefs.
+Start with `examples/sample-report.json`, then run
+`x9run atlas render-report --input report.json --output report.html --markdown report.md`.
+See [the delivery contract](references/html-gate-and-delivery.md). Keep **Copy as markdown**
+available beside the separate decision or verdict export on all three surfaces.
