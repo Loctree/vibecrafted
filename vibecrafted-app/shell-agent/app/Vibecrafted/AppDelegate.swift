@@ -1067,10 +1067,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       homeDirectory: host["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path)
   }
 
-  /// The generation this App carries — the same label the update identity
-  /// reports, so there is one reader of carrier identity.
+  /// The tray needs only the signed App label. Reading the full install receipt
+  /// on every redraw can decode tens of megabytes on the main thread.
   private func carrierGeneration() -> String {
-    currentProductUpdateIdentity().appGeneration
+    let version =
+      Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+    guard let source = signedCarrierRevisions?.source else { return version }
+    return productUpdateGenerationLabel(version: version, sourceRevision: source)
   }
 
   /// The generation the active pointer names, read without executing anything
@@ -2824,20 +2827,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   }
 
   private func currentProductUpdateIdentity() -> ProductUpdateIdentity {
-    let version =
-      Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
-    let source = signedCarrierRevisions?.source
-    let appGeneration =
-      source.map { productUpdateGenerationLabel(version: version, sourceRevision: $0) } ?? version
     let observed = productUpdateObserveInstallerPublication(runtimeHome: currentRuntimeHome())
     let livePackGeneration =
       (observed.readable && !observed.generation.isEmpty)
       ? observed.generation
       : canonicalInstall?.root.lastPathComponent
     return ProductUpdateIdentity(
-      appGeneration: appGeneration,
+      appGeneration: carrierGeneration(),
       packGeneration: livePackGeneration,
-      sourceRevision: source,
+      sourceRevision: signedCarrierRevisions?.source,
       terminalRevision: signedCarrierRevisions?.terminal,
       frameRevision: signedCarrierRevisions?.frame)
   }
