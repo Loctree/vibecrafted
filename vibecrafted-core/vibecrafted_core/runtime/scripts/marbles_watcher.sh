@@ -461,8 +461,8 @@ _capture_session_id() {
     (( attempts++ ))
 
     [[ -f "$transcript" ]] || continue
-    session_id=$(sed 's/\x1b\[[0-9;]*m//g' "$transcript" 2>/dev/null \
-      | grep -m1 -oE 'session: [a-zA-Z0-9-]{8,}' \
+    session_id=$(grep -m1 -oE 'session: [a-zA-Z0-9-]{8,}' \
+      < <(sed 's/\x1b\[[0-9;]*m//g' "$transcript" 2>/dev/null) \
       | awk '{print $2}' || true)
   done
 
