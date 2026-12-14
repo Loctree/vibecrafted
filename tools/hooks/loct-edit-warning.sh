@@ -51,17 +51,17 @@ FILE_PATH="$(printf '%s' "$HOOK_INPUT" | jq -r '.tool_input.file_path // empty' 
 # ---------------------------------------------------------------------------
 SOURCE_EXTENSIONS="ts|tsx|js|jsx|rs|py|vue|svelte|go|rb|java|kt|swift|c|cpp|h|hpp"
 
-if ! printf '%s' "$FILE_PATH" | grep -qE "\.($SOURCE_EXTENSIONS)$"; then
+if ! printf '%s' "$FILE_PATH" | grep -E "\.($SOURCE_EXTENSIONS)$" >/dev/null; then
   exit 0
 fi
 
 # Skip test files
-if printf '%s' "$FILE_PATH" | grep -qiE '(\.test\.|\.spec\.|\.mock\.|__tests__|__mocks__)'; then
+if printf '%s' "$FILE_PATH" | grep -iE '(\.test\.|\.spec\.|\.mock\.|__tests__|__mocks__)' >/dev/null; then
   exit 0
 fi
 
 # Skip generated/vendor
-if printf '%s' "$FILE_PATH" | grep -qE '(node_modules|/dist/|/build/|/target/|\.next/|\.generated\.)'; then
+if printf '%s' "$FILE_PATH" | grep -E '(node_modules|/dist/|/build/|/target/|\.next/|\.generated\.)' >/dev/null; then
   exit 0
 fi
 

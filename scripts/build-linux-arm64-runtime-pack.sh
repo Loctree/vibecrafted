@@ -208,7 +208,7 @@ python3 "$repo_root/scripts/render-python-entrypoint-launchers.py" \
 
 find "$payload" -type f -name '*.py[co]' -delete
 find "$payload" -depth -type d -name __pycache__ -exec rm -rf {} +
-find "$payload" -type l -print -quit | grep -q . && die "payload contains symlinks"
+find "$payload" -type l -print -quit | grep . >/dev/null && die "payload contains symlinks"
 
 PAYLOAD="$payload" SOURCE_REVISION="$source_revision" \
 RUNTIME_PLATFORM="$platform" RUNTIME_ARCHITECTURE="$architecture" RUNTIME_TARGET="$target" \
