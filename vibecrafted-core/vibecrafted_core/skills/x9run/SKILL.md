@@ -39,6 +39,7 @@ Turns large legacy ports, multi-band rewrites, and complex product cuts into **F
 
 - **Decline waves for small tasks:** If the change touches ~1–3 files with no contested seams and finishes inline in **<= 10 min**, skip `x9run` and route to direct delivery, `vc-justdo`, or `vc-delegate`.
 - **Fresh orientation:** Load `vc-init` evidence (`vc-git`, `loctree-mcp`/`loct`, `aicx intents`/`search`) before writing specs. Keep any legacy donor repo strictly **READ-ONLY** and check Upstream Freshness.
+- **Select the global integration tip:** For each target repo, run `vc-git worktrees triage <repo> --target <local-trunk> --json`, then identify the active repository-wide integration branch from the triage, Git ancestry, and ownership evidence. Use the verified trunk when it is itself the active integration tip. Record the branch and full commit SHA in the atlas and W0. Resolve conflicting candidates before dispatch.
 
 ## Fleet Selection & TOML Config
 
@@ -100,7 +101,7 @@ Deep references:
 ### Phase 2–3 — 2-Wave Launch (`COMPILE_EMBARGO` ON) & Megaphone Steering
 
 - **Deliberate 2-wave scheduling & slot sizing:** Run Wave A (foundations + independents) → verify & merge baseline → Wave B (dependents on real Wave A SHA). Size slots consciously (`x9`/`x12` flagship/foundations, `x6` moderate ambiguity, `x3` contained standalone modules, or named TOML tiers).
-- Pin `BASE_SHA`, log W0 in `.vibecrafted/THE_JOURNAL.md`, and launch with `--manifest`:
+- Pass the verified integration tip SHA from Gate 0 as `--base`, record it in `.vibecrafted/THE_JOURNAL.md`, and launch with `--manifest`. Repeat triage after integrating Wave A before pinning Wave B:
   ```bash
   x9run wave magister --file /path/to/briefs/band-1.md --repo /path/to/repo --base <SHA> --manifest /path/to/wave.json
   ```
