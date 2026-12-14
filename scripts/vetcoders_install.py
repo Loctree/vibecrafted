@@ -18576,11 +18576,39 @@ def _runtime_retirement_references(
         if not directory.exists():
             continue
         for path in directory.glob("**/*.json"):
+            # Isolated provider homes are not supervisor records. In particular
+            # never open or follow their credential file during retirement.
+            relative = path.relative_to(directory)
+            if (
+                directory.name == "control_plane"
+                and relative.match("runtime_runs/*/mcp-isolation/codex-home/auth.json")
+                and len(relative.parts) == 5
+            ):
+                continue
             if path.is_symlink():
                 raise RuntimeError(
                     "aliased session/supervisor reference; retirement refused"
                 )
-            document = json.loads(path.read_text())
+            raw = path.read_text()
+            if (
+                not raw
+                and directory.name == "control_plane"
+                and len(relative.parts) == 3
+                and relative.match("runtime_runs/*/sanitation-resume-receipt.json")
+            ):
+                # An empty historical sanitation receipt has no owner or path.
+                # Other unreadable/ambiguous state still stops deletion.
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {
+                            "path": str(path),
+                            "action": "empty sanitation receipt preserved",
+                            "parse_error": "empty",
+                            "sha256": hashlib.sha256(b"").hexdigest(),
+                        }
+                    )
+                continue
+            document = json.loads(raw)
             owner_state = (
                 document.get("status", document.get("state"))
                 if isinstance(document, dict)
@@ -21879,6 +21907,11 @@ def _runtime_config_inventory(path: Path) -> dict[str, list[Any]] | None:
     return entries
 
 
+def _runtime_frame_script(name: str) -> bool:
+    """Only call for leaves owned by a verified Frame generation."""
+    return "/" not in name and (name.endswith((".sh", ".py")) or name == "pane-python")
+
+
 def _runtime_frame_managed_leaves(
     installed: Mapping[str, list[Any]], defaults: Mapping[str, list[Any]]
 ) -> tuple[dict[str, list[Any] | None], dict[str, list[Any]]]:
@@ -25123,6 +25156,21 @@ def _stage_runtime_product_config(
             matches_incoming = occupant == incoming and incoming is not None
             absent_new = occupant is None and old_digest is None
             if not (unchanged or matches_incoming or absent_new):
+                # Restore previously shipped scripts, never adopt a colliding
+                # user file based on the incoming filename alone.
+                if (
+                    old_digest
+                    and _runtime_frame_script(name)
+                    and (occupant is None or occupant[0] == "file")
+                ):
+                    if occupant is not None:
+                        _backup_runtime_drift(
+                            frame / name,
+                            runtime_home=paths["runtime_home"],
+                            receipt=receipt,
+                            reason="restoring managed Frame script",
+                        )
+                    continue
                 _backup_runtime_drift(
                     frame,
                     runtime_home=paths["runtime_home"],
@@ -27085,10 +27133,8 @@ def _runtime_managed_config_plan(
 ) -> list[dict[str, str]]:
     """Installer-owned trees, compared exactly as publication staging compares them.
 
-    A missing tree is seedable. A tree that is present but different is *not*
-    auto-repairable: it may be a custom layout, theme or script, and staging
-    refuses to discard it. Saying so here keeps the plan honest about what an
-    apply would actually do.
+    Missing trees and generation-owned scripts are repairable. Preserve
+    conflicts for custom layouts, themes and unexpected path types.
     """
     entries: list[dict[str, str]] = []
     terminal_entry = product_config / "vc-terminal/vc-terminal.toml"
@@ -27139,6 +27185,22 @@ def _runtime_managed_config_plan(
             continue
         if relative == "vc-frame":
             installed, defaults = _runtime_frame_managed_leaves(installed, defaults)
+            for name, expected in defaults.items():
+                current = installed[name]
+                if (
+                    current != expected
+                    and _runtime_frame_script(name)
+                    and (current is None or current[0] == "file")
+                ):
+                    entries.append(
+                        {
+                            "path": str(destination / name),
+                            "action": "seed" if current is None else "repair",
+                            "reason": "restore script from the selected generation",
+                            "backup": "",
+                        }
+                    )
+                    installed[name] = expected
 
         if installed != defaults:
             entries.append(

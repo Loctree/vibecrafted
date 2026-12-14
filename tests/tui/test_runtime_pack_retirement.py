@@ -2049,3 +2049,42 @@ def test_owned_malformed_plist_remains_strict(roots, quiet_census):
         installer._runtime_retirement_references(
             roots, {"owned_files": {str(owned): "a" * 64}}
         )
+
+
+def test_retirement_skips_non_owner_artifacts_but_keeps_live_pin(
+    tmp_path, roots, capsys, quiet_census
+):
+    publish(tmp_path, roots, capsys, 0)
+    run = roots["crafted_home"] / "control_plane/runtime_runs/old"
+    private = run / "mcp-isolation/codex-home"
+    private.mkdir(parents=True)
+    (private / "auth.json").symlink_to(run / "never-read")
+    empty = run / "sanitation-resume-receipt.json"
+    empty.touch()
+    version = roots["runtime_home"] / "releases/9.9.9+current"
+    (run / "owner.json").write_text(
+        json.dumps({"status": "active", "root": str(version)})
+    )
+    diagnostics = []
+    references = installer._runtime_retirement_references(
+        roots, {}, diagnostics=diagnostics
+    )
+    assert ("active-owner:owner.json", str(version)) in references
+    assert any(d["path"] == str(empty) for d in diagnostics)
+    assert empty.read_bytes() == b""
+
+
+def test_retirement_rejects_unknown_owner_alias_and_invalid_json(
+    tmp_path, roots, capsys, quiet_census
+):
+    publish(tmp_path, roots, capsys, 0)
+    run = roots["crafted_home"] / "control_plane/runtime_runs/old"
+    run.mkdir(parents=True)
+    owner = run / "owner.json"
+    owner.symlink_to(run / "unknown")
+    with pytest.raises(RuntimeError, match="aliased session"):
+        installer._runtime_retirement_references(roots, {})
+    owner.unlink()
+    owner.write_text("{")
+    with pytest.raises(json.JSONDecodeError):
+        installer._runtime_retirement_references(roots, {})
