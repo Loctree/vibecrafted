@@ -13,6 +13,7 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import time
 import venv
 import zipfile
@@ -564,18 +565,23 @@ def test_product_profile_skips_help_banner_when_quiet_start_is_set(
     assert "vc-start --repo" not in result.stdout
 
 
+@pytest.mark.parametrize("dock", [False, True])
 def test_product_profile_quick_lane_loads_zoxide_and_starship_only(
     tmp_path: Path,
+    dock: bool,
 ) -> None:
     """Quick cmd gets navigation and prompt without product Atuin init."""
     (tmp_path / ".config/vibecrafted").mkdir(parents=True)
     (tmp_path / ".config/vibecrafted/starship.toml").write_text("")
     product = tmp_path / ".config/vibecrafted/vc-terminal"
     product.mkdir(parents=True)
-    (product / "interactive.zsh").write_text(
-        PROFILE.read_text(encoding="utf-8"), encoding="utf-8"
-    )
     stub_dir = tmp_path / "stubs"
+    profile = PROFILE.read_text(encoding="utf-8")
+    if dock:
+        if sys.platform != "darwin":
+            pytest.skip("macOS Dock startup")
+        profile = profile.replace("/opt/homebrew/bin", str(stub_dir))
+    (product / "interactive.zsh").write_text(profile, encoding="utf-8")
     stub_dir.mkdir()
     log = tmp_path / "tool-calls.log"
     for tool in ("atuin", "starship", "zoxide"):
@@ -592,7 +598,7 @@ def test_product_profile_quick_lane_loads_zoxide_and_starship_only(
         text=True,
         env={
             "HOME": str(tmp_path),
-            "PATH": f"{stub_dir}:/usr/bin:/bin",
+            "PATH": "/usr/bin:/bin" if dock else f"{stub_dir}:/usr/bin:/bin",
             "TERM": "xterm",
             "VIBECRAFTED_HOME": str(tmp_path / ".vibecrafted"),
             "VIBECRAFTED_QUIET_START": "1",

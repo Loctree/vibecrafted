@@ -256,6 +256,17 @@ setopt extendedhistory incappendhistory sharehistory histignoredups \
   histignorealldups histverify appendhistory histignorespace
 path=("$HOME/.local/bin" $path)
 typeset -U path
+# A Dock launch may inherit only the system PATH, even when both tools
+# are installed. Keep explicit choices first and avoid running brew shellenv.
+if [[ -n "${VC_QUICK_CMD:-}" && $OSTYPE == darwin* ]]; then
+  for vc_bin in /opt/homebrew/bin /usr/local/bin; do
+    if [[ ( -z ${commands[zoxide]:-} && -x "$vc_bin/zoxide" ) ||
+          ( -z ${commands[starship]:-} && -x "$vc_bin/starship" ) ]]; then
+      path+=("$vc_bin")
+    fi
+  done
+  unset vc_bin
+fi
 bindkey -e
 bindkey '^[b' backward-word
 bindkey '^[f' forward-word
