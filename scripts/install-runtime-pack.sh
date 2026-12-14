@@ -309,7 +309,7 @@ _prepare_rescue_extract() {
       _verify_rescue_identity "$identity" "$sha" "$root_name"
       [[ -d "$extract/$root_name" && ! -L "$extract/$root_name" ]] \
         || die "retained Runtime Pack rescue payload is missing or a symlink"
-      if find "$extract/$root_name" -type l -print -quit | grep -q .; then
+      if find "$extract/$root_name" -type l -print -quit | grep . >/dev/null; then
         die "links are forbidden in retained Runtime Pack rescue extracts"
       fi
       find "$extract/$root_name" -type f -name .DS_Store -delete
@@ -327,7 +327,7 @@ _prepare_rescue_extract() {
   _extract_signed_archive_into "$extract"
   [[ -d "$extract/$root_name" && ! -L "$extract/$root_name" ]] \
     || die "runtime payload missing: $extract/$root_name"
-  if find "$extract/$root_name" -type l -print -quit | grep -q .; then
+  if find "$extract/$root_name" -type l -print -quit | grep . >/dev/null; then
     die "links are forbidden in extracted Runtime Pack archives"
   fi
   _write_rescue_identity "$identity" "$sha" "$root_name"
@@ -628,7 +628,7 @@ esac
 # GNU tar emits one warning per unknown macOS PAX key; retain all other
 # diagnostics and exit statuses. BSD tar does not accept this warning option.
 runtime_pack_tar() {
-  if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+  if tar --version 2>/dev/null | grep 'GNU tar' >/dev/null; then
     tar --warning=no-unknown-keyword "$@"
   else
     COPYFILE_DISABLE=1 tar "$@"
@@ -844,7 +844,7 @@ if [[ -f "$pack" && "$pack" == *.tar.gz ]]; then
     _extract_signed_archive_into "$temporary"
     payload_root="$temporary/$archive_root"
   fi
-  if find "$payload_root" -type l -print -quit | grep -q .; then
+  if find "$payload_root" -type l -print -quit | grep . >/dev/null; then
     die "links are forbidden in extracted Runtime Pack archives"
   fi
 else
