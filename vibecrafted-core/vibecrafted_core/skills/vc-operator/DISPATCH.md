@@ -55,8 +55,8 @@ authored_by: claude <agents@vetcoders.io>
 ```
 
 `prompt_id` is the cross-walk key into session retrieval; `wave` + `position`
-locate it in the atlas; `recommended_agent` is enforced by AGENT MODEL
-PARITY; `parent_branch` is the precise SHA the worker branches off;
+locate it in the atlas. Justify the choice of `recommended_agent`.
+`parent_branch` is the precise SHA the worker branches off.
 `depends_on` / `parallel_with` / `blocks` close the dependency graph.
 
 ### 2. Mission
@@ -318,28 +318,15 @@ language.
 
 ---
 
-## Agent fairness rotation
+## Choosing a worker
 
-Within a 4-prompt Wave B chain, rotate Claude → Gemini → Codex → Claude.
-Within a 3-prompt Wave C parallel, distribute across all three. Within a
-2-prompt Wave D, alternate. Agent fairness is not just attribution — it's
-**ensemble bias hedging**. Different agents fail differently; rotation
-spreads the failure surface.
+Choose for task fit and available tools. If independent review matters, explain the choice of a second worker. Avoid fixed provider rotations. Attribute the work to its actual author.
 
-Exception: if a prompt is heavily backend-only (e.g. Wave C's diacritics
-audit), codex is often the right call regardless of rotation. State the
-exception in `recommended_agent` rationale.
+## Choosing a worker model
 
----
+[Model routing](../vc-delegate/references/model-routing-policy.md) applies to native and fleet work. First honor the user’s selection, availability and runtime restrictions. For bounded file reads choose the least expensive allowed model that clears the quality bar with margin. For architecture and difficult diagnosis start at the parent tier or higher.
 
-## Agent model parity enforcement
-
-Every dispatched worker runs **same tier as the operator-agent**. If you
-are Opus, your workers are Opus. No "cheap parallel scans on Haiku" —
-parent Opus → every worker Opus, no exceptions.
-
-This applies to `/vc-agents` external fleet and native Task delegation
-identically.
+Record the reason and verify the actual model in runtime metadata. If a runtime rejects a selection, report the constraint. Do not bypass the gate or silently replace a requested model.
 
 ---
 
