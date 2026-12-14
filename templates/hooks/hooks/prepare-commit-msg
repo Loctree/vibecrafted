@@ -36,16 +36,16 @@ normalize_agent_runtime_trailers() {
   esac
 
   agent_prefix='\[[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9_-]*\] '
-  if ! printf '%s' "$first_line" | grep -Eq "^${agent_prefix}"; then
+  if ! printf '%s' "$first_line" | grep -E "^${agent_prefix}" >/dev/null; then
     return 0
   fi
 
   agent="$(printf '%s' "$first_line" | sed -E 's/^\[([a-z0-9][a-z0-9_-]*)\/[^]]+\].*/\1/')"
 
   session_id_raw="${CODEX_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${ATUIN_SESSION:-}}}"
-  if printf '%s' "$session_id_raw" | grep -Eq '^[0-9a-fA-F]{32}$'; then
+  if printf '%s' "$session_id_raw" | grep -E '^[0-9a-fA-F]{32}$' >/dev/null; then
     session_id="$(printf '%s' "$session_id_raw" | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12})$/\1-\2-\3-\4-\5/' | tr 'A-F' 'a-f')"
-  elif printf '%s' "$session_id_raw" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
+  elif printf '%s' "$session_id_raw" | grep -E '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' >/dev/null; then
     session_id="$(printf '%s' "$session_id_raw" | tr 'A-F' 'a-f')"
   elif command -v uuidgen >/dev/null 2>&1; then
     session_id="$(uuidgen | tr 'A-F' 'a-f')"

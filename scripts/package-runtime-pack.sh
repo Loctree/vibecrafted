@@ -102,7 +102,7 @@ cp -R "$payload_root/." "$root/"
 # that recreates it before inventory, and tar excludes a later race.
 find "$root" -type f -name '.DS_Store' -delete
 
-if find "$root" -type l -print -quit | grep -q .; then
+if find "$root" -type l -print -quit | grep . >/dev/null; then
   die "standalone Runtime Pack contains symlinks"
 fi
 for required in \
