@@ -346,15 +346,12 @@ fi
 # probes host python3 (macOS 3.9.6) and paints it as product chrome. Skip
 # init; the offline two-line prompt stays. Do not change PATH here.
 #
-# Quick cmd lane (VC_QUICK_CMD=1): the pane keeps this profile's completion
-# and highlighting base but none of the tool chrome — no Atuin daemon, no
-# Starship prompt, no zoxide hooks (decyzja Macieja 2026-10-05: ta sama baza
-# autocompletions i highlighting, bez Atuina w Quick cmd). The Atuin key
-# bindings below then fall to the built-in history branch on their own.
+# Quick cmd keeps the product prompt and directory jumps. Leave its
+# one-shot history to zsh instead of starting the product Atuin integration.
 vc_quick_lane=0
 [[ -z "${VC_QUICK_CMD:-}" ]] || vc_quick_lane=1
 for vc_tool in zoxide atuin starship; do
-  if (( vc_quick_lane )); then
+  if (( vc_quick_lane )) && [[ $vc_tool == atuin ]]; then
     continue
   fi
   if (( ! $+commands[$vc_tool] )); then
