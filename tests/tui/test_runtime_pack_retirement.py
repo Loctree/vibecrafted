@@ -2088,3 +2088,39 @@ def test_retirement_rejects_unknown_owner_alias_and_invalid_json(
     owner.write_text("{")
     with pytest.raises(json.JSONDecodeError):
         installer._runtime_retirement_references(roots, {})
+
+
+@pytest.mark.parametrize("resuming", [False, True])
+def test_stale_copy_root_is_residual_before_expensive_retry(
+    tmp_path, roots, capsys, monkeypatch, quiet_census, resuming
+):
+    publish(tmp_path, roots, capsys, 0)
+    state = receipt(roots)
+    copy = roots["runtime_home"] / ".installer-backups/publication-moved"
+    copy.mkdir(parents=True)
+    (copy / "original").write_bytes(b"keep")
+    proof = installer._runtime_retirement_tree(copy)
+    proof["identity"][0] += 1
+    state.setdefault("retirement_copies", {})[str(copy)] = proof
+    if resuming:
+        state.setdefault("retirement_pending", {})[str(copy)] = dict(
+            proof, deleting=True
+        )
+    installer._checkpoint_runtime_install_receipt(roots["runtime_home"], state)
+    original = installer._runtime_retirement_delete
+
+    def reject_stale_attempt(path, evidence):
+        assert path != copy, "stale proof reached destructive pass"
+        original(path, evidence)
+
+    monkeypatch.setattr(installer, "_runtime_retirement_delete", reject_stale_attempt)
+    plan = installer._runtime_retirement_plan(roots, state)
+    entry = next(item for item in plan["copies"] if item["path"] == str(copy))
+    assert entry["action"] == "residual"
+    result = installer._finish_runtime_retirement(roots, state)
+    assert any(
+        item["path"] == str(copy) and "identity drift" in item["reason"]
+        for item in result["residuals"]
+    )
+    assert (copy / "original").read_bytes() == b"keep"
+    assert (str(copy) in receipt(roots)["retirement_pending"]) == resuming
