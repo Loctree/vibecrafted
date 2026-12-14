@@ -340,11 +340,12 @@ def test_primary_shell_copied_profile_finds_home_local_bin_without_path(
     local_bin = home / ".local/bin"
     local_bin.mkdir(parents=True)
     capture = tmp_path / "selected-entry"
+    frame = local_bin / "vc-frame"
+    frame.write_text("#!/bin/sh\nprintf 'home-local-bin:%s\\n' \"$*\"\n")
+    frame.chmod(0o700)
     launcher = local_bin / "vc-start"
     launcher.write_text(
-        "#!/bin/sh\nprintf 'home-local-bin:%s\\n' \"$*\" > "
-        + shlex.quote(str(capture))
-        + "\n"
+        '#!/bin/sh\nexec vc-frame "$@" > ' + shlex.quote(str(capture)) + "\n"
     )
     launcher.chmod(0o700)
     state = tmp_path / "state"
