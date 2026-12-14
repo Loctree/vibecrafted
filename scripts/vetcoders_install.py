@@ -18856,6 +18856,22 @@ def _runtime_retirement_plan(
         )
         if reasons and entry["action"] in {"retire", "absent"}:
             entry.update(action="pinned", reasons=reasons)
+        if entry["action"] != "retire":
+            continue
+        # Reject a changed volume/directory before journalling a deletion and
+        # repeating the full process census for each old backup. A match here
+        # never authorizes removal. The descriptor checks still run at unlink.
+        raw = entry["path"]
+        expected = receipt.get("retirement_pending", {}).get(raw, entry["proof"])
+        try:
+            path = Path(raw)
+            _assert_runtime_physical_path(path)
+            root = path.lstat()
+            if [root.st_dev, root.st_ino] != expected["identity"]:
+                raise RuntimeError("retirement root identity drift")
+        except (OSError, RuntimeError, KeyError) as exc:
+            entry.update(action="residual", reasons=[str(exc)])
+            plan["residuals"].append({"path": raw, "reason": str(exc)})
     return plan
 
 
@@ -19206,7 +19222,13 @@ def _finish_runtime_retirement_locked(
             receipt.setdefault("retirement_copies", {})[entry["path"]] = entry["proof"]
     _checkpoint_runtime_install_receipt(runtime_home, receipt)
     for raw, proof in pending.items():
-        if raw in entries and entries[raw]["action"] == "pinned":
+        if raw in entries and (
+            entries[raw]["action"] == "pinned"
+            or (
+                entries[raw]["action"] == "residual"
+                and raw in receipt.get("retirement_copies", {})
+            )
+        ):
             continue
         result["residuals"] = [
             residual for residual in result["residuals"] if residual["path"] != raw
