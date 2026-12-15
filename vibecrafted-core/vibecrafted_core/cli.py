@@ -569,6 +569,32 @@ def _build_parser() -> argparse.ArgumentParser:
         "install",
         help="retired: repair the verified Runtime Pack with make install",
     )
+    config_onboard = config_sub.add_parser(
+        "onboard",
+        help="first-run user preferences wizard (TUI or local HTTP)",
+    )
+    config_onboard.add_argument(
+        "--http",
+        action="store_true",
+        help="open a loopback HTTP wizard instead of the TTY flow",
+    )
+    config_onboard.add_argument(
+        "--force",
+        action="store_true",
+        help="accepted for compatibility; explicit onboarding always opens the editor",
+    )
+    config_onboard.add_argument(
+        "--no-open",
+        action="store_true",
+        help="with --http, start the server without opening a browser",
+    )
+    config_onboard.add_argument("--host", default="127.0.0.1")
+    config_onboard.add_argument("--port", type=int, default=0)
+    config_onboard.add_argument(
+        "--json",
+        action="store_true",
+        help="refused: the wizard is interactive",
+    )
     config_zshrc = config_sub.add_parser(
         "ensure-zshrc",
         help="idempotent host ~/.zshrc onboarding (create or fenced append)",
@@ -2584,7 +2610,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         render_workflow_help,
     )
 
-    if not raw_args or raw_args[0] in {"-h", "--help"}:
+    if not raw_args:
+        from .user_onboarding import maybe_first_interactive_config
+
+        auto = maybe_first_interactive_config()
+        if auto is not None:
+            return auto
+        print(render_root_help(help_version), end="")
+        return 0
+    if raw_args[0] in {"-h", "--help"}:
         print(render_root_help(help_version), end="")
         return 0
     if raw_args[0] == "help":
@@ -2783,9 +2817,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     if args.command == "config":
+        from .user_onboarding import (
+            config_onboard_usage,
+            dispatch_config_onboard,
+            maybe_first_interactive_config,
+        )
         from .vc_frame_delivery import ensure_zshrc
 
         action = getattr(args, "config_action", None)
+        if action == "onboard":
+            return dispatch_config_onboard(args)
         if action == "ensure-zshrc":
             result = ensure_zshrc(dry_run=bool(getattr(args, "dry_run", False)))
             print(f"ensure-zshrc: {result['action']} -> {result['path']}")
@@ -2799,7 +2840,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        print("usage: vibecrafted config ensure-zshrc [--dry-run]", file=sys.stderr)
+        auto = maybe_first_interactive_config()
+        if auto is not None:
+            return auto
+        print(config_onboard_usage(), file=sys.stderr)
         return 2
     if args.command == "receipt":
         from .runtime_receipt import receipt_main
