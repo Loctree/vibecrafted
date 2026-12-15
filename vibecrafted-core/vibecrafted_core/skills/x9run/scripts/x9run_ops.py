@@ -1946,6 +1946,268 @@ def _collect_run_and_audit_history(
     return stats, sources
 
 
+_TOKSCALE_SCHEMA = "vibecrafted.tokscale-usage.v1"
+_TOKSCALE_STALE_SECONDS = 24 * 3600
+
+
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _tokscale_int(value: object) -> int:
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(number, 0)
+
+
+def _coerce_tokscale_model_row(item: dict[str, Any]) -> dict[str, Any] | None:
+    model = str(item.get("model") or "").strip()
+    if not model:
+        return None
+    client = str(item.get("client") or "").strip().lower()
+    agent = str(item.get("agent") or "").strip().lower()
+    if not agent:
+        agent = {
+            "claude": "claude",
+            "codex": "codex",
+            "openai": "codex",
+            "chatgpt": "codex",
+            "grok": "grok",
+            "xai": "grok",
+            "gemini": "agy",
+            "agy": "agy",
+            "google": "agy",
+        }.get(client, "")
+    pricing = str(item.get("pricing") or "").strip().lower()
+    raw_cost = item.get("cost")
+    if pricing not in {"known", "unknown"}:
+        if (
+            isinstance(raw_cost, (int, float))
+            and not isinstance(raw_cost, bool)
+            and raw_cost > 0
+        ):
+            pricing = "known"
+        else:
+            pricing = "unknown"
+    cost = raw_cost if pricing == "known" else None
+    if (
+        not isinstance(cost, (int, float))
+        or isinstance(cost, bool)
+        or (isinstance(cost, (int, float)) and cost <= 0)
+    ):
+        cost = None
+        pricing = "unknown"
+    return {
+        "client": client,
+        "agent": agent or None,
+        "provider": str(item.get("provider") or "").strip().lower() or None,
+        "model": model,
+        "input": _tokscale_int(item.get("input")),
+        "output": _tokscale_int(item.get("output")),
+        "cache_read": _tokscale_int(item.get("cache_read") or item.get("cacheRead")),
+        "cache_write": _tokscale_int(item.get("cache_write") or item.get("cacheWrite")),
+        "pricing": pricing,
+        "cost": cost,
+    }
+
+
+def _coerce_tokscale_reading(raw: object) -> dict[str, Any] | None:
+    try:
+        from vibecrafted_core.runtime.telemetry.tokscale import coerce_payload
+
+        reading = coerce_payload(raw, source="snapshot:tokscale")
+        if isinstance(reading, dict):
+            return reading
+    except ImportError:
+        pass
+    if isinstance(raw, list):
+        return {
+            "schema": _TOKSCALE_SCHEMA,
+            "status": "observed",
+            "reason": "imported_usage_json",
+            "generated_at": "",
+            "source": "snapshot:tokscale",
+            "provenance": {},
+            "freshness": {},
+            "models": [],
+            "totals": {},
+            "usage": [item for item in raw if isinstance(item, dict)],
+            "diagnostics": [],
+        }
+    if not isinstance(raw, dict):
+        return None
+    models: list[dict[str, Any]] = []
+    diagnostics: list[str] = [
+        str(item)
+        for item in (raw.get("diagnostics") or [])
+        if item is not None and str(item)
+    ]
+    if str(raw.get("schema") or "") == _TOKSCALE_SCHEMA:
+        for index, item in enumerate(raw.get("models") or []):
+            if not isinstance(item, dict):
+                diagnostics.append(f"models_entry_skipped:{index}")
+                continue
+            row = _coerce_tokscale_model_row(item)
+            if row is None:
+                diagnostics.append(f"models_entry_missing_model:{index}")
+                continue
+            models.append(row)
+        totals = raw.get("totals") if isinstance(raw.get("totals"), dict) else {}
+        return {
+            "schema": _TOKSCALE_SCHEMA,
+            "status": str(raw.get("status") or "observed"),
+            "reason": str(raw.get("reason") or ""),
+            "generated_at": str(raw.get("generated_at") or ""),
+            "source": str(raw.get("source") or "snapshot:tokscale"),
+            "provenance": raw.get("provenance")
+            if isinstance(raw.get("provenance"), dict)
+            else {},
+            "freshness": raw.get("freshness")
+            if isinstance(raw.get("freshness"), dict)
+            else {},
+            "models": models,
+            "totals": totals,
+            "usage": raw.get("usage") if isinstance(raw.get("usage"), list) else [],
+            "diagnostics": diagnostics,
+        }
+    entries = raw.get("entries")
+    if not isinstance(entries, list):
+        return None
+    for index, item in enumerate(entries):
+        if not isinstance(item, dict):
+            diagnostics.append(f"models_entry_skipped:{index}")
+            continue
+        row = _coerce_tokscale_model_row(item)
+        if row is None:
+            diagnostics.append(f"models_entry_missing_model:{index}")
+            continue
+        models.append(row)
+    totals = {
+        "input": _tokscale_int(raw.get("totalInput")),
+        "output": _tokscale_int(raw.get("totalOutput")),
+        "cache_read": _tokscale_int(raw.get("totalCacheRead")),
+        "cache_write": _tokscale_int(raw.get("totalCacheWrite")),
+        "messages": _tokscale_int(raw.get("totalMessages")),
+        "pricing": "unknown",
+        "cost": None,
+        "group_by": str(raw.get("groupBy") or ""),
+    }
+    total_cost = raw.get("totalCost")
+    if (
+        isinstance(total_cost, (int, float))
+        and not isinstance(total_cost, bool)
+        and total_cost > 0
+    ):
+        totals["pricing"] = "known"
+        totals["cost"] = float(total_cost)
+    return {
+        "schema": _TOKSCALE_SCHEMA,
+        "status": "partial" if diagnostics else "observed",
+        "reason": "imported_models_json",
+        "generated_at": str(raw.get("generated_at") or ""),
+        "source": "snapshot:tokscale",
+        "provenance": {},
+        "freshness": {},
+        "models": models,
+        "totals": totals,
+        "usage": raw.get("usage") if isinstance(raw.get("usage"), list) else [],
+        "diagnostics": diagnostics,
+    }
+
+
+def _match_tokscale_model(
+    reading: dict[str, Any] | None, agent: str, model: str
+) -> dict[str, Any] | None:
+    if not reading:
+        return None
+    agent_l = agent.strip().lower()
+    model_l = model.strip().lower()
+    if not agent_l or not model_l:
+        return None
+    prefix: list[dict[str, Any]] = []
+    for row in reading.get("models") or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("agent") or "").strip().lower() != agent_l:
+            continue
+        row_model = str(row.get("model") or "").strip().lower()
+        if not row_model:
+            continue
+        if row_model == model_l:
+            return row
+        if model_l.startswith(row_model) or row_model.startswith(model_l):
+            prefix.append(row)
+    return prefix[0] if len(prefix) == 1 else None
+
+
+def _mark_tokscale_stale(reading: dict[str, Any], now_s: float) -> dict[str, Any]:
+    generated = str(reading.get("generated_at") or "")
+    try:
+        collected = datetime.fromisoformat(generated)
+        age = now_s - collected.timestamp()
+        if age > _TOKSCALE_STALE_SECONDS and reading.get("status") in {
+            "observed",
+            "partial",
+        }:
+            reading["status"] = "stale"
+            freshness = dict(reading.get("freshness") or {})
+            freshness["stale"] = True
+            freshness["age_seconds"] = int(max(0, age))
+            reading["freshness"] = freshness
+    except (TypeError, ValueError, OSError):
+        pass
+    return reading
+
+
+def _load_tokscale_reading(
+    snapshot_data: dict[str, Any],
+    quota_board: dict[str, Any] | None,
+    now_s: float,
+    state_home: Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    candidates: list[tuple[str, object]] = [
+        (
+            "snapshot:tokscale",
+            snapshot_data.get("tokscale") if isinstance(snapshot_data, dict) else None,
+        ),
+        (
+            "quota_board:tokscale",
+            quota_board.get("tokscale") if isinstance(quota_board, dict) else None,
+        ),
+    ]
+    json_import = os.environ.get("VIBECRAFTED_TOKSCALE_JSON", "").strip()
+    if json_import:
+        imported = _read_json(Path(json_import).expanduser())
+        candidates.append(("import:tokscale-json", imported))
+    if state_home is not None:
+        cache_file = Path(state_home) / "telemetry" / "tokscale" / "models.json"
+        if cache_file.is_file():
+            candidates.append(("cache:tokscale", _read_json(cache_file)))
+    for source, raw in candidates:
+        reading = _coerce_tokscale_reading(raw)
+        if reading is None:
+            continue
+        reading = _mark_tokscale_stale(reading, now_s)
+        reading["source"] = str(reading.get("source") or source)
+        return reading, source
+    if _truthy_env("VIBECRAFTED_TOKSCALE_DISABLE"):
+        return None, None
+    try:
+        from vibecrafted_core.runtime.telemetry.tokscale import collect_tokscale_usage
+    except ImportError:
+        return None, None
+    reading = collect_tokscale_usage(state_home=state_home)
+    if not isinstance(reading, dict):
+        return None, None
+    if reading.get("status") in {"unavailable", "absent"} and not reading.get("models"):
+        return None, None
+    return _mark_tokscale_stale(reading, now_s), str(
+        reading.get("source") or "tokscale.cli"
+    )
+
+
 def evaluate_model_routing(
     *,
     selection: str | None = None,
@@ -1988,6 +2250,11 @@ def evaluate_model_routing(
     evidence_sources: list[str] = []
     if snap_file and snapshot_data:
         evidence_sources.append(f"telemetry_snapshot:{snap_file}")
+    tokscale_reading, tokscale_source = _load_tokscale_reading(
+        snapshot_data, quota_board, now_s, resolved_home
+    )
+    if tokscale_source:
+        evidence_sources.append(tokscale_source)
 
     providers_cap, cap_source = _collect_capabilities_map(
         capabilities_file, default_home=default_home
@@ -2183,6 +2450,7 @@ def evaluate_model_routing(
         eval_scores = list(hist.get("eval_scores") or [])
         eval_passes = int(hist.get("eval_passes") or 0)
         eval_fails = int(hist.get("eval_fails") or 0)
+        ts_row = _match_tokscale_model(tokscale_reading, agent, model)
 
         has_evidence = (
             q_info is not None
@@ -2292,6 +2560,38 @@ def evaluate_model_routing(
                 status = "eligible"
                 all_reasons = reasons
 
+        metrics: dict[str, Any] = {
+            "total_runs": total_runs,
+            "completed_runs": completed_runs,
+            "consecutive_quota_failures": consec_q_fail,
+            "audited_runs": audited_runs,
+            "w2_eligible_runs": w2_eligible,
+            "embargo_disqualifications": embargo_disq,
+            "w2_cherry_survived": cherry_survived,
+            "w3_compile_passes": w3_pass,
+            "w3_compile_failures": w3_fail,
+            "eval_samples": len(eval_scores),
+            "eval_mean_score": eval_mean,
+        }
+        if ts_row:
+            tokscale_metrics: dict[str, Any] = {
+                "input": int(ts_row.get("input") or 0),
+                "output": int(ts_row.get("output") or 0),
+                "cache_read": int(ts_row.get("cache_read") or 0),
+                "cache_write": int(ts_row.get("cache_write") or 0),
+                "pricing": str(ts_row.get("pricing") or "unknown"),
+            }
+            if (
+                tokscale_metrics["pricing"] == "known"
+                and ts_row.get("cost") is not None
+            ):
+                tokscale_metrics["cost"] = ts_row["cost"]
+            metrics["tokscale"] = tokscale_metrics
+            all_reasons.append(
+                "tokscale_usage:in={input},out={output},cache={cache_read},"
+                "pricing={pricing}".format(**tokscale_metrics)
+            )
+
         return {
             "slot": slot_id,
             "agent": agent,
@@ -2303,19 +2603,7 @@ def evaluate_model_routing(
             "telemetry_state": "verified" if has_evidence else "unverified",
             "score": score,
             "remaining_ratio": rem_ratio,
-            "metrics": {
-                "total_runs": total_runs,
-                "completed_runs": completed_runs,
-                "consecutive_quota_failures": consec_q_fail,
-                "audited_runs": audited_runs,
-                "w2_eligible_runs": w2_eligible,
-                "embargo_disqualifications": embargo_disq,
-                "w2_cherry_survived": cherry_survived,
-                "w3_compile_passes": w3_pass,
-                "w3_compile_failures": w3_fail,
-                "eval_samples": len(eval_scores),
-                "eval_mean_score": eval_mean,
-            },
+            "metrics": metrics,
             "reasons": all_reasons,
         }
 
@@ -2399,6 +2687,7 @@ def evaluate_model_routing(
         "slots": scored_targets,
         "ranked_slots": ranked_candidates,
         "evidence_sources": evidence_sources,
+        "tokscale": tokscale_reading,
     }
 
 
@@ -2428,6 +2717,37 @@ def cmd_route(args: argparse.Namespace) -> int:
             f"[x9run route] selection={decision['selection']} | "
             f"ready={decision['ready']} | recommended={decision['recommended_selection'] or 'none'}"
         )
+        tokscale = decision.get("tokscale")
+        if isinstance(tokscale, dict):
+            totals = (
+                tokscale.get("totals")
+                if isinstance(tokscale.get("totals"), dict)
+                else {}
+            )
+            models = (
+                tokscale.get("models")
+                if isinstance(tokscale.get("models"), list)
+                else []
+            )
+            print(
+                f"[x9run route] tokscale status={tokscale.get('status')} "
+                f"reason={tokscale.get('reason')} source={tokscale.get('source')} "
+                f"models={len(models)} pricing={totals.get('pricing') or 'unknown'}"
+            )
+            for diag in tokscale.get("diagnostics") or []:
+                print(f"[x9run route] tokscale diagnostic: {diag}")
+            for ts_row in models:
+                if not isinstance(ts_row, dict):
+                    continue
+                slot = f"{ts_row.get('agent') or ts_row.get('client')}:{ts_row.get('model')}"
+                extra = ""
+                if ts_row.get("pricing") == "known" and ts_row.get("cost") is not None:
+                    extra = f" cost={ts_row.get('cost')}"
+                print(
+                    f"  tokscale  {slot:<32} in={ts_row.get('input')} "
+                    f"out={ts_row.get('output')} cache={ts_row.get('cache_read')} "
+                    f"pricing={ts_row.get('pricing')}{extra}"
+                )
         for row in decision["slots"]:
             repl = (row.get("replacement") or {}).get("slot")
             repl_txt = f" -> {repl}" if repl else ""

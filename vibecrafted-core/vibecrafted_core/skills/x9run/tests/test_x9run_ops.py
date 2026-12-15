@@ -836,3 +836,221 @@ def test_telemetry_routing_and_preflight_gate_slots(
         "telemetry_slot_blocked:claude:claude-fable-5-2" in e
         for e in pre_data["errors"]
     )
+
+
+def test_tokscale_snapshot_enriches_without_new_blocks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ops = _load_ops_module()
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    state_home = tmp_path / "vc-home"
+    state_home.mkdir()
+    monkeypatch.setenv("X9RUN_HOME", str(state_home))
+    monkeypatch.delenv("VIBECRAFTED_TOKSCALE_REFRESH", raising=False)
+    monkeypatch.delenv("VIBECRAFTED_TOKSCALE_JSON", raising=False)
+
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {"available": True},
+                    "codex": {"available": True},
+                    "agy": {"available": True},
+                    "grok": {"available": True},
+                    "omp": {"available": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    snap = tmp_path / "telemetry.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {
+                        "remaining_ratio": 0.90,
+                        "stale": False,
+                        "window_id": "anthropic:7d",
+                    },
+                    "codex": {
+                        "remaining_ratio": 0.85,
+                        "stale": False,
+                        "window_id": "codex:7d",
+                    },
+                    "agy": {
+                        "remaining_ratio": 0.80,
+                        "stale": False,
+                        "window_id": "agy:weekly",
+                    },
+                    "grok": {
+                        "remaining_ratio": 0.95,
+                        "stale": False,
+                        "window_id": "grok:daily",
+                    },
+                },
+                "models": {
+                    "claude:fable": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "anthropic:7d:fable",
+                    },
+                },
+                "tokscale": {
+                    "groupBy": "client,model",
+                    "entries": [
+                        {
+                            "client": "codex",
+                            "model": "gpt-6.2-astra",
+                            "provider": "openai",
+                            "input": 1950,
+                            "output": 500,
+                            "cacheRead": 150,
+                            "cacheWrite": 0,
+                            "cost": 0.0,
+                        },
+                        {
+                            "client": "grok",
+                            "model": "grok-4.7",
+                            "provider": "xai",
+                            "input": 800,
+                            "output": 220,
+                            "cacheRead": 40,
+                            "cacheWrite": 0,
+                            "cost": 0.0,
+                        },
+                        {
+                            "client": "claude",
+                            "model": "claude-fable-5-2",
+                            "provider": "anthropic",
+                            "input": 999999,
+                            "output": 999999,
+                            "cacheRead": 1,
+                            "cacheWrite": 0,
+                            "cost": 0.0,
+                        },
+                    ],
+                    "totalInput": 1002749,
+                    "totalOutput": 1000719,
+                    "totalCacheRead": 191,
+                    "totalCacheWrite": 0,
+                    "totalCost": 0.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text(
+        '[agents.claude]\nmodels = ["claude-opus-5-5", "claude-fable-5-2"]\n'
+        '[agents.codex]\nmodels = ["gpt-6.2-astra"]\n'
+        '[agents.grok]\nmodels = ["grok-4.7"]\n',
+        encoding="utf-8",
+    )
+    out_route = tmp_path / "route.json"
+    rc_route = ops.main(
+        [
+            "route",
+            "claude:claude-fable-5-2:high,codex:gpt-6.2-astra:high,grok:grok-4.7:high",
+            "--config",
+            str(cfg),
+            "--repo",
+            str(repo),
+            "--state-home",
+            str(state_home),
+            "--capabilities-file",
+            str(caps),
+            "--telemetry-snapshot",
+            str(snap),
+            "--output",
+            str(out_route),
+            "--json",
+        ]
+    )
+    assert rc_route == 1
+    decision = json.loads(out_route.read_text(encoding="utf-8"))
+    assert "claude:claude-fable-5-2:high" in decision["blocked_slots"]
+    by_slot = {row["slot"]: row for row in decision["slots"]}
+    astra = by_slot["codex:gpt-6.2-astra:high"]
+    grok = by_slot["grok:grok-4.7:high"]
+    fable = by_slot["claude:claude-fable-5-2:high"]
+    assert astra["status"] != "blocked"
+    assert grok["status"] != "blocked"
+    assert astra["metrics"]["tokscale"]["input"] == 1950
+    assert astra["metrics"]["tokscale"]["cache_read"] == 150
+    assert astra["metrics"]["tokscale"]["pricing"] == "unknown"
+    assert grok["metrics"]["tokscale"]["output"] == 220
+    assert fable["metrics"]["tokscale"]["input"] == 999999
+    assert fable["status"] == "blocked"
+    assert any("tokscale_usage:" in reason for reason in astra["reasons"])
+    assert "snapshot:tokscale" in decision["evidence_sources"]
+    assert decision["tokscale"]["models"]
+    native = state_home / "telemetry" / "codex" / "quota.json"
+    assert not native.exists()
+
+
+def test_tokscale_cache_consumed_without_refresh(tmp_path: Path, monkeypatch) -> None:
+    ops = _load_ops_module()
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    state_home = tmp_path / "vc-home"
+    cache_dir = state_home / "telemetry" / "tokscale"
+    cache_dir.mkdir(parents=True)
+    cache_dir.joinpath("models.json").write_text(
+        json.dumps(
+            {
+                "groupBy": "client,model",
+                "entries": [
+                    {
+                        "client": "codex",
+                        "model": "gpt-6.2-astra",
+                        "input": 42,
+                        "output": 7,
+                        "cacheRead": 3,
+                        "cacheWrite": 0,
+                        "cost": 0.0,
+                    }
+                ],
+                "totalInput": 42,
+                "totalOutput": 7,
+                "totalCacheRead": 3,
+                "totalCost": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("X9RUN_HOME", str(state_home))
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(state_home))
+    monkeypatch.delenv("VIBECRAFTED_TOKSCALE_REFRESH", raising=False)
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps({"providers": {"codex": {"available": True}}}),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text('[agents.codex]\nmodels = ["gpt-6.2-astra"]\n', encoding="utf-8")
+    out_route = tmp_path / "route-cache.json"
+    rc = ops.main(
+        [
+            "route",
+            "codex:gpt-6.2-astra",
+            "--config",
+            str(cfg),
+            "--repo",
+            str(repo),
+            "--state-home",
+            str(state_home),
+            "--capabilities-file",
+            str(caps),
+            "--output",
+            str(out_route),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    decision = json.loads(out_route.read_text(encoding="utf-8"))
+    by_slot = {row["slot"]: row for row in decision["slots"]}
+    assert by_slot["codex:gpt-6.2-astra"]["metrics"]["tokscale"]["input"] == 42
+    assert by_slot["codex:gpt-6.2-astra"]["status"] != "blocked"

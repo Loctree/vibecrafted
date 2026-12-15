@@ -269,6 +269,30 @@ def fetch_quota_board(
     return _local_board(agents=agents, home=home, omp_db_path=omp_db_path)
 
 
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def maybe_collect_tokscale(
+    state_home: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Optional tokscale reading. Startup reads cache/import; CLI only on refresh."""
+    if _truthy_env("VIBECRAFTED_TOKSCALE_DISABLE"):
+        return None
+    try:
+        from vibecrafted_core.runtime.telemetry.tokscale import collect_tokscale_usage
+    except ImportError:
+        return None
+    reading = collect_tokscale_usage(
+        state_home=Path(state_home).expanduser() if state_home else None
+    )
+    if not isinstance(reading, dict):
+        return None
+    if reading.get("status") in {"unavailable", "absent"} and not reading.get("models"):
+        return None
+    return reading
+
+
 def _tightest_bar(bars: list[dict[str, Any]]) -> dict[str, Any] | None:
     valid = [
         b for b in bars if isinstance(b, dict) and b.get("remaining_ratio") is not None
@@ -531,6 +555,10 @@ def evaluate_model_routing(
         if telemetry_snapshot is None
         else None
     )
+    tokscale = maybe_collect_tokscale(state_home=state_home)
+    if tokscale is not None and board is not None:
+        board = dict(board)
+        board["tokscale"] = tokscale
     return ns["evaluate_model_routing"](
         selection=selection or tier,
         config_path=str(config_path) if config_path else None,

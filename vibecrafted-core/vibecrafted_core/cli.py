@@ -3135,6 +3135,46 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rec_sel = model_decision.get("recommended_selection") or "none"
                 print(f"selection: {sel}")
                 print(f"recommended_selection: {rec_sel}")
+                tokscale = model_decision.get("tokscale")
+                if isinstance(tokscale, dict):
+                    totals = (
+                        tokscale.get("totals")
+                        if isinstance(tokscale.get("totals"), dict)
+                        else {}
+                    )
+                    models = (
+                        tokscale.get("models")
+                        if isinstance(tokscale.get("models"), list)
+                        else []
+                    )
+                    print(
+                        f"tokscale: status={tokscale.get('status')} "
+                        f"reason={tokscale.get('reason')} "
+                        f"source={tokscale.get('source')} "
+                        f"models={len(models)} "
+                        f"pricing={totals.get('pricing') or 'unknown'}"
+                    )
+                    for diag in tokscale.get("diagnostics") or []:
+                        print(f"tokscale diagnostic: {diag}")
+                    for ts_row in models:
+                        if not isinstance(ts_row, dict):
+                            continue
+                        slot = (
+                            f"{ts_row.get('agent') or ts_row.get('client')}:"
+                            f"{ts_row.get('model')}"
+                        )
+                        extra = ""
+                        if (
+                            ts_row.get("pricing") == "known"
+                            and ts_row.get("cost") is not None
+                        ):
+                            extra = f" cost={ts_row.get('cost')}"
+                        print(
+                            f"  tokscale  {slot:<32} in={ts_row.get('input')} "
+                            f"out={ts_row.get('output')} "
+                            f"cache={ts_row.get('cache_read')} "
+                            f"pricing={ts_row.get('pricing')}{extra}"
+                        )
                 if model_decision.get("blocked_slots"):
                     print(
                         "blocked_slots: " + ", ".join(model_decision["blocked_slots"])
