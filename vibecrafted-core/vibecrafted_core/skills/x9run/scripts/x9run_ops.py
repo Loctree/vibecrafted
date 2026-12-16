@@ -1173,7 +1173,7 @@ def cmd_audit_wave(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Subcommand 5: cleanup-wave (Founder-button gated worktree pruning)
+# Subcommand 5: cleanup-wave (explicit-approval-gated worktree pruning)
 # ---------------------------------------------------------------------------
 
 
@@ -1213,7 +1213,7 @@ def cmd_cleanup_wave(args: argparse.Namespace) -> int:
         note = "dry_run"
 
         if blocked:
-            note = f"protected_unintegrated_commits:{unintegrated_commits} (pass --force after Founder confirmation)"
+            note = f"protected_unintegrated_commits:{unintegrated_commits} (pass --force after explicit approval)"
         elif args.apply:
             if exists and wt_path is not None:
                 for rel_build in (
@@ -3014,7 +3014,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cln.add_argument(
         "--apply",
         action="store_true",
-        help="Execute removals (only after Founder button)",
+        help="Execute removals (only after explicit approval)",
     )
     p_cln.add_argument(
         "--force",
