@@ -980,15 +980,78 @@ def test_tokscale_snapshot_enriches_without_new_blocks(
     assert grok["status"] != "blocked"
     assert astra["metrics"]["tokscale"]["input"] == 1950
     assert astra["metrics"]["tokscale"]["cache_read"] == 150
-    assert astra["metrics"]["tokscale"]["pricing"] == "unknown"
+    assert astra["metrics"]["tokscale"]["pricing"] == "known"
+    assert astra["metrics"]["tokscale"]["cost"] == 0.0
     assert grok["metrics"]["tokscale"]["output"] == 220
+    assert grok["metrics"]["tokscale"]["pricing"] == "known"
+    assert grok["metrics"]["tokscale"]["cost"] == 0.0
     assert fable["metrics"]["tokscale"]["input"] == 999999
     assert fable["status"] == "blocked"
     assert any("tokscale_usage:" in reason for reason in astra["reasons"])
     assert "snapshot:tokscale" in decision["evidence_sources"]
     assert decision["tokscale"]["models"]
+    assert decision["tokscale"]["totals"]["pricing"] == "known"
+    assert decision["tokscale"]["totals"]["cost"] == 0.0
     native = state_home / "telemetry" / "codex" / "quota.json"
     assert not native.exists()
+
+
+def test_tokscale_fallback_retains_zero_and_rejects_invalid_costs(monkeypatch) -> None:
+    ops = _load_ops_module()
+    monkeypatch.setitem(
+        sys.modules, "vibecrafted_core.runtime.telemetry.tokscale", None
+    )
+
+    raw = {
+        "groupBy": "client,model",
+        "entries": [
+            {"client": "codex", "model": "known-zero", "cost": 0.0},
+            {"client": "codex", "model": "missing-cost"},
+            {"client": "codex", "model": "boolean-cost", "cost": False},
+            {"client": "codex", "model": "negative-cost", "cost": -1.0},
+        ],
+        "totalCost": 0.0,
+    }
+    reading = ops._coerce_tokscale_reading(raw)
+    assert reading is not None
+    rows = {row["model"]: row for row in reading["models"]}
+    assert rows["known-zero"]["pricing"] == "known"
+    assert rows["known-zero"]["cost"] == 0.0
+    for model in ("missing-cost", "boolean-cost", "negative-cost"):
+        assert rows[model]["pricing"] == "unknown"
+        assert rows[model]["cost"] is None
+    assert reading["totals"]["pricing"] == "known"
+    assert reading["totals"]["cost"] == 0.0
+
+    normalized = {
+        "schema": ops._TOKSCALE_SCHEMA,
+        "models": [
+            {
+                "client": "codex",
+                "model": "known-zero",
+                "pricing": "known",
+                "cost": 0.0,
+            },
+            {
+                "client": "codex",
+                "model": "explicit-unknown",
+                "pricing": "unknown",
+                "cost": 0.0,
+            },
+            {"client": "codex", "model": "missing-cost"},
+        ],
+        "totals": {"pricing": "known", "cost": 0.0},
+    }
+    normalized_reading = ops._coerce_tokscale_reading(normalized)
+    assert normalized_reading is not None
+    normalized_rows = {row["model"]: row for row in normalized_reading["models"]}
+    assert normalized_rows["known-zero"]["pricing"] == "known"
+    assert normalized_rows["known-zero"]["cost"] == 0.0
+    for model in ("explicit-unknown", "missing-cost"):
+        assert normalized_rows[model]["pricing"] == "unknown"
+        assert normalized_rows[model]["cost"] is None
+    assert normalized_reading["totals"]["pricing"] == "known"
+    assert normalized_reading["totals"]["cost"] == 0.0
 
 
 def test_tokscale_cache_consumed_without_refresh(tmp_path: Path, monkeypatch) -> None:
