@@ -2093,10 +2093,10 @@ def test_retirement_skips_non_owner_artifacts_but_keeps_live_pin(
     assert empty.read_bytes() == b""
 
 
-def test_retirement_rejects_unknown_owner_alias_and_invalid_json(
+def test_retirement_rejects_unknown_owner_alias_and_preserves_invalid_json(
     tmp_path, roots, capsys, quiet_census
 ):
-    publish(tmp_path, roots, capsys, 0)
+    generation, _ = publish(tmp_path, roots, capsys, 0)
     run = roots["crafted_home"] / "control_plane/runtime_runs/old"
     run.mkdir(parents=True)
     owner = run / "owner.json"
@@ -2105,8 +2105,15 @@ def test_retirement_rejects_unknown_owner_alias_and_invalid_json(
         installer._runtime_retirement_references(roots, {})
     owner.unlink()
     owner.write_text("{")
-    with pytest.raises(json.JSONDecodeError):
-        installer._runtime_retirement_references(roots, {})
+    diagnostics = []
+    references = installer._runtime_retirement_references(
+        roots, {}, diagnostics=diagnostics
+    )
+    assert ("uncertain-runtime-metadata", str(generation)) in references
+    issue = next(item for item in diagnostics if item["path"] == str(owner))
+    assert issue["parse_error"] == "JSONDecodeError"
+    assert issue["action"] == "cleanup deferred; metadata preserved"
+    assert owner.read_bytes() == b"{"
 
 
 @pytest.mark.parametrize("resuming", [False, True])
