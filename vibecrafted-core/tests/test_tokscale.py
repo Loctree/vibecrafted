@@ -194,12 +194,15 @@ def test_parses_models_json_with_unknown_pricing(tmp_path: Path) -> None:
     assert tokscale.match_slot(cached, "codex", "gpt-6.2-astra")["input"] == 1950
 
 
-def test_timeout_and_malformed_json(tmp_path: Path) -> None:
+def test_explicit_timeout_and_malformed_json(tmp_path: Path) -> None:
     def timeout_runner(cmd, *, timeout, env):
-        assert timeout <= tokscale.MAX_TIMEOUT_S
+        assert timeout == 0.2
         return 124, "", "timeout", True
 
-    timed = tokscale.collect_tokscale_usage(env=_env(tmp_path), runner=timeout_runner)
+    timed = tokscale.collect_tokscale_usage(
+        env=_env(tmp_path, VIBECRAFTED_TOKSCALE_TIMEOUT_S="0.2"),
+        runner=timeout_runner,
+    )
     assert timed["status"] == "timeout"
 
     def bad_json(cmd, *, timeout, env):
@@ -211,7 +214,16 @@ def test_timeout_and_malformed_json(tmp_path: Path) -> None:
     assert "not-json" in " ".join(malformed["diagnostics"])
 
 
-def test_usage_skipped_against_operator_home(
+def test_default_collection_has_no_hidden_timeout(tmp_path: Path) -> None:
+    def runner(cmd, *, timeout, env):
+        assert timeout is None
+        return 0, json.dumps(MODELS_JSON), "", False
+
+    reading = tokscale.collect_tokscale_usage(env=_env(tmp_path), runner=runner)
+    assert reading["status"] == "observed"
+
+
+def test_usage_opt_in_allows_operator_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path.resolve()))
@@ -224,8 +236,8 @@ def test_usage_skipped_against_operator_home(
     env = _env(tmp_path, VIBECRAFTED_TOKSCALE_USAGE="1")
     env.pop("VIBECRAFTED_TOKSCALE_HOME")
     reading = tokscale.collect_tokscale_usage(env=env, runner=runner)
-    assert all("usage" not in cmd for cmd in calls)
-    assert "usage_skipped_operator_home_writes_settings" in reading["diagnostics"]
+    assert any("usage" in cmd for cmd in calls)
+    assert reading["provenance"]["usage_opt_in"] is True
 
 
 def test_usage_opt_in_parses_empty_list(tmp_path: Path) -> None:
@@ -273,6 +285,14 @@ def test_known_positive_cost_kept() -> None:
     assert models[0]["pricing"] == "known"
     assert models[0]["cost"] == 1.25
     assert totals["pricing"] == "known"
+
+
+def test_reported_zero_cost_is_known_not_missing_price() -> None:
+    models, totals, diagnostics = tokscale.parse_models_payload(MODELS_JSON)
+    assert diagnostics == ["unfamiliar_client:mystery-cli"]
+    assert all(row["pricing"] == "known" and row["cost"] == 0.0 for row in models)
+    assert totals["pricing"] == "known"
+    assert totals["cost"] == 0.0
 
 
 def test_malformed_optional_fields_are_nonfatal_and_visible() -> None:
@@ -355,7 +375,7 @@ def test_coerce_raw_models_json() -> None:
     assert tokscale.match_slot(reading, "codex", "gpt-6.2-astra")["cache_read"] == 150
 
 
-def test_snapshot_stale_mark(tmp_path: Path) -> None:
+def test_snapshot_age_is_exposed_without_a_hard_stale_cut(tmp_path: Path) -> None:
     raw = {
         "schema": tokscale.SCHEMA,
         "status": "observed",
@@ -376,8 +396,9 @@ def test_snapshot_stale_mark(tmp_path: Path) -> None:
     }
     reading = tokscale.reading_from_dict(raw, now=1_700_000_000)
     assert reading is not None
-    assert reading["status"] == "stale"
-    assert reading["freshness"]["stale"] is True
+    assert reading["status"] == "observed"
+    assert reading["freshness"]["age_seconds"] > 24 * 3600
+    assert reading["freshness"]["stale"] is False
 
 
 def test_maybe_collect_skips_without_cache(
@@ -457,8 +478,8 @@ def test_model_routing_uses_snapshot_tokscale_without_blocks(
     assert astra["status"] != "blocked"
     assert grok["status"] != "blocked"
     assert astra["metrics"]["tokscale"]["input"] == 1950
-    assert astra["metrics"]["tokscale"]["pricing"] == "unknown"
-    assert "cost" not in astra["metrics"]["tokscale"]
+    assert astra["metrics"]["tokscale"]["pricing"] == "known"
+    assert astra["metrics"]["tokscale"]["cost"] == 0.0
     assert grok["metrics"]["tokscale"]["output"] == 220
     assert any(s.startswith("claude:") for s in decision["blocked_slots"])
     assert "snapshot:tokscale" in decision["evidence_sources"]

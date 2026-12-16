@@ -1494,7 +1494,7 @@ def test_runtime_pack_install_preserves_foreign_skill_view(
         frame_helper=str(frame_helper),
     )
 
-    assert installer.cmd_runtime_install(args) == 1
+    assert installer.cmd_runtime_install(args) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["skill_projection_status"] == "partial"
     assert str(projection) in result["skill_projection_conflicts"]

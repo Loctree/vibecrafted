@@ -18569,6 +18569,31 @@ def _runtime_retirement_references(
         if path.exists():
             collect("pending-update:" + pointer, json.loads(path.read_text()))
     # Only live session/supervisor metadata is meaningful, not archived transcripts.
+    # An empty or malformed record cannot establish that a generation is unused.
+    # Keep every release pinned while surfacing a redacted diagnostic instead of
+    # making a successful binary publication fail during best-effort retirement.
+    metadata_cleanup_deferred = False
+
+    def defer_metadata_cleanup(path: Path, reason: str, raw: bytes) -> None:
+        nonlocal metadata_cleanup_deferred
+        if diagnostics is not None:
+            diagnostics.append(
+                {
+                    "path": str(path),
+                    "action": "cleanup deferred; metadata preserved",
+                    "parse_error": reason,
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            )
+        if metadata_cleanup_deferred:
+            return
+        metadata_cleanup_deferred = True
+        releases_root = paths["runtime_home"] / "releases"
+        if releases_root.is_dir():
+            for generation in releases_root.iterdir():
+                if generation.name != ".DS_Store":
+                    references.append(("uncertain-runtime-metadata", str(generation)))
+
     for directory in (
         paths["crafted_home"] / "control_plane",
         paths["crafted_home"] / "run",
@@ -18589,7 +18614,7 @@ def _runtime_retirement_references(
                 raise RuntimeError(
                     "aliased session/supervisor reference; retirement refused"
                 )
-            raw = path.read_text()
+            raw = path.read_bytes()
             if (
                 not raw
                 and directory.name == "control_plane"
@@ -18608,12 +18633,18 @@ def _runtime_retirement_references(
                         }
                     )
                 continue
-            document = json.loads(raw)
-            owner_state = (
-                document.get("status", document.get("state"))
-                if isinstance(document, dict)
-                else None
-            )
+            if not raw:
+                defer_metadata_cleanup(path, "empty JSON metadata", raw)
+                continue
+            try:
+                document = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                defer_metadata_cleanup(path, type(exc).__name__, raw)
+                continue
+            if not isinstance(document, dict):
+                defer_metadata_cleanup(path, "JSON metadata root is not an object", raw)
+                continue
+            owner_state = document.get("status", document.get("state"))
             if isinstance(owner_state, str) and owner_state in {
                 "active",
                 "running",
@@ -29508,8 +29539,7 @@ def _install_runtime_pack(
     # Darwin prerequisite failures have already refused before publication.
     return (
         0
-        if not projection_conflicts
-        and foundations["status"] in ("installed", "skipped", "unsupported-platform")
+        if foundations["status"] in ("installed", "skipped", "unsupported-platform")
         else 1
     )
 
