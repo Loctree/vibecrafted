@@ -11,10 +11,11 @@ Interactive agents on `x9bus` hold a numbered voice channel (`1–9`) for two-wa
 ```bash
 uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py watch-inbox \
   --run-id "$VIBECRAFTED_RUN_ID" \
-  --until-event
+  --until-event \
+  --timeout 1800 </dev/null
 ```
 
-When the Integrator sends a message to `<run_id>`, `watch-inbox` prints the JSON payload (including the exact `--ack` command) and exits `0`, triggering the provider's native background-task notification across Claude, Codex, and AGY alike.
+When the Integrator sends a message to `<run_id>`, `watch-inbox` prints the JSON payload (including the exact `--ack` command) and exits `0`, triggering the provider's native background-task notification across Claude, Codex, and AGY alike. If the worker process exits first (or becomes a zombie awaiting pipe drain), `watch-inbox` detects parent/worker termination via `meta.json` `worker_pid` + `ppid` polling and auto-exits within `<1s` so headless dispatcher stdout pipes never wedge.
 
 ## 1-Strike Fair Warning Policy ("Upomnienie")
 
