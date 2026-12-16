@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 # vc-quick-cmd.sh — the ❯_ Quick cmd shell behind the compact-bar chip
 #
-# One shot unless this pane is pinned. Quick cmd is where short, often
-# emergency commands are typed (decyzja Macieja 2026-10-05), so the loop is a
-# real interactive zsh speaking the SAME completion and syntax-highlighting
-# base as the product shell — not a bash `read -e` imitation that can only
-# complete filenames. The pane sets VC_QUICK_CMD=1 and the product profile's
+# Quick cmd uses the interactive product zsh for completion and highlighting.
+# The pane sets VC_QUICK_CMD=1 and the product profile's
 # Quick lane keeps Starship and zoxide while skipping the product Atuin integration;
 # built-in Up/Down recall and Ctrl+R incremental search stay.
 #
@@ -31,9 +28,7 @@ export VC_QUICK_CMD=1
 _pane="${VC_FRAME_PANE_ID:-${ZELLIJ_PANE_ID:-}}"
 export VC_QUICK_PANE_ID="${_pane}"
 
-# Whole lines, exactly as the Founder wrote the first one. The second line
-# used to promise "Ctrl+N anytime", which does not open a tab — the truthful
-# affordance is the [+] button in the tab bar (zgłoszenie Macieja 2026-10-05).
+# The tab bar opens a persistent shell.
 printf '%s\n' \
   'This is one shot ephemeral shell unless you PIN ● it. Type command and forget.' \
   'You can open a real shell by pressing [+] in the tab bar anytime.'

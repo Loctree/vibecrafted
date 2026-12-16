@@ -82,8 +82,7 @@ AGENTS_REQUIRED=0
 # releases, PyPI) — the Runtime Pack never carries them, precisely so an
 # install can never deliver a stale vendored copy. The channels exist to make
 # strictness safe: a foundation the channel cannot deliver is a HARD FAIL by
-# default (decyzja Macieja 2026-10-06; the 2026-09-25 "advisory" softening was
-# an agent rationalization, not a product decision). Set REQUIRE_FOUNDATIONS=0
+# default. Set REQUIRE_FOUNDATIONS=0
 # only for environments that knowingly run without the product spine, e.g.
 # hermetic CI exercising the installer itself. vc-frame joined them when it
 # got its own GitHub release (Vibecrafted 4.6.0 stopped carrying it).

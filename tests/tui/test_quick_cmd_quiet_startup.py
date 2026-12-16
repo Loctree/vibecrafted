@@ -1,8 +1,7 @@
 """Quick cmd is one shot unless the pane is pinned; help stays on request.
 
-The pane is a real interactive zsh (decyzja Macieja 2026-10-05: the Quick cmd
-lane speaks the product shell's completion and highlighting base, no Atuin),
-so commands here run inside that zsh and the tests drive it with a `probe`
+The pane uses interactive zsh with completion and syntax highlighting.
+The tests drive that shell with a probe
 stub on PATH instead of a substituted $SHELL.
 """
 
