@@ -5563,6 +5563,7 @@
         ],
         "examples/screenscribe-3x9-wave.md": [
           "126cf85b583970a73d8f2e7a42c7b22132031bb8",
+          "4808a8c0b19d424fca967a5086cca923098f2ab2",
           "ae551e00339cacb84ad827fe321e4250cbabb82a"
         ],
         "references/cold-scaffold-contract.md": [
@@ -5590,6 +5591,7 @@
           "e47aeeacbcd3d99af04f79191365345c462dbcb3"
         ],
         "references/pipeline-architecture.md": [
+          "023e921c46ece03b0106d94a581221fc3b607dbe",
           "20889befd5e5a6ffeb1bdffd5d4042f741ea6397",
           "73a5a89454af24f9b8c7646f4bc4b20e2042f96c",
           "af14da7b36bb016ec297a925235d7e50576121e5",
@@ -5612,6 +5614,7 @@
           "5a2c1f351fcd145f8dd4ca56242c95e2e9fcb951",
           "8b92e3f1170278a9badcde01c6b9f7d54b925952",
           "97478d719a2898679ec0c13edc0fd5fd1ab69eff",
+          "ad9b60c2d54482fe39aa5e895f9bab7a43cedb56",
           "c1b17c93251933bc10826af8a0af620b2d6376fc",
           "f274db5487edabab9556f9e496a97e742da80b77"
         ],
@@ -5645,6 +5648,7 @@
           "2a7c3c4efdbe06d51589991562af7260497d9da7",
           "3fdf3197479ae86dbe2166098a356c14cd85ca32",
           "568d851da8251ffba4eec3d29041dcd8e77e4b88",
+          "7015f8b97f47e8fff2d45a48b099549adfb53a38",
           "94b9623ba5017423a38e31d9b16dc642f85559f9",
           "c0bf46acba39ca61524be11509638c41ff8ef58f",
           "c590c22da4202c6a907ed6b73b9dbd4315b22938"
