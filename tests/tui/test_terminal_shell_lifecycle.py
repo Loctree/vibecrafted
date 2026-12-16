@@ -1007,24 +1007,31 @@ def test_product_starship_does_not_name_host_python() -> None:
     assert "disabled = true" in text.split("[python]", 1)[1]
 
 
-def test_product_shell_skips_starship_that_would_paint_host_python(
-    tmp_path: Path,
+@pytest.mark.parametrize("legacy", [True, False], ids=["three-row", "comment"])
+@pytest.mark.parametrize("quick", [False, True], ids=["terminal", "quick"])
+def test_product_shell_skips_only_legacy_starship_default(
+    tmp_path: Path, legacy: bool, quick: bool
 ) -> None:
-    """Old three-row starship.toml probes host python3 and prints py 3.9.6."""
-
+    """A comment mentioning $python must not disable the user's prompt."""
     _stage_product_profile(tmp_path)
     root = ENTRY.parents[2]
-    shutil.copy2(
-        root / "tests/tui/fixtures/starship-default-three-row.toml",
-        tmp_path / ".config/vibecrafted/starship.toml",
-    )
+    config = tmp_path / ".config/vibecrafted/starship.toml"
+    if legacy:
+        shutil.copy2(
+            root / "tests/tui/fixtures/starship-default-three-row.toml", config
+        )
+    else:
+        config.write_text(
+            (root / "config/starship.toml").read_text() + "\n# example $python\n"
+        )
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     starship = bin_dir / "starship"
     starship.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = init ]; then\n'
-        "  printf 'PROMPT=HOST_PYTHON_CHROME\\n'\n"
+        "  printf 'starship_precmd() { : }\\n'\n"
+        "  printf 'PROMPT=STARSHIP_READY\\n'\n"
         "fi\n",
         encoding="utf-8",
     )
@@ -1032,6 +1039,7 @@ def test_product_shell_skips_starship_that_would_paint_host_python(
     result = _zsh_profile(
         tmp_path,
         (
+            f"VC_QUICK_CMD={1 if quick else ''}; "
             'source "$HOME/.config/vibecrafted/vc-terminal/interactive.zsh"; '
             'print -r -- "PROMPT=$PROMPT"; print -r -- READY'
         ),
@@ -1039,7 +1047,10 @@ def test_product_shell_skips_starship_that_would_paint_host_python(
     )
     assert result.returncode == 0, result.stderr
     assert "READY" in result.stdout
-    assert "HOST_PYTHON_CHROME" not in result.stdout
+    if not legacy:
+        assert "STARSHIP_READY" in result.stdout
+        return
+    assert "STARSHIP_READY" not in result.stdout
     assert "❯" in result.stdout
     log = (tmp_path / ".vibecrafted/shell/startup.log").read_text()
     assert "$python" in log

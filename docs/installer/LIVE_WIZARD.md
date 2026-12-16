@@ -47,6 +47,12 @@ prebuilt Svelte site plus its `_astro/`, `presence/`, and root static files.
 Every `/api/*` route stays reserved for the live controller, so the bundle
 and the API live on the same origin with zero CORS or mixed-content issues.
 
+User-preference onboarding is a separate four-section wizard. It is served at
+`/user`, `/en/user`, and `/pl/user`, with `GET/POST /api/user-onboard` and
+`POST /api/user-onboard/cancel`. `--user-onboard` serves that wizard at `/`
+even when a site bundle is present, so the install bundle cannot swallow the
+first-run preferences flow.
+
 When no bundle is found, the server falls back to the inline
 `build_html(preflight)` template. The fallback keeps the installer usable
 on any clean framework checkout that has not built the site yet.

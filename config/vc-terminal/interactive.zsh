@@ -374,8 +374,10 @@ for vc_tool in zoxide atuin starship; do
       _VC_TERMINAL_WARNINGS+=('product starship.toml is missing; using the offline prompt instead of host python chrome')
       continue
     fi
-    if grep -q '$python' "$STARSHIP_CONFIG" 2>/dev/null; then
-      _VC_TERMINAL_WARNINGS+=('product starship.toml still names $python; using the offline prompt instead of host python 3.9')
+    # POSIX cksum < tests/tui/fixtures/starship-default-three-row.toml
+    # Only the unedited old product default should trigger the fallback.
+    if [[ "$(command cksum < "$STARSHIP_CONFIG")" == '3630144956 2862' ]]; then
+      _VC_TERMINAL_WARNINGS+=('legacy three-row starship.toml includes $python; using the offline prompt instead of host python')
       continue
     fi
   fi
