@@ -5518,6 +5518,7 @@
         "75fe4b94682077b0b5f7ac10498d598c0b985842705f100c80cdd55da284e07f",
         "760b49aee73b1293d29b805fe37feb66afeddfbea38d876202f36cefba1ed5d3",
         "8ae0b33d1550e87ce96308951b87b89f1a0502cab1b0d16f2ba4dd7cc5c844d8",
+        "cb0e545eb9e28845539fe7bfa354733792b1d369932f68ced44b61db308da2f2",
         "e113339909b8f196ad5118819d24c989387ea36b3ad8ad4ae7b0e23f1f8bd28e",
         "ef63ce1f6c71d6027d6ed1a2a76a5123f303454956759d4d1d009198a6d82ce7",
         "efe24b338bc60987317b0e9656d497d668821e01cf55b8b5555100dec255cb82"
@@ -5531,10 +5532,12 @@
           "20ea2c60f271a92ea4a0b590e13628dd01e7979e",
           "8d1bf3eded997fad46d80d25de927588270b6923",
           "8e19398c659b7749029a70bc3c574a0508cb14d5",
-          "a311625f07ee453277c1b993f0b8e03439846f48"
+          "a311625f07ee453277c1b993f0b8e03439846f48",
+          "f871434b610fc372fad854d0683c36bab1481eb1"
         ],
         "SKILL.md": [
           "01d948ebb2a4f0c9c814279c070e3c45c36a0216",
+          "159e47f14a04d36d92ece3063f6f72ff416fd652",
           "3db81fff7158522e3aa11763140aced353b9626e",
           "4b6ff5652d4529e06493dce8cde570be9c75d1bc",
           "98fd9b8fbd3314394a1086f42fa28c2841a305ab",
@@ -5569,6 +5572,7 @@
         ],
         "references/html-gate-and-delivery.md": [
           "11a77868df230d0b09ab136d255762cdbab4da92",
+          "343ab2d5cc9c6619872b225a2e4a8ab5874379ca",
           "36c1b54178168fafc17599a6a0bbc883046941be"
         ],
         "references/outsourced-integrator.md": [
@@ -5593,6 +5597,7 @@
         "scripts/atlas_gen.py": [
           "06f876fd604c15bdbfa44873d26c05115b25c4e2",
           "5a2c1f351fcd145f8dd4ca56242c95e2e9fcb951",
+          "8b92e3f1170278a9badcde01c6b9f7d54b925952",
           "c1b17c93251933bc10826af8a0af620b2d6376fc",
           "f274db5487edabab9556f9e496a97e742da80b77"
         ],
@@ -5607,6 +5612,9 @@
           "f30ff37755b07a11b74d873150e1004f43c03bd1",
           "f6d67ac2384af8af129a45dfd69e7174759beb8b"
         ],
+        "templates/atlas-centrala.base.html": [
+          "87535e80e5894455df7f1ce82d263c565c0a5027"
+        ],
         "templates/atlas-editorial.base.html": [
           "e3d196d6652bf4344732f022dd5854328ebae35c"
         ],
@@ -5618,6 +5626,7 @@
         ],
         "tests/test_atlas_gen.py": [
           "0562889801cf9fa4d80d0d6d1b59a39cd981b489",
+          "3fdf3197479ae86dbe2166098a356c14cd85ca32",
           "568d851da8251ffba4eec3d29041dcd8e77e4b88",
           "94b9623ba5017423a38e31d9b16dc642f85559f9",
           "c590c22da4202c6a907ed6b73b9dbd4315b22938"

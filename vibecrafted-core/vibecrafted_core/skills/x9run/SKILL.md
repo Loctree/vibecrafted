@@ -20,13 +20,13 @@ metadata:
 
 > **Invocation for `x9run` (Meta / Multi-Stage Fleet Orchestration skill)**
 >
-> | Path            | Literal                                                                      | Notes                                                                                                             |
-> | --------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-> | Interactive     | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                            | Current agent acts as Conductor / Designated Integrator. Never invent a fake `vibecrafted x9run <agent>` worker.  |
-> | Wave Launcher   | `x9run wave [SELECTION] [--auto-reroute] --file <plan.md> --manifest <json>` | TOML-configured fleets gated by live + historical telemetry (`x3`/`x6`/`x9`/`x12`/`xai`/tiers).                   |
-> | Telemetry Route | `x9run route --tier <tier> [--json]`                                         | Also `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py route <selection>`. Ranks & gates models from telemetry. |
-> | HTML Engine     | `x9run atlas <init-atlas\|render-atlas\|render-eval\|validate\|deliver>`     | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. Stdlib-only, 0 CDN, 4 mineral shades.              |
-> | Wave Ops        | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`            | `route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                 |
+> | Path            | Literal                                                                      | Notes                                                                                                                                             |
+> | --------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+> | Interactive     | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                            | Current agent acts as Conductor / Designated Integrator. Never invent a fake `vibecrafted x9run <agent>` worker.                                  |
+> | Wave Launcher   | `x9run wave [SELECTION] [--auto-reroute] --file <plan.md> --manifest <json>` | TOML-configured fleets gated by live + historical telemetry (`x3`/`x6`/`x9`/`x12`/`xai`/tiers).                                                   |
+> | Telemetry Route | `x9run route --tier <tier> [--json]`                                         | Also `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py route <selection>`. Ranks & gates models from telemetry.                                 |
+> | HTML Engine     | `x9run atlas <init-atlas\|render-atlas\|render-eval\|validate\|deliver>`     | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. Stdlib-only and 0 CDN; Atlas defaults to Centrala, eval retains Mineral Editorial. |
+> | Wave Ops        | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`            | `route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                                                 |
 >
 > Classic fixed 3×3 9-model waves & Blind Domain Evals live in `/x9eval`. Reference: [Delegation Matrix](../DELEGATION_MATRIX.md).
 
@@ -82,7 +82,7 @@ Deep references:
 **Never spawn Stage 3 Professors or wave worktrees before the Founder signs off on Phase 0.5.**
 
 1. Apply the **Simplification Law**: 3–6 high-leverage Founder decisions (`D1..DN`), 3–6 concise band cards (~25–35 product outcomes), binding cross-cutting contracts (routing/engine audits), and `<details>` folds for forensic `file:line` bugs. Never ship a 100-checkbox wall.
-2. Render and validate 100% offline HTML (4 mineral shades: Trawertyn / Wapień / Miękki grafit / Ciepły węgiel, zero CDN, zero raw LaTeX, `node --check` exit 0):
+2. Render and validate 100% offline Centrala Atlas HTML (persisted light/dark mode, zero CDN, zero raw LaTeX, `node --check` exit 0):
    ```bash
    x9run atlas render-atlas --input atlas.json --output EXTRACTION_ATLAS.html --markdown EXTRACTION_ATLAS.md
    ```

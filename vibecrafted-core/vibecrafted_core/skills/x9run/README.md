@@ -1,6 +1,6 @@
 # x9run — Config-Driven Multi-Wave & HTML-Gated Pipeline Skill
 
-`x9run` orchestrates TOML-configured divergent fleet waves (`x9run wave`), an offline 4-mineral-shade HTML Decision Atlas / Grading Sheet engine (`x9run atlas`), and W0–W4 wave operations (`scripts/x9run_ops.py`) with one Designated Integrator under `COMPILE_EMBARGO`.
+`x9run` orchestrates TOML-configured divergent fleet waves (`x9run wave`), an offline Centrala Decision Atlas plus Mineral Editorial Grading Sheet engine (`x9run atlas`), and W0–W4 wave operations (`scripts/x9run_ops.py`) with one Designated Integrator under `COMPILE_EMBARGO`.
 
 For the classic fixed 3×3 (`3x Claude + 3x Codex + 3x AGY`) wave launcher and Blind Domain / Multi-Tier Routing Evals, use `/x9eval`.
 
@@ -42,7 +42,7 @@ Define custom tiers (`student`, `absolwent`, `magister`, `doktor`, `profesor`, `
 # Starter JSON
 x9run atlas init-atlas --output /path/to/atlas.json
 
-# Render Phase 0.5 Decision Atlas (4 mineral shades, 0 CDN, node --check)
+# Render Phase 0.5 Decision Atlas (Centrala light/dark, 0 CDN, node --check)
 x9run atlas render-atlas --input /path/to/atlas.json \
   --output /path/to/EXTRACTION_ATLAS.html --markdown /path/to/EXTRACTION_ATLAS.md
 

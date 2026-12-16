@@ -1,5 +1,10 @@
 # Stage 1.5 HTML Gate: Design System, Simplification Law & Delivery Contract
 
+`render-atlas` defaults to the offline Centrala shell: compact monochrome square
+cards, red accents, Geist/system fallbacks, persisted light/dark choice, separate
+**Copy as markdown** and **Kopiuj decyzje** controls. The legacy Mineral Editorial
+shell remains the compatibility surface for `render-eval`.
+
 ## 1. Zero-CDN 100% Offline Editorial Law
 
 Every HTML artifact produced by `vc-extract-atlas` MUST be a **single self-contained `.html` file**:
@@ -12,9 +17,11 @@ Every HTML artifact produced by `vc-extract-atlas` MUST be a **single self-conta
 - **No "panel-on-panel" chrome:** Maximum 1 level of hairline card border (`1px solid var(--border)`), calm editorial rhythm, high legibility.
 - **Syntax-verified JS:** Every inline `<script>` MUST pass `node --check` with exit code `0` before delivery.
 
-## 2. Four Mineral Shades (Canonical Vista / Vibecrafted Editorial Palette)
+## 2. Four Mineral Shades (Legacy Eval Compatibility)
 
-Every generated atlas and grading sheet ships with an instant 4-shade switcher persisted in `localStorage`:
+The legacy Mineral Editorial render-eval surface ships with an instant 4-shade
+switcher persisted in localStorage. render-atlas instead uses its documented
+Centrala light/dark control.
 
 | Shade Key       | Label             | Mode               | `--bg`    | `--surface` | `--ink`   | `--accent` | `--teal`  | `--terra` |
 | --------------- | ----------------- | ------------------ | --------- | ----------- | --------- | ---------- | --------- | --------- |
