@@ -14,6 +14,7 @@ All outputs are written to explicit file paths; stdout returns a concise JSON re
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import json
 import pathlib
@@ -25,7 +26,8 @@ import tempfile
 from typing import Any
 
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
-BASE_TEMPLATE = SKILL_ROOT / "templates" / "atlas-editorial.base.html"
+EDITORIAL_BASE_TEMPLATE = SKILL_ROOT / "templates" / "atlas-editorial.base.html"
+CENTRALA_BASE_TEMPLATE = SKILL_ROOT / "templates" / "atlas-centrala.base.html"
 
 RAW_LATEX_PATTERNS = (
     r"\\text\{",
@@ -320,9 +322,14 @@ def render_shell(
     extra_css: str,
     shade_key: str,
     script_body: str,
+    markdown: str = "",
+    template: pathlib.Path = EDITORIAL_BASE_TEMPLATE,
 ) -> str:
-    shell = BASE_TEMPLATE.read_text(encoding="utf-8")
+    shell = template.read_text(encoding="utf-8")
     tokens = {
+        "{{MARKDOWN_JSON}}": json.dumps(
+            base64.b64encode(markdown.encode("utf-8")).decode("ascii")
+        ),
         "{{TITLE}}": html.escape(title),
         "{{TOPBAR_TITLE}}": html.escape(topbar_title),
         "{{TOPBAR_SUB}}": html.escape(topbar_sub),
@@ -337,6 +344,14 @@ def render_shell(
     for key, val in tokens.items():
         shell = shell.replace(key, val, 1)
     return shell
+
+
+def _html_chrome_style(html_text: str) -> str:
+    """Identify the document shell from its opening HTML element."""
+    opening = re.search(r"<html\b[^>]*>", html_text, re.IGNORECASE)
+    if opening and 'data-style="centrala"' in opening.group(0):
+        return "centrala"
+    return "mineral"
 
 
 def validate_html_content(html_text: str) -> dict[str, Any]:
@@ -354,9 +369,11 @@ def validate_html_content(html_text: str) -> dict[str, Any]:
     if leaked_latex:
         errors.append(f"Raw LaTeX leaked into rendered HTML: {leaked_latex}")
 
-    for shade in ("travertine", "limestone", "soft-graphite", "warm-charcoal"):
-        if f'data-shade="{shade}"' not in html_text:
-            errors.append(f"Missing required mineral shade: {shade}")
+    chrome = _html_chrome_style(html_text)
+    if chrome != "centrala":
+        for shade in ("travertine", "limestone", "soft-graphite", "warm-charcoal"):
+            if f'data-shade="{shade}"' not in html_text:
+                errors.append(f"Missing required mineral shade: {shade}")
 
     scripts = [
         body
@@ -440,7 +457,7 @@ ATLAS_EXTRA_CSS = """
     .dec-rec { font-size: 13px; color: var(--ink-2); background: var(--bg); border-left: 3px solid var(--accent); padding: 8px 11px; border-radius: 0 8px 8px 0; margin-bottom: 10px; }
     .dec-opts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
     .dec-opt { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; cursor: pointer; }
-    .dec-opt input { margin-top: 3px; accent-color: var(--teal); }
+    .dec-opt input { flex: 0 0 1rem; width: 1rem; height: 1rem; min-width: 1rem; margin-top: 3px; accent-color: var(--teal); }
     .band-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); margin-bottom: 18px; overflow: hidden; scroll-margin-top: 76px; }
     .band-card.state-approve { border-color: var(--teal-line); }
     .band-card.state-adjust { border-color: var(--accent-line); }
@@ -615,7 +632,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
     decisions = data.get("decisions") or []
     if decisions:
         nav_links.append(
-            f'<a class="nav-a" href="#decisions">Decyzje ({len(decisions)})</a>'
+            f'<a class="nav-a" href="#decisions">Przejrzyj decyzje ({len(decisions)})</a>'
         )
         dec_cards = []
         md += ["## Decyzje Foundera", ""]
@@ -641,10 +658,10 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             )
         md.append("")
         sections.append(
-            f'<section id="decisions"><div class="panel" style="margin-bottom:14px">'
+            f'<section id="decisions" aria-label="Formularz decyzji Foundera"><div class="panel" style="margin-bottom:14px">'
             f'<h2 class="sec-title">Decyzje Foundera ({len(decisions)})</h2>'
             f'<p class="sec-lead" style="margin:0">Wybierz lub skoryguj warianty i użyj przycisku eksportu na górze.</p>'
-            f'</div><div class="dec-grid">{"".join(dec_cards)}</div></section>'
+            f'</div><form class="dec-grid" aria-label="Decyzje Foundera">{"".join(dec_cards)}</form></section>'
         )
 
     nav_links.append(f'<a class="nav-a" href="#bands">Bandy ({len(bands)})</a>')
@@ -767,6 +784,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
       applyBands();
     """
 
+    markdown = "\n".join(md) + "\n"
     html_doc = render_shell(
         title=meta["title"],
         topbar_title=meta["title"],
@@ -783,8 +801,10 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         extra_css=ATLAS_EXTRA_CSS,
         shade_key=f"{storage_key}_shade",
         script_body=script_body,
+        markdown=markdown,
+        template=CENTRALA_BASE_TEMPLATE,
     )
-    return html_doc, "\n".join(md) + "\n"
+    return html_doc, markdown
 
 
 # ---------------------------------------------------------------------------
