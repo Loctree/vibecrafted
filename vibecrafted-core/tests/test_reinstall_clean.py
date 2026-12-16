@@ -704,8 +704,7 @@ def test_kill_plan_lineage_and_caller_tree(tmp_path: Path) -> None:
     ownership = manifest["ownership"]
     lineage = {r["pid"] for r in ownership["lineage_agents"]}
     # agents born under the Frame server; never the foreign claude, and never
-    # the live headless worker (201 rides under spared dispatcher 200 —
-    # decyzja Macieja 2026-10-10)
+    # the live headless worker under dispatcher 200.
     assert lineage == {121, 122, 132, 142}
     assert 400 not in lineage
     assert ownership["caller_ancestors"] == [4242]
@@ -952,7 +951,6 @@ def test_plan_names_install_and_native_resume(tmp_path: Path) -> None:
     assert agents["Shell"]["mode"] == "fresh-with-continuity"
     headless = plan["resurrect"]["headless"][0]
     # live headless run: spared by kill clean, so nothing to resume
-    # (decyzja Macieja 2026-10-10)
     assert headless["action"] == "left-running (live dispatcher spared)"
     assert headless["command"] is None
 

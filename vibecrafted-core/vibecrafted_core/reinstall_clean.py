@@ -20,8 +20,7 @@ Phases (each one leaves a durable receipt in the artifacts plane):
    under an owned process.  Every signal goes through the installer's
    birth+argv re-verification.  The persistent service is *stopped*, never
    uninstalled, so ``make install`` reconciles it back.  A LIVE headless
-   dispatcher run is spared with its whole subtree (decyzja Macieja
-   2026-10-10): the old generation stays on disk after an install, so the
+   dispatcher keeps its whole subtree. The old generation stays on disk, so the
    worker finishes untouched; only a dispatcher whose run meta is terminal
    or missing falls into the kill.
 3. INSTALL: ``make -C <checkout> install [RUNTIME_PACK=<pack>]``. Without a
@@ -537,8 +536,8 @@ def live_headless_dispatchers(
 ) -> dict[int, str]:
     """Dispatcher pids whose control-plane run is still live, mapped to run id.
 
-    Decyzja Macieja 2026-10-10: KILL CLEAN never takes a live headless worker
-    down mid-run.  The previous generation stays on disk after an install, so
+    Preserve live headless workers until their runs finish.
+    The previous generation stays on disk after an install, so
     the run finishes on the binaries it was born with.  Only a dispatcher
     whose run meta is terminal (or unreadable — an unprovable zombie) stays
     in the owned-census kill.
@@ -1460,8 +1459,7 @@ def _kill_snapshot(
     """Phase 2 as data.  The census never lists the caller's own ancestry, so a
     Frame server hosting the invoking pane is named here as *blocking*: only a
     detached executor can stop it.  ``spared_headless`` maps live headless
-    dispatcher pids to their run ids; their whole subtrees stay running
-    (decyzja Macieja 2026-10-10).
+    dispatcher pids to their run ids. Their whole subtrees stay running.
     """
     if ownership is None:
         return {"available": False, "reason": "process census is macOS-only in v1"}
@@ -1922,8 +1920,7 @@ def kill_clean(
 
     def _spared(pid: int) -> bool:
         # A live headless dispatcher and anything under it — including
-        # children forked after the snapshot — stays running (decyzja
-        # Macieja 2026-10-10).
+        # children forked after the snapshot — stays running.
         return pid in spared or bool(set(ancestors(table, pid)) & spared)
 
     lineage = [
