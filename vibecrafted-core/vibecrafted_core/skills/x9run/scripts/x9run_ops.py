@@ -1986,7 +1986,7 @@ def _coerce_tokscale_model_row(item: dict[str, Any]) -> dict[str, Any] | None:
         if (
             isinstance(raw_cost, (int, float))
             and not isinstance(raw_cost, bool)
-            and raw_cost > 0
+            and raw_cost >= 0
         ):
             pricing = "known"
         else:
@@ -1995,7 +1995,7 @@ def _coerce_tokscale_model_row(item: dict[str, Any]) -> dict[str, Any] | None:
     if (
         not isinstance(cost, (int, float))
         or isinstance(cost, bool)
-        or (isinstance(cost, (int, float)) and cost <= 0)
+        or (isinstance(cost, (int, float)) and cost < 0)
     ):
         cost = None
         pricing = "unknown"
@@ -2098,7 +2098,7 @@ def _coerce_tokscale_reading(raw: object) -> dict[str, Any] | None:
     if (
         isinstance(total_cost, (int, float))
         and not isinstance(total_cost, bool)
-        and total_cost > 0
+        and total_cost >= 0
     ):
         totals["pricing"] = "known"
         totals["cost"] = float(total_cost)
