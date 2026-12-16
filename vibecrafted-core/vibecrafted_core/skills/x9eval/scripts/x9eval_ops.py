@@ -6,11 +6,14 @@
 """x9eval_ops.py — Integrator & Worker CLI helper for the x9eval skill.
 
 Subcommands:
-  preflight     Verify repo baseline, plan frontmatter, band disjointness, and
-                COMPILE_EMBARGO grade (Grade A vs Grade B) before launching.
+  route         Evaluate and rank concrete agent:model[:effort] slots from live
+                provider quota/liveness telemetry, historical runtime_runs, W2
+                audit-wave survival, and Blind Eval rubric scorecards.
+  preflight     Verify repo baseline, plan frontmatter, band disjointness,
+                COMPILE_EMBARGO grade, and telemetry-driven model eligibility.
   watch-inbox   One-way megaphone waiter for workers: watches the run's durable
                 control-plane inbox (`vibecrafted message` / `x9run message`)
-                until an unacknowledged message arrives, then prints it and exits.
+                until an unacknowledged message arrives or the parent worker exits.
   warn-worker   Enforce the 1-strike fair warning ("upomnienie") policy: sends
                 a one-way megaphone message to a live run (or emits a resume
                 fallback for a stopped run) and refuses a 2nd warning on the
@@ -32,10 +35,13 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,11 +55,23 @@ from typing import Any
 def resolve_state_home(override: str | None = None) -> Path:
     if override:
         return Path(override).expanduser().resolve()
-    for env_key in ("X9RUN_HOME", "VIBECRAFTED_HOME"):
+    for env_key in ("X9RUN_HOME", "X9EVAL_HOME", "VIBECRAFTED_HOME"):
         val = os.environ.get(env_key, "").strip()
         if val:
             return Path(val).expanduser().resolve()
     return (Path.home() / ".vibecrafted").resolve()
+
+
+def _is_default_state_home(state_home: Path) -> bool:
+    for env_key in ("X9RUN_HOME", "X9EVAL_HOME", "VIBECRAFTED_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if (
+            val
+            and Path(val).expanduser().resolve()
+            != (Path.home() / ".vibecrafted").resolve()
+        ):
+            return False
+    return state_home.resolve() == (Path.home() / ".vibecrafted").resolve()
 
 
 def resolve_control_plane(state_home: Path) -> Path:
@@ -124,6 +142,25 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    # Treat unreaped zombie processes ('Z' / 'Z+') as dead so background
+    # helpers like watch-inbox release inherited pipes immediately on worker exit.
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            raw = proc_stat.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                state_tok = raw[rparen + 2 :].split(" ", 1)[0]
+                if state_tok.startswith("Z"):
+                    return False
+        except OSError:
+            pass
+    elif sys.platform != "win32":
+        rc, out, _ = _run_cmd(["ps", "-o", "state=", "-p", str(pid)], timeout=2)
+        if rc == 0 and out.strip().upper().startswith("Z"):
+            return False
+        if rc != 0 and not out.strip():
+            return False
     return True
 
 
@@ -146,15 +183,15 @@ _MINOR_EMBARGO_RE = re.compile(
 
 # Full forbidden compilation / typechecking / testing / execution commands.
 _MAJOR_EMBARGO_RE = re.compile(
-    r"(?:^|[;&|]\s*)(?:env\s+[^\s=]+=\S+\s+)*(?:"
+    r"(?:^|[;&|]\s+|[;&]{1,2}\s*|\|\|\s*)(?:env\s+[^\s=]+=\S+\s+)*(?:"
     r"swift\s+(?:build|test|run)\b"
     r"|swiftc\b"
     r"|xcodebuild\b"
     r"|cargo\s+(?:build|check|test|clippy|run|bench|doc)\b"
     r"|rustc\b"
     r"|uv\s+(?:run|sync)\b"
-    r"|pytest\b"
-    r"|mypy\b"
+    r"|pytest\b(?!\.)"
+    r"|mypy\b(?!\.)"
     r"|ruff\s+(?:check|format)\b"
     r"|bandit\b"
     r"|make\s+(?:verify|test|check|lint|typecheck|security|build|install)\b"
@@ -284,6 +321,12 @@ def _extract_executed_commands(transcript_path: Path) -> list[tuple[int, str]]:
     return unique
 
 
+_HEREDOC_BODY_RE = re.compile(
+    r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?[^\n]*\n.*?(?:\n\s*\1(?:\n|$)|\Z)",
+    re.DOTALL,
+)
+
+
 def scan_embargo_commands(transcript_path: Path) -> list[CommandMatch]:
     hits: list[CommandMatch] = []
     for line_no, cmd in _extract_executed_commands(transcript_path):
@@ -292,9 +335,11 @@ def scan_embargo_commands(transcript_path: Path) -> list[CommandMatch]:
             continue
         if "message" in cmd and ("--receive" in cmd or "--ack" in cmd):
             continue
-        if _MAJOR_EMBARGO_RE.search(cmd):
+        # Strip literal heredoc payloads so file contents written via cat <<EOF never match commands.
+        shell_part = _HEREDOC_BODY_RE.sub("", cmd)
+        if _MAJOR_EMBARGO_RE.search(shell_part):
             hits.append(CommandMatch("major", cmd[:240], line_no))
-        elif _MINOR_EMBARGO_RE.search(cmd):
+        elif _MINOR_EMBARGO_RE.search(shell_part):
             hits.append(CommandMatch("minor", cmd[:240], line_no))
     return hits
 
@@ -434,6 +479,42 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         for path, owners in overlaps.items():
             errors.append(f"band_ownership_overlap:{path} -> {', '.join(owners)}")
 
+    telemetry_routing: dict[str, Any] | None = None
+    explicit_selection = str(getattr(args, "selection", "") or "").strip()
+    strict_telemetry = bool(getattr(args, "strict_telemetry", False))
+    telemetry_snapshot = str(getattr(args, "telemetry_snapshot", "") or "").strip()
+    if (
+        explicit_selection
+        or strict_telemetry
+        or telemetry_snapshot
+        or getattr(args, "config", "")
+        or os.environ.get("X9RUN_TELEMETRY_FILE")
+        or os.environ.get("X9EVAL_TELEMETRY_FILE")
+    ):
+        telemetry_routing = evaluate_model_routing(
+            selection=explicit_selection or None,
+            config_path=str(getattr(args, "config", "") or "") or None,
+            repo=str(repo) if repo.is_dir() else None,
+            state_home=getattr(args, "state_home", None),
+            telemetry_snapshot=telemetry_snapshot or None,
+            capabilities_file=str(getattr(args, "capabilities_file", "") or "") or None,
+            audit_inputs=list(getattr(args, "audit_inputs", None) or ()),
+            eval_inputs=list(getattr(args, "eval_inputs", None) or ()),
+        )
+        for slot_row in telemetry_routing.get("slots") or []:
+            slot_id = slot_row["slot"]
+            reasons = ",".join(slot_row.get("reasons") or [])
+            repl = (slot_row.get("replacement") or {}).get("slot")
+            hint = f" -> reroute:{repl}" if repl else ""
+            if slot_row["status"] == "blocked":
+                msg = f"telemetry_slot_blocked:{slot_id} ({reasons}){hint}"
+                if explicit_selection or strict_telemetry:
+                    errors.append(msg)
+                else:
+                    warnings.append(msg)
+            elif slot_row["status"] == "demoted":
+                warnings.append(f"telemetry_slot_demoted:{slot_id} ({reasons}){hint}")
+
     payload: dict[str, Any] = {
         "schema": "x9eval.preflight.v1",
         "checked_at": _now_iso(),
@@ -448,6 +529,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         "runner_cli": resolve_runner_cli(),
         "plans": plan_reports,
         "ownership_overlaps": overlaps,
+        "telemetry_routing": telemetry_routing,
         "errors": errors,
         "warnings": warnings,
         "ready": len(errors) == 0,
@@ -486,6 +568,19 @@ def _unacked_messages_for_run(messages_dir: Path, run_id: str) -> list[dict[str,
     )
 
 
+_TERMINAL_RUN_STATES = frozenset(
+    {
+        "completed",
+        "failed",
+        "cancelled",
+        "timed_out",
+        "stopped",
+        "report_validated",
+        "closed",
+    }
+)
+
+
 def cmd_watch_inbox(args: argparse.Namespace) -> int:
     run_id = (
         args.run_id
@@ -501,14 +596,17 @@ def cmd_watch_inbox(args: argparse.Namespace) -> int:
         return 1
 
     state_home = resolve_state_home(args.state_home)
+    runs_dir = resolve_runs_dir(state_home, getattr(args, "runs_dir", None))
     messages_dir = resolve_messages_dir(state_home, args.messages_dir)
+    meta_path = runs_dir / run_id / "meta.json"
     runner = resolve_runner_cli()
-    interval = max(0.1, float(args.interval))
-    deadline = (
-        time.monotonic() + float(args.timeout)
-        if args.timeout and args.timeout > 0
-        else None
-    )
+    interval = max(0.05, float(args.interval))
+    timeout_val = float(args.timeout) if args.timeout is not None else 1800.0
+    deadline = time.monotonic() + timeout_val if timeout_val > 0 else None
+
+    initial_ppid = os.getppid()
+    started_mono = time.monotonic()
+    parent_survived_grace = False
 
     while True:
         msgs = _unacked_messages_for_run(messages_dir, run_id)
@@ -550,6 +648,46 @@ def cmd_watch_inbox(args: argparse.Namespace) -> int:
             return 0
 
         if args.host_pid and not _pid_alive(int(args.host_pid)):
+            return 0
+
+        # Auto-exit immediately when the owning worker terminates so inherited
+        # stdout/stderr pipes never wedge vibecrafted_core's headless dispatcher.
+        cur_ppid = os.getppid()
+        if (
+            not parent_survived_grace
+            and (time.monotonic() - started_mono) >= 1.0
+            and initial_ppid > 1
+            and cur_ppid == initial_ppid
+            and _pid_alive(initial_ppid)
+        ):
+            parent_survived_grace = True
+
+        if meta_path.is_file():
+            meta = _read_json(meta_path)
+            run_status = str(meta.get("status") or meta.get("state") or "").lower()
+            if run_status in _TERMINAL_RUN_STATES:
+                return 0
+            worker_pid = int(meta.get("worker_pid") or 0)
+            if worker_pid > 0 and not _pid_alive(worker_pid):
+                return 0
+            if (
+                worker_pid <= 0
+                and initial_ppid > 1
+                and (
+                    cur_ppid != initial_ppid
+                    or cur_ppid == 1
+                    or not _pid_alive(initial_ppid)
+                )
+            ):
+                return 0
+        elif initial_ppid > 1 and (
+            cur_ppid != initial_ppid or cur_ppid == 1 or not _pid_alive(initial_ppid)
+        ):
+            return 0
+
+        if parent_survived_grace and (
+            cur_ppid != initial_ppid or cur_ppid == 1 or not _pid_alive(initial_ppid)
+        ):
             return 0
 
         if deadline is not None and time.monotonic() >= deadline:
@@ -1142,6 +1280,1166 @@ def cmd_cleanup_wave(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand 6: route / telemetry-route (Telemetry-Driven Model Routing Policy)
+# ---------------------------------------------------------------------------
+
+MODEL_ROUTING_SCHEMA = "vibecrafted.model-routing.v1"
+
+_OMP_PROVIDER_BY_AGENT: dict[str, str] = {
+    "claude": "anthropic",
+    "codex": "openai-codex",
+    "agy": "google-antigravity",
+    "cursor": "cursor",
+    "grok": "zai",
+    "kimi": "kimi-code",
+    "copilot": "github-copilot",
+}
+
+_FALLBACK_CATALOG: dict[str, Any] = {
+    "defaults": {"fleets": "claude,codex,agy"},
+    "agents": {
+        "claude": {
+            "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+        },
+        "codex": {"models": ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"]},
+        "agy": {
+            "models": [
+                "gemini-4-neon-high",
+                "gemini-4-carbon-high",
+                "gemini-4-hydrogen-high",
+            ]
+        },
+    },
+    "fleets": {
+        "student": {
+            "slots": [
+                "claude:claude-haiku-5-5",
+                "codex:gpt-6.1-terra",
+                "agy:gemini-4-hydrogen-high",
+            ]
+        },
+        "absolwent": {
+            "slots": [
+                "claude:claude-sonnet-5-5",
+                "codex:gpt-6.2-sol",
+                "agy:gemini-4-carbon-high",
+            ]
+        },
+        "magister": {
+            "slots": [
+                "claude:claude-sonnet-5-5:high",
+                "codex:gpt-6.2-sol:high",
+                "agy:gemini-4-neon-high",
+            ]
+        },
+        "doktor": {
+            "slots": [
+                "claude:claude-opus-5-5",
+                "codex:gpt-6.2-astra:high",
+                "agy:gemini-4-neon-high",
+                "grok:grok-4.7:high",
+            ]
+        },
+        "profesor": {
+            "slots": [
+                "claude:claude-opus-5-5:high",
+                "codex:gpt-6.2-astra:high",
+                "agy:gemini-4-neon-high",
+                "grok:grok-4.7:high",
+            ]
+        },
+        "x3": {
+            "slots": [
+                "claude:claude-opus-5-5:high",
+                "codex:gpt-6.2-astra:high",
+                "agy:gemini-4-neon-high",
+            ]
+        },
+        "x6": {
+            "slots": [
+                "claude:claude-opus-5-5",
+                "claude:claude-sonnet-5-5",
+                "codex:gpt-6.2-astra",
+                "codex:gpt-6.2-sol",
+                "agy:gemini-4-neon-high",
+                "agy:gemini-4-carbon-high",
+            ]
+        },
+        "x9": {"slots": ["claude", "codex", "agy"]},
+        "xai": {
+            "slots": [
+                "grok:grok-4.7:xhigh",
+                "cursor:cursor-grok-4.6-high-fast",
+                "cursor:composer-2.5",
+            ]
+        },
+        "x12": {"slots": ["claude", "codex", "agy", "xai"]},
+    },
+}
+
+_QUOTA_ERROR_MARKERS = (
+    "quota",
+    "429",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "exhausted",
+    "credit balance",
+    "usage limit",
+    "model_not_available",
+    "model not found",
+    "unknown model",
+    "not entitled",
+    "entitlement",
+    "access denied for model",
+)
+
+
+def _is_aux_credit_window(win: dict[str, Any]) -> bool:
+    text = f"{win.get('id') or ''} {win.get('label') or ''}".lower()
+    if any(tok in text for tok in ("prepaid", "extra usage", ":extra", "extra credit")):
+        return True
+    return (win.get("window_minutes") or 0) <= 0 and win.get("resets_at") is None
+
+
+def _slot_string(agent: str, model: str, effort: str = "") -> str:
+    return f"{agent}:{model}:{effort}" if effort else f"{agent}:{model}"
+
+
+def _parse_slot_spec(spec: str, source: str = "selection") -> dict[str, str]:
+    parts = [p.strip() for p in spec.split(":")]
+    if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+        raise ValueError(f"Expected agent:model[:effort] in {source}, got {spec!r}")
+    return {
+        "agent": parts[0],
+        "model": parts[1],
+        "effort": parts[2] if len(parts) == 3 else "",
+        "source": source,
+    }
+
+
+def _resolve_routing_config(
+    explicit_config: str | None, *, allow_user_config: bool
+) -> tuple[dict[str, Any], str]:
+    skill_root = Path(__file__).resolve().parents[1]
+    candidates: list[Path] = []
+    override = (
+        explicit_config
+        or os.environ.get("X9RUN_CONFIG")
+        or os.environ.get("X9EVAL_CONFIG")
+    )
+    if override:
+        candidates.append(Path(override).expanduser().resolve())
+    else:
+        if allow_user_config:
+            for uc in (
+                Path.home() / ".config/x9run/config.toml",
+                Path.home() / ".config/x9run/x9eval.toml",
+            ):
+                if uc.is_file():
+                    candidates.append(uc.resolve())
+        for shipped in (
+            skill_root / "config.default.toml",
+            skill_root.parent / "x9run" / "config.default.toml",
+        ):
+            if shipped.is_file():
+                candidates.append(shipped.resolve())
+                break
+
+    for path in candidates:
+        try:
+            return tomllib.loads(path.read_text(encoding="utf-8")), str(path)
+        except (OSError, ValueError):
+            continue
+    return _FALLBACK_CATALOG, "builtin:fallback"
+
+
+def _expand_catalog_selection(
+    cfg: dict[str, Any], selection: str | None
+) -> list[dict[str, str]]:
+    defaults = cfg.get("defaults") if isinstance(cfg.get("defaults"), dict) else {}
+    raw_sel = (selection or str(defaults.get("fleets") or "claude,codex,agy")).strip()
+    agents_tbl = cfg.get("agents") if isinstance(cfg.get("agents"), dict) else {}
+    fleets_tbl = cfg.get("fleets") if isinstance(cfg.get("fleets"), dict) else {}
+    fallback_fleets = _FALLBACK_CATALOG["fleets"]
+    fallback_agents = _FALLBACK_CATALOG["agents"]
+
+    resolved: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(slot: dict[str, str]) -> None:
+        key = (slot["agent"], slot["model"], slot["effort"])
+        if key not in seen:
+            seen.add(key)
+            resolved.append(slot)
+
+    def _walk(token: str, source: str, ancestors: tuple[str, ...] = ()) -> None:
+        tok = token.strip()
+        if not tok:
+            return
+        if ":" in tok:
+            _add(_parse_slot_spec(tok, source))
+            return
+        fleet_entry = fleets_tbl.get(tok) or fallback_fleets.get(tok)
+        if isinstance(fleet_entry, dict) and isinstance(fleet_entry.get("slots"), list):
+            if tok in ancestors:
+                return
+            for idx, member in enumerate(fleet_entry["slots"], 1):
+                _walk(str(member), f"{source}->{tok}[{idx}]", (*ancestors, tok))
+            return
+        agent_entry = agents_tbl.get(tok) or fallback_agents.get(tok)
+        if isinstance(agent_entry, dict) and isinstance(
+            agent_entry.get("models"), list
+        ):
+            for idx, mod in enumerate(agent_entry["models"], 1):
+                _add(_parse_slot_spec(f"{tok}:{mod}", f"{source}->{tok}[{idx}]"))
+            return
+        raise ValueError(f"Unknown tier, fleet, or agent {tok!r} in routing selection")
+
+    for idx, part in enumerate(raw_sel.split(","), 1):
+        _walk(part, f"selection[{idx}]")
+    return resolved
+
+
+def _collect_all_catalog_candidates(cfg: dict[str, Any]) -> list[dict[str, str]]:
+    pool: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _push(spec: str, src: str) -> None:
+        try:
+            parsed = _parse_slot_spec(spec, src)
+        except ValueError:
+            return
+        key = (parsed["agent"], parsed["model"], parsed["effort"])
+        if key not in seen:
+            seen.add(key)
+            pool.append(parsed)
+
+    for tbl, is_fleet in (
+        (cfg.get("agents"), False),
+        (_FALLBACK_CATALOG["agents"], False),
+        (cfg.get("fleets"), True),
+        (_FALLBACK_CATALOG["fleets"], True),
+    ):
+        if not isinstance(tbl, dict):
+            continue
+        for name, body in tbl.items():
+            if not isinstance(body, dict):
+                continue
+            if not is_fleet:
+                for mod in body.get("models") or []:
+                    _push(f"{name}:{mod}", f"catalog:{name}")
+            else:
+                for member in body.get("slots") or []:
+                    if ":" in str(member):
+                        _push(str(member), f"fleet:{name}")
+    return pool
+
+
+def _read_omp_windows_from_sqlite(
+    db_path: Path, now_s: float
+) -> dict[str, list[dict[str, Any]]]:
+    """Read latest per-(provider, limit_id) quota windows from ~/.omp/agent/agent.db."""
+    by_provider: dict[str, list[dict[str, Any]]] = {}
+    if not db_path.is_file():
+        return by_provider
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+    except sqlite3.Error:
+        return by_provider
+    try:
+        rows = conn.execute(
+            """
+            SELECT h.provider, h.limit_id, h.label, h.window_label,
+                   h.used_fraction, h.resets_at, h.recorded_at
+            FROM usage_history h
+            INNER JOIN (
+                SELECT provider, account_key, limit_id, MAX(recorded_at) AS max_rec
+                FROM usage_history
+                WHERE used_fraction IS NOT NULL
+                GROUP BY provider, account_key, limit_id
+            ) latest
+              ON h.provider = latest.provider
+             AND h.account_key = latest.account_key
+             AND h.limit_id = latest.limit_id
+             AND h.recorded_at = latest.max_rec
+            ORDER BY h.recorded_at DESC
+            """
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    finally:
+        conn.close()
+
+    for provider, limit_id, label, win_label, used_frac, resets_raw, rec_ms in rows:
+        if used_frac is None:
+            continue
+        used = max(0.0, min(1.0, float(used_frac)))
+        rec_s = (
+            float(rec_ms) / 1000.0
+            if rec_ms and rec_ms > 10_000_000_000
+            else float(rec_ms or 0)
+        )
+        resets_s: float | None = None
+        if isinstance(resets_raw, (int, float)) and resets_raw > 0:
+            resets_s = (
+                float(resets_raw) / 1000.0
+                if resets_raw > 10_000_000_000
+                else float(resets_raw)
+            )
+        age_s = max(0.0, now_s - rec_s) if rec_s > 0 else 999_999.0
+        stale = age_s > 6 * 3600 or (resets_s is not None and resets_s <= now_s)
+        w_min = (
+            60
+            if any(
+                t in str(win_label or label or "").lower()
+                for t in ("hour", "min", "5h", "300m", "day", "week", "7d")
+            )
+            else 0
+        )
+        by_provider.setdefault(str(provider).lower(), []).append(
+            {
+                "id": str(limit_id or label or "quota"),
+                "label": f"{label or ''} {win_label or ''}".strip()
+                or str(limit_id or "quota"),
+                "used_ratio": round(used, 4),
+                "remaining_ratio": round(max(0.0, 1.0 - used), 4),
+                "window_minutes": w_min,
+                "resets_at": resets_s,
+                "stale": stale,
+            }
+        )
+    return by_provider
+
+
+def _summarize_windows(windows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    valid = [
+        w
+        for w in windows
+        if isinstance(w, dict) and w.get("remaining_ratio") is not None
+    ]
+    if not valid:
+        return None
+    fresh = [w for w in valid if not w.get("stale")]
+    all_stale = not fresh
+    pool = fresh if fresh else valid
+    primary = [w for w in pool if not _is_aux_credit_window(w)]
+    eval_pool = primary if primary else pool
+    tightest = min(eval_pool, key=lambda w: float(w.get("remaining_ratio", 1.0)))
+    rem = max(0.0, min(1.0, float(tightest.get("remaining_ratio", 1.0))))
+    return {
+        "remaining_ratio": round(rem, 4),
+        "stale": all_stale,
+        "window_id": str(tightest.get("id") or tightest.get("label") or "quota"),
+        "resets_at": tightest.get("resets_at"),
+        "burn_rate_pct_per_hour": tightest.get("burn_rate_pct_per_hour"),
+    }
+
+
+def _collect_capabilities_map(
+    capabilities_file: str | None, *, default_home: bool
+) -> tuple[dict[str, dict[str, Any]], str]:
+    cap_path = (
+        capabilities_file
+        or os.environ.get("X9RUN_CAPABILITIES_FILE")
+        or os.environ.get("X9EVAL_CAPABILITIES_FILE")
+    )
+    if cap_path:
+        raw = _read_json(Path(cap_path).expanduser())
+        provs = raw.get("providers")
+        if isinstance(provs, dict):
+            return provs, f"file:{cap_path}"
+    if default_home:
+        rc, out, _ = _run_cmd(["vibecrafted", "capabilities", "--json"], timeout=5)
+        if rc == 0:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed.get("providers"), dict):
+                    return parsed["providers"], "cli:vibecrafted capabilities"
+            except json.JSONDecodeError:
+                pass
+    binary_map = {
+        "claude": "claude",
+        "codex": "codex",
+        "agy": "agy",
+        "grok": "grok",
+        "cursor": "agent",
+        "kimi": "kimi",
+        "copilot": "copilot",
+        "junie": "junie",
+        "omp": "omp",
+    }
+    provs: dict[str, dict[str, Any]] = {}
+    for agent, binary in binary_map.items():
+        avail = (
+            True
+            if not default_home
+            else bool(shutil.which(binary) or shutil.which(agent))
+        )
+        provs[agent] = {"available": avail}
+    return provs, "isolated_default" if not default_home else "which_probe"
+
+
+def _collect_run_and_audit_history(
+    *,
+    state_home: Path,
+    repo: str | None,
+    snapshot_data: dict[str, Any],
+    audit_inputs: Sequence[str],
+    eval_inputs: Sequence[str],
+) -> tuple[dict[tuple[str, str], dict[str, Any]], list[str]]:
+    stats: dict[tuple[str, str], dict[str, Any]] = {}
+    sources: list[str] = []
+
+    def _bucket(agent: str, model: str) -> dict[str, Any]:
+        key = (agent.strip().lower(), model.strip())
+        return stats.setdefault(
+            key,
+            {
+                "total_runs": 0,
+                "completed_runs": 0,
+                "failed_runs": 0,
+                "consecutive_quota_failures": 0,
+                "last_quota_failure_reason": "",
+                "audited_runs": 0,
+                "w2_eligible_runs": 0,
+                "embargo_disqualifications": 0,
+                "minor_warnings": 0,
+                "w2_cherry_survived": 0,
+                "w3_compile_passes": 0,
+                "w3_compile_failures": 0,
+                "eval_scores": [],
+                "eval_passes": 0,
+                "eval_fails": 0,
+            },
+        )
+
+    # 1. Runtime runs ledger (newest first so we can count consecutive recent quota/lock failures)
+    run_records: list[dict[str, Any]] = []
+    if isinstance(snapshot_data.get("runs"), list):
+        run_records.extend(r for r in snapshot_data["runs"] if isinstance(r, dict))
+        sources.append("snapshot:runs")
+
+    runs_dir = resolve_runs_dir(state_home)
+    if runs_dir.is_dir():
+        meta_files = sorted(
+            runs_dir.glob("*/meta.json"),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        )[:250]
+        if meta_files:
+            sources.append(f"runtime_runs:{len(meta_files)}")
+        for mp in meta_files:
+            run_records.append(_read_json(mp))
+
+    streak_open: set[tuple[str, str]] = set()
+    streak_closed: set[tuple[str, str]] = set()
+    for rec in run_records:
+        agent = str(rec.get("agent") or rec.get("provider") or "").strip().lower()
+        model = str(
+            rec.get("model_effective")
+            or rec.get("model_requested")
+            or rec.get("model")
+            or ""
+        ).strip()
+        if not agent or not model:
+            continue
+        status = str(rec.get("status") or rec.get("state") or "").strip().lower()
+        if status in {"running", "queued", "starting", "pending", ""}:
+            continue
+        b = _bucket(agent, model)
+        b["total_runs"] += 1
+        key = (agent, model)
+        if status in {"completed", "report_validated", "closed", "succeeded"}:
+            b["completed_runs"] += 1
+            streak_closed.add(key)
+        elif status in {"failed", "blocked", "timed_out", "cancelled", "error"}:
+            b["failed_runs"] += 1
+            failure_obj = rec.get("failure")
+            failure_txt = (
+                json.dumps(failure_obj, ensure_ascii=False)
+                if isinstance(failure_obj, dict)
+                else str(failure_obj or "")
+            )
+            err_blob = " ".join(
+                [
+                    failure_txt,
+                    *(
+                        str(rec.get(k) or "")
+                        for k in (
+                            "failure_reason",
+                            "failure_kind",
+                            "error",
+                            "reason",
+                            "stderr_tail",
+                            "exit_reason",
+                            "terminal_reason",
+                            "settlement_reason",
+                        )
+                    ),
+                ]
+            ).lower()
+            is_quota_or_model_err = any(m in err_blob for m in _QUOTA_ERROR_MARKERS)
+            if key not in streak_closed:
+                if is_quota_or_model_err:
+                    streak_open.add(key)
+                    b["consecutive_quota_failures"] += 1
+                    if not b["last_quota_failure_reason"]:
+                        b["last_quota_failure_reason"] = str(
+                            rec.get("failure_reason")
+                            or rec.get("error")
+                            or "quota_or_model_failure"
+                        )[:80]
+                else:
+                    streak_closed.add(key)
+
+    # 2. Wave audit JSONs (W2 eligibility, embargo strikes, cherry-pick survival, W3 compile)
+    audit_paths: list[Path] = [
+        Path(p).expanduser().resolve()
+        for p in audit_inputs
+        if p and Path(p).expanduser().is_file()
+    ]
+    artifacts_root = state_home / "artifacts"
+    if not audit_paths and artifacts_root.is_dir():
+        found_audits = sorted(
+            artifacts_root.glob("*/*/2026_*/*/*audit*.json"),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        )[:30]
+        audit_paths.extend(found_audits)
+
+    audit_payloads: list[dict[str, Any]] = []
+    if isinstance(snapshot_data.get("audits"), list):
+        audit_payloads.extend(a for a in snapshot_data["audits"] if isinstance(a, dict))
+        sources.append("snapshot:audits")
+    for ap in audit_paths:
+        data = _read_json(ap)
+        if data.get("schema") == "x9eval.wave-audit.v1" or isinstance(
+            data.get("runs"), list
+        ):
+            audit_payloads.append(data)
+    if audit_paths and audit_payloads:
+        sources.append(f"wave_audits:{len(audit_payloads)}")
+
+    repo_path = (
+        Path(repo).expanduser().resolve()
+        if repo and Path(repo).expanduser().is_dir()
+        else None
+    )
+    cherry_checks = 0
+    seen_audit_run_ids: set[str] = set()
+    for aud in audit_payloads:
+        base_sha = str(aud.get("base_sha") or "")
+        for row in aud.get("runs") or []:
+            if not isinstance(row, dict):
+                continue
+            rid = str(row.get("run_id") or "").strip()
+            if rid:
+                if rid in seen_audit_run_ids:
+                    continue
+                seen_audit_run_ids.add(rid)
+            agent = str(row.get("agent") or "").strip().lower()
+            model = str(row.get("model") or "").strip()
+            if not agent or not model:
+                continue
+            b = _bucket(agent, model)
+            b["audited_runs"] += 1
+            is_w2_eligible = bool(
+                row.get("eligible_for_selection") is True
+                or row.get("eligible_for_w2") is True
+            )
+            if is_w2_eligible:
+                b["w2_eligible_runs"] += 1
+            verdict = str(row.get("embargo_verdict") or "")
+            raw_hits = row.get("embargo_hits")
+            if isinstance(raw_hits, list):
+                has_real_major_cmd = False
+                for h in raw_hits:
+                    if isinstance(h, dict) and h.get("severity") == "major":
+                        cmd_txt = _HEREDOC_BODY_RE.sub("", str(h.get("command") or ""))
+                        if _MAJOR_EMBARGO_RE.search(cmd_txt):
+                            has_real_major_cmd = True
+                            break
+                if has_real_major_cmd:
+                    b["embargo_disqualifications"] += 1
+            elif verdict.startswith("disqualified"):
+                b["embargo_disqualifications"] += 1
+            b["minor_warnings"] += int(
+                row.get("warnings_issued") or row.get("minor_violation_count") or 0
+            )
+            if row.get("survived_w2") is True:
+                b["w2_cherry_survived"] += 1
+            elif repo_path is not None and cherry_checks < 16 and is_w2_eligible:
+                wt = (
+                    row.get("worktree") if isinstance(row.get("worktree"), dict) else {}
+                )
+                head_sha = str(wt.get("head_sha") or "")
+                row_base = str(
+                    row.get("baseline_sha") or row.get("base_sha") or base_sha
+                )
+                if head_sha and row_base:
+                    cherry_checks += 1
+                    rc_c, out_c, _ = _run_cmd(
+                        ["git", "cherry", "HEAD", head_sha, row_base],
+                        cwd=repo_path,
+                        timeout=4,
+                    )
+                    if rc_c == 0 and any(
+                        ln.startswith("- ") for ln in out_c.splitlines()
+                    ):
+                        b["w2_cherry_survived"] += 1
+            if row.get("w3_compile_passed") is True:
+                b["w3_compile_passes"] += 1
+            elif row.get("w3_compile_passed") is False:
+                b["w3_compile_failures"] += 1
+
+    # 3. Blind Eval rubric scorecards
+    eval_paths: list[Path] = [
+        Path(p).expanduser().resolve()
+        for p in eval_inputs
+        if p and Path(p).expanduser().is_file()
+    ]
+    if not eval_paths and artifacts_root.is_dir():
+        eval_paths.extend(
+            sorted(
+                artifacts_root.glob("*/*/2026_*/*/*eval*.json"),
+                key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                reverse=True,
+            )[:25]
+        )
+    eval_payloads: list[dict[str, Any]] = []
+    if isinstance(snapshot_data.get("evals"), list):
+        eval_payloads.extend(e for e in snapshot_data["evals"] if isinstance(e, dict))
+        sources.append("snapshot:evals")
+    for ep in eval_paths:
+        edata = _read_json(ep)
+        if isinstance(edata.get("candidates"), list):
+            eval_payloads.append(edata)
+    if eval_paths and eval_payloads:
+        sources.append(f"eval_scorecards:{len(eval_payloads)}")
+
+    for ev in eval_payloads:
+        for cand in ev.get("candidates") or []:
+            if not isinstance(cand, dict):
+                continue
+            agent = str(cand.get("agent") or cand.get("provider") or "").strip().lower()
+            model = str(cand.get("model") or "").strip()
+            if not agent or not model:
+                continue
+            b = _bucket(agent, model)
+            if isinstance(cand.get("mean_score"), (int, float)):
+                b["eval_scores"].append(float(cand["mean_score"]))
+            elif isinstance(cand.get("scores"), dict) and cand["scores"]:
+                vals = [
+                    float(v)
+                    for v in cand["scores"].values()
+                    if isinstance(v, (int, float))
+                ]
+                if vals:
+                    b["eval_scores"].append(sum(vals) / len(vals))
+            verdict = str(cand.get("verdict") or cand.get("status") or "").lower()
+            if verdict in {"pass", "passed", "winner", "accepted"}:
+                b["eval_passes"] += 1
+            elif verdict in {"fail", "failed", "rejected", "disqualified"}:
+                b["eval_fails"] += 1
+
+    return stats, sources
+
+
+def evaluate_model_routing(
+    *,
+    selection: str | None = None,
+    slots: Sequence[dict[str, str]] | None = None,
+    config_path: str | None = None,
+    repo: str | None = None,
+    state_home: str | Path | None = None,
+    telemetry_snapshot: str | Path | None = None,
+    quota_board: dict[str, Any] | None = None,
+    capabilities_file: str | None = None,
+    audit_inputs: Sequence[str] | None = None,
+    eval_inputs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Compute telemetry-backed eligibility, ranking, and replacements for model slots."""
+    now_s = datetime.now(UTC).timestamp()
+    resolved_home = resolve_state_home(str(state_home) if state_home else None)
+    default_home = _is_default_state_home(resolved_home)
+
+    cfg, resolved_cfg_path = _resolve_routing_config(
+        config_path, allow_user_config=default_home
+    )
+    target_slots = (
+        [dict(s) for s in slots]
+        if slots is not None
+        else _expand_catalog_selection(cfg, selection)
+    )
+    catalog_pool = _collect_all_catalog_candidates(cfg)
+
+    snap_file = (
+        str(telemetry_snapshot)
+        if telemetry_snapshot
+        else (
+            os.environ.get("X9RUN_TELEMETRY_FILE")
+            or os.environ.get("X9EVAL_TELEMETRY_FILE")
+            or ""
+        )
+    ).strip()
+    snapshot_data = _read_json(Path(snap_file).expanduser()) if snap_file else {}
+
+    evidence_sources: list[str] = []
+    if snap_file and snapshot_data:
+        evidence_sources.append(f"telemetry_snapshot:{snap_file}")
+
+    providers_cap, cap_source = _collect_capabilities_map(
+        capabilities_file, default_home=default_home
+    )
+    evidence_sources.append(f"capabilities:{cap_source}")
+
+    # Collect provider & sub-provider quota windows
+    agent_quota: dict[str, dict[str, Any]] = {}
+    subprovider_quota: dict[str, dict[str, Any]] = {}
+    model_quota: dict[str, dict[str, Any]] = {}
+
+    # Snapshot overrides / board
+    raw_agents = snapshot_data.get("agents") or (
+        quota_board.get("agents") if isinstance(quota_board, dict) else None
+    )
+    if isinstance(raw_agents, list):
+        evidence_sources.append("quota_board:agents")
+        for row in raw_agents:
+            if not isinstance(row, dict):
+                continue
+            aid = str(row.get("id") or row.get("agent") or "").strip().lower()
+            bars = row.get("bars") if isinstance(row.get("bars"), list) else []
+            windows = [
+                {
+                    "id": b.get("id"),
+                    "label": b.get("label"),
+                    "remaining_ratio": b.get("remaining_ratio"),
+                    "window_minutes": b.get("window_minutes"),
+                    "resets_at": b.get("resets_at"),
+                    "stale": bool(b.get("stale")),
+                }
+                for b in bars
+                if isinstance(b, dict) and b.get("remaining_ratio") is not None
+            ]
+            summary = _summarize_windows(windows)
+            if aid and summary:
+                agent_quota[aid] = summary
+
+    if isinstance(snapshot_data.get("providers"), dict):
+        for k, v in snapshot_data["providers"].items():
+            if isinstance(v, dict) and v.get("remaining_ratio") is not None:
+                agent_quota[str(k).lower()] = {
+                    "remaining_ratio": float(v["remaining_ratio"]),
+                    "stale": bool(v.get("stale", False)),
+                    "window_id": str(v.get("window_id") or k),
+                    "resets_at": v.get("resets_at"),
+                    "burn_rate_pct_per_hour": v.get("burn_rate_pct_per_hour"),
+                }
+
+    for key_name, dest in (
+        ("subproviders", subprovider_quota),
+        ("models", model_quota),
+    ):
+        block = snapshot_data.get(key_name)
+        if isinstance(block, dict):
+            for k, v in block.items():
+                if isinstance(v, dict) and v.get("remaining_ratio") is not None:
+                    dest[str(k).lower()] = {
+                        "remaining_ratio": float(v["remaining_ratio"]),
+                        "stale": bool(v.get("stale", False)),
+                        "window_id": str(v.get("window_id") or k),
+                        "resets_at": v.get("resets_at"),
+                        "burn_rate_pct_per_hour": v.get("burn_rate_pct_per_hour"),
+                    }
+
+    # Local ~/.vibecrafted/telemetry/*/quota.json files
+    telemetry_dir = resolved_home / "telemetry"
+    if telemetry_dir.is_dir():
+        for qfile in sorted(telemetry_dir.glob("*/quota.json")):
+            aid = qfile.parent.name.lower()
+            qraw = _read_json(qfile)
+            qblock = qraw.get("quota") if isinstance(qraw.get("quota"), dict) else {}
+            wins = (
+                qblock.get("windows") if isinstance(qblock.get("windows"), list) else []
+            )
+            for w in wins:
+                if not isinstance(w, dict):
+                    continue
+                wid = f"{w.get('id') or ''} {w.get('label') or ''}".lower()
+                if "fable" in wid and w.get("remaining_ratio") is not None:
+                    model_quota["claude:fable"] = {
+                        "remaining_ratio": float(w["remaining_ratio"]),
+                        "stale": bool(w.get("stale", False)),
+                        "window_id": str(w.get("id") or "claude:fable"),
+                        "resets_at": w.get("resets_at"),
+                        "burn_rate_pct_per_hour": w.get("burn_rate_pct_per_hour"),
+                    }
+            if aid not in agent_quota or agent_quota[aid].get("stale"):
+                summary = _summarize_windows(wins)
+                if summary and (aid not in agent_quota or not summary["stale"]):
+                    agent_quota[aid] = summary
+                    if f"telemetry_dir:{telemetry_dir}" not in evidence_sources:
+                        evidence_sources.append(f"telemetry_dir:{telemetry_dir}")
+
+    # Local OMP usage_history SQLite DB (provider + sub-provider pools like muse-code / cursor)
+    omp_env = os.environ.get("VIBECRAFTED_OMP_AGENT_DB", "").strip()
+    omp_db = (
+        Path(omp_env).expanduser()
+        if omp_env
+        else ((Path.home() / ".omp/agent/agent.db") if default_home else None)
+    )
+    if omp_db is not None and omp_db.is_file():
+        omp_windows = _read_omp_windows_from_sqlite(omp_db, now_s)
+        if omp_windows:
+            evidence_sources.append(f"omp_usage_history:{omp_db}")
+        for prov_name, wins in omp_windows.items():
+            summary = _summarize_windows(wins)
+            if summary:
+                subprovider_quota.setdefault(prov_name, summary)
+            for w in wins:
+                wid = f"{w.get('id') or ''} {w.get('label') or ''}".lower()
+                if "fable" in wid and "claude:fable" not in model_quota:
+                    model_quota["claude:fable"] = {
+                        "remaining_ratio": float(w["remaining_ratio"]),
+                        "stale": bool(w.get("stale", False)),
+                        "window_id": str(w.get("id") or "claude:fable"),
+                        "resets_at": w.get("resets_at"),
+                        "burn_rate_pct_per_hour": None,
+                    }
+        for aid, prov_name in _OMP_PROVIDER_BY_AGENT.items():
+            if prov_name in omp_windows:
+                summary = _summarize_windows(omp_windows[prov_name])
+                if summary and (
+                    aid not in agent_quota
+                    or (agent_quota[aid]["stale"] and not summary["stale"])
+                ):
+                    agent_quota[aid] = summary
+
+    history_stats, hist_sources = _collect_run_and_audit_history(
+        state_home=resolved_home,
+        repo=repo,
+        snapshot_data=snapshot_data,
+        audit_inputs=list(audit_inputs or ()),
+        eval_inputs=list(eval_inputs or ()),
+    )
+    evidence_sources.extend(hist_sources)
+    for agent, model in history_stats:
+        spec = _slot_string(agent, model)
+        if not any(c["agent"] == agent and c["model"] == model for c in catalog_pool):
+            catalog_pool.append(
+                {
+                    "agent": agent,
+                    "model": model,
+                    "effort": "",
+                    "source": "telemetry:history",
+                }
+            )
+            _ = spec
+
+    def _score_slot(slot_dict: dict[str, str]) -> dict[str, Any]:
+        agent = slot_dict["agent"].strip().lower()
+        model = slot_dict["model"].strip()
+        effort = slot_dict.get("effort", "").strip()
+        slot_id = _slot_string(agent, model, effort)
+        reasons: list[str] = []
+        blocked_reasons: list[str] = []
+        demoted_reasons: list[str] = []
+
+        cap_info = providers_cap.get(agent)
+        if cap_info is not None and cap_info.get("available") is not True:
+            reason_txt = str(cap_info.get("reason") or "unavailable")
+            blocked_reasons.append(f"provider_unavailable:{agent}:{reason_txt}")
+
+        # Resolve most-specific quota window (model -> omp sub-provider -> agent)
+        q_info: dict[str, Any] | None = None
+        slot_key_low = f"{agent}:{model}".lower()
+        if slot_key_low in model_quota:
+            q_info = model_quota[slot_key_low]
+        elif model.lower() in model_quota:
+            q_info = model_quota[model.lower()]
+        elif "fable" in model.lower() and "claude:fable" in model_quota:
+            q_info = model_quota["claude:fable"]
+        elif agent == "omp" and "/" in model:
+            subprov = model.split("/", 1)[0].strip().lower()
+            if subprov in subprovider_quota:
+                q_info = subprovider_quota[subprov]
+            elif subprov in agent_quota:
+                q_info = agent_quota[subprov]
+        if q_info is None:
+            q_info = agent_quota.get(agent)
+
+        hist = history_stats.get((agent, model), {})
+        total_runs = int(hist.get("total_runs") or 0)
+        completed_runs = int(hist.get("completed_runs") or 0)
+        consec_q_fail = int(hist.get("consecutive_quota_failures") or 0)
+        audited_runs = int(hist.get("audited_runs") or 0)
+        w2_eligible = int(hist.get("w2_eligible_runs") or 0)
+        embargo_disq = int(hist.get("embargo_disqualifications") or 0)
+        minor_warns = int(hist.get("minor_warnings") or 0)
+        cherry_survived = int(hist.get("w2_cherry_survived") or 0)
+        w3_pass = int(hist.get("w3_compile_passes") or 0)
+        w3_fail = int(hist.get("w3_compile_failures") or 0)
+        eval_scores = list(hist.get("eval_scores") or [])
+        eval_passes = int(hist.get("eval_passes") or 0)
+        eval_fails = int(hist.get("eval_fails") or 0)
+
+        has_evidence = (
+            q_info is not None
+            or total_runs > 0
+            or audited_runs > 0
+            or len(eval_scores) > 0
+            or bool(blocked_reasons)
+        )
+
+        pillars: list[tuple[float, float]] = []
+        rem_ratio: float | None = None
+        if q_info is not None:
+            rem_ratio = float(q_info["remaining_ratio"])
+            if q_info.get("stale"):
+                pillars.append((65.0, 0.20))
+                reasons.append(f"stale_quota_unconfirmed:{q_info['window_id']}")
+            else:
+                burn = float(q_info.get("burn_rate_pct_per_hour") or 0.0)
+                q_score = max(
+                    0.0,
+                    rem_ratio * 100.0 - (min(12.0, burn * 0.8) if burn >= 8.0 else 0.0),
+                )
+                pillars.append((q_score, 0.35))
+                if rem_ratio <= 0.01:
+                    blocked_reasons.append(f"quota_exhausted:{q_info['window_id']}")
+                elif rem_ratio <= 0.15:
+                    demoted_reasons.append(
+                        f"quota_low:{q_info['window_id']}:{round(rem_ratio * 100)}%"
+                    )
+                else:
+                    reasons.append(f"quota_headroom:{round(rem_ratio * 100)}%")
+
+        if consec_q_fail >= 2 or (consec_q_fail >= 1 and completed_runs == 0):
+            blocked_reasons.append(
+                f"recent_quota_or_model_lock:{consec_q_fail}x ({hist.get('last_quota_failure_reason') or 'failed'})"
+            )
+        elif total_runs > 0:
+            rel_score = ((completed_runs + 1.0) / (total_runs + 2.0)) * 100.0
+            pillars.append((rel_score, 0.20))
+            reasons.append(f"runs:{completed_runs}/{total_runs}")
+            if total_runs >= 3 and completed_runs == 0:
+                demoted_reasons.append(f"chronic_non_delivery:0/{total_runs}")
+            elif total_runs >= 4 and (completed_runs / total_runs) < 0.35:
+                demoted_reasons.append(
+                    f"low_completion_rate:{completed_runs}/{total_runs}"
+                )
+
+        if audited_runs > 0:
+            disq_rate = embargo_disq / audited_runs
+            warn_rate = min(1.0, minor_warns / audited_runs)
+            w2_base = ((w2_eligible + 0.5) / (audited_runs + 1.0)) * 100.0
+            w2_score = max(
+                0.0,
+                min(
+                    100.0,
+                    w2_base
+                    - 25.0 * disq_rate
+                    - 5.0 * warn_rate
+                    + (8.0 if cherry_survived > 0 else 0.0)
+                    - (15.0 if w3_fail > w3_pass else 0.0),
+                ),
+            )
+            pillars.append((w2_score, 0.25))
+            reasons.append(f"w2_clean:{w2_eligible}/{audited_runs}")
+            if cherry_survived > 0:
+                reasons.append(f"w2_cherry_survived:{cherry_survived}")
+            if audited_runs >= 2 and disq_rate >= 0.5:
+                demoted_reasons.append(
+                    f"chronic_embargo_violator:{embargo_disq}/{audited_runs}"
+                )
+            if (w3_pass + w3_fail) >= 2 and w3_fail / (w3_pass + w3_fail) >= 0.5:
+                demoted_reasons.append(
+                    f"w3_compile_regression:{w3_fail}/{w3_pass + w3_fail}"
+                )
+
+        eval_mean: float | None = None
+        if eval_scores:
+            eval_mean = round(sum(eval_scores) / len(eval_scores), 2)
+            eval_total_verdicts = eval_passes + eval_fails
+            fail_rate = (
+                (eval_fails / eval_total_verdicts) if eval_total_verdicts > 0 else 0.0
+            )
+            ev_score = max(
+                0.0, min(100.0, (eval_mean / 5.0) * 100.0 - fail_rate * 20.0)
+            )
+            pillars.append((ev_score, 0.20))
+            reasons.append(f"eval_mean:{eval_mean:.2f}/5")
+            if len(eval_scores) >= 2 and (eval_mean < 3.0 or fail_rate >= 0.35):
+                demoted_reasons.append(f"low_eval_score:{eval_mean:.2f}/5")
+
+        if blocked_reasons:
+            status = "blocked"
+            score = 0
+            all_reasons = blocked_reasons + demoted_reasons + reasons
+        else:
+            if pillars:
+                total_w = sum(w for _, w in pillars)
+                raw_score = sum(val * w for val, w in pillars) / total_w
+                score = max(1, min(100, round(raw_score)))
+            else:
+                score = 70
+            if demoted_reasons:
+                status = "demoted"
+                score = min(score, 49)
+                all_reasons = demoted_reasons + reasons
+            else:
+                status = "eligible"
+                all_reasons = reasons
+
+        return {
+            "slot": slot_id,
+            "agent": agent,
+            "model": model,
+            "effort": effort,
+            "source": slot_dict.get("source", ""),
+            "family": _provider_family(agent),
+            "status": status,
+            "telemetry_state": "verified" if has_evidence else "unverified",
+            "score": score,
+            "remaining_ratio": rem_ratio,
+            "metrics": {
+                "total_runs": total_runs,
+                "completed_runs": completed_runs,
+                "consecutive_quota_failures": consec_q_fail,
+                "audited_runs": audited_runs,
+                "w2_eligible_runs": w2_eligible,
+                "embargo_disqualifications": embargo_disq,
+                "w2_cherry_survived": cherry_survived,
+                "w3_compile_passes": w3_pass,
+                "w3_compile_failures": w3_fail,
+                "eval_samples": len(eval_scores),
+                "eval_mean_score": eval_mean,
+            },
+            "reasons": all_reasons,
+        }
+
+    scored_targets = [_score_slot(s) for s in target_slots]
+    scored_universe = [_score_slot(c) for c in catalog_pool]
+    eligible_universe = sorted(
+        [u for u in scored_universe if u["status"] == "eligible"],
+        key=lambda u: (-int(u["score"]), u["slot"]),
+    )
+
+    used_keys: set[tuple[str, str]] = {
+        (row["agent"], row["model"])
+        for row in scored_targets
+        if row["status"] == "eligible"
+    }
+    recommended_rows: list[dict[str, Any]] = []
+    for row in scored_targets:
+        if row["status"] == "eligible":
+            recommended_rows.append(row)
+            continue
+        req_effort = row["effort"]
+        replacement: dict[str, Any] | None = None
+        # Prefer same provider family first (or OMP alternate sub-provider), then cross-family
+        for same_family_pass in (True, False):
+            for cand in eligible_universe:
+                if (cand["agent"], cand["model"]) in used_keys:
+                    continue
+                if same_family_pass and cand["family"] != row["family"]:
+                    continue
+                replacement = dict(cand)
+                if (
+                    req_effort
+                    and not replacement["effort"]
+                    and replacement["agent"] in {"claude", "codex", "grok"}
+                ):
+                    replacement["effort"] = req_effort
+                    replacement["slot"] = _slot_string(
+                        replacement["agent"], replacement["model"], req_effort
+                    )
+                used_keys.add((replacement["agent"], replacement["model"]))
+                break
+            if replacement is not None:
+                break
+        if replacement is not None:
+            row["replacement"] = {
+                "slot": replacement["slot"],
+                "agent": replacement["agent"],
+                "model": replacement["model"],
+                "effort": replacement["effort"],
+                "score": replacement["score"],
+                "reasons": replacement["reasons"],
+            }
+            recommended_rows.append(replacement)
+        else:
+            row["replacement"] = None
+
+    # Sort recommended_slots within single-tier queries by descending telemetry score
+    ranked_candidates = sorted(
+        scored_targets,
+        key=lambda r: (
+            {"eligible": 0, "demoted": 1, "blocked": 2}.get(r["status"], 3),
+            -int(r["score"]),
+            r["slot"],
+        ),
+    )
+    recommended_slots = [r["slot"] for r in recommended_rows]
+    blocked_slots = [r["slot"] for r in scored_targets if r["status"] == "blocked"]
+    demoted_slots = [r["slot"] for r in scored_targets if r["status"] == "demoted"]
+
+    return {
+        "schema": MODEL_ROUTING_SCHEMA,
+        "generated_at": _now_iso(),
+        "config_path": resolved_cfg_path,
+        "selection": selection
+        or str((cfg.get("defaults") or {}).get("fleets") or "claude,codex,agy"),
+        "ready": len(blocked_slots) == 0,
+        "recommended_slots": recommended_slots,
+        "recommended_selection": ",".join(recommended_slots),
+        "blocked_slots": blocked_slots,
+        "demoted_slots": demoted_slots,
+        "slots": scored_targets,
+        "ranked_slots": ranked_candidates,
+        "evidence_sources": evidence_sources,
+    }
+
+
+def cmd_route(args: argparse.Namespace) -> int:
+    try:
+        decision = evaluate_model_routing(
+            selection=args.selection or args.tier or None,
+            config_path=args.config or None,
+            repo=args.repo or None,
+            state_home=args.state_home,
+            telemetry_snapshot=args.telemetry_snapshot or None,
+            capabilities_file=args.capabilities_file or None,
+            audit_inputs=args.audit_inputs or [],
+            eval_inputs=args.eval_inputs or [],
+        )
+    except ValueError as exc:
+        print(f"[x9run route] error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.output:
+        _write_json(Path(args.output).expanduser().resolve(), decision)
+
+    if args.json:
+        print(json.dumps(decision, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"[x9run route] selection={decision['selection']} | "
+            f"ready={decision['ready']} | recommended={decision['recommended_selection'] or 'none'}"
+        )
+        for row in decision["slots"]:
+            repl = (row.get("replacement") or {}).get("slot")
+            repl_txt = f" -> {repl}" if repl else ""
+            reasons = "; ".join(row["reasons"]) or row["telemetry_state"]
+            print(
+                f"  {row['slot']:<38} {row['status']:<8} "
+                f"score={row['score']:>3} ({row['telemetry_state']}) {reasons}{repl_txt}"
+            )
+    return 0 if decision["ready"] else 1
+
+
+# ---------------------------------------------------------------------------
 # Argument Parser
 # ---------------------------------------------------------------------------
 
@@ -1149,13 +2447,72 @@ def cmd_cleanup_wave(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="x9eval_ops.py",
-        description="x9eval Integrator & Worker Operations CLI (stdlib Python via uv run)",
+        description="x9run / x9eval Integrator & Worker Operations CLI (stdlib Python via uv run)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # route / telemetry-route
+    for route_name in ("route", "telemetry-route"):
+        p_rt = sub.add_parser(
+            route_name,
+            help="Evaluate and rank agent:model[:effort] slots from live + historical telemetry",
+        )
+        p_rt.add_argument(
+            "selection",
+            nargs="?",
+            default="",
+            help="Optional tier/fleet/slot selection (e.g. profesor, student, x9, x12)",
+        )
+        p_rt.add_argument(
+            "--tier",
+            default="",
+            help="Named tier or selection to evaluate (alias for positional selection)",
+        )
+        p_rt.add_argument(
+            "--config", default="", help="Optional x9run TOML config path"
+        )
+        p_rt.add_argument(
+            "--repo",
+            default="",
+            help="Optional repository root for W2 git cherry survival",
+        )
+        p_rt.add_argument(
+            "--state-home", default=None, help="Override ~/.vibecrafted state home"
+        )
+        p_rt.add_argument(
+            "--telemetry-snapshot",
+            default="",
+            help="Optional JSON telemetry fixture/snapshot path",
+        )
+        p_rt.add_argument(
+            "--capabilities-file",
+            default="",
+            help="Optional capabilities JSON fixture path",
+        )
+        p_rt.add_argument(
+            "--audit-inputs",
+            nargs="*",
+            default=[],
+            help="Optional x9eval.wave-audit.v1 JSON files",
+        )
+        p_rt.add_argument(
+            "--eval-inputs",
+            nargs="*",
+            default=[],
+            help="Optional Blind Eval scorecard JSON files",
+        )
+        p_rt.add_argument(
+            "--output", default="", help="Optional output JSON report path"
+        )
+        p_rt.add_argument(
+            "--json", action="store_true", help="Print JSON payload to stdout"
+        )
+        p_rt.set_defaults(func=cmd_route)
+
     # preflight
     p_pre = sub.add_parser(
-        "preflight", help="Verify baseline SHA, plans, disjointness, and embargo grade"
+        "preflight",
+        help="Verify baseline SHA, plans, disjointness, embargo grade, and telemetry model routing",
     )
     p_pre.add_argument("--repo", required=True, help="Target repository root")
     p_pre.add_argument(
@@ -1165,6 +2522,42 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-embargo",
         action="store_true",
         help="Explicitly opt out of COMPILE_EMBARGO",
+    )
+    p_pre.add_argument(
+        "--selection",
+        default="",
+        help="Optional fleet/tier/slot selection to gate against live + historical telemetry",
+    )
+    p_pre.add_argument("--config", default="", help="Optional x9run TOML config path")
+    p_pre.add_argument(
+        "--state-home", default=None, help="Override ~/.vibecrafted state home"
+    )
+    p_pre.add_argument(
+        "--telemetry-snapshot",
+        default="",
+        help="Optional JSON telemetry snapshot path",
+    )
+    p_pre.add_argument(
+        "--capabilities-file",
+        default="",
+        help="Optional capabilities JSON fixture path",
+    )
+    p_pre.add_argument(
+        "--audit-inputs",
+        nargs="*",
+        default=[],
+        help="Optional x9eval.wave-audit.v1 JSON files",
+    )
+    p_pre.add_argument(
+        "--eval-inputs",
+        nargs="*",
+        default=[],
+        help="Optional Blind Eval scorecard JSON files",
+    )
+    p_pre.add_argument(
+        "--strict-telemetry",
+        action="store_true",
+        help="Block preflight when any evaluated model slot is quota/telemetry-blocked",
     )
     p_pre.add_argument("--output", required=True, help="Output JSON report path")
     p_pre.set_defaults(func=cmd_preflight)
@@ -1190,14 +2583,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument(
         "--timeout",
         type=float,
-        default=0.0,
-        help="Optional timeout seconds (0 = unlimited)",
+        default=1800.0,
+        help="Bounded timeout seconds so orphaned watchers never hang forever (default: 1800; 0 = unlimited)",
     )
     p_watch.add_argument(
         "--host-pid", type=int, default=0, help="Exit silently if this PID terminates"
     )
     p_watch.add_argument(
         "--state-home", default=None, help="Override ~/.vibecrafted state home"
+    )
+    p_watch.add_argument(
+        "--runs-dir", default=None, help="Override control_plane/runtime_runs directory"
     )
     p_watch.add_argument(
         "--messages-dir", default=None, help="Override control_plane/messages directory"

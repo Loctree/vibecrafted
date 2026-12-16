@@ -21,10 +21,11 @@ Stage 2 bridges Founder-approved Stage 1.5 scope into Stage 3 Cold-Eyes Professo
 
 ## 2. Stage 3 — Cold-Eyes Professors & `professor_sessions.json`
 
-Launch **3 independent `vc-scaffold` Professors across model families (Claude, Codex, AGY)** so **every Professor analyzes ALL bands in full** into its own isolated output folder (`scaffolds/prof-claude/`, `scaffolds/prof-codex/`, `scaffolds/prof-agy/`). **Never** split bands 1-per-Professor — splitting removes cross-family architectural falsification and seam checking across the whole system:
+Launch **3+ independent `vc-scaffold` Professors across model families** selected by live + historical telemetry (`x9run route --tier profesor`) so **every Professor analyzes ALL bands in full** into its own isolated output folder (`scaffolds/prof-claude/`, `scaffolds/prof-codex/`, `scaffolds/prof-agy/`, etc.). **Never** hardcode quota-locked pet models or split bands 1-per-Professor — splitting removes cross-family architectural falsification and seam checking across the whole system:
 
 ```bash
-x9run wave claude:claude-fable-5-2:medium,codex:gpt-6.2-astra:medium,agy:gemini-4-neon-high \
+x9run route --tier profesor --repo /path/to/repo
+x9run wave profesor --auto-reroute \
   --skill scaffold --no-embargo --file /path/to/seed-all-bands.md \
   --repo /path/to/repo --base <BASE_SHA> --worktree true \
   --manifest /path/to/scaffolds/professors_wave_manifest.json
@@ -37,8 +38,8 @@ Immediately record every launched Professor in `scaffolds/professor_sessions.jso
   {
     "scope": "all-bands",
     "agent": "claude",
-    "model": "claude-fable-5-2",
-    "effort": "medium",
+    "model": "claude-opus-5-5",
+    "effort": "high",
     "run_id": "scaf-261128-150126-38834",
     "state": "parked",
     "output_dir": "/path/to/scaffolds/prof-claude",
@@ -65,5 +66,5 @@ Every Professor brief (`briefs/band-<N>.md`) MUST satisfy:
 - YAML frontmatter **omits `agent:`** (required for multi-provider `x9eval` fan-out).
 - Explicit **3–4 coarse Atomic Cut commits** table specifying exact scope and commit boundaries per cut so W2 Integrator can cherry-pick across models cleanly.
 - Explicit **`COMPILE_EMBARGO`** block naming forbidden build/test commands for workers.
-- Explicit **1-way megaphone startup block** (`x9eval_ops.py watch-inbox --run-id "$VIBECRAFTED_RUN_ID" --until-event`).
-- Validated by `uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py preflight` with `errors: 0` before W1 launch.
+- Explicit **1-way megaphone startup block** (`x9run_ops.py watch-inbox --run-id "$VIBECRAFTED_RUN_ID" --until-event --timeout 1800 </dev/null`).
+- Validated by `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py preflight --selection <tier> --strict-telemetry` with `errors: 0` before W1 launch.

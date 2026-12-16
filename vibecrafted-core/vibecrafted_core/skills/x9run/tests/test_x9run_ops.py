@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -510,3 +511,546 @@ def test_major_embargo_regex_has_no_exponential_backtracking() -> None:
     assert ops._MAJOR_EMBARGO_RE.search("env FOO=a=b pytest -q")
     assert ops._MAJOR_EMBARGO_RE.search("; env K=v uv run pytest")
     assert ops._MAJOR_EMBARGO_RE.search("echo hi") is None
+
+
+def test_embargo_scanner_ignores_rg_regex_alternations_and_heredocs(
+    tmp_path: Path,
+) -> None:
+    ops = _load_ops_module()
+    tr = tmp_path / "transcript.log"
+    tr.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "function_call",
+                        "name": "shell",
+                        "arguments": json.dumps(
+                            {
+                                "cmd": r"git diff | rg '^\+.*(noqa|nosemgrep|pytest\.mark\.skip|@ts-ignore)'"
+                            }
+                        ),
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "tool_use",
+                        "name": "Bash",
+                        "input": {
+                            "command": 'cat > package.json <<\'EOF\'\n{\n  "scripts": {\n    "test": "npm test"\n  }\n}\nEOF'
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert ops.scan_embargo_commands(tr) == []
+
+
+def test_watch_inbox_auto_exits_on_zombie_worker_parent_death_and_timeout(
+    tmp_path: Path,
+) -> None:
+    ops = _load_ops_module()
+    runs_dir = tmp_path / "runs"
+    msg_dir = tmp_path / "messages"
+    runs_dir.mkdir()
+    msg_dir.mkdir()
+
+    # 1. Worker exits and becomes an unreaped zombie ('Z' / 'Z+') while dispatcher waits on pipe
+    run_zombie = "work-261206-160000-00010"
+    zombie_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        time.sleep(0.15)  # zombie_proc has exited, not yet waited -> zombie state!
+        rdir = runs_dir / run_zombie
+        rdir.mkdir()
+        (rdir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": run_zombie,
+                    "status": "running",
+                    "worker_pid": zombie_proc.pid,
+                }
+            ),
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        rc_z = ops.main(
+            [
+                "watch-inbox",
+                "--run-id",
+                run_zombie,
+                "--runs-dir",
+                str(runs_dir),
+                "--messages-dir",
+                str(msg_dir),
+                "--until-event",
+                "--interval",
+                "0.1",
+            ]
+        )
+        assert rc_z == 0
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        zombie_proc.wait()
+
+    # 2. Orphaned background watch-inbox inheriting parent's stdout pipe auto-exits when parent exits
+    parent_code = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, {str(OPS_SCRIPT)!r}, 'watch-inbox', "
+        f"'--run-id', 'work-orphan-1', '--runs-dir', {str(runs_dir)!r}, "
+        f"'--messages-dir', {str(msg_dir)!r}, '--until-event', '--interval', '0.1'], "
+        "stdin=subprocess.DEVNULL)\n"
+        "time.sleep(0.15)\n"
+    )
+    t1 = time.monotonic()
+    cp = subprocess.run(
+        [sys.executable, "-c", parent_code],
+        capture_output=True,
+        text=True,
+        timeout=4.0,
+        check=True,
+    )
+    assert cp.returncode == 0
+    assert time.monotonic() - t1 < 2.5
+
+    # 3. Bounded --timeout exits cleanly with event="timeout"
+    out_to = tmp_path / "timeout.json"
+    alive_meta = runs_dir / "work-timeout-1"
+    alive_meta.mkdir()
+    (alive_meta / "meta.json").write_text(
+        json.dumps(
+            {"run_id": "work-timeout-1", "status": "running", "worker_pid": os.getpid()}
+        ),
+        encoding="utf-8",
+    )
+    rc_to = ops.main(
+        [
+            "watch-inbox",
+            "--run-id",
+            "work-timeout-1",
+            "--runs-dir",
+            str(runs_dir),
+            "--messages-dir",
+            str(msg_dir),
+            "--until-event",
+            "--interval",
+            "0.05",
+            "--timeout",
+            "0.2",
+            "--output",
+            str(out_to),
+        ]
+    )
+    assert rc_to == 0
+    assert json.loads(out_to.read_text(encoding="utf-8"))["event"] == "timeout"
+
+
+def test_telemetry_routing_and_preflight_gate_slots(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ops = _load_ops_module()
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    state_home = tmp_path / "vc-home"
+    state_home.mkdir()
+    monkeypatch.setenv("X9RUN_HOME", str(state_home))
+
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {"available": True},
+                    "codex": {"available": True},
+                    "agy": {"available": True},
+                    "omp": {"available": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    snap = tmp_path / "telemetry.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {
+                        "remaining_ratio": 0.90,
+                        "stale": False,
+                        "window_id": "anthropic:7d",
+                    },
+                    "codex": {
+                        "remaining_ratio": 0.85,
+                        "stale": False,
+                        "window_id": "codex:7d",
+                    },
+                    "agy": {
+                        "remaining_ratio": 0.80,
+                        "stale": False,
+                        "window_id": "agy:weekly",
+                    },
+                },
+                "subproviders": {
+                    "muse-code": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "muse:300m",
+                    },
+                    "cursor": {
+                        "remaining_ratio": 0.92,
+                        "stale": False,
+                        "window_id": "cursor:weekly",
+                    },
+                },
+                "models": {
+                    "claude:fable": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "anthropic:7d:fable",
+                    },
+                },
+                "audits": [
+                    {
+                        "schema": "x9eval.wave-audit.v1",
+                        "runs": [
+                            {
+                                "run_id": "aud-1",
+                                "agent": "agy",
+                                "model": "gemini-4-neon-high",
+                                "eligible_for_selection": False,
+                                "embargo_verdict": "disqualified_embargo",
+                                "embargo_hits": [
+                                    {"severity": "major", "command": "pytest -q"}
+                                ],
+                            },
+                            {
+                                "run_id": "aud-2",
+                                "agent": "agy",
+                                "model": "gemini-4-neon-high",
+                                "eligible_for_selection": False,
+                                "embargo_verdict": "disqualified_embargo",
+                                "embargo_hits": [
+                                    {"severity": "major", "command": "cargo test"}
+                                ],
+                            },
+                            {
+                                "run_id": "aud-3",
+                                "agent": "codex",
+                                "model": "gpt-6.2-astra",
+                                "eligible_for_selection": True,
+                                "survived_w2": True,
+                                "embargo_verdict": "clean",
+                                "embargo_hits": [],
+                            },
+                        ],
+                    }
+                ],
+                "evals": [
+                    {
+                        "candidates": [
+                            {
+                                "agent": "codex",
+                                "model": "gpt-6.2-astra",
+                                "mean_score": 4.9,
+                                "verdict": "pass",
+                            },
+                        ]
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text(
+        '[agents.claude]\nmodels = ["claude-opus-5-5", "claude-sonnet-5-5"]\n'
+        '[agents.omp]\nmodels = ["cursor/muse-wonder-1.0"]\n'
+        '[agents.agy]\nmodels = ["gemini-4-carbon-high"]\n',
+        encoding="utf-8",
+    )
+
+    out_route = tmp_path / "route.json"
+    rc_route = ops.main(
+        [
+            "route",
+            "claude:claude-fable-5-2:high,omp:muse-code/muse-wonder-1.0,agy:gemini-4-neon-high,codex:gpt-6.2-astra",
+            "--config",
+            str(cfg),
+            "--repo",
+            str(repo),
+            "--state-home",
+            str(state_home),
+            "--capabilities-file",
+            str(caps),
+            "--telemetry-snapshot",
+            str(snap),
+            "--output",
+            str(out_route),
+            "--json",
+        ]
+    )
+    assert rc_route == 1  # fable and muse-code are quota-blocked
+    decision = json.loads(out_route.read_text(encoding="utf-8"))
+    assert "claude:claude-fable-5-2:high" in decision["blocked_slots"]
+    assert "omp:muse-code/muse-wonder-1.0" in decision["blocked_slots"]
+    assert "agy:gemini-4-neon-high" in decision["demoted_slots"]
+
+    by_slot = {s["slot"]: s for s in decision["slots"]}
+    assert by_slot["claude:claude-fable-5-2:high"]["replacement"]["slot"].startswith(
+        "claude:claude-"
+    )
+    assert (
+        by_slot["omp:muse-code/muse-wonder-1.0"]["replacement"]["slot"]
+        == "omp:cursor/muse-wonder-1.0"
+    )
+    assert decision["ranked_slots"][0]["slot"] == "codex:gpt-6.2-astra"
+
+    # Preflight with explicit blocked selection refuses ready=True
+    out_pre = tmp_path / "preflight_blocked.json"
+    rc_pre = ops.main(
+        [
+            "preflight",
+            "--repo",
+            str(repo),
+            "--selection",
+            "claude:claude-fable-5-2",
+            "--config",
+            str(cfg),
+            "--state-home",
+            str(state_home),
+            "--capabilities-file",
+            str(caps),
+            "--telemetry-snapshot",
+            str(snap),
+            "--output",
+            str(out_pre),
+        ]
+    )
+    assert rc_pre == 1
+    pre_data = json.loads(out_pre.read_text(encoding="utf-8"))
+    assert pre_data["ready"] is False
+    assert any(
+        "telemetry_slot_blocked:claude:claude-fable-5-2" in e
+        for e in pre_data["errors"]
+    )
+
+
+def test_tokscale_snapshot_enriches_without_new_blocks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ops = _load_ops_module()
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    state_home = tmp_path / "vc-home"
+    state_home.mkdir()
+    monkeypatch.setenv("X9RUN_HOME", str(state_home))
+    monkeypatch.delenv("VIBECRAFTED_TOKSCALE_REFRESH", raising=False)
+    monkeypatch.delenv("VIBECRAFTED_TOKSCALE_JSON", raising=False)
+
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {"available": True},
+                    "codex": {"available": True},
+                    "agy": {"available": True},
+                    "grok": {"available": True},
+                    "omp": {"available": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    snap = tmp_path / "telemetry.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {
+                        "remaining_ratio": 0.90,
+                        "stale": False,
+                        "window_id": "anthropic:7d",
+                    },
+                    "codex": {
+                        "remaining_ratio": 0.85,
+                        "stale": False,
+                        "window_id": "codex:7d",
+                    },
+                    "agy": {
+                        "remaining_ratio": 0.80,
+                        "stale": False,
+                        "window_id": "agy:weekly",
+                    },
+                    "grok": {
+                        "remaining_ratio": 0.95,
+                        "stale": False,
+                        "window_id": "grok:daily",
+                    },
+                },
+                "models": {
+                    "claude:fable": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "anthropic:7d:fable",
+                    },
+                },
+                "tokscale": {
+                    "groupBy": "client,model",
+                    "entries": [
+                        {
+                            "client": "codex",
+                            "model": "gpt-6.2-astra",
+                            "provider": "openai",
+                            "input": 1950,
+                            "output": 500,
+                            "cacheRead": 150,
+                            "cacheWrite": 0,
+                            "cost": 0.0,
+                        },
+                        {
+                            "client": "grok",
+                            "model": "grok-4.7",
+                            "provider": "xai",
+                            "input": 800,
+                            "output": 220,
+                            "cacheRead": 40,
+                            "cacheWrite": 0,
+                            "cost": 0.0,
+                        },
+                        {
+                            "client": "claude",
+                            "model": "claude-fable-5-2",
+                            "provider": "anthropic",
+                            "input": 999999,
+                            "output": 999999,
+                            "cacheRead": 1,
+                            "cacheWrite": 0,
+                            "cost": 0.0,
+                        },
+                    ],
+                    "totalInput": 1002749,
+                    "totalOutput": 1000719,
+                    "totalCacheRead": 191,
+                    "totalCacheWrite": 0,
+                    "totalCost": 0.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text(
+        '[agents.claude]\nmodels = ["claude-opus-5-5", "claude-fable-5-2"]\n'
+        '[agents.codex]\nmodels = ["gpt-6.2-astra"]\n'
+        '[agents.grok]\nmodels = ["grok-4.7"]\n',
+        encoding="utf-8",
+    )
+    out_route = tmp_path / "route.json"
+    rc_route = ops.main(
+        [
+            "route",
+            "claude:claude-fable-5-2:high,codex:gpt-6.2-astra:high,grok:grok-4.7:high",
+            "--config",
+            str(cfg),
+            "--repo",
+            str(repo),
+            "--state-home",
+            str(state_home),
+            "--capabilities-file",
+            str(caps),
+            "--telemetry-snapshot",
+            str(snap),
+            "--output",
+            str(out_route),
+            "--json",
+        ]
+    )
+    assert rc_route == 1
+    decision = json.loads(out_route.read_text(encoding="utf-8"))
+    assert "claude:claude-fable-5-2:high" in decision["blocked_slots"]
+    by_slot = {row["slot"]: row for row in decision["slots"]}
+    astra = by_slot["codex:gpt-6.2-astra:high"]
+    grok = by_slot["grok:grok-4.7:high"]
+    fable = by_slot["claude:claude-fable-5-2:high"]
+    assert astra["status"] != "blocked"
+    assert grok["status"] != "blocked"
+    assert astra["metrics"]["tokscale"]["input"] == 1950
+    assert astra["metrics"]["tokscale"]["cache_read"] == 150
+    assert astra["metrics"]["tokscale"]["pricing"] == "unknown"
+    assert grok["metrics"]["tokscale"]["output"] == 220
+    assert fable["metrics"]["tokscale"]["input"] == 999999
+    assert fable["status"] == "blocked"
+    assert any("tokscale_usage:" in reason for reason in astra["reasons"])
+    assert "snapshot:tokscale" in decision["evidence_sources"]
+    assert decision["tokscale"]["models"]
+    native = state_home / "telemetry" / "codex" / "quota.json"
+    assert not native.exists()
+
+
+def test_tokscale_cache_consumed_without_refresh(tmp_path: Path, monkeypatch) -> None:
+    ops = _load_ops_module()
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    state_home = tmp_path / "vc-home"
+    cache_dir = state_home / "telemetry" / "tokscale"
+    cache_dir.mkdir(parents=True)
+    cache_dir.joinpath("models.json").write_text(
+        json.dumps(
+            {
+                "groupBy": "client,model",
+                "entries": [
+                    {
+                        "client": "codex",
+                        "model": "gpt-6.2-astra",
+                        "input": 42,
+                        "output": 7,
+                        "cacheRead": 3,
+                        "cacheWrite": 0,
+                        "cost": 0.0,
+                    }
+                ],
+                "totalInput": 42,
+                "totalOutput": 7,
+                "totalCacheRead": 3,
+                "totalCost": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("X9RUN_HOME", str(state_home))
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(state_home))
+    monkeypatch.delenv("VIBECRAFTED_TOKSCALE_REFRESH", raising=False)
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps({"providers": {"codex": {"available": True}}}),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text('[agents.codex]\nmodels = ["gpt-6.2-astra"]\n', encoding="utf-8")
+    out_route = tmp_path / "route-cache.json"
+    rc = ops.main(
+        [
+            "route",
+            "codex:gpt-6.2-astra",
+            "--config",
+            str(cfg),
+            "--repo",
+            str(repo),
+            "--state-home",
+            str(state_home),
+            "--capabilities-file",
+            str(caps),
+            "--output",
+            str(out_route),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    decision = json.loads(out_route.read_text(encoding="utf-8"))
+    by_slot = {row["slot"]: row for row in decision["slots"]}
+    assert by_slot["codex:gpt-6.2-astra"]["metrics"]["tokscale"]["input"] == 42
+    assert by_slot["codex:gpt-6.2-astra"]["status"] != "blocked"
