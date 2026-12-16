@@ -367,6 +367,9 @@ def test_darwin_linker_wrapper_uses_measured_xcode_pair_without_ld_classic(
     [
         ("2100.3.34.2", "27037.1", True),
         ("2100.4.1.1", "27106.1", True),
+        ("2100.5.3.3", "27200", True),
+        ("2100.5.3.3", "27106.1", False),
+        ("2100.4.1.1", "27200", False),
         ("2100.3.34.2", "27106.1", False),
         ("2100.4.1.1", "27037.1", False),
         ("2100.3.27.1", "27036.1", False),  # observed Xcode beta

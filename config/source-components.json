@@ -3,13 +3,13 @@
   "components": {
     "vc-frame": {
       "repository": "https://github.com/Loctree/vc-frame.git",
-      "version": "4.7.0",
-      "revision": "a6499ce6fd8b7e85c7d131696aee60ec090e1f12"
+      "version": "4.6.1",
+      "revision": "f4c61ede1d0a6fd79fc1e9bb54b221433794601e"
     },
     "vc-terminal": {
       "repository": "https://github.com/Loctree/vc-terminal.git",
-      "version": "4.7.0",
-      "revision": "55eedb58da2829656efe0d7eb0e5a3a242a6a42f"
+      "version": "4.6.1",
+      "revision": "4e3c5c02e739bc4d3640b2f25e17e4db644f8006"
     }
   }
 }
