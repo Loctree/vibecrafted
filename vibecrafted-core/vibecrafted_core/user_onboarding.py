@@ -247,9 +247,6 @@ def wizard_blocked_reason(
 ) -> str | None:
     """Why this process must not host the wizard, or None when it may."""
 
-    args = list(argv or ())
-    if "--json" in args or any(arg.startswith("--json=") for arg in args):
-        return "user onboarding is interactive; --json does not host the wizard"
     if is_noninteractive_env(env):
         return "user onboarding is skipped in CI and noninteractive sessions"
     if require_tty and not stdio_is_interactive(stdin, stdout):
@@ -365,7 +362,7 @@ def apply_preferences(
             f"cannot inspect config at {resolved}: {exc}"
         ) from exc
     else:
-        if resolved.is_symlink() or not resolved.is_file():
+        if not resolved.is_file():
             raise UserOnboardingError(
                 f"config.toml is not a stable regular file: {resolved}"
             )
@@ -378,10 +375,13 @@ def apply_preferences(
         mode = 0o600 if stat_mode(visible.st_mode) == 0 else stat_mode(visible.st_mode)
         payload = _decode_toml(existing, resolved)
 
+    # Atomically update the linked payload, never replace config.toml's link.
+    write_path = resolved.resolve(strict=True) if resolved.is_symlink() else resolved
+
     seeded_server = False
     if "server" not in payload:
         _, seeded_server = seed_server_config(
-            ServerConfig(), resolved, operator_home=operator_home
+            ServerConfig(), write_path, operator_home=operator_home
         )
         existing = resolved.read_bytes()
         mode = stat_mode(resolved.stat().st_mode)
@@ -406,7 +406,7 @@ def apply_preferences(
             "ensure_zshrc": validated.ensure_zshrc,
         },
     )
-    _atomic_write(resolved, raw.encode("utf-8"), mode=mode)
+    _atomic_write(write_path, raw.encode("utf-8"), mode=mode)
 
     zshrc_action = "skipped"
     if validated.ensure_zshrc:
@@ -849,20 +849,12 @@ def serve_http(
 def dispatch_config_onboard(args: Any) -> int:
     """CLI owner for `vibecrafted config onboard`."""
 
-    argv = sys.argv[1:]
     if getattr(args, "json", False):
-        print(
-            "error: user onboarding is interactive; --json does not host the wizard",
-            file=sys.stderr,
-        )
-        return 2
+        print(json.dumps(state_payload(operator_home=None), sort_keys=True))
+        return 0
     force = True
     language = resolve_language()
     if getattr(args, "http", False):
-        blocked = wizard_blocked_reason(argv, require_tty=False)
-        if blocked and is_noninteractive_env():
-            print(f"error: {blocked}", file=sys.stderr)
-            return 2
         try:
             serve_http(
                 operator_home=None,
@@ -952,6 +944,7 @@ class UserOnboardRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/user-onboard/cancel":
             self.server.cancelled = True
             self._send_json({"ok": True, "cancelled": True, "written": False})
+            self._stop_standalone_server()
             return
         if parsed.path != "/api/user-onboard":
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
@@ -997,6 +990,12 @@ class UserOnboardRequestHandler(BaseHTTPRequestHandler):
                 "preserved_tables": list(result.preserved_tables),
             }
         )
+        self._stop_standalone_server()
+
+    def _stop_standalone_server(self) -> None:
+        """Release an explicit CLI HTTP wizard after Finish or Cancel."""
+
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
 
     def log_message(self, format: str, *args: object) -> None:
         return

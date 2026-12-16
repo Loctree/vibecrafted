@@ -203,6 +203,12 @@ def test_http_get_post_cancel_and_second_launch(
             payload = json.loads(response.read())
         assert payload["written"] is False
         assert not config_path(operator_home=tmp_path).is_file()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+        server, url, thread = start_http_thread(
+            operator_home=tmp_path, force=False, language="en"
+        )
 
         body = json.dumps(
             {
@@ -222,9 +228,23 @@ def test_http_get_post_cancel_and_second_launch(
             applied = json.loads(response.read())
         assert applied["first_action"] == "vibecrafted init codex"
         assert onboarding_is_complete(operator_home=tmp_path)
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+        server, url, thread = start_http_thread(
+            operator_home=tmp_path, force=False, language="en"
+        )
 
         with pytest.raises(urllib.error.HTTPError) as err:
-            urllib.request.urlopen(apply, timeout=5)
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    url + "api/user-onboard",
+                    data=body,
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                ),
+                timeout=5,
+            )
         assert err.value.code == 409
     finally:
         server.shutdown()
@@ -236,22 +256,40 @@ def test_http_refuses_non_loopback() -> None:
         serve_http(host="0.0.0.0", serve_forever=False, open_browser=False)
 
 
-def test_wizard_blocked_in_ci_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wizard_blocked_in_ci_but_json_is_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("CI", "1")
     assert wizard_blocked_reason(["config", "onboard"], require_tty=False)
     monkeypatch.delenv("CI")
-    assert wizard_blocked_reason(["config", "onboard", "--json"], require_tty=False)
+    assert (
+        wizard_blocked_reason(["config", "onboard", "--json"], require_tty=False)
+        is None
+    )
 
 
 def test_cli_json_and_usage(capsys, monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_ci(monkeypatch)
-    assert cli.main(["config", "onboard", "--json"]) == 2
-    err = capsys.readouterr().err
-    assert "--json does not host the wizard" in err
+    assert cli.main(["config", "onboard", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema"] == "vibecrafted.user-onboarding.v1"
     assert cli.main(["config"]) == 2
     err = capsys.readouterr().err
     assert "config onboard" in err
     assert "ensure-zshrc" in err
+
+
+def test_apply_preserves_config_symlink_and_target_content(tmp_path: Path) -> None:
+    target = _existing_config(tmp_path)
+    link = tmp_path / "linked-config.toml"
+    link.symlink_to(target)
+    result = apply_preferences(
+        UserPreferences(ensure_zshrc=False), surface="cli-tui", path=link
+    )
+    assert link.is_symlink()
+    assert result.path == link
+    assert 'model = "keep-me"' in target.read_text(encoding="utf-8")
+    assert onboarding_is_complete(target)
 
 
 def test_cli_http_refuses_non_loopback(capsys) -> None:

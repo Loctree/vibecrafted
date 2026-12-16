@@ -152,6 +152,25 @@ def test_ambiguous_provider_configuration_refuses_retirement(
     )
 
 
+@pytest.mark.parametrize("payload", [b"", b"{broken"])
+def test_runtime_metadata_uncertainty_defers_retirement_but_not_binary_update(
+    tmp_path, roots, capsys, quiet_census, payload
+):
+    old, _ = publish(tmp_path, roots, capsys, 0)
+    metadata = roots["crafted_home"] / "run/live-owner.json"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_bytes(payload)
+
+    _new, result = publish(tmp_path, roots, capsys, 1)
+
+    assert old.exists()
+    diagnostics = result["retirement"]["reference_diagnostics"]
+    diagnostic = next(item for item in diagnostics if item["path"] == str(metadata))
+    assert diagnostic["action"] == "cleanup deferred; metadata preserved"
+    assert diagnostic["parse_error"] in {"empty JSON metadata", "JSONDecodeError"}
+    assert metadata.read_bytes() == payload
+
+
 def _linux_census_process(tmp_path, roots, monkeypatch, *, uids, state="S"):
     """Public proc credentials plus actual private files; census itself runs real."""
     process = tmp_path / "proc/424242"

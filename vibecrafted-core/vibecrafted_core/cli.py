@@ -613,7 +613,7 @@ def _build_parser() -> argparse.ArgumentParser:
     config_onboard.add_argument(
         "--json",
         action="store_true",
-        help="refused: the wizard is interactive",
+        help="print read-only onboarding discovery/preferences JSON",
     )
     config_zshrc = config_sub.add_parser(
         "ensure-zshrc",

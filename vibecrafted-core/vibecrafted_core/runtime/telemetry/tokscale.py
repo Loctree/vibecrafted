@@ -10,9 +10,10 @@ happens only on an explicit refresh (`VIBECRAFTED_TOKSCALE_REFRESH=1` or
 production refresh may use the real home. Provider `usage --json` is not
 issued automatically: it can write settings.json and is an account call.
 
-Costs are copied only when tokscale reports a positive figure without an
-unpriced/stale-pricing warning. Zero and missing costs stay
-`pricing: unknown`. This module never invents rates from the vc price table.
+Costs are copied when tokscale reports a numeric figure without an
+unpriced/stale-pricing warning. A reported zero is a real zero; a missing or
+malformed price stays `pricing: unknown`. This module never invents rates from
+the vc price table.
 """
 
 from __future__ import annotations
@@ -30,10 +31,6 @@ from typing import Any
 SCHEMA = "vibecrafted.tokscale-usage.v1"
 SOURCE = "tokscale.cli"
 CACHE_RELATIVE = Path("telemetry") / "tokscale" / "models.json"
-DEFAULT_TIMEOUT_S = 2.0
-MAX_TIMEOUT_S = 5.0
-STALE_SECONDS = 24 * 3600
-
 CLIENT_TO_AGENT: dict[str, str] = {
     "claude": "claude",
     "codex": "codex",
@@ -93,17 +90,18 @@ def _truthy(value: object) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _timeout_s(env: Mapping[str, str]) -> float:
+def _timeout_s(env: Mapping[str, str]) -> float | None:
+    """Return only an explicit caller timeout; collection has no time cap."""
     raw = str(env.get("VIBECRAFTED_TOKSCALE_TIMEOUT_S") or "").strip()
     if not raw:
-        return DEFAULT_TIMEOUT_S
+        return None
     try:
         value = float(raw)
     except ValueError:
-        return DEFAULT_TIMEOUT_S
+        return None
     if value <= 0:
-        return DEFAULT_TIMEOUT_S
-    return min(value, MAX_TIMEOUT_S)
+        return None
+    return value
 
 
 def _state_home(env: Mapping[str, str], state_home: Path | str | None = None) -> Path:
@@ -215,14 +213,14 @@ def _pricing(cost: object, *, unpriced: bool) -> tuple[str, float | None, bool]:
         value = float(cost)
         if value != value:  # noqa: PLR0124 - NaN
             return "unknown", None, True
-        if value <= 0:
-            return "unknown", None, False
+        if value < 0:
+            return "unknown", None, True
         return "known", value, False
     try:
         value = float(str(cost).strip())
     except (TypeError, ValueError):
         return "unknown", None, True
-    if value != value or value <= 0:  # noqa: PLR0124
+    if value != value or value < 0:  # noqa: PLR0124
         return "unknown", None, True
     return "known", value, False
 
@@ -527,12 +525,9 @@ def _apply_freshness(
             datetime.fromtimestamp(now, UTC) if now is not None else datetime.now(UTC)
         )
         age = max(0, int(now_dt.timestamp() - collected.timestamp()))
-        stale = age > STALE_SECONDS
     except (TypeError, ValueError, OSError):
         stale = False
     status = _text(reading.get("status")).lower() or "observed"
-    if stale and status in {"observed", "partial"}:
-        status = "stale"
     reading["status"] = status
     reading["generated_at"] = generated_at
     reading["freshness"] = {
@@ -801,7 +796,7 @@ def load_import_reading(
 
 
 def _default_runner(
-    cmd: list[str], *, timeout: float, env: Mapping[str, str]
+    cmd: list[str], *, timeout: float | None, env: Mapping[str, str]
 ) -> tuple[int, str, str, bool]:
     for token in cmd[1:]:
         if token in FORBIDDEN_TOKENS or token.split("=")[0] in FORBIDDEN_TOKENS:
@@ -1037,37 +1032,36 @@ def collect_tokscale_usage(
             reasons.append("models_ok")
 
     if usage_opt_in:
-        if _is_operator_home(home):
-            diagnostics.append("usage_skipped_operator_home_writes_settings")
+        # Usage can touch native settings, so it remains an explicit opt-in.
+        # The selected operator HOME is valid input; do not copy its sessions.
+        usage_cmd = [binary, "--no-spinner", "usage", "--json"]
+        commands.append(_argv_for_provenance(usage_cmd, home))
+        u_rc, u_out, u_err, u_to = run(usage_cmd, timeout=timeout, env=child_env)
+        if u_to:
+            statuses.append("timeout")
+            reasons.append("usage_timeout")
+            diagnostics.append("usage_timeout")
+            if u_err:
+                diagnostics.append(u_err)
+        elif u_rc != 0 and not (u_out or "").strip():
+            statuses.append("error")
+            reasons.append("usage_failed")
+            diagnostics.append(f"usage_exit:{u_rc}")
+            if u_err:
+                diagnostics.append(u_err)
         else:
-            usage_cmd = [binary, "--no-spinner", "usage", "--json"]
-            commands.append(_argv_for_provenance(usage_cmd, home))
-            u_rc, u_out, u_err, u_to = run(usage_cmd, timeout=timeout, env=child_env)
-            if u_to:
-                statuses.append("timeout")
-                reasons.append("usage_timeout")
-                diagnostics.append("usage_timeout")
-                if u_err:
-                    diagnostics.append(u_err)
-            elif u_rc != 0 and not (u_out or "").strip():
+            u_payload = _extract_json(u_out)
+            if u_payload is None:
                 statuses.append("error")
-                reasons.append("usage_failed")
-                diagnostics.append(f"usage_exit:{u_rc}")
-                if u_err:
-                    diagnostics.append(u_err)
+                reasons.append("usage_malformed_json")
+                diagnostics.append("usage_malformed_json")
+                if u_out:
+                    diagnostics.append(u_out)
             else:
-                u_payload = _extract_json(u_out)
-                if u_payload is None:
-                    statuses.append("error")
-                    reasons.append("usage_malformed_json")
-                    diagnostics.append("usage_malformed_json")
-                    if u_out:
-                        diagnostics.append(u_out)
-                else:
-                    usage_rows, usage_diag = parse_usage_payload(u_payload)
-                    diagnostics.extend(usage_diag)
-                    statuses.append("observed")
-                    reasons.append("usage_ok")
+                usage_rows, usage_diag = parse_usage_payload(u_payload)
+                diagnostics.extend(usage_diag)
+                statuses.append("observed")
+                reasons.append("usage_ok")
 
     status = "unavailable"
     if (
