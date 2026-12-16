@@ -13,13 +13,13 @@ description: "Mermaid flowchart, CLI routes, escalation edges, and session artif
 ```mermaid
 flowchart TD
     A[Operator: /x9run or x9run wave] --> B[Phase 0: Extraction Scouts with loctree-mcp]
-    B --> C[Phase 0.5: Visual Offline HTML Decision Atlas Founder Gate]
-    C --> D{Founder sign-off?}
+    B --> C[Phase 0.5: Visual Offline HTML Decision Atlas Approval Gate]
+    C --> D{Approval recorded?}
     D -->|revisions| C
     D -->|approved| E[Phase 1 & 1.5: Conceptual Specs + 3 All-Bands Professors]
     E --> F[Phase 2: 2-Wave Atomic Cuts under COMPILE_EMBARGO]
     F --> G[Phase 3: Designated Integrator Composition + Gates]
-    G --> H[Signed Verification & One-Step Founder Handoff]
+    G --> H[Signed Verification & One-Step Delivery]
 ```
 
 ## Routes

@@ -635,7 +635,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             f'<a class="nav-a" href="#decisions">Przejrzyj decyzje ({len(decisions)})</a>'
         )
         dec_cards = []
-        md += ["## Decyzje Foundera", ""]
+        md += ["## Decyzje", ""]
         for d in decisions:
             opts_html = "".join(
                 f'<label class="dec-opt"><input type="radio" name="dec-{html.escape(d["id"])}" '
@@ -651,17 +651,17 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
                 f'<div class="dec-rec"><strong>Stanowisko inżynierskie:</strong> {html.escape(d["recommendation"])}</div>'
                 f'<div class="dec-opts">{opts_html}</div>'
                 f'<input type="text" class="note-input" data-dec-note="{html.escape(d["id"])}" '
-                'placeholder="Opcjonalna uwaga Foundera..." /></div>'
+                'placeholder="Opcjonalna uwaga..." /></div>'
             )
             md.append(
                 f"- **{d['id']} — {d['title']}:** {d['question']} (*Rekomendacja:* {d['recommendation']})"
             )
         md.append("")
         sections.append(
-            f'<section id="decisions" aria-label="Formularz decyzji Foundera"><div class="panel" style="margin-bottom:14px">'
-            f'<h2 class="sec-title">Decyzje Foundera ({len(decisions)})</h2>'
+            f'<section id="decisions" aria-label="Formularz decyzji"><div class="panel" style="margin-bottom:14px">'
+            f'<h2 class="sec-title">Decyzje ({len(decisions)})</h2>'
             f'<p class="sec-lead" style="margin:0">Wybierz lub skoryguj warianty i użyj przycisku eksportu na górze.</p>'
-            f'</div><form class="dec-grid" aria-label="Decyzje Foundera">{"".join(dec_cards)}</form></section>'
+            f'</div><form class="dec-grid" aria-label="Decyzje">{"".join(dec_cards)}</form></section>'
         )
 
     nav_links.append(f'<a class="nav-a" href="#bands">Bandy ({len(bands)})</a>')
@@ -706,7 +706,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             f'<div class="sub-box cuts-box"><div class="col-title">Atomowe Cuty (Profesor → x9eval)</div><ol>{cuts}</ol></div>'
             f"</div></div>{bugs_html}"
             f'<div class="band-foot"><input type="text" class="note-input" data-band-note="{bid}" '
-            f'placeholder="Uwaga Foundera do {bid.upper()}..." /></div></article>'
+            f'placeholder="Uwaga do {bid.upper()}..." /></div></article>'
         )
         md += [
             f"### {b['title']}",
@@ -758,7 +758,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
       }});
       document.getElementById("copy-export").addEventListener("click", async () => {{
         const labels = {{ approve: "ZATWIERDZAM", adjust: "Z POPRAWKĄ", defer: "NA PÓŹNIEJ" }};
-        const out = ["# Decyzje Foundera — " + {json.dumps(meta["title"])}, ""];
+        const out = ["# Decyzje — " + {json.dumps(meta["title"])}, ""];
         const decs = document.querySelectorAll(".dec-card");
         if (decs.length) {{
           out.push("## Decyzje kluczowe");
@@ -1369,7 +1369,9 @@ def main(argv: list[str] | None = None) -> int:
         "--say", action="store_true", help="Publish via x9say on current channel"
     )
     p_del.add_argument(
-        "--pin-founder", action="store_true", help="Pin clickable path to founder inbox"
+        "--pin-founder",
+        action="store_true",
+        help="Pin clickable path to approval inbox",
     )
     p_del.add_argument("--provider", help="x9bus provider (agy/claude-code/codex)")
     p_del.add_argument("--session", help="x9bus session ID")

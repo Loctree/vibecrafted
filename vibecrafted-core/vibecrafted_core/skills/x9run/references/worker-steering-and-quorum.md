@@ -1,8 +1,8 @@
 # One-Way Megaphone Steering, 1-Strike Fair Warning & Adaptive Quorum
 
-## Design Principle: Megaphone, Not Walkie-Talkie (Founder decision, 2026-11-19)
+## Design Principle: Megaphone, Not Walkie-Talkie
 
-Interactive agents on `x9bus` hold a numbered voice channel (`1–9`) for two-way conversation with the Founder. Headless `x9eval` workers do **not** need a channel, a voice, or a two-way conversation:
+Interactive agents on `x9bus` hold a numbered voice channel (`1–9`) for two-way conversation with the reviewer. Headless `x9eval` workers do **not** need a channel, a voice, or a two-way conversation:
 
 - The Integrator already knows every worker's tracked **`run_id`** (`VIBECRAFTED_RUN_ID` / `X9RUN_RUN_ID`), exported automatically into the worker environment by `vibecrafted` / `x9run`.
 - `vibecrafted message --run-id <id> --file <path> --idempotency-key <key> --json` already writes durable run-addressed messages into `$VIBECRAFTED_HOME/control_plane/messages/msg-*.json` (plus Codex native `queue --thread` and Claude `monitor_lane` stdin push when active).
@@ -35,7 +35,7 @@ A 9-model wave exists specifically to absorb isolated provider flakiness (rate l
 - **PASS quorum (default):** `>= 3` eligible completed runs with `commits_ahead > 0` spanning **`>= 2` distinct model families** (`claude`, `codex`, `agy`).
 - **BELOW_QUORUM (HARD STOP):** Fewer than 3 eligible candidates, only 1 model family surviving, or `0/9` matching the wire contract.
   - Do **not** silently force-pick a broken cut or launch unlimited retries.
-  - Stop, write the `audit-wave` report, and present findings + proposed 1-shot recovery plan to the Founder.
+  - Stop, write the `audit-wave` report, and present findings plus a proposed one-shot recovery plan for approval.
 
 ## `x9run` Forward Compatibility
 

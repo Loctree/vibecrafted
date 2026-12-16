@@ -53,7 +53,7 @@ x9run atlas render-eval --input /path/to/eval.json \
 # Validate offline HTML
 x9run atlas validate --html /path/to/EXTRACTION_ATLAS.html
 
-# Deliver per Founder HTML Delivery Contract (browser focus + x9say + Your Inbox ch 10)
+# Deliver per HTML Delivery Contract (browser focus + x9say + delivery inbox ch 10)
 x9run atlas deliver --html /path/to/EXTRACTION_ATLAS.html --markdown /path/to/EXTRACTION_ATLAS.md \
   --summary "Atlas decyzji gotowy" --open --say --pin-founder --provider <P> --session <S>
 ```

@@ -44,5 +44,5 @@ Inside its tracked Vibecrafted worktree, the Outsourced Integrator:
 ## Parallel Integrator Targets + `sccache` (Replaces Shared `CARGO_TARGET_DIR` Contention)
 
 - **W1 waves (`9×`):** Remain strictly under `COMPILE_EMBARGO` (zero `target/` growth).
-- **Stage B Wire-Package Integrators (`1×` per Wire Package):** Each Integrator worktree compiles into its own isolated `target/` (`src-tauri/target` or worktree-local `target`) while sharing compiled third-party crates through `sccache` (`~/.cargo/config.toml` → `SCCACHE_DIR = "/workspace/build-cache/cargo-sccache"`). This eliminates `.cargo-lock` stalls and cross-worktree artifact clobbering (`target-source-guard.sh`) without 10-minute cold dependency rebuilds.
+- **Stage B Wire-Package Integrators (`1×` per Wire Package):** Each Integrator worktree compiles into its own isolated `target/` (`src-tauri/target` or worktree-local `target`) while sharing compiled third-party crates through a configured `SCCACHE_DIR`. This eliminates `.cargo-lock` stalls and cross-worktree artifact clobbering (`target-source-guard.sh`) without repeated cold dependency rebuilds.
 - **Post-merge reclamation:** Running `x9eval_ops.py cleanup-wave --apply` after PR/merge removes each settled worktree's local `target` / `src-tauri/target` / `.build` / `dist` before removing the git worktree.

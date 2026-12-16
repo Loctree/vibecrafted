@@ -2,12 +2,12 @@
 
 ## 1. Stage 2 — What Goes Into a Conceptual Spec (And What Stays Out)
 
-Stage 2 bridges Founder-approved Stage 1.5 scope into Stage 3 Cold-Eyes Professors.
+Stage 2 bridges approved Stage 1.5 scope into Stage 3 Cold-Eyes Professors.
 
 **INCLUDE (mandatory):**
 
 - **Product outcomes & user flows** in plain, unambiguous language (what the clinician/user experiences).
-- **Binding Founder doctrine** quoted or attributed accurately (Charter §0 Truth of Source — never invent Founder decisions).
+- **Binding product direction** quoted or attributed accurately (never invent approval decisions).
 - **Exact donor repository pointers** (read-only path + key files/symbols to study for domain intent and legacy bugs NOT to repeat).
 - **Exact target repository integration seams** (where the feature attaches in the living codebase, existing crates/stores/protocols to reuse).
 - **Non-negotiable invariants** (security boundaries, privacy/RODO rules, wire contracts like `/v1/responses` + `previous_response_id` + prefix stability, Polish glossary rules, zero-silencer law).
@@ -52,11 +52,11 @@ Immediately record every launched Professor in `scaffolds/professor_sessions.jso
 
 ## 3. Warm-Session Resume Law (Preserve Prompt Cache!)
 
-If a Professor must be paused or revised after a Founder scope change:
+If a Professor must be paused or revised after an approved scope change:
 
 1. Extract `provider_native_session_id` from `~/.vibecrafted/control_plane/runtime_runs/<run_id>/meta.json` (key `provider_session_id` / `agent_session_id`).
 2. Save it in `professor_sessions.json` before parking.
-3. Resume on that exact native session (`--session <provider_native_session_id>`) with a concise delta prompt carrying the Founder's confirmed Stage 1.5 decisions.
+3. Resume on that exact native session (`--session <provider_native_session_id>`) with a concise delta prompt carrying the confirmed Stage 1.5 decisions.
 4. **Never spawn a fresh cold session** when a warm, oriented session already holds the repo's context in prompt cache.
 
 ## 4. Professor Output Contract (Handoff to `x9eval`)
