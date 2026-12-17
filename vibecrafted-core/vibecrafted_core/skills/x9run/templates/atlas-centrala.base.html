@@ -382,7 +382,7 @@
           <button type="button" class="theme-btn active" data-theme="light">Jasny</button>
           <button type="button" class="theme-btn" data-theme="dark">Ciemny</button>
         </div>
-        <button type="button" class="export-btn" id="copy-markdown">Copy as markdown</button>
+        <button type="button" class="export-btn" id="copy-markdown">Copy as markdown · sam plan</button>
         <button type="button" class="export-btn" id="copy-export">{{EXPORT_LABEL}}</button>
       </div>
     </div>
@@ -409,7 +409,7 @@
       document.getElementById("copy-markdown").addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(markdown);
-          toast("Skopiowano raport w formacie Markdown");
+          toast("Skopiowano sam plan bez zaznaczeń i uwag");
         } catch {
           const dialog = document.getElementById("markdown-dialog");
           const field = dialog.querySelector("textarea");
