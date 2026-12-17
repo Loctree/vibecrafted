@@ -118,6 +118,12 @@ fn usage_charts_expose_scales_tooltips_metric_switch_and_drain_routing_controls(
         "Hourly activity · ",
         "draining_alerts",
         "/api/usage/routing?task_class=",
+        "id=\"usage-tokscale\"",
+        "id=\"usage-tokscale-badge\"",
+        "id=\"usage-tokscale-refreshed\"",
+        "id=\"usage-tokscale-totals\"",
+        "id=\"usage-tokscale-providers\"",
+        "id=\"usage-tokscale-models-body\"",
     ] {
         assert!(
             html.contains(needle),

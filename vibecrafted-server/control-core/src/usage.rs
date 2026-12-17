@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::usage_local::{LocalSource, VcSessions, project_local_usage};
+use crate::usage_tokscale::TokscaleTelemetry;
 use crate::{ControlPlane, is_safe_run_id};
 
 #[path = "usage_recovery.rs"]
@@ -85,6 +86,10 @@ pub struct UsageReport {
     /// consumers render accurate X/Y axes, scales and tooltips without guessing.
     #[serde(default)]
     pub series: UsageTimeSeries,
+    /// Optional Tokscale model/provider usage telemetry from
+    /// `<home>/telemetry/tokscale/models.json`.
+    #[serde(default)]
+    pub tokscale: TokscaleTelemetry,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -271,6 +276,7 @@ impl ControlPlane {
             models: dimensions(&runs, |run| display_value(&run.model)),
         };
         let series = build_series(now, &filter.since_label, &runs);
+        let tokscale = crate::usage_tokscale::read_report(&self.home(), &filter);
         UsageReport {
             schema: USAGE_REPORT_SCHEMA.to_string(),
             generated_at: now.to_rfc3339(),
@@ -292,6 +298,7 @@ impl ControlPlane {
             local_sources: local.sources,
             recovery,
             series,
+            tokscale,
         }
     }
 }

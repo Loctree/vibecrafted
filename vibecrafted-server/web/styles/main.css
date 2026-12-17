@@ -885,6 +885,135 @@ button:hover > .icon-box {
   cursor: pointer;
 }
 
+.usage-tokscale {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0 16px 16px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-page);
+}
+
+.usage-tokscale > .control-panel-head {
+  padding: var(--space-3) var(--space-4) 0;
+  margin: 0;
+}
+
+.usage-tokscale-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.usage-tokscale-badge {
+  font-family: var(--font-mono);
+  font-size: var(--type-mono-cap);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.usage-tokscale-badge[data-status="ok"] {
+  color: var(--status-success);
+}
+
+.usage-tokscale-badge[data-status="warn"] {
+  color: var(--status-warning);
+}
+
+.usage-tokscale-badge[data-status="blocked"] {
+  color: var(--status-danger);
+}
+
+.usage-tokscale-meta {
+  color: var(--text-muted);
+  font: 11px/1.4 var(--font-mono);
+}
+
+.usage-tokscale-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin: 0;
+  padding: 0 var(--space-4);
+}
+
+.usage-tokscale-totals dt {
+  color: var(--text-muted);
+  font: 10px/1 var(--font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.usage-tokscale-totals dd {
+  margin: 4px 0 0;
+  color: var(--text-primary);
+  font: 550 15px/1.15 var(--font-mono);
+}
+
+.usage-tokscale-totals dd.is-unknown,
+.usage-tokscale-provider-chip span.is-unknown,
+.usage-tokscale-table td.is-unknown {
+  color: var(--status-warning);
+}
+
+.usage-tokscale-totals[hidden],
+.usage-tokscale-providers[hidden],
+.usage-tokscale-details[hidden],
+.usage-tokscale-empty[hidden] {
+  display: none;
+}
+
+.usage-tokscale-providers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: var(--space-2);
+  padding: 0 var(--space-4);
+}
+
+.usage-tokscale-provider-chip {
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-surface);
+  background: var(--surface-card);
+  font-family: var(--font-mono);
+}
+
+.usage-tokscale-provider-chip strong {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.usage-tokscale-provider-chip span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.usage-tokscale-details,
+.usage-tokscale-empty {
+  margin: 0;
+  padding: 0 var(--space-4) var(--space-3);
+  color: var(--text-muted);
+  font: 12px/1.5 var(--font-body);
+}
+
+.usage-tokscale-details summary {
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.usage-tokscale-table {
+  margin-top: 8px;
+}
+
+.usage-tokscale-table td:first-child {
+  display: table-cell;
+  min-width: 0;
+}
+
 .quota-unmeasured {
   display: grid;
   margin-top: 8px;
