@@ -82,8 +82,7 @@ AGENTS_REQUIRED=0
 # releases, PyPI) — the Runtime Pack never carries them, precisely so an
 # install can never deliver a stale vendored copy. The channels exist to make
 # strictness safe: a foundation the channel cannot deliver is a HARD FAIL by
-# default (decyzja Macieja 2026-10-06; the 2026-09-25 "advisory" softening was
-# an agent rationalization, not a product decision). Set REQUIRE_FOUNDATIONS=0
+# default. Set REQUIRE_FOUNDATIONS=0
 # only for environments that knowingly run without the product spine, e.g.
 # hermetic CI exercising the installer itself. vc-frame joined them when it
 # got its own GitHub release (Vibecrafted 4.6.0 stopped carrying it).
@@ -199,12 +198,12 @@ verify_vcframe_cockpit() {
 
   ver="$(vc-frame --version 2>/dev/null | head -1 || true)"
   # Product identity: refuse stock zellij masquerading as the frame.
-  if printf '%s' "$ver" | grep -qiE '^zellij([[:space:]]|$)' \
-    && ! printf '%s' "$ver" | grep -qi 'vc-frame'; then
+  if printf '%s' "$ver" | grep -iE '^zellij([[:space:]]|$)' >/dev/null \
+    && ! printf '%s' "$ver" | grep -i 'vc-frame' >/dev/null; then
     warn "cockpit: binary looks like stock zellij ($ver), not product vc-frame"
     fails=1
   fi
-  if ! printf '%s' "$ver" | grep -qiE 'vc-frame|zellij'; then
+  if ! printf '%s' "$ver" | grep -iE 'vc-frame|zellij' >/dev/null; then
     # Unknown version string — still require build-info or setup to respond.
     if ! vc-frame --build-info >/dev/null 2>&1 && ! vc-frame setup --check >/dev/null 2>&1; then
       warn "cockpit: vc-frame produces no version/build-info/setup signal"

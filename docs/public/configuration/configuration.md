@@ -67,6 +67,37 @@ Use a tailnet/LAN address when remote consumers must reach the observer. The
 LaunchAgent, status receipts, guardian URL, and Slack plist are generated views
 of this table; do not edit them as configuration.
 
+### First-run user onboarding
+
+`vibecrafted config onboard` (TTY) and `vibecrafted config onboard --http`
+(loopback wizard) write this same file. The installer GUI serves the same
+four-section flow at `/user` (and at `/` when launched with `--user-onboard`).
+Finish applies the choices and prints the first action: `vibecrafted init <agent>`.
+On a clean GUI installation it is the first page, then continues to `/install`.
+
+The wizard may write:
+
+```toml
+[terminal]
+quick_cmd_profile = "product"  # or "personal"
+
+[housekeeping]
+enabled = false
+
+[onboarding]
+completed = true
+surface = "cli-tui"
+first_agent = "claude"
+ensure_zshrc = true
+```
+
+`[onboarding]` is a completion marker. Other loaders ignore unknown top-level
+tables, so this marker does not change fleet, routing, or telemetry. Unrelated
+tables you already have stay untouched. `[server]` is seeded only when absent.
+Housekeeping `auto_execute` is never set here. Re-enter later with
+`vibecrafted config onboard`. Help, JSON, CI, scripts, and
+noninteractive sessions never host the wizard.
+
 ### `[agents.<agent>]` — fleet model and effort defaults
 
 Set dispatch and launch defaults independently of the provider CLI's interactive

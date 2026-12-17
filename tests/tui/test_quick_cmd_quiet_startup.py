@@ -1,8 +1,7 @@
 """Quick cmd is one shot unless the pane is pinned; help stays on request.
 
-The pane is a real interactive zsh (decyzja Macieja 2026-10-05: the Quick cmd
-lane speaks the product shell's completion and highlighting base, no Atuin),
-so commands here run inside that zsh and the tests drive it with a `probe`
+The pane uses interactive zsh with completion and syntax highlighting.
+The tests drive that shell with a probe
 stub on PATH instead of a substituted $SHELL.
 """
 
@@ -13,6 +12,7 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import time
 import venv
 import zipfile
@@ -519,8 +519,8 @@ def test_quick_cmd_wrapper_is_the_product_zsh_lane_with_one_shot_hooks() -> None
     assert "atuin init" not in text.lower()
 
 
-def test_product_profile_quick_lane_skips_tool_chrome_keeps_completion_base() -> None:
-    """VC_QUICK_CMD=1 must gate zoxide/atuin/starship init, never compinit or
+def test_product_profile_quick_lane_keeps_completion_base() -> None:
+    """VC_QUICK_CMD=1 must gate Atuin init, never compinit or
     the highlighting plugins."""
     text = PROFILE.read_text(encoding="utf-8")
     assert "VC_QUICK_CMD" in text
@@ -564,16 +564,23 @@ def test_product_profile_skips_help_banner_when_quiet_start_is_set(
     assert "vc-start --repo" not in result.stdout
 
 
-def test_product_profile_quick_lane_never_inits_atuin_or_starship(
+@pytest.mark.parametrize("dock", [False, True])
+def test_product_profile_quick_lane_loads_zoxide_and_starship_only(
     tmp_path: Path,
+    dock: bool,
 ) -> None:
-    """With VC_QUICK_CMD=1 the profile must not even probe the tools."""
+    """Quick cmd gets navigation and prompt without product Atuin init."""
+    (tmp_path / ".config/vibecrafted").mkdir(parents=True)
+    (tmp_path / ".config/vibecrafted/starship.toml").write_text("")
     product = tmp_path / ".config/vibecrafted/vc-terminal"
     product.mkdir(parents=True)
-    (product / "interactive.zsh").write_text(
-        PROFILE.read_text(encoding="utf-8"), encoding="utf-8"
-    )
     stub_dir = tmp_path / "stubs"
+    profile = PROFILE.read_text(encoding="utf-8")
+    if dock:
+        if sys.platform != "darwin":
+            pytest.skip("macOS Dock startup")
+        profile = profile.replace("/opt/homebrew/bin", str(stub_dir))
+    (product / "interactive.zsh").write_text(profile, encoding="utf-8")
     stub_dir.mkdir()
     log = tmp_path / "tool-calls.log"
     for tool in ("atuin", "starship", "zoxide"):
@@ -590,7 +597,7 @@ def test_product_profile_quick_lane_never_inits_atuin_or_starship(
         text=True,
         env={
             "HOME": str(tmp_path),
-            "PATH": f"{stub_dir}:/usr/bin:/bin",
+            "PATH": "/usr/bin:/bin" if dock else f"{stub_dir}:/usr/bin:/bin",
             "TERM": "xterm",
             "VIBECRAFTED_HOME": str(tmp_path / ".vibecrafted"),
             "VIBECRAFTED_QUIET_START": "1",
@@ -602,7 +609,7 @@ def test_product_profile_quick_lane_never_inits_atuin_or_starship(
     )
     assert result.returncode == 0, result.stderr
     assert "READY" in result.stdout
-    assert not log.exists(), log.read_text(encoding="utf-8")
+    assert log.read_text().splitlines() == ["zoxide init zsh", "starship init zsh"]
 
 
 def _profile_on_pty(tmp_path: Path, extra_env: dict[str, str]) -> str:
@@ -1780,4 +1787,22 @@ def test_quick_cmd_honors_user_zdotdir_without_loading_home_rc(
     assert result.returncode == 0, result.stderr
     assert not home_hit.exists()
     assert sentinel.read_text().splitlines() == [f"rc:{dotdir}"]
+    assert events.count("frame action close-pane --pane-id terminal_18") == 1
+
+
+def test_quick_cmd_product_zdotdir_is_not_a_user_profile(tmp_path: Path) -> None:
+    _install_interactive_profile(tmp_path)
+    gen = _make_installed_generation(tmp_path)
+    product = tmp_path / ".config/vibecrafted/vc-terminal"
+    shutil.copytree(gen / "config/runtime-pin/zsh-product", product, dirs_exist_ok=True)
+    sentinel = tmp_path / "home-rc.log"
+    (tmp_path / ".zshrc").write_text(f'print home >> "{sentinel}"\n')
+    result, events = _run_quick_cmd(
+        tmp_path,
+        "probe zdotdir\n",
+        panes=[{"id": "terminal_18", "is_pinned": False}],
+        extra_env={"VIBECRAFTED_RUNTIME_ROOT": str(gen), "ZDOTDIR": str(product)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert sentinel.read_text().splitlines() == ["home"]
     assert events.count("frame action close-pane --pane-id terminal_18") == 1

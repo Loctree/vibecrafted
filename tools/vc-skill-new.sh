@@ -150,7 +150,7 @@ while IFS= read -r -d '' f; do
             substitute_file "$f"
             ;;
         *)
-            if file "$f" 2>/dev/null | grep -qiE 'text|empty'; then
+            if file "$f" 2>/dev/null | grep -iE 'text|empty' >/dev/null; then
                 substitute_file "$f"
             fi
             ;;

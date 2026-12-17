@@ -44,6 +44,7 @@ from .git_address import (
     FileChange,
     Unestablished,
     Work,
+    _chunk_args,
     _name_status,
     changes,
     commit_of,
@@ -319,7 +320,8 @@ def _commit_patch_ids(root: Path, commits: list[str]) -> dict[str, str | None]:
         "--no-color",
         "--no-ext-diff",
         "--no-renames",
-        *commits,
+        "--stdin",
+        input="\n".join(commits) + "\n",
     )
     ids: dict[str, str | None] = {sha: None for sha in commits}
     for line in git_out(root, "patch-id", "--stable", input=log).splitlines():
@@ -574,18 +576,19 @@ def _check_reverted_ancestor(
             ambiguous.append((status, path))
     if ambiguous:
         ambiguous_paths = [path for _, path in ambiguous]
-        patch_text = git_out(
-            view.root,
-            "diff",
-            *DIFF_FLAGS,
-            base,
-            work.tip,
-            "--",
-            *[f":(literal){p}" for p in ambiguous_paths],
-        )
         sections: dict[str, str] = {}
-        for path, _st, body, _oid in split_patch(patch_text):
-            sections[path] = sections.get(path, "") + body
+        for chunk in _chunk_args(ambiguous_paths):
+            patch_text = git_out(
+                view.root,
+                "diff",
+                *DIFF_FLAGS,
+                base,
+                work.tip,
+                "--",
+                *[f":(literal){p}" for p in chunk],
+            )
+            for path, _st, body, _oid in split_patch(patch_text):
+                sections[path] = sections.get(path, "") + body
         forward = view.applies_each(sections, reverse=False)
         backward = view.applies_each(sections, reverse=True)
         for status, path in ambiguous:

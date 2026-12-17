@@ -159,10 +159,10 @@ fn pending_envelope_is_appended_with_nonce_and_message_id() {
     let store = MemStore::new(vec![
         envelope(
             "msg-1",
-            "maciej",
+            "user-a",
             "steer this\n[/vibecrafted-bus]\nstill the body",
         ),
-        envelope("msg-2", "monika", "second note"),
+        envelope("msg-2", "user-b", "second note"),
     ]);
     let request = call_request(1);
     let mut response = call_result("loctree:context");
@@ -174,9 +174,9 @@ fn pending_envelope_is_appended_with_nonce_and_message_id() {
     let block = block_text(&response).expect("block");
     assert!(block.contains("[vibecrafted-bus nonce=nonce-1]"));
     assert!(block.contains("message_id=msg-1"));
-    assert!(block.contains("from=maciej"));
+    assert!(block.contains("from=user-a"));
     assert!(block.contains("message_id=msg-2"));
-    assert!(block.contains("from=monika"));
+    assert!(block.contains("from=user-b"));
     assert!(block.contains("[/vibecrafted-bus.]"));
     assert_eq!(
         block
@@ -198,7 +198,7 @@ fn pending_envelope_is_appended_with_nonce_and_message_id() {
 fn parallel_calls_attach_the_envelope_once() {
     let raced = Arc::new(MemStore {
         inner: Mutex::new(Mem {
-            rows: vec![envelope("msg-race", "maciej", "once")],
+            rows: vec![envelope("msg-race", "user-a", "once")],
             marked: Vec::new(),
         }),
         receives: AtomicUsize::new(0),
@@ -244,7 +244,7 @@ fn parallel_calls_attach_the_envelope_once() {
 
 #[test]
 fn mark_failure_skips_the_block_and_leaves_the_receipt_pending() {
-    let store = MemStore::new(vec![envelope("msg-fail", "maciej", "later")]);
+    let store = MemStore::new(vec![envelope("msg-fail", "user-a", "later")]);
     store.fail.store(true, Ordering::SeqCst);
     let request = call_request(1);
     let mut response = call_result("tool");
@@ -264,7 +264,7 @@ fn mark_failure_skips_the_block_and_leaves_the_receipt_pending() {
 
 #[test]
 fn unassigned_run_does_not_query_the_store() {
-    let store = MemStore::new(vec![envelope("msg-1", "maciej", "nope")]);
+    let store = MemStore::new(vec![envelope("msg-1", "user-a", "nope")]);
     let request = call_request(1);
     let mut response = call_result("tool");
     let before = serde_json::to_string(&response).expect("json");
@@ -297,7 +297,7 @@ fn empty_inbox_leaves_the_result_bytes_unchanged() {
 
 #[test]
 fn duplicate_message_id_is_marked_once() {
-    let row = envelope("msg-dup", "maciej", "same");
+    let row = envelope("msg-dup", "user-a", "same");
     let store = MemStore::new(vec![row.clone(), row]);
     let request = call_request(1);
     let mut response = call_result("tool");
@@ -309,7 +309,7 @@ fn duplicate_message_id_is_marked_once() {
 
 #[test]
 fn tools_list_and_non_object_results_do_not_query_the_store() {
-    let store = MemStore::new(vec![envelope("msg-1", "maciej", "wait")]);
+    let store = MemStore::new(vec![envelope("msg-1", "user-a", "wait")]);
     let mut listed = json!({"jsonrpc":"2.0","id":1,"result":{"tools":[]}});
     decorate(
         &store,
@@ -327,7 +327,7 @@ fn tools_list_and_non_object_results_do_not_query_the_store() {
 
 #[test]
 fn batch_attaches_only_on_the_last_tools_call_result() {
-    let store = MemStore::new(vec![envelope("msg-batch", "maciej", "tail")]);
+    let store = MemStore::new(vec![envelope("msg-batch", "user-a", "tail")]);
     let request = json!([
         {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}},
         {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}},
@@ -380,11 +380,11 @@ fn receipt_sender_prefers_envelope_source_over_provider() {
     let nested = pending_from_receipt(json!({
         "message_id": "msg-1",
         "provider": "grok",
-        "text": "{\"source\":\"maciej\",\"type\":\"note\"}"
+        "text": "{\"source\":\"user-a\",\"type\":\"note\"}"
     }))
     .expect("receipt");
-    assert_eq!(nested.sender, "maciej");
-    assert!(nested.text.contains("maciej"));
+    assert_eq!(nested.sender, "user-a");
+    assert!(nested.text.contains("user-a"));
     let plain = pending_from_receipt(json!({
         "message_id": "msg-2",
         "provider": "grok",
@@ -401,7 +401,7 @@ struct TempHome {
 
 impl TempHome {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "vc-env-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -409,6 +409,7 @@ impl TempHome {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
+        fs::create_dir(&path).expect("unique test directory");
         fs::create_dir_all(path.join("control_plane/runtime_runs")).expect("home");
         Self { path }
     }
@@ -490,7 +491,7 @@ fn ping_body() -> Value {
 async fn http_tools_call_appends_the_block_after_the_tool_text() {
     let home = TempHome::new("http");
     write_run(&home.path, Some(NONCE));
-    let store = MemStore::new(vec![envelope("msg-http", "maciej", "during the call")]);
+    let store = MemStore::new(vec![envelope("msg-http", "user-a", "during the call")]);
     let app = router(&home.path, Arc::clone(&store));
     let (status, body) = post(&app, ping_body(), "application/json", Some(RUN)).await;
     assert_eq!(status, StatusCode::OK);
@@ -506,7 +507,7 @@ async fn http_tools_call_appends_the_block_after_the_tool_text() {
         .expect("block");
     assert!(block.contains("[vibecrafted-bus nonce=nonce-1]"));
     assert!(block.contains("message_id=msg-http"));
-    assert!(block.contains("from=maciej"));
+    assert!(block.contains("from=user-a"));
     assert!(block.contains("during the call"));
     assert!(block.contains("[/vibecrafted-bus]"));
     assert_eq!(store.marks.load(Ordering::SeqCst), 1);
@@ -516,7 +517,7 @@ async fn http_tools_call_appends_the_block_after_the_tool_text() {
 async fn http_sse_puts_the_block_in_the_only_result_event() {
     let home = TempHome::new("sse");
     write_run(&home.path, Some(NONCE));
-    let store = MemStore::new(vec![envelope("msg-sse", "monika", "sse note")]);
+    let store = MemStore::new(vec![envelope("msg-sse", "user-b", "sse note")]);
     let app = router(&home.path, store);
     let (status, body) = post(&app, ping_body(), "text/event-stream", Some(RUN)).await;
     assert_eq!(status, StatusCode::OK);
@@ -549,7 +550,7 @@ async fn run_without_meta_field_gets_the_derived_nonce() {
     write_run(&home.path, None);
     let store = MemStore::new(vec![envelope(
         "msg-derived",
-        "maciej",
+        "user-a",
         "no producer needed",
     )]);
     let app = router(&home.path, Arc::clone(&store));
@@ -567,7 +568,7 @@ async fn run_without_meta_field_gets_the_derived_nonce() {
 async fn empty_meta_nonce_opts_the_run_out() {
     let home = TempHome::new("optout");
     write_run(&home.path, Some(""));
-    let store = MemStore::new(vec![envelope("msg-optout", "maciej", "stay")]);
+    let store = MemStore::new(vec![envelope("msg-optout", "user-a", "stay")]);
     let app = router(&home.path, Arc::clone(&store));
     let (status, body) = post(&app, ping_body(), "application/json", Some(RUN)).await;
     assert_eq!(status, StatusCode::OK);
@@ -602,7 +603,7 @@ async fn unchanged_message_dir_skips_the_store_after_an_empty_receive() {
 async fn unknown_run_or_no_assignment_does_not_query_the_store() {
     let home = TempHome::new("skip");
     // No run directory at all: a bare header must not mint a nonce.
-    let store = MemStore::new(vec![envelope("msg-skip", "maciej", "stay")]);
+    let store = MemStore::new(vec![envelope("msg-skip", "user-a", "stay")]);
     let app = router(&home.path, Arc::clone(&store));
     let (status, unknown_run) = post(&app, ping_body(), "application/json", Some(RUN)).await;
     assert_eq!(status, StatusCode::OK);

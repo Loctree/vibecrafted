@@ -46,7 +46,7 @@ Nie dispatchuj round-robinem; dispatchuj wg dopasowania.
 
 ## Granulacja dispatchy zależna od modelu
 
-Model parity jest podłogą, a granulacja określa ilość spójnej pracy należącej
+Granulacja określa ilość spójnej pracy należącej
 do jednego dispatchu. Używaj `agent_dispatch.dispatch_granularity(model)`
 zamiast traktować każdy model jak anonimowego workera o identycznym rozmiarze.
 
@@ -59,15 +59,14 @@ zamiast traktować każdy model jak anonimowego workera o identycznym rozmiarze.
 
 Koszt zgłoszony przez providera wygrywa. Gdy go nie ma, akceptuj tylko jawny
 estimate z `cost_source: estimated:<rate-card>`; nigdy po cichu nie zamieniaj
-nieznanego kosztu na zero. Koszt wpływa na cut, ale nie pozwala obniżyć tieru.
+nieznanego kosztu na zero. Zachowaj wymaganą jakość.
 
 ## Noty ze stopki
 
 - AGENT PEER PARITY: Claude, Codex i Gemini to peerowi frontierowi workerzy. Routuj
   wg dopasowania do zadania i ergonomii narzędziowej; nie traktuj tarcia narzędziowego
   jako niższości modelu.
-- AGENT MODEL PARITY: tier rodzica ustala tier workera. Rodzic Opus -> worker Opus;
-  żadnych tanich skanów, żadnych skrótów równoległych na niższym tierze.
+- [Dobór modelu](../vc-delegate/references/model-routing-policy.md) — wybierz model przed ustaleniem wielkości zadania.
 - AGENT FAIRNESS: każde `Authored-By:` commita pasuje do agenta, którego ręce
   napisały kod. Żadnego round-robina, żadnej kwoty; tylko uczciwe przypisanie autorstwa.
 - Krok 4 w `RUNNER.md` konsumuje tę tabelę jako `(task_kind, sensitivity) -> agent`.

@@ -43,6 +43,8 @@ readonly VIBECRAFTED_RELEASE_DARWIN_XCODE_CLANG_VERSION='Apple clang version 21.
 readonly VIBECRAFTED_RELEASE_DARWIN_XCODE_LD_VERSION='@(#)PROGRAM:ld PROJECT:ld-27037.1'
 readonly VIBECRAFTED_RELEASE_DARWIN_XCODE_27_2_CLANG_VERSION='Apple clang version 21.0.0 (clang-2100.4.1.1)'
 readonly VIBECRAFTED_RELEASE_DARWIN_XCODE_27_2_LD_VERSION='@(#)PROGRAM:ld PROJECT:ld-27106.1'
+readonly VIBECRAFTED_RELEASE_DARWIN_XCODE_27_3_CLANG_VERSION='Apple clang version 21.0.0 (clang-2100.5.3.3)'
+readonly VIBECRAFTED_RELEASE_DARWIN_XCODE_27_3_LD_VERSION='@(#)PROGRAM:ld PROJECT:ld-27200'
 
 readonly VIBECRAFTED_RELEASE_DARWIN_HOSTED_CLANG_VERSION='Apple clang version 17.0.0 (clang-1700.6.4.2)'
 # Measured 2026-10-08 in hosted probe run 37802780433, image 20260907.0337.1.
@@ -177,10 +179,14 @@ vibecrafted_release_verify_xcode_linker() {
     "$VIBECRAFTED_RELEASE_DARWIN_XCODE_27_2_CLANG_VERSION")
       expected_xcode_ld="$VIBECRAFTED_RELEASE_DARWIN_XCODE_27_2_LD_VERSION"
       ;;
+    "$VIBECRAFTED_RELEASE_DARWIN_XCODE_27_3_CLANG_VERSION")
+      expected_xcode_ld="$VIBECRAFTED_RELEASE_DARWIN_XCODE_27_3_LD_VERSION"
+      ;;
     *)
-      printf 'FATAL: release xcode clang drift: expected [%s] or [%s], got [%s] from %s\n' \
+      printf 'FATAL: release xcode clang drift: expected [%s], [%s] or [%s], got [%s] from %s\n' \
         "$VIBECRAFTED_RELEASE_DARWIN_XCODE_CLANG_VERSION" \
-        "$VIBECRAFTED_RELEASE_DARWIN_XCODE_27_2_CLANG_VERSION" "$actual_clang" "$xcode_clang" >&2
+        "$VIBECRAFTED_RELEASE_DARWIN_XCODE_27_2_CLANG_VERSION" \
+        "$VIBECRAFTED_RELEASE_DARWIN_XCODE_27_3_CLANG_VERSION" "$actual_clang" "$xcode_clang" >&2
       printf '       no ld-classic here; point DEVELOPER_DIR at a measured Xcode\n' >&2
       return 1
       ;;

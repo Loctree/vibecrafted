@@ -20,11 +20,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from . import git_address
 from .git_address import (
     SHORT,
     AddressError,
     Unestablished,
     Work,
+    _chunk_args,
     git,
     git_out,
     integration_lines,
@@ -88,6 +90,50 @@ def _reachable(root: Path, *rev_args: str) -> set[str]:
     return set(result.stdout.split())
 
 
+def _independent_tips(root: Path, tips: list[str]) -> set[str]:
+    """Return commits in ``tips`` not reachable from any other tip, within argv limits."""
+    current = list(dict.fromkeys(tips))
+    while len(current) > 1:
+        chunks = _chunk_args(current)
+        if len(chunks) == 1:
+            return set(git_out(root, "merge-base", "--independent", *chunks[0]).split())
+        reduced: list[str] = []
+        seen: set[str] = set()
+        for chunk in chunks:
+            kept = (
+                git_out(root, "merge-base", "--independent", *chunk).split()
+                if len(chunk) > 1
+                else chunk
+            )
+            for sha in kept:
+                if sha not in seen:
+                    seen.add(sha)
+                    reduced.append(sha)
+        if len(reduced) < len(current):
+            current = reduced
+            continue
+        # Every chunk is internally independent, yet multiple chunks remain.
+        # Half-sized chunks ensure every pair of chunks fits in one argv call.
+        half_bytes = max(1, git_address.ARG_MAX_BYTES // 2)
+        half_items = max(1, git_address.ARG_MAX_ITEMS // 2)
+        sub_chunks = _chunk_args(reduced, max_bytes=half_bytes, max_items=half_items)
+        alive = set(reduced)
+        for i, left in enumerate(sub_chunks):
+            for right in sub_chunks[i + 1 :]:
+                pair = [s for s in left if s in alive] + [
+                    s for s in right if s in alive
+                ]
+                if len(pair) > 1:
+                    kept = set(
+                        git_out(root, "merge-base", "--independent", *pair).split()
+                    )
+                    for sha in pair:
+                        if sha not in kept:
+                            alive.discard(sha)
+        return alive
+    return set(current)
+
+
 def _branch_candidates(
     root: Path, target_sha: str, lines: list[tuple[str, str]], remote: str | None
 ) -> tuple[list[tuple[str, list[str]]], int, int]:
@@ -127,11 +173,7 @@ def _branch_candidates(
         if ref not in carried_by_line:
             by_tip.setdefault(sha, []).append(ref)
     tips = sorted(by_tip)
-    independent = (
-        set(git_out(root, "merge-base", "--independent", *tips).split())
-        if len(tips) > 1
-        else set(tips)
-    )
+    independent = _independent_tips(root, tips)
     result = []
     carried = 0
     for tip in tips:
@@ -162,9 +204,8 @@ def _haystack(root: Path, work: Work, lines: list[tuple[str, str]]) -> str:
             "--format=%s%n%b",
             "--name-only",
             "-n200",
-            work.tip,
-            "--not",
-            *[sha for _, sha in lines],
+            "--stdin",
+            input=f"{work.tip}\n" + "".join(f"^{sha}\n" for _, sha in lines),
         )
         parts.append(log.stdout)
     return "\n".join(parts).lower()
@@ -273,7 +314,14 @@ def find_gems(
     reflog = read(
         "reflog",
         lambda: git_out(
-            root, "rev-list", "--reflog", "--parents", "--not", "--all", *stash_shas
+            root,
+            "rev-list",
+            "--reflog",
+            "--parents",
+            "--stdin",
+            "--not",
+            "--all",
+            input="".join(f"^{s}\n" for s in stash_shas),
         ),
         "",
     )
@@ -353,7 +401,7 @@ def find_gems(
         work, tier, aliases, matched = item
         try:
             verdict = landed(work, view, lines)
-        except (Unestablished, AddressError, RuntimeError) as exc:
+        except (Unestablished, AddressError, RuntimeError, OSError) as exc:
             verdict = {
                 "address": work.address,
                 "kind": work.kind,

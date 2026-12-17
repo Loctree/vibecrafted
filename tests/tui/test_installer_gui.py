@@ -237,6 +237,9 @@ def test_build_html_renders_wizard_shell() -> None:
     assert 'data-step="5"' in html
     assert "Launch guided install" in html
     assert "Finish state" in html
+    assert 'id="user-onboard-link"' in html
+    assert 'href="/user"' in html
+    assert "Set preferences" in html
     assert "make wizard" in html
     assert "make install" in html
     assert "Local checkout GUI" in html
@@ -415,3 +418,193 @@ def test_gui_cli_accepts_the_selected_pack() -> None:
     )
     assert args.runtime_pack == "/p/Pack.tar.gz"
     assert args.expected_source_revision == "abc123"
+
+
+def test_gui_cli_accepts_user_onboard_flag() -> None:
+    args = installer_gui.parse_args(["--user-onboard", "--no-open"])
+    assert args.user_onboard is True
+    assert args.no_open is True
+    assert installer_gui.parse_args([]).user_onboard is False
+
+
+def test_clean_gui_install_starts_user_onboarding(monkeypatch) -> None:
+    monkeypatch.setattr(
+        installer_gui._user_onboarding, "onboarding_is_complete", lambda: False
+    )
+    assert installer_gui.should_start_user_onboarding(requested=False) is True
+    monkeypatch.setattr(
+        installer_gui._user_onboarding, "onboarding_is_complete", lambda: True
+    )
+    assert installer_gui.should_start_user_onboarding(requested=False) is False
+    assert installer_gui.should_start_user_onboarding(requested=True) is True
+
+
+def _start_installer_http(
+    monkeypatch, tmp_path: Path, *, user_onboard: bool, bundle: Path | None = None
+):
+    import threading
+
+    _stub_controller_deps(monkeypatch, tmp_path)
+    controller = installer_gui.InstallController(
+        str(tmp_path), bundle_dir=str(bundle) if bundle is not None else None
+    )
+    server = installer_gui.InstallerHTTPServer(
+        ("127.0.0.1", 0), controller, user_onboard=user_onboard
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    return server, f"http://{host}:{port}", thread
+
+
+def _http_json(url: str, *, data: bytes | None = None, method: str = "GET"):
+    import json
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = response.read()
+            ctype = response.headers.get("Content-Type", "")
+            payload = json.loads(body) if "json" in ctype else body.decode("utf-8")
+            return response.status, payload
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = raw.decode("utf-8")
+        return exc.code, payload
+
+
+def test_user_onboard_routes_and_apply_cancel(monkeypatch, tmp_path: Path) -> None:
+    import json
+
+    from vibecrafted_core.server_config import config_path, load_terminal_config
+
+    server, base, thread = _start_installer_http(
+        monkeypatch, tmp_path, user_onboard=False
+    )
+    try:
+        status, html = _http_json(base + "/user")
+        assert status == 200
+        assert "What it is" in html
+        assert "How it works" in html
+        assert "Your preferences" in html
+        assert "Quick start" in html
+        assert "vibecrafted init" in html
+        assert '"finish_url": null' in html
+
+        status, state = _http_json(base + "/api/user-onboard")
+        assert status == 200
+        assert state["schema"] == "vibecrafted.user-onboarding.v1"
+        assert state["sections"] == [
+            "what_it_is",
+            "how_it_works",
+            "preferences",
+            "quick_start",
+        ]
+
+        status, cancelled = _http_json(
+            base + "/api/user-onboard/cancel", data=b"{}", method="POST"
+        )
+        assert status == 200
+        assert cancelled["written"] is False
+        assert not config_path().is_file()
+
+        payload = json.dumps(
+            {
+                "quick_cmd_profile": "personal",
+                "ensure_zshrc": False,
+                "housekeeping_enabled": False,
+                "first_agent": "grok",
+            }
+        ).encode()
+        status, applied = _http_json(
+            base + "/api/user-onboard", data=payload, method="POST"
+        )
+        assert status == 200
+        assert applied["ok"] is True
+        assert applied["first_action"] == "vibecrafted init grok"
+        assert "Wrote" in applied["explanation"]
+        assert load_terminal_config().quick_cmd_profile == "personal"
+        text = config_path().read_text(encoding="utf-8")
+        assert "auto_execute" not in text
+        assert "[onboarding]" in text
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+
+
+def test_user_onboard_flag_overrides_site_bundle(monkeypatch, tmp_path: Path) -> None:
+    bundle = _make_bundle_shape(tmp_path / "site" / "dist")
+    server, base, thread = _start_installer_http(
+        monkeypatch, tmp_path, user_onboard=True, bundle=bundle
+    )
+    try:
+        status, html = _http_json(base + "/")
+        assert status == 200
+        assert "What it is" in html
+        assert "bundle" not in html
+        assert 'href="/install"' in html
+        status, user_html = _http_json(base + "/en/user")
+        assert status == 200
+        assert "What it is" in user_html
+        status, installer_html = _http_json(base + "/install")
+        assert status == 200
+        assert "bundle" in installer_html
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+
+
+def test_user_path_survives_site_bundle_without_flag(
+    monkeypatch, tmp_path: Path
+) -> None:
+    bundle = _make_bundle_shape(tmp_path / "site" / "dist")
+    server, base, thread = _start_installer_http(
+        monkeypatch, tmp_path, user_onboard=False, bundle=bundle
+    )
+    try:
+        status, html = _http_json(base + "/")
+        assert status == 200
+        assert "bundle" in html
+        status, user_html = _http_json(base + "/user")
+        assert status == 200
+        assert "What it is" in user_html
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+
+
+def test_user_onboard_rejects_invalid_json_and_agent(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import json
+
+    server, base, thread = _start_installer_http(
+        monkeypatch, tmp_path, user_onboard=False
+    )
+    try:
+        status, payload = _http_json(
+            base + "/api/user-onboard", data=b"not-json", method="POST"
+        )
+        assert status == 400
+        assert "JSON" in payload["error"] or "json" in payload["error"].lower()
+
+        status, payload = _http_json(
+            base + "/api/user-onboard",
+            data=json.dumps({"first_agent": "swarm"}).encode(),
+            method="POST",
+        )
+        assert status == 400
+        assert "first_agent" in payload["error"]
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
