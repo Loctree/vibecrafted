@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-16",
+  "generated_at": "2026-12-17",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5616,7 +5616,8 @@
           "97478d719a2898679ec0c13edc0fd5fd1ab69eff",
           "ad9b60c2d54482fe39aa5e895f9bab7a43cedb56",
           "c1b17c93251933bc10826af8a0af620b2d6376fc",
-          "f274db5487edabab9556f9e496a97e742da80b77"
+          "f274db5487edabab9556f9e496a97e742da80b77",
+          "f7738a2350fca922d740b6c32babe0ef91a0f214"
         ],
         "scripts/x9run_ops.py": [
           "3cdab21241d9d685f3cb9a29ef4111b078c2a327",
@@ -5624,7 +5625,8 @@
           "45422287e79e0cefcb7eeec7d5f94f6bc7c571d0",
           "95355356800c2ce25ce8f5fe5ced111f076411ee",
           "d62a68e82f274336bb09c77a2c2cac48f8893948",
-          "eae39879d25e50f9ab7578221782f542f0721453"
+          "eae39879d25e50f9ab7578221782f542f0721453",
+          "f0ff02a8c5647e9372324a586f49463b3d4cd7f1"
         ],
         "scripts/x9run_wave.py": [
           "7f44845cf51e178ad54875db558fa35fa9d47ead",
@@ -5632,7 +5634,8 @@
           "f6d67ac2384af8af129a45dfd69e7174759beb8b"
         ],
         "templates/atlas-centrala.base.html": [
-          "87535e80e5894455df7f1ce82d263c565c0a5027"
+          "87535e80e5894455df7f1ce82d263c565c0a5027",
+          "97d11442dd804665a0c1f841e68b511faf5b5e15"
         ],
         "templates/atlas-editorial.base.html": [
           "e3d196d6652bf4344732f022dd5854328ebae35c"
@@ -5649,12 +5652,14 @@
           "3fdf3197479ae86dbe2166098a356c14cd85ca32",
           "568d851da8251ffba4eec3d29041dcd8e77e4b88",
           "7015f8b97f47e8fff2d45a48b099549adfb53a38",
+          "862e84f374289407d2767f4861b198a69c3b57aa",
           "94b9623ba5017423a38e31d9b16dc642f85559f9",
           "c0bf46acba39ca61524be11509638c41ff8ef58f",
           "c590c22da4202c6a907ed6b73b9dbd4315b22938"
         ],
         "tests/test_x9run_ops.py": [
           "633ead3f5340f62ad918632e1738abc15c0cfcab",
+          "8478c3a4c6c46285ebc94e5b630cf0b6c34279f0",
           "8702587549dac74d36574bada135ceee4b92b604",
           "9747e875bfad9f1c39a70fdfcb4dc95b92db62e8",
           "9d5222f025d8ce5aef94592735b4a20e08116efa",
