@@ -513,6 +513,25 @@ def test_major_embargo_regex_has_no_exponential_backtracking() -> None:
     assert ops._MAJOR_EMBARGO_RE.search("echo hi") is None
 
 
+def test_version_queries_are_minor_but_subsequent_builds_are_major(
+    tmp_path: Path,
+) -> None:
+    ops = _load_ops_module()
+    transcript = tmp_path / "transcript.log"
+    for tool in ("rustc", "pytest", "mypy"):
+        transcript.write_text(
+            f"$ git status; {tool} --version 2>/dev/null; cat README.md\n"
+            f"$ {tool} --version; cargo test\n"
+            f"$ {tool} input\n",
+            encoding="utf-8",
+        )
+        assert [hit.severity for hit in ops.scan_embargo_commands(transcript)] == [
+            "minor",
+            "major",
+            "major",
+        ]
+
+
 def test_embargo_scanner_ignores_rg_regex_alternations_and_heredocs(
     tmp_path: Path,
 ) -> None:
