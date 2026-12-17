@@ -309,6 +309,13 @@ struct CommandDeckIntegrationTests {
     try require(model.state == .connecting, "Reappearing endpoint reused stale loaded state")
     model.refreshEndpoint(caretakerData: nil, runtimeReady: false)
     try require(model.endpoint == nil && !model.presentation.exposesCanvas, "Missing runtime stayed online")
+    model.block(reason: "older generation", requiresUpgrade: true)
+    try require(model.presentation.problem?.requiresUpgrade == true, "Missing upgrade action")
+    try require(model.presentation.problem.map { String(localized: $0.title) } == "Runtime upgrade required",
+      "Upgrade reported as server outage")
+    model.block(reason: "server unavailable")
+    try require(model.presentation.problem?.requiresUpgrade == false, "Stale upgrade action")
+
   }
 
   static func trayMenuContract() throws {
@@ -1628,6 +1635,11 @@ struct CommandDeckIntegrationTests {
   }
 
   static func main() async throws {
+    if CommandLine.arguments.dropFirst().first == "--upgrade-model" {
+      try stateContract(URL(fileURLWithPath: "/"))
+      print("Upgrade model passed")
+      return
+    }
     _ = NSApplication.shared
     if CommandLine.arguments.dropFirst().first == "--tray" {
       try await trayActivityContract(sourceURL: URL(fileURLWithPath: CommandLine.arguments[2]))
