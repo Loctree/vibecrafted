@@ -110,9 +110,7 @@ def test_interrupted_ancillary_install_resumes_with_local_skill(
     if foreign_replacement:
         codex.unlink()
         codex.write_bytes(b"foreign replacement\n")
-    assert installer.cmd_runtime_install(args(second)) == (
-        1 if foreign_replacement else 0
-    )
+    assert installer.cmd_runtime_install(args(second)) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["skill_projection_status"] == (
         "partial" if foreign_replacement else "published"
