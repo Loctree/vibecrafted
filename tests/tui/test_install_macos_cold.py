@@ -259,12 +259,21 @@ esac
         """import os,sys
 from pathlib import Path
 with open(os.environ['EVENTS'],'a') as f: f.write('codesign ' + ' '.join(sys.argv[1:-1]) + '\\n')
+target = Path(sys.argv[-1])
 if os.environ['DAMAGE'] == 'trust': raise SystemExit(1)
 # A foreign Developer ID is otherwise valid/notarized. Only the pinned
 # requirement rejects it; removing -R makes this negative control fail.
 if os.environ['DAMAGE'] == 'foreign' and '-R' in sys.argv: raise SystemExit(1)
+if target.name == 'vc-frame' and os.environ.get('VCFRAME_FIXTURE_SIGNED') == '1':
+    if any(arg in sys.argv for arg in ('--display', '-dv', '-d')):
+        print('Identifier=io.vetcoders.vc-frame\\nTeamIdentifier=MW223P3NPX', file=sys.stderr)
+    raise SystemExit(0)
+if not (target / 'Contents').is_dir():
+    raise SystemExit(1)
 if '--display' in sys.argv:
-    print('Identifier=io.vetcoders.vibecrafted\\nTeamIdentifier=MW223P3NPX\\nCDHash=fixture-identity', file=sys.stderr)
+    cdhash_file = target / 'Contents/Resources/fixture-cdhash'
+    cdhash = cdhash_file.read_text().strip() if cdhash_file.is_file() else 'fixture-identity'
+    print(f'Identifier=io.vetcoders.vibecrafted\\nTeamIdentifier=MW223P3NPX\\nCDHash={cdhash}', file=sys.stderr)
 """,
     )
     _write_executable(tools / "spctl", '#!/bin/bash\necho notarized >> "$EVENTS"\n')
@@ -295,9 +304,8 @@ if sys.argv[1] == 'attach':
             "if not isinstance(value,str): raise SystemExit(1)\n"
             "print(value)\n",
         )
-    # Since the runtime-only App (bf56b81f) the bootstrap pairs no App and
-    # installs no DMG; `destination` is where a prior App would live, and
-    # every test holds that the bootstrap leaves it alone.
+    # P1 (2026-12-17): macOS channel install atomically installs/updates
+    # INSTALL_APP_DESTINATION alongside the Runtime Pack and foundations.
     install = tmp_path / "install.sh"
     install.write_text(BOOTSTRAP.read_text())
     temporary = tmp_path / "temporary"
@@ -308,6 +316,7 @@ if sys.argv[1] == 'attach':
         HOME=str(home),
         XDG_CONFIG_HOME=str(home / ".config"),
         VIBECRAFTED_HOME=str(home / ".vibecrafted"),
+        INSTALL_APP_DESTINATION=str(destination),
         PATH=f"{tools}:/usr/bin:/bin:/usr/sbin:/sbin",
         EVENTS=str(tmp_path / "events"),
         CURL_CAPTURE=str(tmp_path / "curl"),
@@ -335,14 +344,14 @@ def _fenced(command: list[str]) -> list[str]:
     return command
 
 
-def _run_cold(install: Path, env: dict[str, str]):
+def _run_cold(install: Path, env: dict[str, str], *, timeout: int = 90):
     return subprocess.run(
         _fenced(["/bin/bash", str(install), "--yes"]),
         env=env,
         check=False,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=timeout,
         stdin=subprocess.DEVNULL,
     )
 
@@ -378,10 +387,12 @@ def test_no_host_python_or_swift_cold_channel_install(
     # which would report as missing what the carrier is about to install.
     assert "vc-frame: " not in result.stdout
     assert "vc-terminal: " not in result.stdout
-    # No App transaction: nothing published to /Applications, no receipt.
-    assert not destination.exists()
+    # One-shot App transaction: verified DMG App published atomically with receipt.
+    assert destination.is_dir()
     assert "opened" not in events
-    assert not list(Path(env["VIBECRAFTED_HOME"]).rglob("receipt.json"))
+    receipts = list(Path(env["VIBECRAFTED_HOME"]).rglob("receipt.json"))
+    assert len(receipts) == 1
+    assert json.loads(receipts[0].read_text())["replaced"] is True
     assert Path(env["RUNTIME_POINTER"]).read_text().strip() == "new-runtime"
 
 
@@ -515,13 +526,12 @@ def test_cold_channel_runs_real_runtime_pack_publication(
     runtime_home = Path(env["VIBECRAFTED_RUNTIME_HOME"])
     pointer = json.loads((runtime_home / "active.json").read_text())
     assert pointer["version"] == "9.9.9+cold"
-    assert not pointer.get("app_root")
+    assert pointer.get("app_root") == str(destination)
     receipt = json.loads((runtime_home / "install-receipt.json").read_text())
     assert receipt["schema"] == "vibecrafted.runtime-install.v1"
     assert not receipt.get("install_pending")
-    # Runtime only: no App transaction, nothing published to /Applications.
-    assert not destination.exists()
-    assert not list(Path(env["VIBECRAFTED_HOME"]).rglob("receipt.json"))
+    assert destination.is_dir()
+    assert list(Path(env["VIBECRAFTED_HOME"]).rglob("receipt.json"))
 
 
 def test_attended_cancel_fetches_no_dmg_or_carrier_code(
@@ -543,20 +553,207 @@ def test_attended_cancel_fetches_no_dmg_or_carrier_code(
     assert not Path(env["EVENTS"]).exists()
 
 
-def test_cold_channel_leaves_an_installed_app_untouched(tmp_path: Path) -> None:
-    # A prior App, even one carrying an older pack, is the App updater's to
-    # replace; the bootstrap publishes the runtime only.
+def test_cold_channel_atomically_upgrades_older_installed_app_and_skips_current(
+    tmp_path: Path,
+) -> None:
     install, destination, env = _cold_fixture(tmp_path)
     shutil.copytree(env["DMG_APP"], destination)
     bundled = next((destination / "Contents/Resources/runtime-pack").glob("*.tar.gz"))
     bundled.write_bytes(b"prior-generation")
+    (destination / "Contents/Resources/fixture-cdhash").write_text("prior-cdhash\n")
     (destination / "prior-state").write_text("old Main and modules")
     result = _run_cold(install, env)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert bundled.read_bytes() == b"prior-generation"
-    assert (destination / "prior-state").read_text() == "old Main and modules"
-    assert not list(Path(env["VIBECRAFTED_HOME"]).rglob("receipt.json"))
+    assert bundled.read_bytes() != b"prior-generation"
+    assert not (destination / "prior-state").exists()
+    receipts = list(Path(env["VIBECRAFTED_HOME"]).rglob("receipt.json"))
+    assert len(receipts) == 1
+    assert json.loads(receipts[0].read_text())["replaced"] is True
     assert Path(env["RUNTIME_POINTER"]).read_text().strip() == "new-runtime"
+
+    # Re-running against the already-matching channel App skips App replacement.
+    second = _run_cold(install, env)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert len(list(Path(env["VIBECRAFTED_HOME"]).rglob("receipt.json"))) == 1
+
+
+def test_channel_dmg_sha256_mismatch_refuses_before_mount(tmp_path: Path) -> None:
+    install, destination, env = _cold_fixture(tmp_path)
+    shutil.copytree(env["DMG_APP"], destination)
+    (destination / "prior-state").write_text("keep prior app")
+    channel = Path(env["FAKE_RELEASE_ROOT"]) / "main.json"
+    record = json.loads(channel.read_text())
+    record["dmg_sha256"] = "0" * 64
+    channel.write_text(json.dumps(record))
+    result = _run_cold(install, env)
+    assert result.returncode != 0
+    assert "SHA256 mismatch" in result.stderr
+    assert (destination / "prior-state").read_text() == "keep prior app"
+    assert not Path(env["EVENTS"]).exists()
+
+
+def test_macos_oneshot_upgrades_app_runtime_pack_and_vc_frame_together(
+    tmp_path: Path,
+) -> None:
+    install, destination, env = _cold_fixture(tmp_path)
+    source = tmp_path / "source"
+    server = Path(env["FAKE_RELEASE_ROOT"])
+    tools = Path(env["PATH"].split(":")[0])
+
+    # 1. Seed an older signed Vibecrafted.app (4.6.2) at destination.
+    shutil.copytree(env["DMG_APP"], destination)
+    (destination / "Contents/Resources/fixture-cdhash").write_text("app-4.6.2\n")
+    (destination / "Contents/Resources/product-manifest.json").write_text(
+        json.dumps(
+            {
+                "version": "4.6.2",
+                "launch_contract": {"program": "Contents/MacOS/vc-terminal"},
+            }
+        )
+    )
+    (destination / "prior-462-marker").write_text("old-4.6.2")
+    old_bundled = next(
+        (destination / "Contents/Resources/runtime-pack").glob("*.tar.gz")
+    )
+    old_bundled.write_bytes(b"old-pack-4.6.2")
+
+    # Update DMG_APP to 4.7.0 identity and bind its SHA256 in channel SHA256SUMS.
+    dmg_app = Path(env["DMG_APP"])
+    (dmg_app / "Contents/Resources/fixture-cdhash").write_text("app-4.7.0\n")
+    (dmg_app / "Contents/Resources/product-manifest.json").write_text(
+        json.dumps(
+            {
+                "version": "4.7.0",
+                "launch_contract": {"program": "Contents/MacOS/vc-terminal"},
+            }
+        )
+    )
+    dmg_file = server / "app.dmg"
+    dmg_sha = hashlib.sha256(dmg_file.read_bytes()).hexdigest()
+
+    # 2. Seed an older managed vc-frame (4.6.2) in ~/.local/bin/vc-frame.
+    home = Path(env["HOME"])
+    old_frame = home / ".local/share/vc-frame/4.6.2-000000000000/vc-frame"
+    old_frame.parent.mkdir(parents=True, exist_ok=True)
+    _write_executable(old_frame, "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n")
+    launcher_bin = home / ".local/bin"
+    launcher_bin.mkdir(parents=True, exist_ok=True)
+    frame_link = launcher_bin / "vc-frame"
+    frame_link.symlink_to(old_frame)
+
+    # Seed signed 4.7.0 vc-frame release tarball in FAKE_RELEASE_ROOT (server)
+    # so the fake curl double serves it, and pin 4.7.0 in candidate.
+    frame_arch = "aarch64-apple-darwin"
+    frame_staged = tmp_path / "frame-staged"
+    frame_staged.mkdir()
+    _write_executable(frame_staged / "vc-frame", "#!/bin/sh\necho 'vc-frame 4.7.0'\n")
+    frame_asset = server / f"vc-frame-{frame_arch}.tar.gz"
+    with tarfile.open(frame_asset, "w:gz") as tf:
+        tf.add(frame_staged / "vc-frame", arcname="vc-frame")
+    (server / f"{frame_asset.name}.sha256").write_text(
+        f"{hashlib.sha256(frame_asset.read_bytes()).hexdigest()}  {frame_asset.name}\n"
+    )
+
+    # Replace source/scripts/install-foundations.sh with real script + pin 4.7.0.
+    shutil.copy2(
+        ROOT / "scripts/install-foundations.sh",
+        source / "scripts/install-foundations.sh",
+    )
+    shutil.copy2(
+        ROOT / "scripts/lib/runtime-roots.sh",
+        source / "scripts/lib/runtime-roots.sh",
+    )
+    (source / "config").mkdir(exist_ok=True)
+    (source / "config/source-components.json").write_text(
+        json.dumps(
+            {
+                "schema": "vibecrafted.source-components.v1",
+                "components": {
+                    "vc-frame": {
+                        "repository": "https://github.com/Loctree/vc-frame.git",
+                        "version": "4.7.0",
+                        "revision": "f" * 40,
+                    },
+                    "vc-terminal": {
+                        "repository": "https://github.com/Loctree/vc-terminal.git",
+                        "version": "0.18.0",
+                        "revision": "e" * 40,
+                    },
+                },
+            }
+        )
+    )
+    # Stub non-frame foundations on PATH so real install-foundations.sh exercises vc-frame.
+    for cmd in (
+        "loct",
+        "loctree",
+        "loctree-mcp",
+        "aicx",
+        "aicx-mcp",
+        "prview",
+        "screenscribe",
+    ):
+        _write_executable(tools / cmd, "#!/bin/sh\nexit 0\n")
+    # Real install-foundations.sh verifies vc-terminal; provide a matching external_products double for it.
+    (source / "vibecrafted-core/vibecrafted_core/external_products.py").write_text(
+        (ROOT / "vibecrafted-core/vibecrafted_core/external_products.py")
+        .read_text()
+        .replace(
+            "\nif __name__ == ",
+            "\n_require_developer_id = lambda *_args, **_kw: None\n"
+            "_require_gatekeeper = lambda *_args, **_kw: None\n"
+            "resolve_terminal = lambda: Path('/Applications/vc-terminal.app/Contents/MacOS/vc-terminal')\n"
+            "\nif __name__ == ",
+        )
+    )
+    # Avoid invoking host shasum/ditto failures; keep source provenance valid.
+    _write_distribution_manifest_stub(source)
+    archive = server / "portable.tar.gz"
+    _write_v2_archive(source, archive, "vibecrafted-fixture")
+    subprocess.run(
+        [
+            "openssl",
+            "dgst",
+            "-sha256",
+            "-sign",
+            str(tmp_path / "fixture.key"),
+            "-out",
+            str(archive) + ".sig",
+            str(archive),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    (server / "SHA256SUMS").write_text(
+        f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n"
+        f"{dmg_sha}  {dmg_file.name}\n"
+    )
+    env["VCFRAME_RELEASE_BASE"] = "https://fixture.invalid/frame-release"
+    env["VCFRAME_FIXTURE_SIGNED"] = "1"
+    env["PATH"] = f"{launcher_bin}:{env['PATH']}"
+
+    result = _run_cold(install, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    # 1. /Applications/Vibecrafted.app upgraded to 4.7.0
+    assert not (destination / "prior-462-marker").exists()
+    assert (
+        destination / "Contents/Resources/fixture-cdhash"
+    ).read_text().strip() == "app-4.7.0"
+    assert list(Path(env["VIBECRAFTED_HOME"]).rglob("receipt.json"))
+
+    # 2. Runtime Pack activated
+    assert Path(env["RUNTIME_POINTER"]).read_text().strip() == "new-runtime"
+
+    # 3. ~/.local/bin/vc-frame upgraded from 4.6.2 -> 4.7.0
+    assert frame_link.is_symlink()
+    assert frame_link.resolve().parent.name.startswith("4.7.0-")
+    ver = subprocess.run(
+        [str(frame_link), "--version"], capture_output=True, text=True, check=True
+    )
+    assert ver.stdout.strip() == "vc-frame 4.7.0"
+    # Previous 4.6.2 binary stays intact in store for running servers
+    assert old_frame.exists()
 
 
 @pytest.mark.parametrize("damage", ["trust", "foreign", "source-signature", "publish"])
