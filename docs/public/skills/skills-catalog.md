@@ -68,15 +68,12 @@ polarize → dou → hydrate → release.
 
 ## Foundations and utilities
 
-Foundation skills have no worker launcher by design — they load inside other
-skills as perception and memory senses.
+Foundation tools (`loctree`, `aicx`) ship their canonical skills from their own repositories; the skills below ship directly in `vibecrafted-core`.
 
-| Skill             | Phase      | Purpose                                                           |
-| ----------------- | ---------- | ----------------------------------------------------------------- |
-| `vc-loctree`      | Foundation | Structural repository perception: scope, consumers, blast radius. |
-| `vc-aicx`         | Foundation | Intention retrieval over past agent sessions.                     |
-| `vc-skillaunch`   | Meta       | Distill a completed workflow into a new reusable skill.           |
-| `vc-screenscribe` | Utility    | Screencast-recording analysis workflow.                           |
+| Skill             | Phase   | Purpose                                                 |
+| ----------------- | ------- | ------------------------------------------------------- |
+| `vc-skillaunch`   | Meta    | Distill a completed workflow into a new reusable skill. |
+| `vc-screenscribe` | Utility | Screencast-recording analysis workflow.                 |
 
 ## Verifying the inventory
 

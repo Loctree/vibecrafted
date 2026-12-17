@@ -11,12 +11,17 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import doctor as doctor_module
-from .agent_stream import ANSI_PATTERN, AgentStreamParser, resolve_default_model
+from .agent_stream import (
+    ANSI_PATTERN,
+    AgentStreamParser,
+    _clean_model,
+    resolve_default_model,
+)
 from .control_plane import (
     RunNotResolved,
     _report_denies_success,
@@ -921,7 +926,9 @@ def _read_transcript_lines(path: str) -> tuple[list[str] | None, str]:
     return lines, ""
 
 
-def _render_agent_lines(lines: list[str], agent: str) -> tuple[list[str], bool]:
+def _render_agent_lines(
+    lines: list[str], agent: str, *, default_model: str = ""
+) -> tuple[list[str], bool]:
     """Render raw transcript lines through the agent's stream parser.
 
     Returns the rendered lines (coalesced, ANSI-stripped, clipped, blanks
@@ -929,7 +936,8 @@ def _render_agent_lines(lines: list[str], agent: str) -> tuple[list[str], bool]:
     "plain text, pass it through raw" apart from "JSON with no renderable
     events".
     """
-    parser = AgentStreamParser(agent, default_model=resolve_default_model(agent))
+    resolved_model = _clean_model(default_model) or resolve_default_model(agent)
+    parser = AgentStreamParser(agent, default_model=resolved_model)
     chunks: list[str] = []
     saw_json = False
     for line in lines:
@@ -954,7 +962,7 @@ def _render_agent_lines(lines: list[str], agent: str) -> tuple[list[str], bool]:
 
 
 def _tail_lines(
-    path: str, *, agent: str = "", max_lines: int = 40
+    path: str, *, agent: str = "", max_lines: int = 40, default_model: str = ""
 ) -> tuple[list[str], str]:
     """Return the last ``max_lines`` of a transcript, rendered through the agent's
     stream parser when ``agent`` is given. Second element is an error code
@@ -964,7 +972,9 @@ def _tail_lines(
         return [], error
     if not agent:
         return [_clip_line(line) for line in lines[-max_lines:]], ""
-    rendered, saw_json = _render_agent_lines(lines[-RAW_TAIL_LINES:], agent)
+    rendered, saw_json = _render_agent_lines(
+        lines[-RAW_TAIL_LINES:], agent, default_model=default_model
+    )
     if rendered:
         return rendered[-max_lines:], ""
     if saw_json:
@@ -973,7 +983,7 @@ def _tail_lines(
 
 
 def _head_lines(
-    path: str, *, agent: str = "", max_lines: int = 40
+    path: str, *, agent: str = "", max_lines: int = 40, default_model: str = ""
 ) -> tuple[list[str], str]:
     """Return the first ``max_lines`` of a transcript — the ``_tail_lines``
     mirror. The agent-aware path renders a bounded raw head window (first
@@ -985,7 +995,9 @@ def _head_lines(
         return [], error
     if not agent:
         return [_clip_line(line) for line in lines[:max_lines]], ""
-    rendered, saw_json = _render_agent_lines(lines[:RAW_TAIL_LINES], agent)
+    rendered, saw_json = _render_agent_lines(
+        lines[:RAW_TAIL_LINES], agent, default_model=default_model
+    )
     if rendered:
         return rendered[:max_lines], ""
     if saw_json:
@@ -1569,6 +1581,39 @@ def _print_run_telemetry(telemetry: dict[str, Any]) -> None:
     print(f"provider_session_id: {session_text}")
 
 
+def _run_model_effective(run: Mapping[str, Any]) -> str:
+    """Return the run's recorded non-empty ``model_effective``, if any.
+
+    Prefer the run record (direct or under ``extra``), then its on-disk
+    ``meta.json`` via ``resolve_run`` so routed/overridden runs never report
+    the ambient ``provider_config_model`` instead.
+    """
+    direct = _clean_model(run.get("model_effective"))
+    if direct:
+        return direct
+    extra = run.get("extra")
+    if isinstance(extra, Mapping):
+        nested = _clean_model(extra.get("model_effective"))
+        if nested:
+            return nested
+    run_id = str(run.get("run_id") or "").strip()
+    if run_id:
+        try:
+            resolved = resolve_run(run_id)
+        except (RunNotResolved, OSError, ValueError):
+            resolved = None
+        if resolved is not None and resolved.meta is not None:
+            try:
+                loaded = json.loads(resolved.meta.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = {}
+            if isinstance(loaded, Mapping):
+                from_meta = _clean_model(loaded.get("model_effective"))
+                if from_meta:
+                    return from_meta
+    return ""
+
+
 def _print_run_status(
     run: dict[str, Any],
     *,
@@ -1577,9 +1622,12 @@ def _print_run_status(
 ) -> None:
     """Print the standard multi-line run status block, optionally with transcript tail."""
     state = str(run.get("state") or "")
+    model_effective = _run_model_effective(run)
     print(f"run_id:     {run.get('run_id') or ''}")
     print(f"state:      {state}")
     print(f"agent:      {run.get('agent') or ''}")
+    if model_effective:
+        print(f"model:      {model_effective}")
     print(f"skill:      {run.get('skill') or ''}")
     print(f"root:       {run.get('root') or ''}")
     print(f"liveness:   {run.get('liveness') or ''}")
@@ -1594,7 +1642,11 @@ def _print_run_status(
         _print_run_telemetry(telemetry)
     if not include_tail:
         return
-    tail, tail_error = _tail_lines(transcript, agent=str(run.get("agent") or ""))
+    tail, tail_error = _tail_lines(
+        transcript,
+        agent=str(run.get("agent") or ""),
+        default_model=model_effective,
+    )
     if tail:
         print("transcript_tail:")
         for line in tail:
@@ -1651,9 +1703,12 @@ def _observe_watch(
     run = dict(observation.get("run") or {})
     transcript = str(run.get("latest_transcript") or run.get("transcript") or "")
     terminal = bool(observation.get("terminal")) or _run_terminal(run)
+    model_effective = _run_model_effective(run)
     parser: AgentStreamParser | None = None
     if agent:
-        parser = AgentStreamParser(agent, default_model=resolve_default_model(agent))
+        parser = AgentStreamParser(
+            agent, default_model=model_effective or resolve_default_model(agent)
+        )
     position = 0
     carry = ""
     saw_json = False
@@ -1707,7 +1762,10 @@ def _observe_watch(
             # fresh _tail_lines render, so no partial parser state is needed.
             backlog_done = True
             backlog, _error = _tail_lines(
-                transcript, agent=agent, max_lines=OBSERVE_WATCH_BACKLOG_LINES
+                transcript,
+                agent=agent,
+                max_lines=OBSERVE_WATCH_BACKLOG_LINES,
+                default_model=model_effective,
             )
             for line in backlog:
                 emit(line)
@@ -1783,6 +1841,7 @@ def _observe_watch(
                 continue
             fresh = _apply_live_liveness(fresh)
             run = dict(fresh or run)
+            model_effective = _run_model_effective(run) or model_effective
             terminal = _run_terminal(run)
             latest = str(run.get("latest_transcript") or run.get("transcript") or "")
             if latest and latest != transcript:
@@ -1794,7 +1853,10 @@ def _observe_watch(
                 saw_json = False
                 backlog_done = False
                 parser = (
-                    AgentStreamParser(agent, default_model=resolve_default_model(agent))
+                    AgentStreamParser(
+                        agent,
+                        default_model=model_effective or resolve_default_model(agent),
+                    )
                     if agent
                     else None
                 )
@@ -2255,10 +2317,21 @@ def _agent_observe(agent: str, argv: Sequence[str]) -> int:
         which = "tail" if args.tail is not None else "head"
         count = args.tail if args.tail is not None else args.head
         transcript = str(run.get("latest_transcript") or run.get("transcript") or "")
+        model_effective = _run_model_effective(run)
         if which == "tail":
-            lines, window_error = _tail_lines(transcript, agent=agent, max_lines=count)
+            lines, window_error = _tail_lines(
+                transcript,
+                agent=agent,
+                max_lines=count,
+                default_model=model_effective,
+            )
         else:
-            lines, window_error = _head_lines(transcript, agent=agent, max_lines=count)
+            lines, window_error = _head_lines(
+                transcript,
+                agent=agent,
+                max_lines=count,
+                default_model=model_effective,
+            )
         if args.json:
             payload = dict(observation)
             payload["telemetry"] = telemetry

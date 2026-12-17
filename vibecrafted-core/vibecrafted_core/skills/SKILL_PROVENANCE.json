@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-09",
+  "generated_at": "2026-12-17",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5492,8 +5492,10 @@
       "sha256": [
         "1e5f1e73c2a0faf2ffe7de23584bcf75a8c4ca40d227441db362371b0c833fd2",
         "533802cacd515bfa0bc692f75de4a98bbaf8cb1ecdf0383095aa5edef6932c1b",
+        "6e3c67535c77e9c134ae044b4190fcc667e79dd1ea0cd8c566bc40e5d1c01818",
         "75fe4b94682077b0b5f7ac10498d598c0b985842705f100c80cdd55da284e07f",
         "760b49aee73b1293d29b805fe37feb66afeddfbea38d876202f36cefba1ed5d3",
+        "ab5c512d856e3985607f21f663aae2abf79574b61c208a583a2146ab046f3236",
         "ef63ce1f6c71d6027d6ed1a2a76a5123f303454956759d4d1d009198a6d82ce7",
         "efe24b338bc60987317b0e9656d497d668821e01cf55b8b5555100dec255cb82"
       ],
@@ -5508,11 +5510,13 @@
         ],
         "SKILL.md": [
           "3db81fff7158522e3aa11763140aced353b9626e",
+          "81622cf699bd2d2176e8fa09e685db433ebbcb8c",
           "98fd9b8fbd3314394a1086f42fa28c2841a305ab",
           "9f2cdb459ca99d1f012e3fb2870f98d0bc5ff557",
           "e93e753f2642bf4a392bc88ae90ceeaab088f42a",
           "ef987b86a2005a7218fe5d5a84db0b395a1baf4a",
-          "f9b170c1a65d14c1884067dba6081d52ef2aa663"
+          "f9b170c1a65d14c1884067dba6081d52ef2aa663",
+          "fcd6ac3a3d69489c069634c36362b51188757b96"
         ],
         "config.default.toml": [
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
@@ -5538,7 +5542,9 @@
         ],
         "references/html-gate-and-delivery.md": [
           "11a77868df230d0b09ab136d255762cdbab4da92",
-          "36c1b54178168fafc17599a6a0bbc883046941be"
+          "1e0f1470433a829e20d0057c0bdc6dd40fae4e0e",
+          "36c1b54178168fafc17599a6a0bbc883046941be",
+          "68aeedb1298c9df1970d0db6455870d02cfe605b"
         ],
         "references/outsourced-integrator.md": [
           "988bcbc4b133bcf406704781d03a922b3762ba77"
