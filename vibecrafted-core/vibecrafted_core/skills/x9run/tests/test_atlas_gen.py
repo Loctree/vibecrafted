@@ -50,8 +50,18 @@ class TestAtlasGen(unittest.TestCase):
             self.assertTrue(receipt["ok"])
             self.assertTrue(receipt["validation"]["ok"])
             html_text = html_path.read_text(encoding="utf-8")
-            self.assertIn('data-shade="travertine"', html_text)
-            self.assertIn('data-shade="warm-charcoal"', html_text)
+            self.assertIn('data-style="centrala"', html_text)
+            self.assertIn('data-theme="light"', html_text)
+            self.assertIn("Copy as markdown", html_text)
+            self.assertIn("Kopiuj decyzje i uwagi", html_text)
+            self.assertIn("Copy as markdown · sam plan", html_text)
+            self.assertIn("bez zaznaczeń i uwag", html_text)
+            self.assertIn("Przejrzyj decyzje", html_text)
+            self.assertIn('aria-label="Formularz decyzji"', html_text)
+            self.assertIn(">Decyzje (1)</h2>", html_text)
+            self.assertIn('placeholder="Opcjonalna uwaga..."', html_text)
+            self.assertIn('const out = ["# Decyzje — "', html_text)
+            self.assertIn("localStorage", html_text)
             self.assertIn("Band 1", html_text)
             self.assertIn("Band 2", html_text)
             self.assertIn("# Example Product", md_path.read_text(encoding="utf-8"))
@@ -73,6 +83,13 @@ class TestAtlasGen(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(html_text, html_path_2.read_text(encoding="utf-8"))
+
+    def test_centrala_atlas_validation_does_not_require_mineral_shades(self) -> None:
+        html_text, _ = atlas_gen.build_atlas(
+            json.loads((EXAMPLES / "sample-atlas.json").read_text(encoding="utf-8"))
+        )
+        result = atlas_gen.validate_html_content(html_text)
+        self.assertTrue(result["ok"], result["errors"])
 
     def test_render_eval_converts_latex_and_injects_machine_grades(self) -> None:
         with tempfile.TemporaryDirectory() as td:

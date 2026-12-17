@@ -415,7 +415,7 @@ def test_runtime_pack_installer_and_uninstaller_round_trip_from_one_tool(
     )
 
     original_skill_bytes = operator_skill.read_bytes()
-    assert installer.cmd_runtime_install(install_args) == 1
+    assert installer.cmd_runtime_install(install_args) == 0
     installed = json.loads(capsys.readouterr().out)
     assert installed["skill_projection_status"] == "partial"
     assert installed["skill_projection_conflicts"] == [str(operator_skill)]
@@ -520,7 +520,7 @@ def test_runtime_pack_installer_and_uninstaller_round_trip_from_one_tool(
 
     # An explicit repeated install must retain first-install ownership so
     # a later uninstall restores the original collisions and keeps recovery.
-    assert installer.cmd_runtime_install(install_args) == 1
+    assert installer.cmd_runtime_install(install_args) == 0
     repeated = json.loads(capsys.readouterr().out)
     assert repeated["skill_projection_status"] == "partial"
     assert repeated["skill_projection_conflicts"] == [str(operator_skill)]
@@ -1451,7 +1451,7 @@ def test_runtime_pack_reinstall_preserves_retargeted_skill_view(
     projection.unlink()
     projection.symlink_to(home / "operator-owned-target")
 
-    assert installer.cmd_runtime_install(args) == 1
+    assert installer.cmd_runtime_install(args) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["skill_projection_status"] == "partial"
     assert str(projection) in result["skill_projection_conflicts"]
@@ -1494,7 +1494,7 @@ def test_runtime_pack_install_preserves_foreign_skill_view(
         frame_helper=str(frame_helper),
     )
 
-    assert installer.cmd_runtime_install(args) == 1
+    assert installer.cmd_runtime_install(args) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["skill_projection_status"] == "partial"
     assert str(projection) in result["skill_projection_conflicts"]

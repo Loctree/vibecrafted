@@ -13,28 +13,22 @@ live_config_reload = true
 shell = { program = "/bin/sh", args = ["-c", "exec \"$HOME/.config/vibecrafted/vc-terminal/launch-primary-shell.zsh\""] }
 
 [window]
-# Maciej's baseline (2026-11-09, his Ghostty: background-opacity 0.9,
-# background-blur-radius 20). winit's built-in radius of 80 frosts the whole
-# window grey; blur_radius needs vc-terminal >= 5d182a6a (source-components).
+# A small blur radius keeps background details visible at 90% opacity.
+# The default winit radius of 80 makes the whole window look grey.
+# Configurable blur requires vc-terminal 5d182a6a or newer.
 blur = true
 blur_radius = 20
 opacity = 0.9
 title = "𝓥𝓲𝓫𝓮𝓬𝓻𝓪𝓯𝓽𝓮𝓭."
-# Founder-stated product chrome (2026-09-15): transparent macOS title
-# controls over the vc-frame chrome, window draggable, rounded corners. The
-# borderless "None" default shipped in c95ef76a was an implementation
-# judgement that removed the traffic lights and the drag handle on a fresh
-# install; a first-time user reported the window could not be moved at all.
+# Transparent title controls preserve the drag handle and window buttons.
 decorations = "Transparent"
 startup_mode = "Maximized"
-# Zero inset: the Founder's pixel-counted Spot Mono grid (size 19.5, offset
-# -3/-8 below) already clears the transparent title controls.
+# The font offsets below leave room for the title controls without extra padding.
 padding = { x = 0, y = 0 }
 dynamic_padding = true
 option_as_alt = "Both"
 
 [font]
-# Founder's pixel-counted Spot Mono grid (laptop + desktop-host policy, 2026-09-15).
 size = 19.5
 
 [font.offset]

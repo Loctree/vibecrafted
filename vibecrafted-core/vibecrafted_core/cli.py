@@ -553,6 +553,26 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="request fresh provider quota refresh before ranking",
     )
+    route_p.add_argument(
+        "--models",
+        action="store_true",
+        help="evaluate concrete agent:model[:effort] slots from telemetry instead of agent-only pools",
+    )
+    route_p.add_argument(
+        "--tier",
+        default="",
+        help="named fleet tier or selection to rank from telemetry (e.g. student, magister, doktor, profesor, x9, x12)",
+    )
+    route_p.add_argument(
+        "--config",
+        default="",
+        help="optional x9run TOML config path when --models or --tier is used",
+    )
+    route_p.add_argument(
+        "--repo",
+        default="",
+        help="optional repository root for historical W2 cherry-pick survival scoring",
+    )
     route_p.add_argument("--json", action="store_true")
     drain_p = sub.add_parser(
         "drain",
@@ -568,6 +588,32 @@ def _build_parser() -> argparse.ArgumentParser:
     config_sub.add_parser(
         "install",
         help="retired: repair the verified Runtime Pack with make install",
+    )
+    config_onboard = config_sub.add_parser(
+        "onboard",
+        help="first-run user preferences wizard (TUI or local HTTP)",
+    )
+    config_onboard.add_argument(
+        "--http",
+        action="store_true",
+        help="open a loopback HTTP wizard instead of the TTY flow",
+    )
+    config_onboard.add_argument(
+        "--force",
+        action="store_true",
+        help="accepted for compatibility; explicit onboarding always opens the editor",
+    )
+    config_onboard.add_argument(
+        "--no-open",
+        action="store_true",
+        help="with --http, start the server without opening a browser",
+    )
+    config_onboard.add_argument("--host", default="127.0.0.1")
+    config_onboard.add_argument("--port", type=int, default=0)
+    config_onboard.add_argument(
+        "--json",
+        action="store_true",
+        help="print read-only onboarding discovery/preferences JSON",
     )
     config_zshrc = config_sub.add_parser(
         "ensure-zshrc",
@@ -2584,7 +2630,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         render_workflow_help,
     )
 
-    if not raw_args or raw_args[0] in {"-h", "--help"}:
+    if not raw_args:
+        from .user_onboarding import maybe_first_interactive_config
+
+        auto = maybe_first_interactive_config()
+        if auto is not None:
+            return auto
+        print(render_root_help(help_version), end="")
+        return 0
+    if raw_args[0] in {"-h", "--help"}:
         print(render_root_help(help_version), end="")
         return 0
     if raw_args[0] == "help":
@@ -2783,9 +2837,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     if args.command == "config":
+        from .user_onboarding import (
+            config_onboard_usage,
+            dispatch_config_onboard,
+            maybe_first_interactive_config,
+        )
         from .vc_frame_delivery import ensure_zshrc
 
         action = getattr(args, "config_action", None)
+        if action == "onboard":
+            return dispatch_config_onboard(args)
         if action == "ensure-zshrc":
             result = ensure_zshrc(dry_run=bool(getattr(args, "dry_run", False)))
             print(f"ensure-zshrc: {result['action']} -> {result['path']}")
@@ -2799,7 +2860,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        print("usage: vibecrafted config ensure-zshrc [--dry-run]", file=sys.stderr)
+        auto = maybe_first_interactive_config()
+        if auto is not None:
+            return auto
+        print(config_onboard_usage(), file=sys.stderr)
         return 2
     if args.command == "receipt":
         from .runtime_receipt import receipt_main
@@ -3099,6 +3163,85 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         return 0
     if args.command == "route":
+        if getattr(args, "models", False) or getattr(args, "tier", ""):
+            from .routing import evaluate_model_routing
+
+            model_decision = evaluate_model_routing(
+                tier=args.tier or None,
+                config_path=args.config or None,
+                repo=args.repo or None,
+                refresh=bool(args.refresh),
+            )
+            if args.json:
+                print(json.dumps(model_decision, ensure_ascii=False, indent=2))
+            else:
+                sel = model_decision.get("selection") or "default"
+                rec_sel = model_decision.get("recommended_selection") or "none"
+                print(f"selection: {sel}")
+                print(f"recommended_selection: {rec_sel}")
+                tokscale = model_decision.get("tokscale")
+                if isinstance(tokscale, dict):
+                    totals = (
+                        tokscale.get("totals")
+                        if isinstance(tokscale.get("totals"), dict)
+                        else {}
+                    )
+                    models = (
+                        tokscale.get("models")
+                        if isinstance(tokscale.get("models"), list)
+                        else []
+                    )
+                    print(
+                        f"tokscale: status={tokscale.get('status')} "
+                        f"reason={tokscale.get('reason')} "
+                        f"source={tokscale.get('source')} "
+                        f"models={len(models)} "
+                        f"pricing={totals.get('pricing') or 'unknown'}"
+                    )
+                    for diag in tokscale.get("diagnostics") or []:
+                        print(f"tokscale diagnostic: {diag}")
+                    for ts_row in models:
+                        if not isinstance(ts_row, dict):
+                            continue
+                        slot = (
+                            f"{ts_row.get('agent') or ts_row.get('client')}:"
+                            f"{ts_row.get('model')}"
+                        )
+                        extra = ""
+                        if (
+                            ts_row.get("pricing") == "known"
+                            and ts_row.get("cost") is not None
+                        ):
+                            extra = f" cost={ts_row.get('cost')}"
+                        print(
+                            f"  tokscale  {slot:<32} in={ts_row.get('input')} "
+                            f"out={ts_row.get('output')} "
+                            f"cache={ts_row.get('cache_read')} "
+                            f"pricing={ts_row.get('pricing')}{extra}"
+                        )
+                if model_decision.get("blocked_slots"):
+                    print(
+                        "blocked_slots: " + ", ".join(model_decision["blocked_slots"])
+                    )
+                if model_decision.get("demoted_slots"):
+                    print(
+                        "demoted_slots: " + ", ".join(model_decision["demoted_slots"])
+                    )
+                for item in model_decision.get("slots") or []:
+                    rem = (
+                        f"{item['remaining_ratio'] * 100:.0f}% left"
+                        if item.get("remaining_ratio") is not None
+                        else "unmeasured"
+                    )
+                    reasons = "; ".join(item.get("reasons") or []) or item.get(
+                        "telemetry_state", "unverified"
+                    )
+                    print(
+                        f"  {item['slot']:<38} status={item['status']:<8} "
+                        f"score={item['score']:>3} {rem:<12} {reasons}"
+                    )
+            return 0 if not model_decision.get("blocked_slots") else 1
+
         from .routing import evaluate_fleet_routing
 
         candidates = [

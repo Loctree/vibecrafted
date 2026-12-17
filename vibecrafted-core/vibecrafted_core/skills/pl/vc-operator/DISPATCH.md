@@ -55,8 +55,8 @@ authored_by: claude <agents@vetcoders.io>
 ```
 
 `prompt_id` to klucz cross-walk do retrievalu sesji; `wave` + `position`
-lokalizują go w atlasie; `recommended_agent` jest egzekwowany przez AGENT MODEL
-PARITY; `parent_branch` to dokładny SHA, od którego worker się odgałęzia;
+lokalizują go w atlasie. Uzasadnij wybór `recommended_agent`.
+`parent_branch` to dokładny SHA, od którego worker się odgałęzia.
 `depends_on` / `parallel_with` / `blocks` domykają graf zależności.
 
 ### 2. Mission
@@ -316,27 +316,15 @@ kanonem jest struktura (`Why does X not Y? Because Z. (._.)`), nie język.
 
 ---
 
-## Rotacja sprawiedliwości agentów
+## Dobór wykonawcy
 
-W ramach 4-promptowego łańcucha Wave B rotuj Claude → Gemini → Codex → Claude.
-W ramach 3-promptowej równoległej Wave C rozłóż na wszystkie trzy. W ramach
-2-promptowej Wave D naprzemiennie. Sprawiedliwość agentów to nie tylko atrybucja — to
-**hedging biasu ensemble'u**. Różne agenty zawodzą różnie; rotacja
-rozkłada powierzchnię porażki.
+Dobierz wykonawcę do zadania i dostępnych narzędzi. Gdy liczy się niezależna weryfikacja, uzasadnij wybór drugiego wykonawcy. Nie narzucaj rotacji dostawców. Autorstwo przypisz osobie lub agentowi, który wykonał pracę.
 
-Wyjątek: jeśli prompt jest mocno backend-only (np. audyt diakrytyków z Wave C),
-codex często jest właściwym wyborem niezależnie od rotacji. Podaj
-wyjątek w uzasadnieniu `recommended_agent`.
+## Dobór modelu do zadania
 
----
+[Dobór modelu](../vc-delegate/references/model-routing-policy.md) obowiązuje przy delegacji natywnej i w zewnętrznej flocie. Najpierw uwzględnij wybór użytkownika, dostępność i ograniczenia uruchomienia. Dla zamkniętego odczytu plików wybierz najtańszy model, który zapewnia wymaganą jakość z zapasem. Dla decyzji architektonicznych i trudnej diagnozy zacznij od klasy rodzica lub wyższej.
 
-## Egzekwowanie agent model parity
-
-Każdy zdispatchowany worker działa na **tym samym tierze co agent operatora**. Jeśli
-jesteś Opusem, twoi workerzy są Opusami. Żadnych „tanich równoległych skanów na Haiku" —
-parent Opus → każdy worker Opus, bez wyjątków.
-
-To stosuje się identycznie do floty zewnętrznej `/vc-agents` i natywnej delegacji Task.
+Zapisz powód wyboru i sprawdź faktyczny model w metadanych. Jeśli runtime odrzuca wybór, odnotuj ograniczenie. Nie obchodź blokady ani nie zmieniaj po cichu wskazanego modelu.
 
 ---
 

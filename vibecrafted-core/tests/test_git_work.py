@@ -751,3 +751,218 @@ def test_landed_only_filter_controls_emitted_answers(repo: Path) -> None:
     assert code_no == git_cli.EXIT_NO
     assert out_no.strip().startswith("only-no@")
     assert "only-yes" not in out_no
+
+
+def test_chunk_args_splits_by_count_and_bytes_and_handles_oversized_item() -> None:
+    assert address._chunk_args([], max_bytes=10, max_items=2) == []
+    assert address._chunk_args(
+        ["a", "b", "c", "d", "e"], max_bytes=1024, max_items=2
+    ) == [
+        ["a", "b"],
+        ["c", "d"],
+        ["e"],
+    ]
+    # Each "xxxx" item costs 4 UTF-8 bytes + 1 NUL byte = 5 bytes.
+    assert address._chunk_args(
+        ["xxxx", "xxxx", "xxxx"], max_bytes=10, max_items=100
+    ) == [
+        ["xxxx", "xxxx"],
+        ["xxxx"],
+    ]
+    # A single item exceeding max_bytes still emits a 1-item chunk (no infinite loop).
+    oversized = "a" * 50
+    assert address._chunk_args([oversized, "b", "c"], max_bytes=10, max_items=10) == [
+        [oversized],
+        ["b", "c"],
+    ]
+
+
+def test_file_patch_identical_under_forced_chunking(repo: Path, monkeypatch) -> None:
+    git_cmd(repo, "checkout", "-qb", "many-files")
+    for idx in range(5):
+        write(repo, f"dir/file_{idx}.txt", f"content {idx}\n")
+    commit_all(repo, "five files")
+    git_cmd(repo, "checkout", "-q", "main")
+
+    name, sha = address.resolve_target(repo, "main")
+    lines = address.integration_lines(repo, name, sha)
+    work = address.resolve(repo, "many-files")
+    change = address.changes(work, lines)
+    paths = [f.path for f in change.files]
+    expected_committed = address.file_patch(change, paths)
+
+    calls: list[str] = []
+    real_git_out = address.git_out
+
+    def spy_git_out(root: Path, *args: str, **kwargs):
+        if args:
+            calls.append(args[0])
+        return real_git_out(root, *args, **kwargs)
+
+    monkeypatch.setattr(address, "ARG_MAX_ITEMS", 2)
+    monkeypatch.setattr(address, "git_out", spy_git_out)
+    chunked_committed = address.file_patch(change, paths)
+    assert chunked_committed == expected_committed
+    assert calls.count("diff") >= 3
+
+    # Also verify dirty worktree path: ls-files, diff-index, and untracked files.
+    monkeypatch.undo()
+    write(repo, "app.py", "dirty app\n")
+    write(repo, "docs/guide.md", "dirty guide\n")
+    write(repo, ".gitignore", "build/\n*.tmp\n")
+    write(repo, "untracked_1.txt", "u1\n")
+    write(repo, "untracked_2.txt", "u2\n")
+    wt_work = address.resolve(repo, f"wt:{repo}")
+    wt_change = address.changes(wt_work, lines)
+    wt_paths = [f.path for f in wt_change.files]
+    expected_wt = address.file_patch(wt_change, wt_paths)
+
+    calls.clear()
+    monkeypatch.setattr(address, "ARG_MAX_ITEMS", 2)
+    monkeypatch.setattr(address, "git_out", spy_git_out)
+    chunked_wt = address.file_patch(wt_change, wt_paths)
+    assert chunked_wt == expected_wt
+    assert calls.count("ls-files") >= 3
+    assert calls.count("diff-index") >= 2
+
+
+def test_check_reverted_ancestor_under_forced_chunk_budget(
+    repo: Path, monkeypatch
+) -> None:
+    for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
+        write(repo, name, "line 1\nline 2\nline 3\nline 4\nline 5\n")
+    commit_all(repo, "seed four files")
+
+    git_cmd(repo, "checkout", "-qb", "rev-many")
+    for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
+        write(repo, name, "line 1 changed\nline 2\nline 3\nline 4\nline 5\n")
+    commit_all(repo, "modify four files")
+    git_cmd(repo, "checkout", "-q", "main")
+    git_cmd(repo, "merge", "-q", "--no-ff", "-m", "merge rev-many", "rev-many")
+
+    # Diverge all 4 files on a later line so none match pre/post trees directly
+    # (forcing all 4 into ambiguous_paths), while reverting line 1 in a.txt and b.txt.
+    for name in ("a.txt", "b.txt"):
+        write(repo, name, "line 1\nline 2\nline 3\nline 4\nline 5 evolved\n")
+    for name in ("c.txt", "d.txt"):
+        write(repo, name, "line 1 changed\nline 2\nline 3\nline 4\nline 5 evolved\n")
+    commit_all(repo, "revert two files partially and evolve others")
+
+    expected = landed(repo, "rev-many")
+    assert expected["answer"] == "no"
+    assert expected["extent"] == "partial"
+
+    from vibecrafted_core import git_landed
+
+    diff_calls: list[tuple[str, ...]] = []
+    real_git_out = git_landed.git_out
+
+    def spy_git_out(root: Path, *args: str, **kwargs):
+        if args and args[0] == "diff" and "--no-ext-diff" in args:
+            diff_calls.append(args)
+        return real_git_out(root, *args, **kwargs)
+
+    monkeypatch.setattr(address, "ARG_MAX_ITEMS", 2)
+    monkeypatch.setattr(git_landed, "git_out", spy_git_out)
+    actual = landed(repo, "rev-many")
+    assert actual["answer"] == expected["answer"]
+    assert actual["extent"] == expected["extent"]
+    assert actual["files"] == expected["files"]
+    assert len(diff_calls) >= 2
+
+
+def test_branch_candidates_chunked_independent_reduction(
+    repo: Path, monkeypatch
+) -> None:
+    from vibecrafted_core import git_gems
+
+    git_cmd(repo, "checkout", "-qb", "b1", "main")
+    write(repo, "b1.txt", "b1\n")
+    commit_all(repo, "b1")
+    git_cmd(repo, "checkout", "-qb", "b4", "b1")
+    write(repo, "b4.txt", "b4\n")
+    commit_all(repo, "b4")
+
+    git_cmd(repo, "checkout", "-qb", "b2", "main")
+    write(repo, "b2.txt", "b2\n")
+    commit_all(repo, "b2")
+
+    git_cmd(repo, "checkout", "-qb", "b5", "main")
+    write(repo, "b5.txt", "b5\n")
+    commit_all(repo, "b5")
+    git_cmd(repo, "checkout", "-qb", "b3", "b5")
+    write(repo, "b3.txt", "b3\n")
+    commit_all(repo, "b3")
+    git_cmd(repo, "checkout", "-q", "main")
+
+    _name, target_sha = address.resolve_target(repo, "main")
+    lines = address.integration_lines(repo, "main", target_sha)
+    expected_tips, expected_carried, expected_lines = git_gems._branch_candidates(
+        repo, target_sha, lines, None
+    )
+    assert len(expected_tips) == 3
+
+    mb_calls = 0
+    real_git_out = git_gems.git_out
+
+    def spy_git_out(root: Path, *args: str, **kwargs):
+        nonlocal mb_calls
+        if len(args) >= 2 and args[0] == "merge-base" and args[1] == "--independent":
+            mb_calls += 1
+        return real_git_out(root, *args, **kwargs)
+
+    monkeypatch.setattr(address, "ARG_MAX_ITEMS", 2)
+    monkeypatch.setattr(git_gems, "git_out", spy_git_out)
+    chunked_tips, chunked_carried, chunked_lines = git_gems._branch_candidates(
+        repo, target_sha, lines, None
+    )
+    assert chunked_tips == expected_tips
+    assert chunked_carried == expected_carried
+    assert chunked_lines == expected_lines
+    assert mb_calls >= 2
+
+
+def test_find_gems_handles_oserror_in_evaluate(scattered: Path, monkeypatch) -> None:
+    from vibecrafted_core import git_gems
+
+    real_landed = git_gems.landed
+
+    def failing_landed(work, view, lines, **kwargs):
+        if work.label == "pushed":
+            raise OSError(7, "Argument list too long", "git")
+        return real_landed(work, view, lines, **kwargs)
+
+    monkeypatch.setattr(git_gems, "landed", failing_landed)
+    name, sha = address.resolve_target(scattered, "main")
+    result = git_gems.find_gems(scattered, name, sha, limit=0)
+    by_label = {row["label"]: row for row in result["gems"]}
+    assert "pushed" in by_label
+    assert by_label["pushed"]["answer"] == "unknown"
+    assert "Argument list too long" in by_label["pushed"]["sentence"]
+    assert any(
+        row["tier"] == "local-only" or "local-only" in row["label"]
+        for row in result["gems"]
+    )
+    assert any(row["tier"] == "reflog-only" for row in result["gems"])
+
+
+def test_reflog_and_unreachable_part_exclude_multiple_stashes(repo: Path) -> None:
+    from vibecrafted_core import git_gems
+
+    write(repo, "app.py", "stash one\n")
+    git_cmd(repo, "stash", "push", "-qm", "one")
+    write(repo, "app.py", "stash two\n")
+    git_cmd(repo, "stash", "push", "-qm", "two")
+
+    write(repo, "lost.txt", "only in reflog\n")
+    lost_sha = commit_all(repo, "lost commit")
+    git_cmd(repo, "reset", "-q", "--hard", "HEAD~1")
+
+    _boundary, own = address.unreachable_part(repo, lost_sha)
+    assert [sha for sha, _, _ in own] == [lost_sha]
+
+    name, sha = address.resolve_target(repo, "main")
+    result = git_gems.find_gems(repo, name, sha, limit=0)
+    reflog_gems = [g for g in result["gems"] if g["tier"] == "reflog-only"]
+    assert len(reflog_gems) == 1
+    assert reflog_gems[0]["tip"] == lost_sha

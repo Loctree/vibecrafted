@@ -3956,3 +3956,41 @@ def test_previous_manifest_missing_newer_required_hashes_merges_without_conflict
     )
     assert broken_loaded is None
     assert "does not satisfy the runtime schema" in (broken_error or "")
+
+
+@pytest.mark.parametrize("operation", ["upgrade", "repair", "missing"])
+def test_owned_frame_script_converges_without_resetting_preferences(
+    installed, tmp_path, capsys, operation
+):
+    paths, _, _ = installed
+    frame = paths["product_config"] / "vc-frame"
+    script = frame / "vc-quick-cmd.sh"
+    original = script.read_bytes()
+    personal = frame / "themes/personal.kdl"
+    personal.parent.mkdir(exist_ok=True)
+    personal.write_bytes(b"// my theme\n")
+    config = frame / "config.kdl"
+    config.write_bytes(config.read_bytes() + b"\n// custom preference\n")
+    saved = config.read_bytes()
+    edited = b"#!/bin/sh\necho local\n"
+    if operation == "missing":
+        script.unlink()
+    else:
+        script.write_bytes(edited)
+    if operation == "upgrade":
+        _install(seed_runtime_pack(tmp_path / "pack-b", version="9.9.10+b"), capsys)
+    else:
+        before = _backups(paths)
+        _repair(paths, capsys, plan=True, status="repairable")
+        assert _backups(paths) == before
+        _repair(paths, capsys, plan=False, status="repaired")
+    assert script.read_bytes() == original
+    assert personal.read_bytes() == b"// my theme\n"
+    assert config.read_bytes() == saved
+    if operation != "missing":
+        receipt = json.loads(
+            (paths["runtime_home"] / installer.RUNTIME_INSTALL_RECEIPT).read_text()
+        )
+        backup = Path(receipt["drift_backups"][str(script)])
+        assert backup.read_bytes() == edited
+    _resolve(paths, capsys, status="ready")

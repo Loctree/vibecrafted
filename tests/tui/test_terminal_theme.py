@@ -21,11 +21,7 @@ def test_frame_rgb_backgrounds_follow_window_opacity() -> None:
 
 
 def test_window_matches_founder_ghostty_baseline() -> None:
-    """Maciej's baseline (2026-11-09): opacity 0.9, blur radius 20, zero padding.
-
-    A larger radius (winit's built-in 80) frosts the window grey; any change
-    here has to come from him, not from a template refresh.
-    """
+    """Check opacity, blur radius and padding against the shipped defaults."""
     window = tomllib.loads(
         (REPO_ROOT / "config/vc-terminal/vibecrafted.toml").read_text()
     )["window"]

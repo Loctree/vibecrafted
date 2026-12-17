@@ -256,6 +256,17 @@ setopt extendedhistory incappendhistory sharehistory histignoredups \
   histignorealldups histverify appendhistory histignorespace
 path=("$HOME/.local/bin" $path)
 typeset -U path
+# A Dock launch may inherit only the system PATH, even when both tools
+# are installed. Keep explicit choices first and avoid running brew shellenv.
+if [[ -n "${VC_QUICK_CMD:-}" && $OSTYPE == darwin* ]]; then
+  for vc_bin in /opt/homebrew/bin /usr/local/bin; do
+    if [[ ( -z ${commands[zoxide]:-} && -x "$vc_bin/zoxide" ) ||
+          ( -z ${commands[starship]:-} && -x "$vc_bin/starship" ) ]]; then
+      path+=("$vc_bin")
+    fi
+  done
+  unset vc_bin
+fi
 bindkey -e
 bindkey '^[b' backward-word
 bindkey '^[f' forward-word
@@ -346,15 +357,12 @@ fi
 # probes host python3 (macOS 3.9.6) and paints it as product chrome. Skip
 # init; the offline two-line prompt stays. Do not change PATH here.
 #
-# Quick cmd lane (VC_QUICK_CMD=1): the pane keeps this profile's completion
-# and highlighting base but none of the tool chrome — no Atuin daemon, no
-# Starship prompt, no zoxide hooks (decyzja Macieja 2026-10-05: ta sama baza
-# autocompletions i highlighting, bez Atuina w Quick cmd). The Atuin key
-# bindings below then fall to the built-in history branch on their own.
+# Quick cmd keeps the product prompt and directory jumps. Leave its
+# one-shot history to zsh instead of starting the product Atuin integration.
 vc_quick_lane=0
 [[ -z "${VC_QUICK_CMD:-}" ]] || vc_quick_lane=1
 for vc_tool in zoxide atuin starship; do
-  if (( vc_quick_lane )); then
+  if (( vc_quick_lane )) && [[ $vc_tool == atuin ]]; then
     continue
   fi
   if (( ! $+commands[$vc_tool] )); then
@@ -366,8 +374,10 @@ for vc_tool in zoxide atuin starship; do
       _VC_TERMINAL_WARNINGS+=('product starship.toml is missing; using the offline prompt instead of host python chrome')
       continue
     fi
-    if grep -q '$python' "$STARSHIP_CONFIG" 2>/dev/null; then
-      _VC_TERMINAL_WARNINGS+=('product starship.toml still names $python; using the offline prompt instead of host python 3.9')
+    # POSIX cksum < tests/tui/fixtures/starship-default-three-row.toml
+    # Only the unedited old product default should trigger the fallback.
+    if [[ "$(command cksum < "$STARSHIP_CONFIG")" == '3630144956 2862' ]]; then
+      _VC_TERMINAL_WARNINGS+=('legacy three-row starship.toml includes $python; using the offline prompt instead of host python')
       continue
     fi
   fi

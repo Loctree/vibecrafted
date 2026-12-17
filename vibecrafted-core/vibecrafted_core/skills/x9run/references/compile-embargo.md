@@ -7,11 +7,11 @@ Canonical foundation: `x9bus/docs/COMPILE_EMBARGO.md` (`COMPILE_EMBARGO_CODING`)
 ## Why `COMPILE_EMBARGO` Is ON by Default for Every Coding Wave
 
 1. **Architectural truth over local test greenness:** While architecture is being authored, letting compilers and ad-hoc worker tests steer edits rewards compatibility hacks, duplicate truth, and brittle adapters. Workers must hold the full type/wire contract in their heads; the Integrator writes the acceptance tests and lets the compiler falsify independently.
-2. **Human host survival & zero wasted compute (Founder decision, 2026-11-19):** Nine (or 27) parallel worktrees compiling Swift/Rust/Python and running test suites simultaneously saturates CPU, RAM, and disk on a human's everyday laptop. Worse, 8 of every 9 builds are discarded during W2 selection anyway. Only the Integrator compiles and tests the selected integration tree.
+2. **Host stability & zero wasted compute:** Nine (or 27) parallel worktrees compiling Swift/Rust/Python and running test suites simultaneously can saturate CPU, RAM, and disk. Worse, most builds are discarded during W2 selection anyway. Only the Integrator compiles and tests the selected integration tree.
 
 Opt out (`--no-embargo`) **only** when:
 
-- the Founder explicitly requests non-embargo execution for a wave, or
+- explicit approval requests non-embargo execution for a wave, or
 - the wave is purely `READ-only` (audit, forensics, architecture review, research) with no code edits.
 
 ## Enforcement Grades
@@ -24,7 +24,7 @@ Opt out (`--no-embargo`) **only** when:
 ## Role Boundary (Permanent Across W1–W4)
 
 - **Workers (`role=worker`):** Author production code, configs, and docs strictly inside their declared file domain. Never compile, typecheck, lint-rewrite, install deps, create `.venv`/`.build`/`target`, run the product, or write tests/fixtures.
-- **Designated Integrator:** Owns W0 preregistration, W2 embargo audit, candidate selection, cross-band seam reconciliation, **all test authorship**, W3 raw first-compile telemetry, W4 repairs + full gates + live runtime smoke, and Founder handoff.
+- **Designated Integrator:** Owns W0 preregistration, W2 embargo audit, candidate selection, cross-band seam reconciliation, **all test authorship**, W3 raw first-compile telemetry, W4 repairs plus full gates and live runtime smoke, and the final handoff.
 
 ## Default Forbidden Worker Commands (Adapt to Target Repo in Every Brief)
 
@@ -72,4 +72,4 @@ Immediately after `W2_STRUCTURALLY_CLOSED`, run the repo's exact compiler / type
 
 ### W4 — Repairs, Full Gates & Live Runtime Falsification
 
-Fix every W3/W4 defect without silencer annotations (`noqa`, `type: ignore`, `pragma`), commit with **normal `git commit`** (all `pre-commit` hooks active), pass all repo gates + live runtime smoke, and deliver the one-step Founder handoff.
+Fix every W3/W4 defect without silencer annotations (`noqa`, `type: ignore`, `pragma`), commit with **normal `git commit`** (all `pre-commit` hooks active), pass all repo gates plus a live runtime smoke, and deliver the one-step handoff.

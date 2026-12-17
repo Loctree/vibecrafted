@@ -32,8 +32,7 @@ VIEWER_TOKEN = "a" * 32
 
 
 def test_product_workspace_tabs_are_never_gc_candidates() -> None:
-    # Voc is the compact-bar button beside Composer, not a tab (decyzja
-    # Macieja 2026-10-10) — a protected "Voc" only embalmed zombie tabs.
+    # Voc is a toolbar button and has no protected tab.
     assert PROTECTED_TAB_NAMES == {"Launchpad", "Start here", "Agents", "Shell"}
 
 

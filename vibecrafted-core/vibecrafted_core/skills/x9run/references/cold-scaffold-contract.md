@@ -20,7 +20,7 @@ Before dispatching `vc-scaffold` scouts, write a single shared wire contract fil
 For each band, write a short seed spec (`seed-band-<N>-<slug>.md`) pointing at `SHARED_WIRE_CONTRACT.md`, then dispatch an independent `vc-scaffold` scout — **fresh context, preferably from a different provider/model family** than the Integrator:
 
 ```bash
-vibecrafted scaffold agy --model gemini-4-hydrogen-xhigh \
+vibecrafted scaffold agy --model gemini-4-neon-high \
   --repo /path/to/repo \
   --base <BASE_SHA> \
   --worktree true \
@@ -40,13 +40,13 @@ Include this exact block in every W1 worker brief so the Integrator can issue li
 ```markdown
 ### Integrator Megaphone (One-Way Steering Channel)
 
-- At turn 0, start one non-blocking background watcher addressed to your tracked run id:
-  `uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py watch-inbox --run-id "$VIBECRAFTED_RUN_ID" --until-event`
+- At turn 0, start one non-blocking background watcher addressed to your tracked run id (stdin closed, bounded timeout, auto-exits when your worker exits):
+  `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py watch-inbox --run-id "$VIBECRAFTED_RUN_ID" --until-event --timeout 1800 </dev/null`
 - You do NOT attach to interactive `x9bus` channels (1–9) and you do NOT need to reply verbally.
 - If the watcher wakes with an Integrator message (course correction or 1-strike warning):
   1. Read the instruction and adjust immediately.
   2. Acknowledge receipt: `vibecrafted message --run-id "$VIBECRAFTED_RUN_ID" --ack <MESSAGE_ID>` (or `x9run message ...`).
-  3. Re-arm `watch-inbox --until-event` if more work remains.
+  3. Re-arm `watch-inbox --until-event --timeout 1800 </dev/null` if more work remains.
 - Before your final checkpoint commit, check once for any unacknowledged notice:
   `vibecrafted message --run-id "$VIBECRAFTED_RUN_ID" --receive`
 ```

@@ -140,6 +140,8 @@ write the handoff instead of improvising authority.
 
 ## Operating Loop & Dispatch Law
 
+[Model routing](../vc-delegate/references/model-routing-policy.md) — choose among allowed models by task risk and cost. Honor explicit user selections and runtime restrictions.
+
 Run the 16-step wave loop (consume `vc-init` -> build wave atlas -> Loctree check -> agent selection via `WHY_MATRIX_TABLE.md` -> render briefs -> security scan -> fire one wave at a time via `vibecrafted <skill> <agent> --file <brief>` -> await durable artifacts -> verify gates/branch/SHA/secrets -> recovery on stalls -> journal -> wave close-out -> stop at unpermitted operator button). All ordinary fleet dispatches default to `headless` (`runtime="visible"` / `--runtime terminal` only for TTY-proven paths); never substitute native subagents for telemetry-backed worker dispatch.
 
 Full 16-step loop and headless worker boundary: [references/operating-protocol.md](references/operating-protocol.md).
@@ -180,7 +182,7 @@ Orchestration touches `vc-init` (orientation), `vc-scaffold` (plan reshaping), `
 
 ## Anti-Patterns & Output Shape
 
-Never act as solo implementer, dispatch without a wave atlas, blind-restart stalled waves, substitute native subagents for fleet telemetry, downgrade model tier, claim green without report/gate/branch/SHA evidence, or push/merge/deploy without explicit plan/session permission or an operator button press. Progress updates report state, evidence, decision, and one next move; final handoffs report coverage, SHAs, gates/risks, recoveries, and remaining operator buttons.
+Never act as solo implementer, dispatch without a wave atlas, blind-restart stalled waves, substitute native subagents for fleet telemetry, silently replace a requested model, claim green without report/gate/branch/SHA evidence, or push/merge/deploy without explicit plan/session permission or an operator button press. Progress updates report state, evidence, decision, and one next move; final handoffs report coverage, SHAs, gates/risks, recoveries, and remaining operator buttons.
 
 Full lists and templates: [references/operating-protocol.md#anti-patterns](references/operating-protocol.md#anti-patterns).
 
