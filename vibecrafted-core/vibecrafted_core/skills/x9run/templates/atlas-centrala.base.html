@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="pl" data-style="centrala" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{TITLE}}</title>
+  <style>
+    /* Centrala technical report chrome — tokens from live app.css, system font
+       fallbacks only. Zero CDN. Zero copied private font files.
+       One shell for report, atlas and eval. Mode CSS lands in EXTRA_CSS;
+       aliases + post-overrides keep reading flow and compact chrome identical. */
+    :root {
+      --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      --font-mark: "Departure Mono", "Geist Mono", ui-monospace, Menlo, Consolas, monospace;
+      --font-display: var(--font-mark);
+      --radius: 0;
+      --radius-card: 0;
+      --radius-ctrl: 0;
+      --radius-pill: 0;
+      --measure: 42.5rem;
+      --page-max: 100%;
+      --max-w: var(--page-max);
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #ffffff; --panel: #f7f7f7; --raised: #f2f2f2;
+      --line: #dbdbdb; --ink: #1b1b1b; --muted: #5f5f68;
+      --accent: #ff0000; --ink-red: #c80000; --link: #0000ff;
+      --code-bg: #f2f2f2; --topbar-bg: #ffffff; --on-accent: #ffffff;
+      --ink-2: var(--muted); --ink-3: #8a8a92;
+      --border: var(--line); --border-strong: #b5b5b5;
+      --surface: var(--panel); --surface-2: var(--raised);
+      --primary: var(--ink); --on-primary: var(--bg);
+      --accent-text: #9a0000;
+      --accent-wash: rgba(255, 0, 0, 0.08);
+      --accent-line: rgba(255, 0, 0, 0.35);
+      --teal: #0b6e4f;
+      --teal-wash: rgba(11, 110, 79, 0.10);
+      --teal-line: rgba(11, 110, 79, 0.35);
+      --terra: var(--ink-red);
+      --terra-wash: rgba(200, 0, 0, 0.08);
+      --terra-line: rgba(200, 0, 0, 0.35);
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #050505; --panel: #0a0a0a; --raised: #101010;
+      --line: #2f2f2f; --ink: #f2f2ee; --muted: #a6a6af;
+      --accent: #ff0000; --ink-red: #ff4d4d; --link: #7a7aff;
+      --code-bg: #101010; --topbar-bg: #050505; --on-accent: #050505;
+      --ink-2: var(--muted); --ink-3: #8c8c96;
+      --border: var(--line); --border-strong: #4a4a4a;
+      --surface: var(--panel); --surface-2: var(--raised);
+      --primary: var(--ink); --on-primary: var(--bg);
+      --accent-text: #ff8a8a;
+      --accent-wash: rgba(255, 0, 0, 0.16);
+      --accent-line: rgba(255, 0, 0, 0.45);
+      --teal: #4dab8c;
+      --teal-wash: rgba(77, 171, 140, 0.16);
+      --teal-line: rgba(77, 171, 140, 0.40);
+      --terra: var(--ink-red);
+      --terra-wash: rgba(255, 77, 77, 0.16);
+      --terra-line: rgba(255, 77, 77, 0.40);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      max-width: 100%;
+    }
+    a { color: var(--link); }
+    code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--code-bg);
+      padding: 1px 4px;
+      border-radius: 0;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--topbar-bg);
+      border-bottom: 1px solid var(--line);
+    }
+    .topbar-inner {
+      width: min(var(--page-max), calc(100% - 2rem));
+      max-width: var(--page-max);
+      margin: 0 auto;
+      padding: 10px 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand-title {
+      font-family: var(--font-mark);
+      font-size: 15px;
+      font-weight: 600;
+      margin: 0;
+      letter-spacing: 0.01em;
+      overflow-wrap: anywhere;
+    }
+    .brand-sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+    .nav-links { display: flex; gap: 6px; flex-wrap: wrap; }
+    .nav-links:empty { display: none; }
+    .nav-a {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      text-decoration: none;
+      padding: 5px 9px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      border-radius: 0;
+    }
+    .nav-a:hover { border-color: var(--accent); color: var(--ink); }
+
+    .topbar-right { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .theme-group {
+      display: inline-flex;
+      border: 1px solid var(--line);
+      border-radius: 0;
+      padding: 0;
+      background: var(--panel);
+    }
+    .theme-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 9px;
+      border-radius: 0;
+      cursor: pointer;
+    }
+    .theme-btn.active { background: var(--ink); color: var(--bg); }
+    .export-btn {
+      border: 1px solid var(--ink);
+      background: var(--ink);
+      color: var(--bg);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 10px;
+      border-radius: 0;
+      cursor: pointer;
+    }
+    .export-btn:hover { border-color: var(--accent); }
+
+    .wrap {
+      width: min(var(--page-max), calc(100% - 2rem));
+      max-width: var(--page-max);
+      margin: 0 auto;
+      padding: 18px 0 56px;
+      overflow-wrap: anywhere;
+    }
+    /* The desktop nav can wrap to two rows; leave a measured-safe clearance. */
+    section { scroll-margin-top: 10rem; margin-bottom: 16px; }
+    .panel, .spec-block, .decision {
+      position: relative;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 0;
+      padding: 14px 16px;
+    }
+    .kpi, .score-cell, .metrics div { position: relative; }
+    .spec-block::before, .decision::before, .metrics div::before, .kpi::before, .score-cell::before,
+    .spec-block::after, .decision::after, .metrics div::after, .kpi::after, .score-cell::after {
+      content: "";
+      position: absolute;
+      width: 7px;
+      height: 7px;
+      pointer-events: none;
+    }
+    .spec-block::before, .decision::before, .metrics div::before, .kpi::before, .score-cell::before {
+      top: -1px;
+      left: -1px;
+      border-top: 1px solid var(--accent);
+      border-left: 1px solid var(--accent);
+    }
+    .spec-block::after, .decision::after, .metrics div::after, .kpi::after, .score-cell::after {
+      right: -1px;
+      bottom: -1px;
+      border-right: 1px solid var(--accent);
+      border-bottom: 1px solid var(--accent);
+    }
+    .decision { border-top: 3px solid var(--accent); margin: 16px 0 0; }
+    .sec-title { font-family: var(--font-mark); font-size: 16px; font-weight: 600; margin: 0 0 6px; }
+    .sec-lead { margin: 0 0 12px; color: var(--muted); font-size: 14px; max-width: var(--measure); }
+    .note-input, select, textarea {
+      width: 100%;
+      border: 1px solid var(--line);
+      background: var(--raised);
+      color: var(--ink);
+      font: inherit;
+      font-size: 13px;
+      padding: 6px 8px;
+      border-radius: 0;
+      outline: none;
+    }
+    .note-input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+
+    .footer {
+      margin-top: 24px;
+      padding-top: 12px;
+      border-top: 1px solid var(--line);
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      z-index: 90;
+      background: var(--ink);
+      color: var(--bg);
+      padding: 8px 12px;
+      border-radius: 0;
+      font-size: 12px;
+      font-weight: 600;
+      opacity: 0;
+      transform: translateY(8px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      pointer-events: none;
+      max-width: calc(100vw - 2rem);
+      overflow-wrap: anywhere;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    .topbar-inner > * { min-width: 0; overflow-wrap: anywhere; }
+    #copy-markdown { background: var(--raised); color: var(--ink); border-color: var(--line); }
+    #copy-export { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+    #markdown-dialog { width: min(90vw, 50rem); max-width: calc(100vw - 1.5rem); background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 0; }
+    #markdown-dialog textarea { width: 100%; max-width: 100%; height: 50vh; font: 13px var(--font-mono); background: var(--raised); color: var(--ink); border: 1px solid var(--line); }
+    @media (max-width: 700px) {
+      .topbar { position: static; }
+      section { scroll-margin-top: 0; }
+      .nav-links, .topbar-right { width: 100%; }
+      .dec-badge { align-self: flex-start; }
+    }
+    {{EXTRA_CSS}}
+
+    /* Same compact Centrala chrome after mode CSS. Overflow at 320 / 390 / 1280. */
+    .wrap, .topbar-inner {
+      width: min(var(--page-max), calc(100% - 2rem));
+      max-width: var(--page-max);
+    }
+    .wrap { overflow-wrap: anywhere; }
+    .hero h1 {
+      font-family: var(--font-mark);
+      font-size: 1.15rem;
+      font-weight: 600;
+      margin: 0 0 8px;
+      letter-spacing: 0.01em;
+      overflow-wrap: anywhere;
+    }
+    .hero p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+      max-width: var(--measure);
+    }
+    .wrap h2, .wrap h3, .sec-title, .audit-box h3, .dec-head h3, .band-head h2, .case-title, .answer-body .ans-h {
+      font-family: var(--font-mark);
+      line-height: 1.25;
+      overflow-wrap: anywhere;
+    }
+    .wrap h2 { font-size: 1.15rem; margin: 0 0 8px; }
+    .sec-title, .audit-box h3, .dec-head h3, .band-head h2, .case-title { font-size: 16px; }
+    .spec-block h3, .decision h3 { font-size: 1rem; margin: 18px 0 8px; }
+    .case-title, .dec-head h3 { margin: 0; }
+    .answer-body .ans-h { font-size: 15px; }
+    .kpi-v, .score-num, .metrics strong {
+      font-family: var(--font-mark);
+      font-size: 1.35rem;
+      line-height: 1.15;
+    }
+    .kpi-v, .metrics strong { color: var(--ink-red); }
+    .kpi, .score-cell, .metrics div {
+      position: relative;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 0;
+      padding: 10px 12px;
+    }
+    .metrics, .kpi-strip, .score-strip {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      min-width: 0;
+      width: 100%;
+      max-width: 100%;
+    }
+    .score-strip { min-width: 0; }
+    .kpi-l, .score-lbl { overflow-wrap: anywhere; }
+    .dec-badge, .qnav-chip, .case-id, .warn-chip, .alias-pill,
+    .answer-body .md-pre, .md-pre, .math-block, .answer-body .ans-bq, .dec-rec {
+      border-radius: 0;
+    }
+    .dec-badge { flex-shrink: 0; white-space: nowrap; }
+    .dec-head h3 { min-width: 0; }
+    .hero, .hero-top, .panel, .controls-bar, .pill-row, .quick-nav,
+    .audit-grid, .dec-grid, .band-cols, .case-grid, .band-card, .case-card, .dec-card,
+    .band-head, .band-head-left, .case-head, .case-id-group, .dec-head, .answer-meta {
+      min-width: 0;
+      max-width: 100%;
+    }
+    .search-box, .note-input, select, textarea, input, button {
+      max-width: 100%;
+      min-width: 0;
+    }
+    .search-box { min-width: 0; }
+    .band-head-left { min-width: 0; }
+    .table-wrap, .md-table-wrap, .answer-body .md-table-wrap {
+      overflow-x: auto;
+      max-width: 100%;
+    }
+    th, td, .md-table th, .md-table td { overflow-wrap: anywhere; }
+    .md-pre, .answer-body .md-pre, pre, .math-block {
+      overflow-x: auto;
+      max-width: 100%;
+    }
+    .md-pre, .answer-body .md-pre, pre, .md-pre code, pre code {
+      white-space: pre;
+    }
+    @media (min-width: 720px) {
+      .metrics, .kpi-strip, .score-strip {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+    @media (max-width: 960px) {
+      .audit-grid, .dec-grid, .band-cols, .case-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .rubric-col { border-right: 0; }
+    }
+    @media (max-width: 390px) {
+      .hero-top, .controls-bar, .case-head, .band-head, .answer-meta, .dec-head {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .search-box { width: 100%; }
+      .grade-bar, .verdict-group { display: flex; flex-wrap: wrap; width: 100%; }
+    }
+    @media (max-width: 320px) {
+      .wrap, .topbar-inner {
+        width: min(var(--page-max), calc(100% - 1.5rem));
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div>
+        <h1 class="brand-title">{{TOPBAR_TITLE}}</h1>
+        <div class="brand-sub">{{TOPBAR_SUB}}</div>
+      </div>
+      <nav class="nav-links" aria-label="Sekcje">{{NAV_LINKS}}</nav>
+      <div class="topbar-right">
+        <div class="theme-group" role="group" aria-label="Motyw">
+          <button type="button" class="theme-btn active" data-theme="light">Jasny</button>
+          <button type="button" class="theme-btn" data-theme="dark">Ciemny</button>
+        </div>
+        <button type="button" class="export-btn" id="copy-markdown">Copy as markdown · sam plan</button>
+        <button type="button" class="export-btn" id="copy-export">{{EXPORT_LABEL}}</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    {{MAIN_HTML}}
+    <footer class="footer">
+      <span>{{FOOTER_LEFT}}</span>
+      <span>𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI</span>
+    </footer>
+  </main>
+
+  <dialog id="markdown-dialog" aria-label="Copy as markdown">
+    <p>Skopiuj zaznaczony tekst (⌘C lub Ctrl+C).</p>
+    <textarea readonly aria-label="Markdown"></textarea>
+    <form method="dialog"><button class="export-btn">Zamknij</button></form>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      const markdown = new TextDecoder().decode(Uint8Array.from(atob({{MARKDOWN_JSON}}), c => c.charCodeAt(0)));
+      document.getElementById("copy-markdown").addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(markdown);
+          toast("Skopiowano sam plan bez zaznaczeń i uwag");
+        } catch {
+          const dialog = document.getElementById("markdown-dialog");
+          const field = dialog.querySelector("textarea");
+          field.value = markdown;
+          dialog.showModal();
+          field.focus();
+          field.select();
+        }
+      });
+      const SHADE_KEY = {{SHADE_KEY_JSON}};
+      function setTheme(theme) {
+        document.documentElement.setAttribute("data-theme", theme);
+        try { localStorage.setItem(SHADE_KEY, theme); } catch {}
+        document.querySelectorAll(".theme-btn").forEach((b) => b.classList.toggle("active", b.dataset.theme === theme));
+      }
+      let savedTheme;
+      try { savedTheme = localStorage.getItem(SHADE_KEY); } catch {}
+      if (savedTheme === "light" || savedTheme === "dark") setTheme(savedTheme);
+      document.querySelectorAll(".theme-btn").forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.theme)));
+
+      function toast(msg) {
+        const el = document.getElementById("toast");
+        el.textContent = msg;
+        el.classList.add("show");
+        setTimeout(() => el.classList.remove("show"), 2200);
+      }
+
+      {{SCRIPT_BODY}}
+    })();
+  </script>
+</body>
+</html>

@@ -351,10 +351,7 @@ MONASPACE_FONT_VARIANTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ),
 )
 MONASPACE_FAMILIES: tuple[str, ...] = tuple(item[0] for item in MONASPACE_FONT_VARIANTS)
-# The chooser offers this set and nothing else (Maciej, 2026-11-09: "Monaspace
-# only jako default", "może być też Anonymous", "nie jakieś egzotics"). Other
-# fixed-width families installed on the host stay out of the list; a policy
-# that already names one keeps it as the current entry.
+# Offer curated families and retain a previously configured font as the current entry.
 CURATED_FONT_VARIANTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     *MONASPACE_FONT_VARIANTS,
     (

@@ -13,22 +13,23 @@ description: "Mermaid flowchart, CLI routes, escalation edges, and session artif
 ```mermaid
 flowchart TD
     A[Operator: /x9run or x9run wave] --> B[Phase 0: Extraction Scouts with loctree-mcp]
-    B --> C[Phase 0.5: Visual Offline HTML Decision Atlas Founder Gate]
-    C --> D{Founder sign-off?}
+    B --> C[Phase 0.5: Visual Offline HTML Decision Atlas Approval Gate]
+    C --> D{Approval recorded?}
     D -->|revisions| C
     D -->|approved| E[Phase 1 & 1.5: Conceptual Specs + 3 All-Bands Professors]
     E --> F[Phase 2: 2-Wave Atomic Cuts under COMPILE_EMBARGO]
     F --> G[Phase 3: Designated Integrator Composition + Gates]
-    G --> H[Signed Verification & One-Step Founder Handoff]
+    G --> H[Signed Verification & One-Step Delivery]
 ```
 
 ## Routes
 
-| Entry                                  | Args                                                  | Produces                                        | Exit            |
-| -------------------------------------- | ----------------------------------------------------- | ----------------------------------------------- | --------------- |
-| `x9run wave <fleet-or-tier>`           | `--skill`, `--file`, `--repo`, `--base`, `--worktree` | wave manifest, candidate worktrees, atomic cuts | `0` on dispatch |
-| `x9run atlas render-atlas <spec.json>` | `--out <dir>`                                         | offline HTML Decision Atlas + markdown mirror   | `0` on render   |
-| `x9run atlas render-eval <spec.json>`  | `--out <dir>`                                         | offline HTML blind grading sheet + markdown     | `0` on render   |
+| Entry                                  | Args                                            | Produces                                        | Exit            |
+| -------------------------------------- | ----------------------------------------------- | ----------------------------------------------- | --------------- |
+| `x9run route --tier <tier>`            | `--repo`, `--config`, `--json`                  | telemetry-scored slot ranking & replacements    | `0` when ready  |
+| `x9run wave <fleet-or-tier>`           | `--auto-reroute`, `--skill`, `--file`, `--repo` | wave manifest, candidate worktrees, atomic cuts | `0` on dispatch |
+| `x9run atlas render-atlas <spec.json>` | `--out <dir>`                                   | offline HTML Decision Atlas + markdown mirror   | `0` on render   |
+| `x9run atlas render-eval <spec.json>`  | `--out <dir>`                                   | offline HTML blind grading sheet + markdown     | `0` on render   |
 
 ### Escalation edges
 

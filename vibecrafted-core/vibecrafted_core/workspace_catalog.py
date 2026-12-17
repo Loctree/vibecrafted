@@ -2311,8 +2311,7 @@ def record_runtime_session_attachment(
 def _archive_overflow_sessions_unlocked(*, keep: str) -> list[str]:
     """Hold the session directory at SESSION_RECORD_LIMIT by archiving the oldest.
 
-    A rolling window (Maciej, 2026-11-23: "żeby zawsze było 200 ... najstarsze
-    żeby były archiwizowane"). Records were never removed: at 201 the
+    The window rolls to avoid exceeding the record limit. At 201 records the
     control-core projection refused the whole catalog and the App showed no
     projects. A record leaves the window only when nothing still uses it: no
     `live` attachment and no `live` owning instance. It is moved intact into
