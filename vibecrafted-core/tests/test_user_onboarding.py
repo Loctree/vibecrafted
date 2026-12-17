@@ -259,6 +259,7 @@ def test_http_refuses_non_loopback() -> None:
 def test_wizard_blocked_in_ci_but_json_is_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _clear_ci(monkeypatch)
     monkeypatch.setenv("CI", "1")
     assert wizard_blocked_reason(["config", "onboard"], require_tty=False)
     monkeypatch.delenv("CI")
