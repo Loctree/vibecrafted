@@ -1615,6 +1615,7 @@ archive_url=""
 archive_file=""
 runtime_pack_url=""
 runtime_pack_file=""
+runtime_pack_explicit=0
 tools_dir="$default_tools_dir"
 target="vibecrafted"
 use_gui=0
@@ -1660,11 +1661,13 @@ while [[ $# -gt 0 ]]; do
       shift
       [[ $# -gt 0 ]] || die "Missing value for --runtime-pack-url"
       runtime_pack_url="$1"
+      runtime_pack_explicit=1
       ;;
     --runtime-pack-file)
       shift
       [[ $# -gt 0 ]] || die "Missing value for --runtime-pack-file"
       runtime_pack_file="$1"
+      runtime_pack_explicit=1
       ;;
     --tools-dir)
       shift
@@ -1843,6 +1846,11 @@ platform_banner
 bootstrap_python=""
 staged_channel_app=""
 channel_manifest=""
+channel_dmg_url=""
+channel_dmg_sha256=""
+channel_dmg_file=""
+channel_release_manifest_url=""
+PAIRED_APP_ROOT="${INSTALL_APP_DESTINATION:-/Applications/Vibecrafted.app}"
 bootstrap_consent_obtained=0
 current_link="$tools_dir/vibecrafted-current"
 
@@ -1854,6 +1862,51 @@ verify_channel_app() {
   codesign --verify --strict --deep -R '=anchor apple generic and identifier "io.vetcoders.vibecrafted" and certificate leaf[subject.OU] = "MW223P3NPX"' "$app" \
     || return 1
   spctl --assess --type execute "$app" >/dev/null 2>&1
+}
+
+macos_app_cdhash() {
+  codesign --display --verbose=4 "$1" 2>&1 | awk -F= '/^CDHash=/ && !seen++ {print $2}'
+}
+
+macos_app_manifest_sha() {
+  local manifest="$1/Contents/Resources/product-manifest.json"
+  [[ -f "$manifest" && ! -L "$manifest" ]] || return 1
+  sha256_of_file "$manifest"
+}
+
+macos_app_bundled_pack() (
+  local pack_dir="$1/Contents/Resources/runtime-pack"
+  [[ -d "$pack_dir" && ! -L "$pack_dir" ]] || return 1
+  shopt -s nullglob
+  local packs=("$pack_dir"/Vibecrafted_RuntimePack_*.tar.gz)
+  [[ ${#packs[@]} -eq 1 && -f "${packs[0]}" && ! -L "${packs[0]}" ]] || return 1
+  printf '%s\n' "${packs[0]}"
+)
+
+macos_installed_app_matches_channel() {
+  local installed="$1" staged="$2"
+  [[ -d "$installed" && ! -L "$installed" ]] || return 1
+  verify_channel_app "$installed" >/dev/null 2>&1 || return 1
+
+  local installed_cdhash staged_cdhash
+  installed_cdhash="$(macos_app_cdhash "$installed" || true)"
+  staged_cdhash="$(macos_app_cdhash "$staged" || true)"
+  [[ -n "$installed_cdhash" && -n "$staged_cdhash" && "$installed_cdhash" == "$staged_cdhash" ]] || return 1
+
+  local installed_manifest="" staged_manifest=""
+  installed_manifest="$(macos_app_manifest_sha "$installed" || true)"
+  staged_manifest="$(macos_app_manifest_sha "$staged" || true)"
+  [[ "$installed_manifest" == "$staged_manifest" ]] || return 1
+
+  local installed_pack="" staged_pack=""
+  installed_pack="$(macos_app_bundled_pack "$installed" || true)"
+  staged_pack="$(macos_app_bundled_pack "$staged" || true)"
+  if [[ -n "$installed_pack" || -n "$staged_pack" ]]; then
+    [[ -n "$installed_pack" && -n "$staged_pack" ]] || return 1
+    [[ "${installed_pack##*/}" == "${staged_pack##*/}" ]] || return 1
+    [[ "$(sha256_of_file "$installed_pack")" == "$(sha256_of_file "$staged_pack")" ]] || return 1
+  fi
+  return 0
 }
 
 # Capability is selected before the single mount attempt. A mount refusal must
@@ -1873,9 +1926,14 @@ stage_channel_app() {
   [[ -n "$staged_channel_app" ]] && return 0
   [[ "$channel_dmg_url" == https://* ]] \
     || die "macOS channel must bind an HTTPS dmg_url for the authenticated bootstrap interpreter"
-  local dmg="$tmpdir/channel.dmg" mount="$tmpdir/mount"
+  local dmg="$tmpdir/channel.dmg" mount="$tmpdir/mount" observed_dmg_sha=""
   curl -fsSL "$channel_dmg_url" -o "$dmg" \
     || die "Could not download the Vibecrafted App DMG $channel_dmg_url"
+  if [[ -n "$channel_dmg_sha256" ]]; then
+    observed_dmg_sha="$(openssl dgst -sha256 "$dmg" 2>/dev/null | awk '{print $NF}')" || observed_dmg_sha=""
+    [[ -n "$observed_dmg_sha" && "$observed_dmg_sha" == "$channel_dmg_sha256" ]] \
+      || die "SHA256 mismatch for Vibecrafted App DMG $channel_dmg_url: expected $channel_dmg_sha256, got ${observed_dmg_sha:-unknown}"
+  fi
   mkdir -p "$mount"
   readonly_dmg_attach "$dmg" "$mount" >/dev/null \
     || die "Could not mount the downloaded DMG"
@@ -1890,6 +1948,7 @@ stage_channel_app() {
   hdiutil detach "$mount" >/dev/null 2>&1 || die "Could not detach the downloaded DMG"
   verify_channel_app "$tmpdir/Vibecrafted.app" \
     || die "Staged App failed pinned signed/notarized identity"
+  channel_dmg_file="$dmg"
   staged_channel_app="$tmpdir/Vibecrafted.app"
 }
 
@@ -1917,6 +1976,11 @@ if [[ "$PLATFORM_OS" == "macos" && "$channel_mode" == "1" ]]; then
   fi
   channel_dmg_url="$(plutil -extract dmg_url raw -expect string -o - "$tmpdir/channel.json")" \
     || die "Channel manifest must bind dmg_url for macOS cold installation"
+  channel_dmg_sha256="$(plutil -extract "platforms.$early_platform.dmg_sha256" raw -expect string -o - "$tmpdir/channel.json" 2>/dev/null || true)"
+  if [[ -z "$channel_dmg_sha256" ]]; then
+    channel_dmg_sha256="$(plutil -extract dmg_sha256 raw -expect string -o - "$tmpdir/channel.json" 2>/dev/null || true)"
+  fi
+  channel_release_manifest_url="$(plutil -extract release_manifest_url raw -expect string -o - "$tmpdir/channel.json" 2>/dev/null || true)"
   prompt_attended_consent
   bootstrap_consent_obtained=1
   stage_channel_app
@@ -2249,11 +2313,194 @@ prompt_preference_conflict_choice() {
   done
 }
 
+# Verify the channel DMG and its bundled Runtime Pack against SHA256SUMS and
+# the signed release-output.json manifest (when present) before Phase 2 mutates
+# /Applications/Vibecrafted.app or active Runtime Pack state.
+verify_channel_dmg_manifest_sha() {
+  [[ "$PLATFORM_OS" == "macos" && "$channel_mode" == "1" && -n "$staged_channel_app" ]] || return 0
+  local dmg_name="" expected_dmg_sha="" actual_dmg_sha="" pub_file=""
+  local release_json="" release_sig="" manifest_fields="" manifest_dmg_sha="" manifest_pack_sha=""
+  local bundled_pack=""
+
+  if [[ -n "$channel_dmg_file" && -f "$channel_dmg_file" ]]; then
+    actual_dmg_sha="$(sha256_of_file "$channel_dmg_file")" \
+      || die "Could not compute SHA256 of the downloaded Vibecrafted App DMG"
+    dmg_name="${channel_dmg_url##*/}"
+    dmg_name="${dmg_name%%[?#]*}"
+    if [[ -n "$channel_dmg_sha256" && "$actual_dmg_sha" != "$channel_dmg_sha256" ]]; then
+      die "SHA256 mismatch for $dmg_name: expected $channel_dmg_sha256, got $actual_dmg_sha"
+    fi
+    if [[ -f "$tmpdir/SHA256SUMS" && -n "$dmg_name" ]]; then
+      expected_dmg_sha="$(expected_sha_from_sums "$tmpdir/SHA256SUMS" "$dmg_name")" || expected_dmg_sha=""
+      if [[ -n "$expected_dmg_sha" && "$actual_dmg_sha" != "$expected_dmg_sha" ]]; then
+        die "SHA256 mismatch for $dmg_name against SHA256SUMS: expected $expected_dmg_sha, got $actual_dmg_sha"
+      fi
+    fi
+    if [[ -n "$channel_release_manifest_url" ]]; then
+      [[ "$channel_release_manifest_url" == https://* ]] \
+        || die "Channel release_manifest_url must use HTTPS"
+      pub_file="$staged_channel_app/Contents/Resources/runtime-pack/vibecrafted-signing-v1.pub"
+      [[ -f "$pub_file" && ! -L "$pub_file" ]] || die "Authenticated App is missing the publisher trust key"
+      release_json="$tmpdir/release-output.json"
+      release_sig="$tmpdir/release-output.json.sig"
+      curl -fsSL "$channel_release_manifest_url" -o "$release_json" \
+        || die "Could not download release manifest $channel_release_manifest_url"
+      curl -fsSL "${channel_release_manifest_url}.sig" -o "$release_sig" \
+        || die "Missing release manifest signature ${channel_release_manifest_url}.sig"
+      openssl dgst -sha256 -verify "$pub_file" -signature "$release_sig" "$release_json" >/dev/null 2>&1 \
+        || die "Release manifest signature verification FAILED"
+      manifest_fields="$("$bootstrap_python" -I -S - "$release_json" <<'PY_RELEASE_MANIFEST'
+import json
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+dmg = doc.get("dmg") if isinstance(doc, dict) else None
+pack = doc.get("runtime_pack") if isinstance(doc, dict) else None
+print((dmg or {}).get("sha256", "") if isinstance(dmg, dict) else "")
+print((pack or {}).get("sha256", "") if isinstance(pack, dict) else "")
+PY_RELEASE_MANIFEST
+)" || die "Malformed release manifest $channel_release_manifest_url"
+      manifest_dmg_sha="${manifest_fields%%$'\n'*}"
+      manifest_pack_sha=""
+      if [[ "$manifest_fields" == *$'\n'* ]]; then
+        manifest_pack_sha="${manifest_fields#*$'\n'}"
+      fi
+      if [[ -n "$manifest_dmg_sha" && "$actual_dmg_sha" != "$manifest_dmg_sha" ]]; then
+        die "DMG SHA256 mismatch against signed release manifest: expected $manifest_dmg_sha, got $actual_dmg_sha"
+      fi
+      if [[ "$runtime_pack_explicit" == "0" && -n "$manifest_pack_sha" && -n "$selected_runtime_pack" ]]; then
+        [[ "$(sha256_of_file "$selected_runtime_pack")" == "$manifest_pack_sha" ]] \
+          || die "Runtime Pack SHA256 mismatch against signed release manifest"
+      fi
+    fi
+    rm -f "$channel_dmg_file"
+    channel_dmg_file=""
+  fi
+
+  if [[ "$runtime_pack_explicit" == "0" && -n "$selected_runtime_pack" ]]; then
+    bundled_pack="$(macos_app_bundled_pack "$staged_channel_app" || true)"
+    if [[ -n "$bundled_pack" ]]; then
+      [[ "$(sha256_of_file "$bundled_pack")" == "$(sha256_of_file "$selected_runtime_pack")" ]] \
+        || die "Channel App/Runtime Pack mismatch; prior App and runtime preserved"
+    fi
+  fi
+}
+
+# Atomically install or upgrade /Applications/Vibecrafted.app using the sole
+# UI-bundle mutation owner (scripts/vc-app-update.sh) when the installed App is
+# missing or differs from the verified channel DMG App.
+app_tx_ran=0
+app_tx_id=""
+app_tx_dir=""
+app_tx_prior=""
+app_main_was_running=0
+
+macos_ensure_channel_app() {
+  app_tx_ran=0
+  app_tx_id=""
+  app_tx_dir=""
+  app_tx_prior=""
+  app_main_was_running=0
+  [[ "$PLATFORM_OS" == "macos" && "$channel_mode" == "1" && -n "$staged_channel_app" ]] || return 0
+
+  if macos_installed_app_matches_channel "$PAIRED_APP_ROOT" "$staged_channel_app"; then
+    vinfo "▸ $PAIRED_APP_ROOT already matches the channel release"
+    return 0
+  fi
+
+  [[ ! -L "$PAIRED_APP_ROOT" ]] || die "Refusing symlink App destination: $PAIRED_APP_ROOT"
+  local helper="$candidate_root/scripts/vc-app-update.sh"
+  [[ -f "$helper" ]] || die "App mutation helper missing: $helper"
+
+  local helper_args=()
+  if [[ -d "$PAIRED_APP_ROOT" ]]; then
+    local identity_probe="$candidate_root/scripts/lib/app-main-identity.py"
+    [[ -f "$identity_probe" ]] || die "App Main identity helper missing: $identity_probe"
+    local quit_identity=""
+    quit_identity="$("$bootstrap_python" -I -S "$identity_probe" "$PAIRED_APP_ROOT" --quit)" \
+      || die "Could not establish exact App Main ownership; prior App preserved"
+    if [[ -n "$quit_identity" ]]; then
+      local quit_pid quit_start
+      quit_pid="${quit_identity%%$'\n'*}"
+      quit_start="${quit_identity#*$'\n'}"
+      if [[ "$quit_pid" =~ ^[1-9][0-9]*$ && "$quit_start" != "$quit_identity" && -n "$quit_start" ]]; then
+        info "▸ Gracefully quitting the running App Main (pid $quit_pid) — frame sessions survive"
+        helper_args+=(--wait-pid "$quit_pid" --wait-start "$quit_start" --wait-timeout 60)
+        app_main_was_running=1
+      else
+        die "Malformed Main ownership receipt; prior App preserved"
+      fi
+    fi
+  fi
+
+  local state_dir="${VIBECRAFTED_HOME:-$HOME/.vibecrafted}/vibecrafted-product-update"
+  if [[ -x /usr/bin/uuidgen ]]; then
+    app_tx_id="install-app-$(/usr/bin/uuidgen | tr '[:upper:]' '[:lower:]')"
+  else
+    app_tx_id="install-app-$("$bootstrap_python" -I -S -c 'import uuid; print(uuid.uuid4())')"
+  fi
+  app_tx_dir="$state_dir/transactions/$app_tx_id"
+  mkdir -p "$app_tx_dir"
+  local app_parent="${PAIRED_APP_ROOT%/*}"
+  [[ -n "$app_parent" ]] || app_parent="/"
+  app_tx_prior="$app_parent/.vc-update-capture-${app_tx_id}/prior.app"
+
+  info "▸ Installing signed Vibecrafted.app → $PAIRED_APP_ROOT"
+  installer_capture env VIBECRAFTED_UPDATE_PYTHON="$bootstrap_python" \
+    bash "$helper" \
+    --source "$staged_channel_app" \
+    --destination "$PAIRED_APP_ROOT" \
+    --receipt "$app_tx_dir/receipt.json" \
+    --admission "$app_tx_dir/admission.json" \
+    --journal "$app_tx_dir/journal.json" \
+    --transaction "$app_tx_id" \
+    --mode replace \
+    ${helper_args[@]+"${helper_args[@]}"} \
+    || return $?
+  app_tx_ran=1
+}
+
+macos_restore_prior_channel_app() {
+  [[ "$app_tx_ran" == "1" && -n "$app_tx_prior" && -d "$app_tx_prior" ]] || return 0
+  local helper="$candidate_root/scripts/vc-app-update.sh"
+  [[ -f "$helper" ]] || return 0
+  info "▸ Restoring previous Vibecrafted.app after failed runtime/foundation update"
+  installer_capture env VIBECRAFTED_UPDATE_PYTHON="$bootstrap_python" \
+    bash "$helper" \
+    --source "$app_tx_prior" \
+    --destination "$PAIRED_APP_ROOT" \
+    --receipt "$app_tx_dir/restore-receipt.json" \
+    --journal "$app_tx_dir/journal.json" \
+    --transaction "$app_tx_id" \
+    --mode restore || true
+}
+
+macos_settle_channel_app() {
+  [[ "$app_tx_ran" == "1" ]] || return 0
+  local helper="$candidate_root/scripts/vc-app-update.sh"
+  if [[ -f "$PAIRED_APP_ROOT/Contents/Resources/product-manifest.json" && -f "$helper" ]]; then
+    local settle_status=0
+    installer_capture env VIBECRAFTED_UPDATE_PYTHON="$bootstrap_python" \
+      bash "$helper" \
+      --mode settle \
+      --source "$staged_channel_app" \
+      --destination "$PAIRED_APP_ROOT" \
+      --receipt "$app_tx_dir/receipt.json" \
+      --admission "$app_tx_dir/admission.json" \
+      --journal "$app_tx_dir/journal.json" \
+      --transaction "$app_tx_id" || settle_status=$?
+    if [[ "$settle_status" != "0" && "$settle_status" != "21" ]]; then
+      return "$settle_status"
+    fi
+  fi
+  if [[ "$app_main_was_running" == "1" ]]; then
+    installer_capture open -n "$PAIRED_APP_ROOT" || true
+  fi
+}
+
 # The verified candidate's carrier installer is the single orchestration owner:
-# it provisions external products and publishes the pack. The bootstrap never
-# quits, replaces or relaunches /Applications/Vibecrafted.app; starting a new
-# App generation stays with the App's own Upgrade. Additional command-line
-# foundations are installed only after that handoff.
+# it provisions external products, installs/upgrades /Applications/Vibecrafted.app
+# on macOS channel installs, and publishes the matching Runtime Pack.
 install_selected_runtime_pack() {
   local foundations=(loctree aicx prview screenscribe vc-frame)
   local attempt=0 max_attempts=16 status=0
@@ -2262,7 +2509,12 @@ install_selected_runtime_pack() {
   local attempt_capture="" parsed="" kind="" col1="" col2="" col3="" col4=""
   local conflict_message="" conflict_files_text=""
   local first_path="" first_current_sha="" first_incoming_sha=""
-  local pack_args=()
+  local pack_args=() app_root_args=()
+
+  if [[ "$PLATFORM_OS" == "macos" && "$channel_mode" == "1" && -n "$staged_channel_app" ]]; then
+    macos_ensure_channel_app || return $?
+    app_root_args=(--app-root "$PAIRED_APP_ROOT")
+  fi
 
   while true; do
     attempt=$((attempt + 1))
@@ -2274,6 +2526,7 @@ install_selected_runtime_pack() {
       env VIBECRAFTED_RUNTIME_PACK="$selected_runtime_pack" \
       bash scripts/install-runtime-pack.sh \
       --expected-source-revision "$expected_revision" \
+      ${app_root_args[@]+"${app_root_args[@]}"} \
       ${pack_args[@]+"${pack_args[@]}"} || status=$?
     installer_capture_mirror=""
 
@@ -2288,6 +2541,7 @@ install_selected_runtime_pack() {
       if [[ "$installer_output" != "1" && -s "$attempt_capture" ]]; then
         cat "$attempt_capture" >&2
       fi
+      macos_restore_prior_channel_app
       return "$status"
     fi
 
@@ -2334,6 +2588,7 @@ install_selected_runtime_pack() {
           printf '  Next: %s\n' "$installer_next_hint"
         } >&2
       fi
+      macos_restore_prior_channel_app
       return 2
     fi
 
@@ -2345,6 +2600,7 @@ install_selected_runtime_pack() {
       if [[ "$installer_output" != "1" ]]; then
         printf 'Error: %s\n' "$installer_failure" >&2
       fi
+      macos_restore_prior_channel_app
       return 2
     fi
     last_conflict_key="$conflict_key"
@@ -2357,8 +2613,14 @@ install_selected_runtime_pack() {
   done
 
   if [[ "$PLATFORM_OS" == "macos" ]]; then foundations+=(vc-terminal); fi
-  installer_capture run_in_candidate_root bash scripts/install-foundations.sh "${foundations[@]}" \
-    || return $?
+  installer_capture run_in_candidate_root \
+    env -u VIBECRAFTED_SOURCE VIBECRAFTED_PYTHON="$bootstrap_python" \
+    bash scripts/install-foundations.sh "${foundations[@]}" || {
+    status=$?
+    macos_restore_prior_channel_app
+    return "$status"
+  }
+  macos_settle_channel_app || return $?
 }
 
 run_selected_runtime_pack() {
@@ -2577,10 +2839,11 @@ fi
 # yet. The installer owns that transition under its cross-process lease.
 info "✓ Verified vibecrafted $_installed_version candidate; transactional install is next"
 
-# macOS channel bootstrap: the candidate's carrier installer owns provisioning
-# and publication; no bootstrap-side external-product or paired-layout verdict
-# applies, and the installed App is left alone.
+# macOS channel bootstrap: verify DMG SHA256 against manifest/SHA256SUMS and
+# verify App/Runtime Pack pairing before Phase 2 touches /Applications or active
+# Runtime Pack generations.
 if [[ "$PLATFORM_OS" == "macos" && "$channel_mode" == "1" && -n "$selected_runtime_pack" && "$use_gui" != "1" ]]; then
+  verify_channel_dmg_manifest_sha
   if [[ "$installer_output" == "1" ]]; then
     installer_stage 2 "Install Vibecrafted and command-line tools"
   fi

@@ -707,6 +707,143 @@ def test_check_mode_names_the_pinned_vc_frame_release(tmp_path: Path) -> None:
         )
 
 
+def _pinned_frame_source(
+    tmp_path: Path, version: str, *trusted: Path
+) -> dict[str, str]:
+    env = _trusting(tmp_path, *trusted)
+    components_path = Path(env["VIBECRAFTED_SOURCE"]) / "config/source-components.json"
+    data = json.loads(components_path.read_text(encoding="utf-8"))
+    data["components"]["vc-frame"]["version"] = version
+    components_path.write_text(json.dumps(data), encoding="utf-8")
+    return env
+
+
+def test_an_older_compatible_vc_frame_upgrades_to_pinned_release(
+    tmp_path: Path,
+) -> None:
+    target = _vcframe_release(tmp_path, version="4.7.0")
+    if target == "unpublished-host":
+        pytest.skip("unpublished host target")
+    old_store = _frame_store(tmp_path) / "4.6.2-000000000000"
+    old = _executable(
+        old_store / "vc-frame", "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
+    )
+    link = tmp_path / "home/.local/bin/vc-frame"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(old)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    if platform.system() == "Darwin":
+        _executable(
+            fake_bin / "codesign",
+            "#!/bin/sh\n"
+            'if [ "$1" = "-dv" ]; then\n'
+            '  printf "Identifier=io.vetcoders.vc-frame\\nTeamIdentifier=MW223P3NPX\\n" >&2\n'
+            "fi\n"
+            "exit 0\n",
+        )
+    env = _pinned_frame_source(tmp_path, "4.7.0", old)
+    # Trust the extracted candidate in external_products.py without touching repo files.
+    products_copy = (
+        Path(env["VIBECRAFTED_SOURCE"])
+        / "vibecrafted-core/vibecrafted_core/external_products.py"
+    )
+    products_copy.write_text(
+        products_copy.read_text(encoding="utf-8").replace(
+            "def _require_developer_id(path, identifier):",
+            "def _require_developer_id(path, identifier):\n    return None\n"
+            "def _unused_require_developer_id(path, identifier):",
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run_frame_installer(tmp_path, path=[link.parent, fake_bin], **env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert (
+        "vc-frame 4.6.2 at" in output and "older than pinned 4.7.0; upgrading" in output
+    )
+    assert link.is_symlink()
+    assert link.resolve().parent.name.startswith("4.7.0-")
+    assert "Installed vc-frame 4.7.0" in output
+    assert (
+        old.read_text(encoding="utf-8")
+        == "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
+    )
+
+    # Second run when already at 4.7.0 skips re-download completely.
+    rerun = _run_installer(
+        tmp_path,
+        "vc-frame",
+        path=[link.parent, fake_bin],
+        VCFRAME_RELEASE_BASE=f"file://{tmp_path / 'no-release-fetch'}",
+        **env,
+    )
+    assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+    assert "vc-frame already installed:" in rerun.stdout + rerun.stderr
+
+
+@pytest.mark.skipif(
+    platform.system() != "Darwin", reason="Darwin Developer ID signature check"
+)
+def test_upgrade_refuses_unsigned_vc_frame_and_preserves_older_installed(
+    tmp_path: Path,
+) -> None:
+    _vcframe_release(tmp_path, version="4.7.0")
+    old_store = _frame_store(tmp_path) / "4.6.2-000000000000"
+    old = _executable(
+        old_store / "vc-frame", "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
+    )
+    link = tmp_path / "home/.local/bin/vc-frame"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(old)
+    env = _pinned_frame_source(tmp_path, "4.7.0", old)
+
+    result = _run_frame_installer(tmp_path, path=[link.parent, tmp_path / "bin"], **env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 1, output
+    assert (
+        "is not io.vetcoders.vc-frame signed by Developer ID team MW223P3NPX" in output
+    )
+    assert link.resolve() == old.resolve()
+
+
+def test_check_mode_reports_upgrade_when_installed_vc_frame_is_older_than_pin(
+    tmp_path: Path,
+) -> None:
+    target = _vcframe_release(tmp_path, version="4.7.0")
+    if target == "unpublished-host":
+        pytest.skip("unpublished host target")
+    old_store = _frame_store(tmp_path) / "4.6.2-000000000000"
+    old = _executable(
+        old_store / "vc-frame", "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
+    )
+    link = tmp_path / "home/.local/bin/vc-frame"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(old)
+    env = _pinned_frame_source(tmp_path, "4.7.0", old)
+
+    check = _run_installer(
+        tmp_path,
+        "--check",
+        "vc-frame",
+        path=[link.parent, tmp_path / "bin"],
+        VCFRAME_RELEASE_BASE=f"file://{tmp_path / 'frame-release'}",
+        **env,
+    )
+    output = check.stdout + check.stderr
+
+    assert check.returncode == 0, output
+    assert (
+        f"Would upgrade vc-frame 4.6.2 -> 4.7.0 from "
+        f"file://{tmp_path / 'frame-release'}/vc-frame-{target}.tar.gz" in output
+    )
+    assert link.resolve() == old.resolve()
+
+
 # --- vc-terminal from its own GitHub release (macOS) ----------------------------
 
 TERMINAL_ASSET = "vc-terminal-aarch64-apple-darwin.zip"
@@ -1212,7 +1349,9 @@ def test_canonical_frame_config_passes_strict_cockpit_gate(
     elif missing:
         (config / missing).unlink()
     fake_bin = tmp_path / "bin"
-    frame = _executable(fake_bin / "vc-frame", "#!/bin/sh\necho 'vc-frame 4.6.0'\n")
+    frame = _executable(
+        fake_bin / "vc-frame", f"#!/bin/sh\necho 'vc-frame {_pinned_frame_version()}'\n"
+    )
     _executable(fake_bin / "vc-start")
 
     result = _run_installer(
