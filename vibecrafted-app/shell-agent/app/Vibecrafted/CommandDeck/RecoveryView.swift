@@ -7,6 +7,7 @@ struct CommandDeckProblem: Equatable, Sendable {
   var title: LocalizedStringResource
   var summary: LocalizedStringResource
   var receipt: String?
+  var requiresUpgrade = false
 }
 
 struct RecoveryView: View {
@@ -25,6 +26,7 @@ struct RecoveryView: View {
       RecoveryIdentity(phase: phase, differentiateWithoutColor: differentiateWithoutColor)
       RecoveryCopy(phase: phase, problem: problem, locale: locale)
       RecoveryActionRow(
+        requiresUpgrade: problem?.requiresUpgrade == true,
         availableActions: availableActions,
         actions: actions,
         focusedControl: $focusedControl
@@ -110,6 +112,7 @@ private struct RecoveryCopy: View {
 }
 
 private struct RecoveryActionRow: View {
+  let requiresUpgrade: Bool
   let availableActions: Set<CommandDeckChromeAction>
   var actions: (any CommandDeckActionHandling)?
   var focusedControl: FocusState<CommandDeckChromeAction?>.Binding
@@ -137,13 +140,13 @@ private struct RecoveryActionRow: View {
       .accessibilityInputLabels(["Try Again", "Retry"])
     }
     if shows(.repairRuntime) {
-      Button("Reinitialize", systemImage: "wrench.and.screwdriver") {
+      Button(requiresUpgrade ? "Upgrade Runtime…" : "Reinitialize", systemImage: requiresUpgrade ? "arrow.down.circle" : "wrench.and.screwdriver") {
         actions?.handle(.repairRuntime)
       }
       .buttonStyle(.commandDeckAccent)
       .focused(focusedControl, equals: .repairRuntime)
-      .accessibilityHint("Sets the server up again from the installed copy.")
-      .accessibilityInputLabels(["Reinitialize"])
+      .accessibilityHint(requiresUpgrade ? "Review the runtime update bundled with this app." : "Sets the server up again from the installed copy.")
+      .accessibilityInputLabels(requiresUpgrade ? ["Upgrade Runtime"] : ["Reinitialize"])
     }
     if shows(.openTerminal) {
       Button("Open Terminal", systemImage: "terminal") {

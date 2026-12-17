@@ -809,15 +809,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         self.reportWorkspaceLaunchFailure(
           "The installed Vibecrafted runtime cannot be used: \(reason). "
             + "Use Repair Runtime… to repair it.")
-      case .outdated(let installed):
-        // The installation is older than this App. Opening is still not
-        // installing: the upgrade stays the Founder's choice, and the reason
-        // names the action that performs it.
+      case .outdated:
         self.terminalLaunchInFlight = false
         self.applyResolution(resolution)
         self.renderServerStatus()
-        self.reportWorkspaceLaunchFailure(
-          runtimeOutdatedReason(installed: installed, carrier: self.carrierGeneration()))
+        // Share the startup offer with the dashboard. The existing installer
+        // rechecks the active generation and asks before changing anything.
+        self.offerRuntimePackReinstall(configuration: "", startup: true)
       }
     }
   }
@@ -1898,7 +1896,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     if canonicalInstall == nil, let reason = runtimeResolutionFailure {
       // An owed upgrade is not a failed inspection and will not fix itself.
       model.block(reason: outdatedRuntimeGeneration != nil ? reason
-        : "Runtime inspection unavailable: \(reason). VC Server availability is unknown; inspection will retry automatically.")
+        : "Runtime inspection unavailable: \(reason). VC Server availability is unknown; inspection will retry automatically.",
+        requiresUpgrade: outdatedRuntimeGeneration != nil)
     } else {
       model.refreshEndpoint(caretakerData: lastCaretakerData, runtimeReady: canonicalInstall != nil)
     }
