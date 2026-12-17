@@ -244,9 +244,10 @@ struct CommandDeckToolbar: ToolbarContent {
           .help("Try Again (⌘R). Connects to the server again.")
       }
       if shows(.repairRuntime), presentation.phase != .online {
-        Button("Reinitialize", systemImage: "wrench.and.screwdriver") { actions?.handle(.repairRuntime) }
+        let upgrade = presentation.problem?.requiresUpgrade == true
+        Button(upgrade ? "Upgrade Runtime…" : "Reinitialize", systemImage: upgrade ? "arrow.down.circle" : "wrench.and.screwdriver") { actions?.handle(.repairRuntime) }
           .keyboardShortcut("r", modifiers: [.command, .shift])
-          .help("Reinitialize (⇧⌘R). Sets the server up again from the installed copy.")
+          .help(upgrade ? "Review the runtime update (⇧⌘R)." : "Reinitialize (⇧⌘R). Sets the server up again from the installed copy.")
       }
       if shows(.openTerminal) {
         Button("Open Terminal", systemImage: "terminal") { actions?.handle(.openTerminal) }

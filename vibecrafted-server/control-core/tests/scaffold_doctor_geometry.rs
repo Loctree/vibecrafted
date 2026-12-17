@@ -17,7 +17,7 @@ fn temp_home(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let path = std::env::temp_dir().join(format!(
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "control-core-c4-{name}-{}-{nanos}",
         std::process::id()
     ));
@@ -38,7 +38,7 @@ fn frontmatter(role: &str, plan_id: &str) -> String {
 
 fn driver_body(plan_id: &str, extra: &str) -> String {
     format!(
-        "{}# DRIVER\n\n## 1. Pełne ścieżki\n\n| Rzecz | Ścieżka |\n|---|---|\n| Root | /Users/vetcoder/.vibecrafted/artifacts/vetcoders/vibecrafted/2026_0720/plans/{plan_id}/ |\n\n{extra}\n\n## 2. Graf zależności — why\n\n| Krawędź | Why |\n|---|---|\n| A → B | why shared domain |\n\n## 3. Gotowe komendy\n\n```bash\nvibecrafted implement claude --file /Users/vetcoder/.vibecrafted/artifacts/vetcoders/vibecrafted/2026_0720/plans/{plan_id}/briefs/W1-01_cut.md\n```\n\n## 4. Reguła `[ ]→[x]`\n\n`[ ]` todo · `[~]` running · `[?]` done-unverified · `[!]` blocked · `[x]` verifier-green\n**Only a delivery-verifier flips `[~]→[x]`.**\n\n## 5. Snapshot\n\nW1-01 [ ]\ndou-index = 0/1 = 0.00\n\n## 6. Odbiór (matryca wyników)\n\n| cut | commit | dowód (Operator) | Worker | Operator | Founder |\n|---|---|---|---|---|---|\n| W1-01 | — | — | [ ] | [ ] | [ ] |\n\nZatwierdzono przez: Worker [ ] Operator [ ] Founder [ ]\n",
+        "{}# DRIVER\n\n## 1. Pełne ścieżki\n\n| Rzecz | Ścieżka |\n|---|---|\n| Root | /Users/tester/.vibecrafted/artifacts/vetcoders/vibecrafted/2026_0720/plans/{plan_id}/ |\n\n{extra}\n\n## 2. Graf zależności — why\n\n| Krawędź | Why |\n|---|---|\n| A → B | why shared domain |\n\n## 3. Gotowe komendy\n\n```bash\nvibecrafted implement claude --file /Users/tester/.vibecrafted/artifacts/vetcoders/vibecrafted/2026_0720/plans/{plan_id}/briefs/W1-01_cut.md\n```\n\n## 4. Reguła `[ ]→[x]`\n\n`[ ]` todo · `[~]` running · `[?]` done-unverified · `[!]` blocked · `[x]` verifier-green\n**Only a delivery-verifier flips `[~]→[x]`.**\n\n## 5. Snapshot\n\nW1-01 [ ]\ndou-index = 0/1 = 0.00\n\n## 6. Odbiór (matryca wyników)\n\n| cut | commit | dowód (Operator) | Worker | Operator | Founder |\n|---|---|---|---|---|---|\n| W1-01 | — | — | [ ] | [ ] | [ ] |\n\nZatwierdzono przez: Worker [ ] Operator [ ] Founder [ ]\n",
         frontmatter("driver", plan_id)
     )
 }
@@ -309,6 +309,8 @@ fn named_baseline_without_git_repo_is_refused() {
     let home = temp_home("no-repo");
     let not_git = home.join("not-git");
     fs::create_dir_all(&not_git).expect("not git");
+    // Cargo's target directory can live inside a checkout. Stop Git's upward search.
+    fs::write(not_git.join(".git"), "gitdir: absent\n").expect("isolate from parent repo");
     let plan = write_plan(
         &home,
         "plan-no-repo",

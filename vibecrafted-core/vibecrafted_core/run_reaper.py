@@ -10,32 +10,15 @@ belong to them and takes them down, with a receipt for every decision.
 **Ownership must be proven, never inferred.** The reaper runs inside a live
 workspace full of processes it must not touch — vc-frame servers, MCP servers, the
 operator's own shells and panes. So a pid is a candidate only when it carries one of
-two independent proofs tying it to a specific terminal run:
-
-``env_run_id``
-    The process environment carries ``SPAWN_RUN_ID=<run>``. Every process in a run's
-    tree inherits it (``lib/launcher.sh`` exports it), so this is the strongest
-    proof available. It is not universally *readable*, though: macOS strips the
-    environment of SIP-protected/hardened binaries, so ``ps eww`` answers for a
-    homebrew ``python``/``node`` (what agents actually are) and stays silent for
-    ``/bin/sleep``. Absence of the variable therefore proves nothing.
-
-``worker_pgid``
-    The process group id matches the run's recorded ``worker_pgid``/``worker_pid``.
-    Crucially this survives orphaning — when a parent dies the child is reparented
-    to launchd/init but keeps its process group — which is exactly the state the
-    survivors we are hunting are in. Where env-reading fails, this still holds.
-
-Anything without one of those is reported as ``unproven`` and left running. A
-survivor we failed to prove is a survivor we keep; killing the wrong process in a
-live workspace costs far more than missing one.
+a live ``SPAWN_RUN_ID`` identifying a terminal run. The kernel can reuse a PID
+or process group, including across boots. Group membership is diagnostic
+only. A process whose run marker cannot be read is left running.
 
 **Three ownership buckets** (run-level inventory + process verdicts):
 
 ``provable``
-    Terminal run carries a recorded ``worker_pgid``/``worker_pid`` (or a live
-    process is proven via ``SPAWN_RUN_ID`` / matching pgid). Kill candidates only
-    come from this bucket.
+    Run metadata includes a group for the inventory. Process ownership
+    still requires a live run marker.
 
 ``legacy``
     Historical terminal run without a recorded pgid, explicitly marked by the
@@ -148,7 +131,7 @@ def grace_seconds(env: Mapping[str, str] | None = None) -> float:
 
 
 def recorded_worker_pgid(run: Mapping[str, Any]) -> int | None:
-    """Return a recorded process-group id that is safe to treat as ownership proof.
+    """Return a recorded process-group id for inventory and diagnostics.
 
     pgid 0/1 would match half the machine; only a real group (>1) counts.
     """
@@ -234,7 +217,7 @@ class ReapCandidate:
     pid: int
     command: str
     run_id: str = ""
-    #: "env_run_id" | "worker_pgid" — empty when unproven.
+    #: "env_run_id" for proven ownership, empty when unproven.
     evidence: str = ""
     detail: str = ""
 
@@ -386,7 +369,7 @@ def build_env_index(runner: Callable[..., Any] | None = None) -> dict[int, str]:
 
     Best-effort by design: macOS refuses the environment of SIP-protected/hardened
     binaries and lists only argv for them. A missing entry means "could not prove",
-    never "not owned" — which is why ``worker_pgid`` exists as the second proof.
+    so a matching group alone remains unproven.
 
     The pattern is anchored on a whitespace boundary so a run id merely *mentioned*
     in some other process's command line (``--env SPAWN_RUN_ID:...``) cannot forge
@@ -443,7 +426,7 @@ def _terminal_run_index(
     """Map terminal runs by id, pgid ownership, legacy set, and ownership inventory.
 
     Legacy runs are inventoried and tracked in ``legacy_pgid_owner`` for KEEP
-    reporting only — never in ``pgid_owner`` (kill source). A process that still
+    reporting only — never in the ordinary group index. A process that still
     carries their ``SPAWN_RUN_ID`` or matches a legacy-recorded pgid is reported
     in the legacy process bucket instead of doomed.
     """
@@ -547,9 +530,16 @@ def plan_reap(
                 detail = f"reaper_ownership=legacy pgid={entry.pgid}"
             else:
                 owner = pgid_owner.get(entry.pgid)
-                if owner:
-                    run_id, evidence = owner, "worker_pgid"
-                    detail = f"pgid={entry.pgid} matches run worker_pgid"
+                if owner and not env_run_id:
+                    candidate = ReapCandidate(
+                        pid=entry.pid,
+                        command=entry.command,
+                        run_id=owner,
+                        detail=f"pgid={entry.pgid} matches historical group only",
+                    )
+                    bucket = protected if _is_protected(entry.command) else unproven
+                    bucket.append(candidate)
+                    continue
 
         if not evidence:
             # Only surface processes that look run-adjacent; the whole machine is
@@ -621,7 +611,8 @@ def execute_reap(
     grace = grace_seconds() if grace is None else grace
     sleeper = time.sleep if sleeper is None else sleeper
     alive_check = _pid_alive if alive_check is None else alive_check
-    signaller = _signal_pid if signaller is None else signaller
+    live = signaller is None
+    signaller = _signal_pid if live else signaller
 
     receipts: dict[str, ReapReceipt] = {}
 
@@ -631,12 +622,15 @@ def execute_reap(
     if not plan.should_run:
         return receipts
 
-    # Unproven survivors are reported in the plan (and so in `--dry-run`/`--json`),
-    # but deliberately NOT written to a snapshot: by definition they name a run that
-    # is still live, and a live run's record is not the place for our indecision.
-
+    # Refresh the process-to-run association at each real signal phase.
+    # An injected signaller is a simulation with no live process table.
+    owners = build_env_index() if live and plan.doomed else {}
     termed: list[tuple[ReapCandidate, dict[str, Any]]] = []
     for candidate in plan.doomed:
+        if candidate.evidence != "env_run_id" or not candidate.run_id:
+            continue
+        if live and owners.get(candidate.pid) != candidate.run_id:
+            continue
         row = candidate.row()
         row["term"] = signaller(candidate.pid, signal.SIGTERM)
         termed.append((candidate, row))
@@ -650,8 +644,13 @@ def execute_reap(
                 break
             sleeper(min(0.1, max(deadline - time.monotonic(), 0.0)))
 
+    owners = build_env_index() if live and termed else {}
     for candidate, row in termed:
         if alive_check(candidate.pid):
+            if live and owners.get(candidate.pid) != candidate.run_id:
+                row["outcome"] = "ownership_changed"
+                _receipt(candidate.run_id).reaped.append(row)
+                continue
             result = signaller(candidate.pid, signal.SIGKILL)
             row["kill"] = result
             # Judge the delivery, not a liveness re-probe. SIGKILL cannot be caught,

@@ -39,7 +39,7 @@ else
   pattern="^(${types})(\\(.+\\))?: .{1,${HUSKY_COMMIT_MSG_SUBJECT_MAX}}$"
 fi
 
-if ! printf '%s' "$first_line" | grep -Eq "$pattern"; then
+if ! printf '%s' "$first_line" | grep -E "$pattern" >/dev/null; then
   husky_err "Invalid commit message subject."
   husky_log
   if [ "$HUSKY_COMMIT_MSG_ALLOW_AGENT_PREFIX" = "1" ]; then
@@ -64,7 +64,7 @@ if [ "$HUSKY_COMMIT_MSG_REQUIRE_AGENT_RUNTIME" != "1" ]; then
   exit 0
 fi
 
-if ! printf '%s' "$first_line" | grep -Eq "^${agent_prefix}"; then
+if ! printf '%s' "$first_line" | grep -E "^${agent_prefix}" >/dev/null; then
   husky_err "Agent/runtime commit standard requires [<agent>/<workflow>] prefix."
   exit 1
 fi
@@ -99,7 +99,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
     "$first_line"|"") continue ;;
   esac
-  if printf '%s\n' "$line" | grep -Eq '^(Authored-By|session_id|time|runtime|Signed-off-by|Vibecrafted-Warn-Signature):'; then
+  if printf '%s\n' "$line" | grep -E '^(Authored-By|session_id|time|runtime|Signed-off-by|Vibecrafted-Warn-Signature):' >/dev/null; then
     continue
   fi
   has_body=1

@@ -511,3 +511,107 @@ def test_major_embargo_regex_has_no_exponential_backtracking() -> None:
     assert ops._MAJOR_EMBARGO_RE.search("env FOO=a=b pytest -q")
     assert ops._MAJOR_EMBARGO_RE.search("; env K=v uv run pytest")
     assert ops._MAJOR_EMBARGO_RE.search("echo hi") is None
+
+
+def test_watch_inbox_auto_exits_on_zombie_worker_and_parent_death(
+    tmp_path: Path,
+) -> None:
+    ops = _load_ops_module()
+    runs_dir = tmp_path / "runs"
+    msg_dir = tmp_path / "messages"
+    runs_dir.mkdir()
+    msg_dir.mkdir()
+
+    zombie_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        time.sleep(0.15)
+        rdir = runs_dir / "work-z1"
+        rdir.mkdir()
+        (rdir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "work-z1",
+                    "status": "running",
+                    "worker_pid": zombie_proc.pid,
+                }
+            ),
+            encoding="utf-8",
+        )
+        t0 = time.monotonic()
+        rc = ops.main(
+            [
+                "watch-inbox",
+                "--run-id",
+                "work-z1",
+                "--runs-dir",
+                str(runs_dir),
+                "--messages-dir",
+                str(msg_dir),
+                "--until-event",
+                "--interval",
+                "0.1",
+            ]
+        )
+        assert rc == 0
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        zombie_proc.wait()
+
+
+def test_telemetry_route_subcommand_blocks_exhausted_slots(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ops = _load_ops_module()
+    state_home = tmp_path / "vc-home"
+    state_home.mkdir()
+    monkeypatch.setenv("X9EVAL_HOME", str(state_home))
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        '{"providers":{"claude":{"available":true},"codex":{"available":true}}}'
+    )
+    snap = tmp_path / "snap.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "claude:fable": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "fable:7d",
+                    }
+                },
+                "providers": {
+                    "claude": {
+                        "remaining_ratio": 0.9,
+                        "stale": False,
+                        "window_id": "claude:7d",
+                    },
+                    "codex": {
+                        "remaining_ratio": 0.9,
+                        "stale": False,
+                        "window_id": "codex:7d",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "route.json"
+    rc = ops.main(
+        [
+            "route",
+            "claude:claude-fable-5-2,codex:gpt-6.2-astra",
+            "--state-home",
+            str(state_home),
+            "--capabilities-file",
+            str(caps),
+            "--telemetry-snapshot",
+            str(snap),
+            "--output",
+            str(out),
+        ]
+    )
+    assert rc == 1
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["blocked_slots"] == ["claude:claude-fable-5-2"]
+    assert payload["recommended_slots"][0].startswith("claude:claude-")

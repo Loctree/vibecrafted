@@ -146,6 +146,59 @@ def test_lifecycle_and_research_wrapper_help_use_core_renderer(
     assert "Multi-agent research pass" in research_output
 
 
+def test_research_main_delegates_to_core_cli_without_deck_or_launcher_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from vibecrafted_core import cli
+
+    recorded: list[list[str]] = []
+
+    monkeypatch.setattr(
+        wrappers,
+        "deck_path",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("research_main must not shell out to deck_path()")
+        ),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("research_main must not spawn subprocess.run")
+        ),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "call",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("research_main must not spawn subprocess.call")
+        ),
+    )
+
+    def fake_cli_main(argv: list[str]) -> int:
+        recorded.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(cli, "main", fake_cli_main)
+
+    assert wrappers.research_main(["--prompt", "topic", "--json"]) == 0
+    assert wrappers.research_main(["uno", "codex", "--prompt", "topic"]) == 0
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["vc-research", "duo", "claude", "codex", "--prompt", "topic"],
+    )
+    assert wrappers.research_main() == 0
+
+    assert recorded == [
+        ["research", "--prompt", "topic", "--json"],
+        ["research", "uno", "codex", "--prompt", "topic"],
+        ["research", "duo", "claude", "codex", "--prompt", "topic"],
+    ]
+    assert "announced no launcher paths" not in capsys.readouterr().err
+
+
 def test_print_completed_rejects_live_worker_completion_payload(capsys) -> None:
     rc = wrappers._print_completed(
         "impl-live",

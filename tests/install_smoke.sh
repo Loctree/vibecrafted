@@ -76,13 +76,13 @@ fi
 
 help_output="$(bash "$INSTALL_SH" --help 2>&1 || true)"
 
-if printf '%s' "$help_output" | grep -q "Usage: install.sh"; then
+if printf '%s' "$help_output" | grep "Usage: install.sh" >/dev/null; then
   ok "install.sh --help prints usage banner"
 else
   fail "install.sh --help missing usage banner"
 fi
 
-if printf '%s' "$help_output" | grep -q "Platform:"; then
+if printf '%s' "$help_output" | grep "Platform:" >/dev/null; then
   fail "install.sh --help leaked platform banner (should be side-effect-free)"
 else
   ok "install.sh --help is platform-detection-free"
@@ -131,13 +131,13 @@ detect_output="$(
   ' 2>&1
 )"
 
-if printf '%s' "$detect_output" | grep -qE '^RESOLVED:(macos|linux|wsl)\|'; then
+if printf '%s' "$detect_output" | grep -E '^RESOLVED:(macos|linux|wsl)\|' >/dev/null; then
   ok "detect_platform resolved to a supported value: $(printf '%s' "$detect_output" | grep '^RESOLVED:' | head -1)"
 else
   fail "detect_platform produced unexpected value: $detect_output"
 fi
 
-if printf '%s' "$detect_output" | grep -q '^Platform: '; then
+if printf '%s' "$detect_output" | grep '^Platform: ' >/dev/null; then
   ok "platform_banner emitted Platform: line"
 else
   fail "platform_banner did not emit Platform: line"
@@ -170,7 +170,7 @@ do
     '
   )"
 
-  if printf '%s' "$hint_output" | grep -qF "$expected"; then
+  if printf '%s' "$hint_output" | grep -F "$expected" >/dev/null; then
     ok "preflight_pkg_hint ($os_part / ${pkg_mgr:-n/a}) emits expected '$expected'"
   else
     fail "preflight_pkg_hint ($os_part / ${pkg_mgr:-n/a}) missing '$expected'; got: $hint_output"
@@ -187,7 +187,7 @@ unknown_hint="$(
     preflight_pkg_hint smoke-test-tool 2>&1
   '
 )"
-if printf '%s' "$unknown_hint" | grep -qF "distro package manager"; then
+if printf '%s' "$unknown_hint" | grep -F "distro package manager" >/dev/null; then
   ok "preflight_pkg_hint (linux / unknown) falls back gracefully"
 else
   fail "preflight_pkg_hint (linux / unknown) missing graceful fallback: $unknown_hint"

@@ -183,7 +183,7 @@ def test_all_conflicting_views_still_receipt_the_new_selection(
         receipt["local_skill_selections"]["vc-audit"]["content_sha256"]
         == saved["revision"]
     )
-    assert installer.cmd_runtime_install(env["args"]) == 1
+    assert installer.cmd_runtime_install(env["args"]) == 0
     assert json.loads(capsys.readouterr().out)["skill_projection_status"] == "partial"
     assert all(view.read_text() == "foreign\n" for view in env["views"])
     assert env["owner"].read_skill("vc-audit")["text"] == "# local B\n"

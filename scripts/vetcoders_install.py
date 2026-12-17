@@ -18569,6 +18569,31 @@ def _runtime_retirement_references(
         if path.exists():
             collect("pending-update:" + pointer, json.loads(path.read_text()))
     # Only live session/supervisor metadata is meaningful, not archived transcripts.
+    # An empty or malformed record cannot establish that a generation is unused.
+    # Keep every release pinned while surfacing a redacted diagnostic instead of
+    # making a successful binary publication fail during best-effort retirement.
+    metadata_cleanup_deferred = False
+
+    def defer_metadata_cleanup(path: Path, reason: str, raw: bytes) -> None:
+        nonlocal metadata_cleanup_deferred
+        if diagnostics is not None:
+            diagnostics.append(
+                {
+                    "path": str(path),
+                    "action": "cleanup deferred; metadata preserved",
+                    "parse_error": reason,
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            )
+        if metadata_cleanup_deferred:
+            return
+        metadata_cleanup_deferred = True
+        releases_root = paths["runtime_home"] / "releases"
+        if releases_root.is_dir():
+            for generation in releases_root.iterdir():
+                if generation.name != ".DS_Store":
+                    references.append(("uncertain-runtime-metadata", str(generation)))
+
     for directory in (
         paths["crafted_home"] / "control_plane",
         paths["crafted_home"] / "run",
@@ -18576,16 +18601,50 @@ def _runtime_retirement_references(
         if not directory.exists():
             continue
         for path in directory.glob("**/*.json"):
+            # Isolated provider homes are not supervisor records. In particular
+            # never open or follow their credential file during retirement.
+            relative = path.relative_to(directory)
+            if (
+                directory.name == "control_plane"
+                and relative.match("runtime_runs/*/mcp-isolation/codex-home/auth.json")
+                and len(relative.parts) == 5
+            ):
+                continue
             if path.is_symlink():
                 raise RuntimeError(
                     "aliased session/supervisor reference; retirement refused"
                 )
-            document = json.loads(path.read_text())
-            owner_state = (
-                document.get("status", document.get("state"))
-                if isinstance(document, dict)
-                else None
-            )
+            raw = path.read_bytes()
+            if (
+                not raw
+                and directory.name == "control_plane"
+                and len(relative.parts) == 3
+                and relative.match("runtime_runs/*/sanitation-resume-receipt.json")
+            ):
+                # An empty historical sanitation receipt has no owner or path.
+                # Other unreadable/ambiguous state still stops deletion.
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {
+                            "path": str(path),
+                            "action": "empty sanitation receipt preserved",
+                            "parse_error": "empty",
+                            "sha256": hashlib.sha256(b"").hexdigest(),
+                        }
+                    )
+                continue
+            if not raw:
+                defer_metadata_cleanup(path, "empty JSON metadata", raw)
+                continue
+            try:
+                document = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                defer_metadata_cleanup(path, type(exc).__name__, raw)
+                continue
+            if not isinstance(document, dict):
+                defer_metadata_cleanup(path, "JSON metadata root is not an object", raw)
+                continue
+            owner_state = document.get("status", document.get("state"))
             if isinstance(owner_state, str) and owner_state in {
                 "active",
                 "running",
@@ -18828,6 +18887,22 @@ def _runtime_retirement_plan(
         )
         if reasons and entry["action"] in {"retire", "absent"}:
             entry.update(action="pinned", reasons=reasons)
+        if entry["action"] != "retire":
+            continue
+        # Reject a changed volume/directory before journalling a deletion and
+        # repeating the full process census for each old backup. A match here
+        # never authorizes removal. The descriptor checks still run at unlink.
+        raw = entry["path"]
+        expected = receipt.get("retirement_pending", {}).get(raw, entry["proof"])
+        try:
+            path = Path(raw)
+            _assert_runtime_physical_path(path)
+            root = path.lstat()
+            if [root.st_dev, root.st_ino] != expected["identity"]:
+                raise RuntimeError("retirement root identity drift")
+        except (OSError, RuntimeError, KeyError) as exc:
+            entry.update(action="residual", reasons=[str(exc)])
+            plan["residuals"].append({"path": raw, "reason": str(exc)})
     return plan
 
 
@@ -19178,7 +19253,13 @@ def _finish_runtime_retirement_locked(
             receipt.setdefault("retirement_copies", {})[entry["path"]] = entry["proof"]
     _checkpoint_runtime_install_receipt(runtime_home, receipt)
     for raw, proof in pending.items():
-        if raw in entries and entries[raw]["action"] == "pinned":
+        if raw in entries and (
+            entries[raw]["action"] == "pinned"
+            or (
+                entries[raw]["action"] == "residual"
+                and raw in receipt.get("retirement_copies", {})
+            )
+        ):
             continue
         result["residuals"] = [
             residual for residual in result["residuals"] if residual["path"] != raw
@@ -21877,6 +21958,11 @@ def _runtime_config_inventory(path: Path) -> dict[str, list[Any]] | None:
 
     visit(path, ".")
     return entries
+
+
+def _runtime_frame_script(name: str) -> bool:
+    """Only call for leaves owned by a verified Frame generation."""
+    return "/" not in name and (name.endswith((".sh", ".py")) or name == "pane-python")
 
 
 def _runtime_frame_managed_leaves(
@@ -25123,6 +25209,21 @@ def _stage_runtime_product_config(
             matches_incoming = occupant == incoming and incoming is not None
             absent_new = occupant is None and old_digest is None
             if not (unchanged or matches_incoming or absent_new):
+                # Restore previously shipped scripts, never adopt a colliding
+                # user file based on the incoming filename alone.
+                if (
+                    old_digest
+                    and _runtime_frame_script(name)
+                    and (occupant is None or occupant[0] == "file")
+                ):
+                    if occupant is not None:
+                        _backup_runtime_drift(
+                            frame / name,
+                            runtime_home=paths["runtime_home"],
+                            receipt=receipt,
+                            reason="restoring managed Frame script",
+                        )
+                    continue
                 _backup_runtime_drift(
                     frame,
                     runtime_home=paths["runtime_home"],
@@ -27085,10 +27186,8 @@ def _runtime_managed_config_plan(
 ) -> list[dict[str, str]]:
     """Installer-owned trees, compared exactly as publication staging compares them.
 
-    A missing tree is seedable. A tree that is present but different is *not*
-    auto-repairable: it may be a custom layout, theme or script, and staging
-    refuses to discard it. Saying so here keeps the plan honest about what an
-    apply would actually do.
+    Missing trees and generation-owned scripts are repairable. Preserve
+    conflicts for custom layouts, themes and unexpected path types.
     """
     entries: list[dict[str, str]] = []
     terminal_entry = product_config / "vc-terminal/vc-terminal.toml"
@@ -27139,6 +27238,22 @@ def _runtime_managed_config_plan(
             continue
         if relative == "vc-frame":
             installed, defaults = _runtime_frame_managed_leaves(installed, defaults)
+            for name, expected in defaults.items():
+                current = installed[name]
+                if (
+                    current != expected
+                    and _runtime_frame_script(name)
+                    and (current is None or current[0] == "file")
+                ):
+                    entries.append(
+                        {
+                            "path": str(destination / name),
+                            "action": "seed" if current is None else "repair",
+                            "reason": "restore script from the selected generation",
+                            "backup": "",
+                        }
+                    )
+                    installed[name] = expected
 
         if installed != defaults:
             entries.append(
@@ -29424,8 +29539,7 @@ def _install_runtime_pack(
     # Darwin prerequisite failures have already refused before publication.
     return (
         0
-        if not projection_conflicts
-        and foundations["status"] in ("installed", "skipped", "unsupported-platform")
+        if foundations["status"] in ("installed", "skipped", "unsupported-platform")
         else 1
     )
 

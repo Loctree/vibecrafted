@@ -115,11 +115,8 @@ Wywołanie narzędzia:
   W2-A tej fali reformy; dopóki nie dowiezie, użyj fallbacku na
   mermaid w `./GUIDE.md` i opatrz adnotacją `agent-lookup: provisional`)
 - Klucz lookup: `(task_kind, sensitivity) → agent`
-- Zastosuj rotację AGENT FAIRNESS jako tiebreaker — równi
-  kandydaci → rotuj Claude → Gemini → Codex w obrębie fali
-- Zastosuj AGENT MODEL PARITY jako twardą podłogę — każdy worker działa
-  na tierze agenta operatora (rodzic Opus → worker Opus, bez
-  wyjątków, bez „tanich równoległych skanów")
+- [Dobór modelu](../vc-delegate/references/model-routing-policy.md) — oceń ryzyko, koszt i dostępność. Przy równych kandydatach
+  uwzględnij narzędzia i bieżące obciążenie. Sprawdź model wykonawcy.
 
 Output: każdy prompt w `master-dispatch.md` ma niepusty
 `recommended_agent` z jednoliniowym uzasadnieniem lookupu.

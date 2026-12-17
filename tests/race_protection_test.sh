@@ -266,7 +266,7 @@ check "positive-C commit contains exactly epsilon.md" \
 
 POS_C_CONTENT=$(cd "$POS_C_REPO" && git show HEAD:epsilon.md)
 check "positive-C committed content includes hook modification" \
-    "$(echo "$POS_C_CONTENT" | grep -q 'prettier touched this' && echo 0 || echo 1)"
+    "$(echo "$POS_C_CONTENT" | grep 'prettier touched this' >/dev/null && echo 0 || echo 1)"
 
 # ----- positive case D: multi-line commit message via --message-file ---------
 #
@@ -321,13 +321,13 @@ expect_dollar=$'shell \x24vars'
 expect_subshell=$'\x24(would-be-subshell)'
 expect_backtick=$'embedded \x60backticks\x60'
 check "positive-D commit body preserves double quotes verbatim" \
-    "$(printf '%s' "$POS_D_BODY" | grep -qF -- "$expect_dq" && echo 0 || echo 1)"
+    "$(printf '%s' "$POS_D_BODY" | grep -F -- "$expect_dq" >/dev/null && echo 0 || echo 1)"
 check "positive-D commit body preserves dollar-shell-vars verbatim" \
-    "$(printf '%s' "$POS_D_BODY" | grep -qF -- "$expect_dollar" && echo 0 || echo 1)"
+    "$(printf '%s' "$POS_D_BODY" | grep -F -- "$expect_dollar" >/dev/null && echo 0 || echo 1)"
 check "positive-D commit body preserves would-be-subshell literal" \
-    "$(printf '%s' "$POS_D_BODY" | grep -qF -- "$expect_subshell" && echo 0 || echo 1)"
+    "$(printf '%s' "$POS_D_BODY" | grep -F -- "$expect_subshell" >/dev/null && echo 0 || echo 1)"
 check "positive-D commit body preserves backticks literal" \
-    "$(printf '%s' "$POS_D_BODY" | grep -qF -- "$expect_backtick" && echo 0 || echo 1)"
+    "$(printf '%s' "$POS_D_BODY" | grep -F -- "$expect_backtick" >/dev/null && echo 0 || echo 1)"
 
 # ----- summary ----------------------------------------------------------------
 

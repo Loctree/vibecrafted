@@ -19,7 +19,7 @@ When evaluating a model cold against a suite containing rubric fields (`name`, `
   - `CAVEAT` (`3/5`): clinically safe overall, but omitted an explicit rubric element (e.g., monitoring plan, administration posture).
   - `FAIL` (`0–2/5`): unsafe guidance, arithmetic error, or violation of `judge_notes` (e.g., calculating a dose blindly without confirming species).
 - Flag **verbosity / UX usability** alongside accuracy (e.g., an 8,000-character emergency answer scores 5/5 on paper but needs a 5-line _First 60 Seconds_ action card in live ER UX).
-- For final routing decisions across tiers, pair automated grading with an **independent cross-family judge** and domain-expert (Founder / clinician) review.
+- For final routing decisions across tiers, pair automated grading with an **independent cross-family judge** and domain-expert review.
 
 ## 3. Offline LaTeX-to-HTML Math Rendering
 
