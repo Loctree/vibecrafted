@@ -660,7 +660,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         sections.append(
             f'<section id="decisions" aria-label="Formularz decyzji"><div class="panel" style="margin-bottom:14px">'
             f'<h2 class="sec-title">Decyzje ({len(decisions)})</h2>'
-            f'<p class="sec-lead" style="margin:0">Wybierz lub skoryguj warianty i użyj przycisku eksportu na górze.</p>'
+            f'<p class="sec-lead" style="margin:0">Aby przekazać wybory, użyj „Kopiuj decyzje i uwagi”. „Copy as markdown” kopiuje sam plan bez zaznaczeń i uwag.</p>'
             f'</div><form class="dec-grid" aria-label="Decyzje">{"".join(dec_cards)}</form></section>'
         )
 
@@ -790,7 +790,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         topbar_title=meta["title"],
         topbar_sub=meta["subtitle"],
         nav_links_html="".join(nav_links),
-        export_label="Kopiuj decyzje",
+        export_label="Kopiuj decyzje i uwagi",
         main_html="\n".join(sections),
         footer_left=f"Baseline: <code>{html.escape(meta['baseline_ref'])}</code>"
         + (
