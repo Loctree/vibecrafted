@@ -79,7 +79,7 @@ Deep references:
 
 **Never spawn Stage 3 Professors or wave worktrees before the Founder signs off on Phase 0.5.**
 
-1. Apply the **Simplification Law**: 3–6 high-leverage Founder decisions (`D1..DN`), 3–6 concise band cards (~25–35 product outcomes), binding cross-cutting contracts (routing/engine audits), and `<details>` folds for forensic `file:line` bugs. Never ship a 100-checkbox wall.
+1. Apply the **Simplification Law**: **0–3** genuine product or Class-1 decisions (`D1..DN`), 3–6 concise band cards (~25–35 product outcomes), binding cross-cutting contracts (routing/engine audits), and `<details>` folds for forensic `file:line` bugs. Never ship a 100-checkbox wall.
 2. Render and validate 100% offline HTML (4 mineral shades: Trawertyn / Wapień / Miękki grafit / Ciepły węgiel, zero CDN, zero raw LaTeX, `node --check` exit 0):
    ```bash
    x9run atlas render-atlas --input atlas.json --output EXTRACTION_ATLAS.html --markdown EXTRACTION_ATLAS.md
@@ -89,6 +89,12 @@ Deep references:
    x9run atlas deliver --html /abs/EXTRACTION_ATLAS.html --markdown /abs/EXTRACTION_ATLAS.md \
      --summary "Atlas decyzji gotowy" --open --say --pin-founder --provider <P> --session <S>
    ```
+
+#### Product-Only Gate (Zero Engineering-Trivia Padding) — NON-NEGOTIABLE
+
+- Decision Cards in Phase 0.5 / Integrated Decision Atlases are **strictly reserved** for genuine **product, business, user-facing, or Class-1 approval** decisions (target **0–3 cards**).
+- Engineering decisions (bug fixes, CI repair, PR consolidation/rebase order, internal refactors, model/slot routing, dependency hygiene, test/skill sync) belong to the **Principal Engineer**: decide them autonomously, launch Class-0 execution immediately, and summarize them in a read-only **Execution Plan** table rather than forcing human reviewers to vote on fake choices ("fix bug vs leave broken").
+- When there are **0 genuine product decisions**, do **not** invent filler cards: emit a concise **Execution Brief / Status view** instead.
 
 ### Phase 1 & 1.5 — Conceptual Specs & Warm-Resumed Cold-Eyes Professors
 
