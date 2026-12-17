@@ -18,7 +18,7 @@ HELPER_SCRIPT = (
 
 sys.path.insert(0, str(REPO_ROOT / "vibecrafted-core"))
 
-from vibecrafted_core.wrappers import _launcher_paths
+from vibecrafted_core import cli, wrappers
 
 BLOCKING_VC_FRAME_VERBS = ("attach", "--new-session-with-layout", "switch-session")
 
@@ -110,11 +110,40 @@ def test_vc_research_terminal_without_session_degrades_to_headless(
             assert verb not in calls, f"blocking vc_frame verb invoked: {verb}\n{calls}"
 
 
-def test_launcher_paths_recognise_every_supported_agent() -> None:
-    # The old regex matched only a subset of agents while the configured swarm
-    # can include every supported lane — the venv vc-research entrypoint could never
-    # collect its own launchers and always exited 1 before spawning.
-    output = "Launchers:\n  claude: /tmp/claude_launch.sh\n  codex: /tmp/codex_launch.sh\n  junie: /tmp/junie_launch.sh\n  agy: /tmp/agy_launch.sh\n  grok: /tmp/grok_launch.sh"
-    launchers = _launcher_paths(output)
-    assert sorted(launchers) == ["agy", "claude", "codex", "grok", "junie"]
-    assert launchers["junie"] == Path("/tmp/junie_launch.sh")
+def test_research_main_delegates_every_supported_agent_to_core_cli(
+    monkeypatch,
+) -> None:
+    recorded: list[list[str]] = []
+
+    monkeypatch.setattr(
+        wrappers,
+        "deck_path",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("research_main must not call deck_path()")
+        ),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("research_main must not run legacy prep subprocess")
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "main",
+        lambda argv: recorded.append(list(argv)) or 0,
+    )
+
+    assert (
+        wrappers.research_main(["trio", "claude", "codex", "agy", "--prompt", "probe"])
+        == 0
+    )
+    assert wrappers.research_main(["uno", "junie", "--prompt", "probe"]) == 0
+    assert wrappers.research_main(["grok", "--prompt", "probe"]) == 0
+
+    assert recorded == [
+        ["research", "trio", "claude", "codex", "agy", "--prompt", "probe"],
+        ["research", "uno", "junie", "--prompt", "probe"],
+        ["research", "grok", "--prompt", "probe"],
+    ]

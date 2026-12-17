@@ -14,6 +14,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import textwrap
 import time
 from pathlib import Path
@@ -527,3 +528,42 @@ def test_legacy_shell_research_helper_still_exists_for_internal_use() -> None:
     )
     # Legacy helper may still exist for internal/compat scripts.
     assert research_sh.is_file()
+
+
+def test_bin_vc_research_direct_binary_launches_with_receipt_end_to_end(
+    tmp_path: Path,
+) -> None:
+    """Direct `bin/vc-research` execution delegates to core CLI and prints launch receipt."""
+    root = _fixtures.commit_fixture_repo(tmp_path / "repo")
+    crafted_home = tmp_path / "home" / ".vibecrafted"
+    env = _env(tmp_path, crafted_home=crafted_home)
+    env["VIBECRAFTED_PYTHON"] = sys.executable
+
+    result = subprocess.run(
+        [
+            str(REPO_ROOT / "bin" / "vc-research"),
+            "uno",
+            "codex",
+            "--runtime",
+            "headless",
+            "--root",
+            str(root),
+            "--prompt",
+            "Verify bin/vc-research direct execution",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    _wait_for_completed_launch(result, env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "VIBECRAFTED LAUNCH RECEIPT" in result.stdout
+    assert "announced no launcher paths" not in result.stderr
+    receipt = _parse_receipt(result.stdout)
+    run_id = receipt["run_id"]
+    assert run_id.startswith("rese-"), run_id
+    runtime = crafted_home / "control_plane" / "runtime_runs" / run_id
+    assert (runtime / "prompt.md").is_file(), f"missing prompt at {runtime}"
