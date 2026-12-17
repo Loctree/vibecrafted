@@ -178,7 +178,7 @@ _MINOR_EMBARGO_RE = re.compile(
     r"|pytest\s+--version"
     r"|mypy\s+--version"
     r"|ruff\s+--version"
-    r")(?:\s|$|\"|')"
+    r")(?:\s|$|[;&|]|\"|')"
 )
 
 # Full forbidden compilation / typechecking / testing / execution commands.
@@ -188,10 +188,10 @@ _MAJOR_EMBARGO_RE = re.compile(
     r"|swiftc\b"
     r"|xcodebuild\b"
     r"|cargo\s+(?:build|check|test|clippy|run|bench|doc)\b"
-    r"|rustc\b"
+    r"|rustc\b(?!\s+--version(?=\s|$|[;&|]))"
     r"|uv\s+(?:run|sync)\b"
-    r"|pytest\b(?!\.)"
-    r"|mypy\b(?!\.)"
+    r"|pytest\b(?!\s+--version(?=\s|$|[;&|]))(?!\.)"
+    r"|mypy\b(?!\s+--version(?=\s|$|[;&|]))(?!\.)"
     r"|ruff\s+(?:check|format)\b"
     r"|bandit\b"
     r"|make\s+(?:verify|test|check|lint|typecheck|security|build|install)\b"
