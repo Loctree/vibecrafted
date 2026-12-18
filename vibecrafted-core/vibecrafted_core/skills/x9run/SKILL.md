@@ -20,13 +20,13 @@ metadata:
 
 > **Invocation for `x9run` (Meta / Multi-Stage Fleet Orchestration skill)**
 >
-> | Path            | Literal                                                                      | Notes                                                                                                                                             |
-> | --------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-> | Interactive     | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                            | Current agent acts as Conductor / Designated Integrator. Never invent a fake `vibecrafted x9run <agent>` worker.                                  |
-> | Wave Launcher   | `x9run wave [SELECTION] [--auto-reroute] --file <plan.md> --manifest <json>` | TOML-configured fleets gated by live + historical telemetry (`x3`/`x6`/`x9`/`x12`/`xai`/tiers).                                                   |
-> | Telemetry Route | `x9run route --tier <tier> [--json]`                                         | Also `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py route <selection>`. Ranks & gates models from telemetry.                                 |
-> | HTML Engine     | `x9run atlas <init-atlas\|render-atlas\|render-eval\|validate\|deliver>`     | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. Stdlib-only and 0 CDN; Atlas defaults to Centrala, eval retains Mineral Editorial. |
-> | Wave Ops        | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`            | `route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                                                 |
+> | Path            | Literal                                                                      | Notes                                                                                                 |
+> | --------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+> | Interactive     | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                            | Current agent acts as Conductor / Integrator. Never invent a fake `vibecrafted x9run <agent>` worker. |
+> | Wave Launcher   | `x9run wave [SELECTION] [--auto-reroute] --file <plan.md> --manifest <json>` | TOML fleets gated by live + historical telemetry (`x3`/`x6`/`x9`/`x12`/`xai`/tiers).                  |
+> | Telemetry Route | `x9run route --tier <tier> [--json]`                                         | Also `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py route <selection>` (telemetry rank & gate).  |
+> | HTML Engine     | `x9run atlas <init-atlas\|render-atlas\|render-eval\|validate\|deliver>`     | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. 0 CDN; Atlas=Centrala, eval=Mineral.   |
+> | Wave Ops        | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`            | `route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                     |
 >
 > Classic fixed 3×3 9-model waves & Blind Domain Evals live in `/x9eval`. Reference: [Delegation Matrix](../DELEGATION_MATRIX.md).
 
@@ -40,11 +40,11 @@ Turns large legacy ports, multi-band rewrites, and complex product cuts into **a
 
 - **Decline waves for small tasks:** If the change touches ~1–3 files with no contested seams and finishes inline in **<= 10 min**, skip `x9run` and route to direct delivery, `vc-justdo`, or `vc-delegate`.
 - **Fresh orientation:** Load `vc-init` evidence (`vc-git`, `loctree-mcp`/`loct`, `aicx intents`/`search`) before writing specs. Keep any legacy donor repo strictly **READ-ONLY** and check Upstream Freshness.
-- **Select the global integration tip:** For each target repo, run `vc-git worktrees triage <repo> --target <local-trunk> --json`, then identify the active repository-wide integration branch from the triage, Git ancestry, and ownership evidence. Use the verified trunk when it is itself the active integration tip. Record the branch and full commit SHA in the atlas and W0. Resolve conflicting candidates before dispatch.
+- **Select the global integration tip:** Run `vc-git worktrees triage <repo> --target <local-trunk> --json` per repo, identify the active integration branch from triage, Git ancestry, and ownership evidence (or verified trunk if it is the tip), record branch + full SHA in the atlas and W0, and resolve conflicts before dispatch.
 
 ## Telemetry-First Model Routing & TOML Config
 
-**Routing policy follows telemetry — never static model dogma.** Never hardcode pet models (`claude-fable-*`, retired aliases) in prompts or briefs; TOML tiers (`student`, `absolwent`, `magister`, `doktor`, `profesor`, `x3`, `x6`, `x9`, `x12`, `xai`) are candidate catalogs gated against live provider/sub-provider quota windows, `runtime_runs` completion rates, `audit-wave` W2 eligibility & cherry-pick survival, and Blind Eval rubric scores:
+**Routing follows telemetry — never static model dogma.** Never hardcode pet models or retired aliases; TOML tiers (`student`, `absolwent`, `magister`, `doktor`, `profesor`, `x3`, `x6`, `x9`, `x12`, `xai`) are candidate catalogs gated by live quota windows, `runtime_runs` completion, `audit-wave` W2 survival, and Blind Eval scores:
 
 ```bash
 x9run route --tier profesor --repo /path/to/repo
@@ -81,7 +81,7 @@ Deep references:
 
 **Never spawn Stage 3 Professors or wave worktrees before the required Phase 0.5 approval is recorded.**
 
-1. Apply the **Simplification Law**: 3–6 high-leverage decisions (`D1..DN`), 3–6 concise band cards (~25–35 product outcomes), binding cross-cutting contracts (routing/engine audits), and `<details>` folds for forensic `file:line` bugs. Never ship a 100-checkbox wall.
+1. Apply the **Simplification Law**: **0–3** genuine product or Class-1 decisions (`D1..DN`), 3–6 concise band cards (~25–35 product outcomes), binding cross-cutting contracts (routing/engine audits), and `<details>` folds for forensic `file:line` bugs. Never ship a 100-checkbox wall.
 2. Render and validate 100% offline Centrala Atlas HTML (persisted light/dark mode, zero CDN, zero raw LaTeX, `node --check` exit 0):
    ```bash
    x9run atlas render-atlas --input atlas.json --output EXTRACTION_ATLAS.html --markdown EXTRACTION_ATLAS.md
@@ -92,10 +92,16 @@ Deep references:
      --summary "Atlas decyzji gotowy" --open --say --pin-founder --provider <P> --session <S>
    ```
 
+#### Product-Only Gate (Zero Engineering-Trivia Padding) — NON-NEGOTIABLE
+
+- Decision Cards in Phase 0.5 / Decision Atlases are **strictly reserved** for genuine **product, business, user-facing, or Class-1 approval** choices (target **0–3 cards**).
+- Engineering choices (bug fixes, CI repair, PR rebase order, refactors, model/slot routing, hygiene, test/skill sync) belong to the **Principal Engineer**: decide autonomously, run Class-0 execution immediately, and summarize in a read-only **Execution Plan** table—never pad with fake votes.
+- With **0 genuine product decisions**, emit a concise **Execution Brief / Status view** instead of filler cards.
+
 ### Phase 1 & 1.5 — Conceptual Specs & Warm-Resumed Cold-Eyes Professors
 
 1. Write lean per-band conceptual specs: approved product direction, user outcomes, read-only donor pointers, target seams, hard invariants, explicit OUT-of-scope cuts. **Forbidden:** pre-coding Rust/TS structs, interfaces, or internal filenames.
-2. Select the top telemetry-verified Professor slots (`x9run route --tier profesor`) and dispatch **3+ independent `vc-scaffold` Professors across model families** (`x9run wave profesor --auto-reroute --skill scaffold --no-embargo ...` — e.g. `claude-opus-5-5:high`, `gpt-6.2-astra:high`, `gemini-4-neon-high`, `grok-4.7:high`) where **each Professor analyzes ALL bands in full** into its own output folder (`scaffolds/prof-{claude,codex,agy,...}/`), never splitting bands 1-per-Professor. Record every `run_id` + `provider_native_session_id` in `scaffolds/professor_sessions.json`, then synthesize the strongest cross-family seams into `briefs/`.
+2. Select top telemetry-verified Professor slots (`x9run route --tier profesor`) and dispatch **3+ independent `vc-scaffold` Professors across model families** (`x9run wave profesor --auto-reroute --skill scaffold --no-embargo ...`), each analyzing **ALL bands in full** into `scaffolds/prof-{claude,codex,agy,...}/`. Record every `run_id` + `provider_native_session_id` in `scaffolds/professor_sessions.json`, then synthesize the strongest cross-family seams into `briefs/`.
 3. **Warm-Session Resume:** After approved corrections on the HTML gate, resume the Professor via `--session <provider_native_session_id>` (preserving prompt cache instead of cold restarts).
 4. Require every brief to: define **3–4 coarse cherry-pickable Atomic Cut commits** (Core/IPC, Store, UI, Tests), **omit `agent:`** in YAML frontmatter, include `COMPILE_EMBARGO`, and include the 1-way megaphone watcher.
 5. Pass `x9run_ops.py preflight --selection <tier> --strict-telemetry` (`errors: 0`) before launch.
