@@ -144,11 +144,24 @@ def norm(s: str) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFC", s or "")).strip()
 
 
-def source_path(roots: list[Path], name: str) -> Path | None:
-    """`2026-01-02_061017_x_raw.txt` lives at `<root>/2026-01-02/061017_x_raw.txt`
-    or flat at `<root>/2026-01-02_061017_x_raw.txt`. Both layouts are real."""
+def _source_date(name: str) -> str | None:
     m = SOURCE_DATE.match(name)
+    return m.group(1) if m else None
+
+
+def source_path(roots: list[Path], name: str | None) -> Path | None:
+    """`2026-01-02_061017_x_raw.txt` lives at `<root>/2026-01-02/061017_x_raw.txt`
+    or flat at `<root>/2026-01-02_061017_x_raw.txt`. Both layouts are real.
+    A root may also be a single file (e.g. from `--source file:<path>`)."""
+    if not isinstance(name, str) or not name:
+        return None
+    m = SOURCE_DATE.match(name)
+    expanded = Path(name).expanduser()
     for root in roots:
+        if root.is_file():
+            if root.name == name or root.resolve() == expanded.resolve():
+                return root
+            continue
         cands = [root / name]
         if m:
             cands.append(root / m.group(1) / m.group(2))
@@ -184,6 +197,38 @@ def overrides_path(work: Path) -> Path:
 # ----------------------------------------------------------------------------
 
 
+def _write_shards(
+    shards_dir: Path,
+    files: list[tuple[str, Path]],
+    shard_size: int,
+    start_index: int,
+) -> int:
+    """Copy `files` into consecutive `sNN` shards; return the next unused index."""
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    index = start_index
+    for i in range(0, len(files), shard_size):
+        chunk = files[i : i + shard_size]
+        sid = f"s{index:02d}"
+        index += 1
+        d = shards_dir / sid
+        d.mkdir(exist_ok=True)
+        for name, p in chunk:
+            shutil.copy2(p, d / name)
+        (d / "_manifest.json").write_text(
+            json.dumps(
+                {
+                    "shard": sid,
+                    "files": len(chunk),
+                    "from": _source_date(chunk[0][0]),
+                    "to": _source_date(chunk[-1][0]),
+                },
+                ensure_ascii=False,
+                indent=1,
+            )
+        )
+    return index
+
+
 def cmd_sweep(a: argparse.Namespace) -> None:
     work: Path = a.workdir
     work.mkdir(parents=True, exist_ok=True)
@@ -191,6 +236,7 @@ def cmd_sweep(a: argparse.Namespace) -> None:
     coverage: list[dict] = []
     shards_dir = work / "shards"
     total_files = 0
+    shard_index = 1
 
     for spec in a.source:
         if spec.startswith("dir:"):
@@ -220,43 +266,60 @@ def cmd_sweep(a: argparse.Namespace) -> None:
             )
             # Shards: one directory per N files, chronological. Extraction
             # agents read one shard each; the brief says how.
-            if files and a.shard_size:
-                shards_dir.mkdir(parents=True, exist_ok=True)
-                for i in range(0, len(files), a.shard_size):
-                    chunk = files[i : i + a.shard_size]
-                    sid = f"s{i // a.shard_size + 1:02d}"
-                    d = shards_dir / sid
-                    d.mkdir(exist_ok=True)
-                    for name, p in chunk:
-                        shutil.copy2(p, d / name)
-                    (d / "_manifest.json").write_text(
-                        json.dumps(
-                            {
-                                "shard": sid,
-                                "files": len(chunk),
-                                "from": chunk[0][0][:10],
-                                "to": chunk[-1][0][:10],
-                            },
-                            ensure_ascii=False,
-                            indent=1,
-                        )
-                    )
+            if files and a.shard_size > 0:
+                shard_index = _write_shards(
+                    shards_dir, files, a.shard_size, shard_index
+                )
+        elif spec.startswith("file:"):
+            path = Path(spec[5:]).expanduser()
+            if not path.is_file():
+                coverage.append(
+                    {
+                        "source": spec,
+                        "state": "unavailable",
+                        "reason": "file not found",
+                        "files": 0,
+                    }
+                )
+                continue
+            name = path.name
+            file_date = _source_date(name)
+            total_files += 1
+            coverage.append(
+                {
+                    "source": spec,
+                    "state": "read",
+                    "files": 1,
+                    "bytes": path.stat().st_size,
+                    "first": file_date,
+                    "last": file_date,
+                }
+            )
+            if a.shard_size > 0:
+                shard_index = _write_shards(
+                    shards_dir, [(name, path)], a.shard_size, shard_index
+                )
         elif spec == "aicx":
-            if not a.repo:
+            projects = list(getattr(a, "aicx_project", None) or [])
+            if not projects and not a.repo:
                 coverage.append(
                     {
                         "source": "aicx",
                         "state": "unavailable",
-                        "reason": "--repo required for aicx",
+                        "reason": "--repo required for aicx (or pass --aicx-project)",
                     }
                 )
                 continue
             hours = a.aicx_hours
+            project_args = (
+                [arg for name in projects for arg in ("-p", name)]
+                if projects
+                else ["-p", f"/{Path(a.repo).name}"]
+            )
             cmd = [
                 "aicx",
                 "intents",
-                "-p",
-                f"/{Path(a.repo).name}",
+                *project_args,
                 "--hours",
                 str(hours),
                 "--score",
@@ -323,7 +386,7 @@ def cmd_sweep(a: argparse.Namespace) -> None:
                 {
                     "source": spec,
                     "state": "unavailable",
-                    "reason": "unknown source spec (use dir:<path> or aicx)",
+                    "reason": "unknown source spec (use dir:<path>, file:<path>, or aicx)",
                 }
             )
 
@@ -750,10 +813,25 @@ def cmd_verify_quotes(a: argparse.Namespace) -> None:
         roots.append(work / "shards")
     # Shard copies live one level down (shards/sNN/<name>); include them.
     roots += (
-        [p for p in (work / "shards").glob("s*") if p.is_dir()]
+        sorted((p for p in (work / "shards").glob("s*") if p.is_dir()), key=_shard_key)
         if (work / "shards").exists()
         else []
     )
+    sweep_file = work / "sweep.json"
+    if sweep_file.is_file():
+        try:
+            sweep_data = read_json(sweep_file)
+        except (OSError, json.JSONDecodeError):
+            sweep_data = {}
+        if isinstance(sweep_data, dict):
+            for entry in sweep_data.get("sources", []):
+                if not isinstance(entry, dict):
+                    continue
+                spec = str(entry.get("source", ""))
+                if spec.startswith("file:"):
+                    p = Path(spec[5:]).expanduser()
+                    if p.is_file() and p not in roots:
+                        roots.append(p)
 
     rows = read_json(work / "intents.json") if (work / "intents.json").exists() else []
     problems = []
@@ -1834,11 +1912,19 @@ def main() -> None:
         "--source",
         action="append",
         required=True,
-        help="dir:<path> or aicx; repeatable",
+        help="dir:<path>, file:<path>, or aicx; repeatable",
     )
     p.add_argument("--since", help="YYYY-MM-DD inclusive")
     p.add_argument("--until", help="YYYY-MM-DD inclusive")
-    p.add_argument("--repo", help="repo path (needed for aicx)")
+    p.add_argument(
+        "--repo", help="repo path (needed for aicx unless --aicx-project is given)"
+    )
+    p.add_argument(
+        "--aicx-project",
+        action="append",
+        default=[],
+        help="aicx project filter passed as -p <name>; repeatable (overrides --repo)",
+    )
     p.add_argument("--aicx-hours", type=int, default=8764)
     p.add_argument(
         "--shard-size",
