@@ -291,6 +291,8 @@ if sys.argv[1] == 'attach':
     )
     # Linux can execute the same bootstrap test through a strict native-reader
     # boundary double. On macOS the actual system plutil parses the JSON.
+    # Mirror macOS 15 plutil's stdout error message on non-zero exit so tests on
+    # Linux and newer macOS catch unguarded stdout captures.
     if sys.platform != "darwin" or force_json_plutil:
         _python_script(
             tools / "plutil",
@@ -299,9 +301,13 @@ if sys.argv[1] == 'attach':
             "key=args[args.index('-extract') + 1]\n"
             "value=json.load(open(args[-1]))\n"
             "for part in key.split('.'):\n"
-            "  if not isinstance(value,dict) or part not in value: raise SystemExit(1)\n"
+            "  if not isinstance(value,dict) or part not in value:\n"
+            "    print(f'{args[-1]}: Could not extract value, error: No value at that key path or invalid key path: {key}')\n"
+            "    raise SystemExit(1)\n"
             "  value=value[part]\n"
-            "if not isinstance(value,str): raise SystemExit(1)\n"
+            "if not isinstance(value,str):\n"
+            "  print(f'{args[-1]}: Could not extract value, error: Value is not a string: {key}')\n"
+            "  raise SystemExit(1)\n"
             "print(value)\n",
         )
     # P1 (2026-12-17): macOS channel install atomically installs/updates
@@ -1011,3 +1017,28 @@ def test_intel_host_refuses_arm_only_channel_before_dmg_or_carrier_python(
         not Path(env["EVENTS"]).exists()
         or "carrier-python" not in Path(env["EVENTS"]).read_text()
     )
+
+
+def test_plutil_stdout_error_on_missing_optional_keys_is_ignored(
+    tmp_path: Path,
+) -> None:
+    install, destination, env = _cold_fixture(tmp_path, force_json_plutil=True)
+    result = _run_cold(install, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert destination.is_dir()
+    assert Path(env["RUNTIME_POINTER"]).read_text().strip() == "new-runtime"
+
+
+def test_channel_dmg_sha256_rejects_malformed_non_hex_before_download(
+    tmp_path: Path,
+) -> None:
+    install, destination, env = _cold_fixture(tmp_path)
+    channel = Path(env["FAKE_RELEASE_ROOT"]) / "main.json"
+    record = json.loads(channel.read_text())
+    record["dmg_sha256"] = "not-a-64-hex-sha256"
+    channel.write_text(json.dumps(record))
+    result = _run_cold(install, env)
+    assert result.returncode != 0
+    assert "64-character hex SHA256" in result.stderr
+    assert not destination.exists()
+    assert "app.dmg" not in Path(env["CURL_CAPTURE"]).read_text()
