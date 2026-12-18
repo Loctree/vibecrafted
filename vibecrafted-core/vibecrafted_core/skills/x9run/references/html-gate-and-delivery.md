@@ -36,7 +36,7 @@ Design constraint: a large atlas of granular checkboxes creates cognitive paraly
 
 1. **Hero & Key Metrics (4 KPI tiles)** — what changes, how many waves/bands, P0 blockers caught, warm sessions ready.
 2. **Cross-Cutting Binding Contracts (Optional, 1–2 sections)** — e.g., AI Routing Matrix (`task → alias → fallback → local`) and honest Runtime/Engine Audit (_What is great_ vs _Hard limits_).
-3. **3–6 High-Leverage Decisions (`D1..DN`)** — radio choices with explicit engineering recommendation pre-selected plus an optional comment box.
+3. **0–3 High-Leverage Product Decisions (`D1..DN`)** — genuine product/business/user-facing/Class-1 radio choices with explicit engineering recommendation pre-selected plus an optional comment box (omitted when 0 genuine product decisions exist).
 4. **3–6 Band Cards (in execution order)** — each card carries:
    - Wave badge + recommended slot count + bug count + AI routing strip
    - Interactive verdict buttons (`Zatwierdzam` / `Z poprawką` / `Na później`)
@@ -44,6 +44,14 @@ Design constraint: a large atlas of granular checkboxes creates cognitive paraly
    - Collapsible `<details>` block holding forensic bugs & `file:line` anchors (out of the way until clicked!)
    - One-line note input
    - Sticky top-right **`Kopiuj decyzje`** button exporting clean Markdown to clipboard.
+
+### 3.1 Product-Only Gate (Zero Engineering-Trivia Padding)
+
+This rule is non-negotiable for every Phase 0.5 / Integrated Decision Atlas:
+
+- **Product & Class-1 only (target 0–3 cards):** Decision Cards are strictly reserved for genuine **product, business, user-facing, or Class-1 approval** decisions (pricing, UX behavior, scope cuts, public releases, irreversible deletes).
+- **Principal Engineer owns engineering choices:** Bug fixes, CI repair, PR consolidation/rebase order, internal refactors, model/slot routing, dependency hygiene, and test/skill sync belong to the Principal Engineer. Decide them autonomously, launch Class-0 execution immediately, and present them in a **read-only Execution Plan table** — never pad the atlas with fake votes like _"fix bug vs leave broken"_.
+- **Zero-decision case:** If there are **0 genuine product decisions**, do not invent filler cards to populate `#decisions`. Emit a concise **Execution Brief / Status view** instead.
 
 ## 4. HTML Delivery Contract
 
