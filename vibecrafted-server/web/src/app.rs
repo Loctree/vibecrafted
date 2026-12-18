@@ -1039,6 +1039,42 @@ pub fn UsagePage() -> impl IntoView {
                     <summary>"Measurement sources and collection status"</summary>
                     <p class="control-plane-meta" id="usage-local-sources" aria-label="Local collection by provider"></p>
                 </details>
+                <section class="usage-tokscale" id="usage-tokscale" aria-label="Tokscale telemetry" data-tokscale-panel>
+                    <div class="control-panel-head">
+                        <div class="usage-tokscale-title">
+                            <h2>"Tokscale"</h2>
+                            <span class="usage-tokscale-badge" id="usage-tokscale-badge" data-status="absent">"absent"</span>
+                        </div>
+                        <span class="usage-tokscale-meta" id="usage-tokscale-refreshed">"No tokscale cache collected yet"</span>
+                    </div>
+                    <dl class="usage-tokscale-totals" id="usage-tokscale-totals" hidden>
+                        <div><dt>"Tokens"</dt><dd id="usage-tokscale-total-tokens">"—"</dd></div>
+                        <div><dt>"In / Out"</dt><dd id="usage-tokscale-io">"—"</dd></div>
+                        <div><dt>"Cache R / W"</dt><dd id="usage-tokscale-cache">"—"</dd></div>
+                        <div><dt>"Messages"</dt><dd id="usage-tokscale-messages">"—"</dd></div>
+                        <div><dt>"Cost"</dt><dd id="usage-tokscale-cost">"—"</dd></div>
+                    </dl>
+                    <div class="usage-tokscale-providers" id="usage-tokscale-providers" hidden></div>
+                    <details class="usage-tokscale-details" id="usage-tokscale-details" hidden>
+                        <summary id="usage-tokscale-models-summary">"Models breakdown"</summary>
+                        <div class="usage-table-scroll">
+                            <table class="usage-runs-table usage-tokscale-table">
+                                <thead>
+                                    <tr>
+                                        <th>"Client / Agent"</th>
+                                        <th>"Provider"</th>
+                                        <th>"Model"</th>
+                                        <th>"Input / Output"</th>
+                                        <th>"Cache R / W"</th>
+                                        <th>"Cost"</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="usage-tokscale-models-body"></tbody>
+                            </table>
+                        </div>
+                    </details>
+                    <p class="usage-tokscale-empty" id="usage-tokscale-empty">"Waiting for tokscale telemetry…"</p>
+                </section>
                 <section class="usage-breakdown" aria-label="Usage dimensions">
                     <div class="usage-breakdown-switch" role="tablist" aria-label="Breakdown">
                         <button type="button" role="tab" aria-selected="true" data-usage-dim="providers">"Providers"</button>
@@ -1474,6 +1510,7 @@ fn usage_dashboard_script() -> &'static str {
     if (focused && focused !== document.activeElement && parent.contains(focused)) focused.focus({ preventScroll: true });
   };
   const dimensionRows = new Map(), retainedRows = new Map(), pickerStates = new Map();
+  const tokscaleProviderChips = new Map(), tokscaleModelRows = new Map();
   const chartStates = new Map();
   let lastChartReport = null, availableSnapshot = null, activeChartMetric = 'cost';
   const applyButton = form ? form.querySelector('button[type="submit"]') : null;
@@ -1514,6 +1551,126 @@ fn usage_dashboard_script() -> &'static str {
     const failures = Object.entries(failureReasons || {}).map(([code, count]) => count + ' ' + code).join(' · ');
     if (failures) bits.push('Transcript recovery: ' + failures);
     set('usage-local-sources', bits.length ? 'Local collection — ' + bits.join(' · ') : '');
+  };
+  const tokscaleCostText = (pricing, cost) => {
+    if (pricing === 'known' && typeof cost === 'number' && Number.isFinite(cost)) {
+      return '$' + cost.toFixed(4);
+    }
+    return 'unknown';
+  };
+  const renderTokscale = (tokscale) => {
+    const panel = byId('usage-tokscale');
+    if (!panel) return;
+    const badge = byId('usage-tokscale-badge');
+    const refreshed = byId('usage-tokscale-refreshed');
+    const totalsBox = byId('usage-tokscale-totals');
+    const providersBox = byId('usage-tokscale-providers');
+    const detailsBox = byId('usage-tokscale-details');
+    const modelsSummary = byId('usage-tokscale-models-summary');
+    const modelsBody = byId('usage-tokscale-models-body');
+    const emptyNote = byId('usage-tokscale-empty');
+    if (!tokscale) {
+      if (badge) { text(badge, 'absent'); attribute(badge, 'data-status', 'absent'); }
+      text(refreshed, 'No tokscale telemetry in report');
+      if (totalsBox) totalsBox.hidden = true;
+      if (providersBox) providersBox.hidden = true;
+      if (detailsBox) detailsBox.hidden = true;
+      if (emptyNote) { emptyNote.hidden = false; text(emptyNote, 'No tokscale telemetry collected yet.'); }
+      return;
+    }
+    const statusName = String(tokscale.status || 'absent').toLowerCase();
+    const badgeStatus = statusName === 'observed' ? 'ok' : statusName === 'partial' ? 'warn' : (statusName === 'error' || statusName === 'timeout') ? 'blocked' : 'absent';
+    if (badge) {
+      text(badge, tokscale.source ? statusName + ' · ' + tokscale.source : statusName);
+      attribute(badge, 'data-status', badgeStatus);
+    }
+    const reasonText = String(tokscale.reason || '').replace(/_/g, ' ');
+    text(refreshed, tokscale.refreshed_at ? 'Refreshed ' + tokscale.refreshed_at : (reasonText || 'No tokscale cache collected yet'));
+    const totals = tokscale.totals || {};
+    const providers = tokscale.providers || [];
+    const models = tokscale.models || [];
+    const diagnostics = tokscale.diagnostics || [];
+    const hasActivity = Boolean(tokscale.available) && (models.length > 0 || Number(totals.tokens_total) > 0 || Number(totals.messages) > 0 || (totals.pricing === 'known' && totals.cost !== null && totals.cost !== undefined));
+    if (totalsBox) {
+      totalsBox.hidden = !hasActivity;
+      if (hasActivity) {
+        set('usage-tokscale-total-tokens', number.format(Number(totals.tokens_total) || 0));
+        set('usage-tokscale-io', compactNumber(totals.input || 0) + ' / ' + compactNumber(totals.output || 0));
+        set('usage-tokscale-cache', compactNumber(totals.cache_read || 0) + ' / ' + compactNumber(totals.cache_write || 0));
+        set('usage-tokscale-messages', number.format(Number(totals.messages) || 0));
+        const costNode = byId('usage-tokscale-cost');
+        const costStr = tokscaleCostText(totals.pricing, totals.cost);
+        text(costNode, costStr);
+        if (costNode) {
+          costNode.classList.toggle('is-unknown', totals.pricing !== 'known');
+          attribute(costNode, 'title', totals.pricing === 'known' ? 'Reported by Tokscale' : 'Pricing unknown or stale; rates are never invented');
+        }
+      }
+    }
+    if (providersBox) {
+      providersBox.hidden = providers.length === 0;
+      const chipNodes = [], seenProviders = new Set();
+      for (const item of providers) {
+        const key = String(item.provider || item.agent || 'unknown');
+        seenProviders.add(key);
+        let chip = tokscaleProviderChips.get(key);
+        if (!chip) {
+          chip = document.createElement('div');
+          chip.className = 'usage-tokscale-provider-chip';
+          chip.append(document.createElement('strong'), document.createElement('span'));
+          tokscaleProviderChips.set(key, chip);
+        }
+        const [headNode, metaNode] = chip.children;
+        text(headNode, item.agent && item.agent !== key ? key + ' (' + item.agent + ')' : key);
+        const costStr = tokscaleCostText(item.pricing, item.cost);
+        const count = Number(item.model_count) || 0;
+        text(metaNode, compactNumber(item.tokens_total || 0) + ' tok · ' + costStr + ' · ' + count + ' model' + (count === 1 ? '' : 's'));
+        metaNode.classList.toggle('is-unknown', item.pricing !== 'known');
+        chipNodes.push(chip);
+      }
+      for (const key of tokscaleProviderChips.keys()) if (!seenProviders.has(key)) tokscaleProviderChips.delete(key);
+      synchronize(providersBox, chipNodes);
+    }
+    if (detailsBox && modelsBody) {
+      detailsBox.hidden = models.length === 0;
+      if (modelsSummary) text(modelsSummary, 'Models breakdown (' + models.length + ')');
+      const rowNodes = [], seenModels = new Set();
+      for (const row of models) {
+        const key = (row.client || '') + '\0' + (row.provider || '') + '\0' + (row.model || '');
+        seenModels.add(key);
+        let tr = tokscaleModelRows.get(key);
+        if (!tr) {
+          tr = document.createElement('tr');
+          for (let index = 0; index < 6; index++) tr.append(document.createElement('td'));
+          tokscaleModelRows.set(key, tr);
+        }
+        const [clientCell, provCell, modelCell, ioCell, cacheCell, costCell] = tr.children;
+        const clientLabel = row.agent && row.agent !== row.client ? row.client + ' (' + row.agent + ')' : (row.client || 'unknown');
+        text(clientCell, clientLabel);
+        text(provCell, row.provider || '—');
+        text(modelCell, row.model || 'unknown');
+        text(ioCell, number.format(Number(row.input) || 0) + ' / ' + number.format(Number(row.output) || 0));
+        text(cacheCell, number.format(Number(row.cache_read) || 0) + ' / ' + number.format(Number(row.cache_write) || 0));
+        text(costCell, tokscaleCostText(row.pricing, row.cost));
+        costCell.classList.toggle('is-unknown', row.pricing !== 'known');
+        attribute(costCell, 'title', row.pricing === 'known' ? 'Reported by Tokscale' : 'Pricing unknown or stale; rates are never invented');
+        rowNodes.push(tr);
+      }
+      for (const key of tokscaleModelRows.keys()) if (!seenModels.has(key)) tokscaleModelRows.delete(key);
+      synchronize(modelsBody, rowNodes);
+    }
+    if (emptyNote) {
+      if (models.length === 0) {
+        emptyNote.hidden = false;
+        const diag = diagnostics.length ? ' · ' + diagnostics.join(', ') : '';
+        text(emptyNote, (tokscale.available ? 'No tokscale model entries match this filter' : 'Tokscale telemetry ' + statusName) + (reasonText ? ' (' + reasonText + ')' : '') + diag);
+      } else if (diagnostics.length) {
+        emptyNote.hidden = false;
+        text(emptyNote, 'Diagnostics: ' + diagnostics.join(' · '));
+      } else {
+        emptyNote.hidden = true;
+      }
+    }
   };
   const renderDimensions = (id, values) => {
     const target = byId(id);
@@ -1646,6 +1803,7 @@ fn usage_dashboard_script() -> &'static str {
     populatePicker('agent', [...agentNames.map((name) => ({name})), ...(pickers.agents || [])]);
     populatePicker('model', pickers.models);
     renderLocalSources(incoming.local_sources, incoming.recovery && incoming.recovery.failure_reasons);
+    renderTokscale(report.tokscale);
     const runs = report.runs || [];
     renderRows(report);
     empty.hidden = runs.length !== 0;
