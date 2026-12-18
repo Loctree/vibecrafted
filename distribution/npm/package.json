@@ -1,0 +1,29 @@
+{
+  "name": "vibecrafted",
+  "version": "4.6.1",
+  "description": "npm launcher for an existing Vibecrafted installation on macOS and Linux.",
+  "bin": {
+    "vibecrafted-npm": "bin/vibecrafted-npm.cjs"
+  },
+  "files": [
+    "bin/vibecrafted-npm.cjs"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "BUSL-1.1",
+  "homepage": "https://vibecrafted.io",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Loctree/vibecrafted.git",
+    "directory": "distribution/npm"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}
