@@ -1922,6 +1922,17 @@ readonly_dmg_attach() {
   fi
 }
 
+# macOS plutil (e.g. macOS 15) writes "Could not extract value..." to stdout on
+# missing keys while exiting non-zero. Only emit output when plutil exits 0.
+plutil_extract_string() {
+  local key="$1" file="$2" val=""
+  if val="$(plutil -extract "$key" raw -expect string -o - "$file" 2>/dev/null)"; then
+    printf '%s\n' "$val"
+    return 0
+  fi
+  return 1
+}
+
 stage_channel_app() {
   [[ -n "$staged_channel_app" ]] && return 0
   [[ "$channel_dmg_url" == https://* ]] \
@@ -1930,6 +1941,8 @@ stage_channel_app() {
   curl -fsSL "$channel_dmg_url" -o "$dmg" \
     || die "Could not download the Vibecrafted App DMG $channel_dmg_url"
   if [[ -n "$channel_dmg_sha256" ]]; then
+    [[ "$channel_dmg_sha256" =~ ^[[:xdigit:]]{64}$ ]] \
+      || die "Channel manifest dmg_sha256 must be a 64-character hex SHA256 digest"
     observed_dmg_sha="$(openssl dgst -sha256 "$dmg" 2>/dev/null | awk '{print $NF}')" || observed_dmg_sha=""
     [[ -n "$observed_dmg_sha" && "$observed_dmg_sha" == "$channel_dmg_sha256" ]] \
       || die "SHA256 mismatch for Vibecrafted App DMG $channel_dmg_url: expected $channel_dmg_sha256, got ${observed_dmg_sha:-unknown}"
@@ -1966,21 +1979,26 @@ if [[ "$PLATFORM_OS" == "macos" && "$channel_mode" == "1" ]]; then
     *) die "No prebuilt Runtime Pack available for architecture $(uname -m)" ;;
   esac
   early_platform="darwin-$early_arch"
-  early_pack="$(plutil -extract "platforms.$early_platform.runtime_pack_url" raw -expect string -o - "$tmpdir/channel.json" 2>/dev/null || true)"
+  early_pack="$(plutil_extract_string "platforms.$early_platform.runtime_pack_url" "$tmpdir/channel.json" || true)"
   if [[ -z "$early_pack" && -z "$runtime_pack_file" && -z "$runtime_pack_url" ]]; then
-    early_pack="$(plutil -extract runtime_pack_url raw -expect string -o - "$tmpdir/channel.json" 2>/dev/null || true)"
+    early_pack="$(plutil_extract_string runtime_pack_url "$tmpdir/channel.json" || true)"
     case "${early_pack%%\?*}" in
       */Vibecrafted_RuntimePack_*"-$early_platform.tar.gz") ;;
       *) report_error "$(runtime_pack_unavailable_message "$early_platform")"; exit 1 ;;
     esac
   fi
-  channel_dmg_url="$(plutil -extract dmg_url raw -expect string -o - "$tmpdir/channel.json")" \
+  channel_dmg_url="$(plutil_extract_string dmg_url "$tmpdir/channel.json")" \
     || die "Channel manifest must bind dmg_url for macOS cold installation"
-  channel_dmg_sha256="$(plutil -extract "platforms.$early_platform.dmg_sha256" raw -expect string -o - "$tmpdir/channel.json" 2>/dev/null || true)"
+  channel_dmg_sha256="$(plutil_extract_string "platforms.$early_platform.dmg_sha256" "$tmpdir/channel.json" || true)"
   if [[ -z "$channel_dmg_sha256" ]]; then
-    channel_dmg_sha256="$(plutil -extract dmg_sha256 raw -expect string -o - "$tmpdir/channel.json" 2>/dev/null || true)"
+    channel_dmg_sha256="$(plutil_extract_string dmg_sha256 "$tmpdir/channel.json" || true)"
   fi
-  channel_release_manifest_url="$(plutil -extract release_manifest_url raw -expect string -o - "$tmpdir/channel.json" 2>/dev/null || true)"
+  if [[ -n "$channel_dmg_sha256" ]]; then
+    [[ "$channel_dmg_sha256" =~ ^[[:xdigit:]]{64}$ ]] \
+      || die "Channel manifest dmg_sha256 must be a 64-character hex SHA256 digest"
+    channel_dmg_sha256="$(printf '%s' "$channel_dmg_sha256" | tr '[:upper:]' '[:lower:]')"
+  fi
+  channel_release_manifest_url="$(plutil_extract_string release_manifest_url "$tmpdir/channel.json" || true)"
   prompt_attended_consent
   bootstrap_consent_obtained=1
   stage_channel_app
