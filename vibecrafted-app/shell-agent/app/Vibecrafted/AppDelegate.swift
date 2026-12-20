@@ -216,10 +216,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         else { return nil }
         return url
       }
+      mainWindow?.nativeFrameSpec = { [weak self] in
+        self?.buildNativeFrameLaunchSpec()
+      }
     }
     mainWindow?.showWindow(nil)
     mainWindow?.window?.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+  }
+
+  private func buildNativeFrameLaunchSpec() -> NativeFrameLaunchSpec? {
+    guard let install = canonicalInstall, let environment = canonicalRuntimeEnvironment else {
+      return nil
+    }
+    let session = environment["VC_FRAME_SESSION_NAME"]
+      .flatMap(NativeFrameLaunchSpec.sanitizeSessionName) ?? "vibecrafted"
+    return try? NativeFrameLaunchSpec(
+      frameExecutable: install.frame,
+      workingDirectory: install.craftedHome,
+      environment: environment,
+      defaultSessionName: session,
+      chromeless: true
+    )
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {

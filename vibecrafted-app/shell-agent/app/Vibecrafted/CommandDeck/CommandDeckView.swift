@@ -119,6 +119,7 @@ struct CommandDeckView<Canvas: View>: View {
   var navigationHandler: (any CommandDeckNavigationHandling)?
   var openPath: ((String) -> Void)?
   var frameOrigin: (() -> URL?)?
+  var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
   var restoreFrame: (() -> Void)?
 
@@ -131,6 +132,7 @@ struct CommandDeckView<Canvas: View>: View {
     navigationHandler: (any CommandDeckNavigationHandling)? = nil,
     openPath: ((String) -> Void)? = nil,
     frameOrigin: (() -> URL?)? = nil,
+    nativeFrameSpec: (() -> NativeFrameLaunchSpec?)? = nil,
     presentFrame: (() -> Bool)? = nil,
     restoreFrame: (() -> Void)? = nil,
     @ViewBuilder canvas: () -> Canvas
@@ -141,6 +143,7 @@ struct CommandDeckView<Canvas: View>: View {
     self.navigationHandler = navigationHandler
     self.openPath = openPath
     self.frameOrigin = frameOrigin
+    self.nativeFrameSpec = nativeFrameSpec
     self.presentFrame = presentFrame
     self.restoreFrame = restoreFrame
     self.canvas = canvas()
@@ -150,6 +153,7 @@ struct CommandDeckView<Canvas: View>: View {
     CommandDeckShell(
       phase: presentation.phase, navigation: navigation,
       openPath: openPath, frameOrigin: frameOrigin,
+      nativeFrameSpec: nativeFrameSpec,
       presentFrame: presentFrame, restoreFrame: restoreFrame
     ) {
       CommandDeckCanvasStage(

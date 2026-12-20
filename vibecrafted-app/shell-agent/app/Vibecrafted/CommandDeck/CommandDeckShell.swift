@@ -17,6 +17,7 @@ struct CommandDeckShell<Workspace: View>: View {
   var navigation: WebTabNavigation?
   var openPath: ((String) -> Void)?
   var frameOrigin: (() -> URL?)?
+  var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
   var restoreFrame: (() -> Void)?
   @ViewBuilder var workspace: () -> Workspace
@@ -25,6 +26,7 @@ struct CommandDeckShell<Workspace: View>: View {
   @State private var columnVisibility = NavigationSplitViewVisibility.all
   @State private var inspectorPresented = true
   @State private var projectingFrame = false
+  @State private var mountedNativeFrameSpec: NativeFrameLaunchSpec?
   @State private var sidebarBeforeProjection: NavigationSplitViewVisibility?
   @State private var inspectorBeforeProjection = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -57,22 +59,34 @@ struct CommandDeckShell<Workspace: View>: View {
       CommandDeckSidebar(selection: $selection, phase: phase)
         .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 280)
     } detail: {
-      VStack(spacing: 0) {
-        if projectingFrame {
-          FrameProjectionBar(onBack: restoreDashboardFromFrame)
-        }
-        workspace()
-          .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
-            if !projectingFrame {
-              FrameProjectionMarkButton(
-                available: frameOrigin?() != nil,
-                present: activateFrame
-              )
-              .padding(.trailing, 16)
-              .padding(.bottom, 12)
-              .padding(.top, 4)
-            }
+      ZStack {
+        VStack(spacing: 0) {
+          if projectingFrame && mountedNativeFrameSpec == nil {
+            FrameProjectionBar(onBack: restoreDashboardFromFrame)
           }
+          workspace()
+            .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+              if !projectingFrame {
+                FrameProjectionMarkButton(
+                  available: frameAvailable,
+                  present: activateFrame
+                )
+                .padding(.trailing, 16)
+                .padding(.bottom, 12)
+                .padding(.top, 4)
+              }
+            }
+        }
+        .opacity(showingNativeFrame ? 0 : 1)
+        .allowsHitTesting(!showingNativeFrame)
+        .accessibilityHidden(showingNativeFrame)
+
+        if let spec = mountedNativeFrameSpec {
+          NativeFrameDeckView(spec: spec, onBack: restoreDashboardFromFrame)
+            .opacity(showingNativeFrame ? 1 : 0)
+            .allowsHitTesting(showingNativeFrame)
+            .accessibilityHidden(!showingNativeFrame)
+        }
       }
       // The document owns its title; the native toolbar owns window actions.
       .navigationTitle("Vibecrafted")
@@ -109,7 +123,28 @@ struct CommandDeckShell<Workspace: View>: View {
     }
   }
 
+  private var frameAvailable: Bool {
+    (NativeFrameRuntimeCapability.hasGhosttyKit && nativeFrameSpec?() != nil)
+      || frameOrigin?() != nil
+  }
+
+  private var showingNativeFrame: Bool {
+    projectingFrame && mountedNativeFrameSpec != nil
+  }
+
   private func activateFrame() {
+    if NativeFrameRuntimeCapability.hasGhosttyKit, let spec = nativeFrameSpec?() {
+      if mountedNativeFrameSpec != spec {
+        mountedNativeFrameSpec = spec
+      }
+      sidebarBeforeProjection = columnVisibility
+      inspectorBeforeProjection = inspectorPresented
+      projectingFrame = true
+      columnVisibility = .detailOnly
+      inspectorPresented = false
+      return
+    }
+
     guard frameOrigin?() != nil else { return }
     guard presentFrame?() == true else { return }
     sidebarBeforeProjection = columnVisibility
@@ -120,7 +155,9 @@ struct CommandDeckShell<Workspace: View>: View {
   }
 
   private func restoreDashboardFromFrame() {
-    restoreFrame?()
+    if mountedNativeFrameSpec == nil {
+      restoreFrame?()
+    }
     projectingFrame = false
     if let sidebarBeforeProjection {
       columnVisibility = sidebarBeforeProjection

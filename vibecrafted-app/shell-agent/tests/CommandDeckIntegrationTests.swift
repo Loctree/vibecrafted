@@ -657,6 +657,46 @@ struct CommandDeckIntegrationTests {
     print("Witness: vc_ mark presents the configured origin; sidebar path and absent URL do not")
   }
 
+  /// Native Metal Frame contract: strict POSIX quoting, session name hygiene,
+  /// UTF-8 locale enforcement, and `vc-frame list-sessions`/`query-tab-names` parsing.
+  static func nativeFrameContract() throws {
+    let spec = try NativeFrameLaunchSpec(
+      frameExecutable: URL(fileURLWithPath: "/opt/vc/bin/vc-frame"),
+      workingDirectory: URL(fileURLWithPath: "/tmp/work"),
+      environment: ["PATH": "/opt/vc/bin:/usr/bin"],
+      defaultSessionName: "vc-frame",
+      chromeless: true
+    )
+    let env = spec.resolvedEnvironment()
+    try require(env["LANG"] == "en_US.UTF-8", "Native frame must default LANG to UTF-8")
+    try require(env["LC_CTYPE"] == "UTF-8", "Native frame must default LC_CTYPE to UTF-8")
+    try require(env["VC_FRAME_EMBEDDED_NATIVE"] == "1", "Embedded native marker missing")
+
+    let cmd = try spec.attachShellCommand(session: "x9bus-2")
+    try require(
+      cmd == "exec '/opt/vc/bin/vc-frame' 'attach' '--create' 'x9bus-2' 'options' '--support-kitty-keyboard-protocol' 'true' '--default-layout' 'no-plugins' '--pane-frames' 'false'",
+      "Unexpected chromeless attach command: \(cmd)"
+    )
+
+    try require(NativeFrameLaunchSpec.sanitizeSessionName("-bad") == nil, "Leading dash must be rejected")
+    try require(NativeFrameLaunchSpec.sanitizeSessionName("a;rm -rf /") == nil, "Shell metacharacters must be rejected")
+    try require(NativeFrameLaunchSpec.sanitizeSessionName("vc_frame.1-test") == "vc_frame.1-test", "Valid session name rejected")
+
+    let parsedSessions = NativeFrameSessionSummary.parseListSessionsOutput("""
+      vc-host [Created 2h 35m ago]
+      vc-frame [Created 2h 34m ago] (current)
+      old-run [Created 1d ago] (EXITED - attach to resurrect)
+      \u{001B}[32mcentrala\u{001B}[0m [Created 1h ago]
+      """)
+    try require(parsedSessions.map(\.name) == ["vc-host", "vc-frame", "old-run", "centrala"], "Session parse order mismatch")
+    try require(parsedSessions[1].isCurrent && !parsedSessions[1].isExited, "Current session flag mismatch")
+    try require(parsedSessions[2].isExited, "Exited session flag mismatch")
+
+    let parsedTabs = NativeFrameTabSummary.parseTabNamesOutput("1 · Staś · vc-frame\n2 · Centrala\n")
+    try require(parsedTabs.count == 2 && parsedTabs[0].id == 1 && parsedTabs[0].name == "1 · Staś · vc-frame", "Tab parse mismatch")
+    print("Witness: native frame contract enforces UTF-8, chromeless quoting, and session/tab parsing")
+  }
+
   static func hasFixtureCookie(_ store: WKHTTPCookieStore) async -> Bool {
     await withCheckedContinuation { continuation in
       store.getAllCookies { cookies in
@@ -1661,6 +1701,7 @@ struct CommandDeckIntegrationTests {
     try tabPolicyContract(endpoint)
     try destinationContract(endpoint)
     try frameProjectionContract(endpoint)
+    try nativeFrameContract()
     try await inspectorContract(endpoint)
     try await webContract(endpoint)
     try await inlineScriptSuccessContract(endpoint)

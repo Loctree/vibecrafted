@@ -25,7 +25,7 @@ bindings:
 	@echo "Bindings ready: app/Vibecrafted/Bridge/"
 
 xcode:
-	@cd app && xcodegen generate
+	@./scripts/generate-xcode.sh
 	@echo "Xcode project generated: app/Vibecrafted.xcodeproj"
 
 app: bindings xcode
