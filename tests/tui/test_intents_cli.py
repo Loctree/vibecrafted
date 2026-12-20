@@ -1624,3 +1624,198 @@ def test_sweep_file_source_coverage_shards_and_verify_quotes(tmp_path: Path) -> 
     assert (
         module.source_path([tmp_path / "root"], "2026-12-02_090000_raw.txt") == nested
     )
+    assert module.source_path([undated], f"file:{undated}") == undated
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside")
+    assert module.source_path([tmp_path / "root"], str(outside)) is None
+
+
+def test_verify_quotes_disambiguates_same_basename_file_sources(
+    tmp_path: Path,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    file_a = dir_a / "BACKLOG.md"
+    file_b = dir_b / "BACKLOG.md"
+    file_a.write_text("Alpha backlog requirement: enforce strict isolation.\n")
+    file_b.write_text("Beta backlog requirement: preserve quote provenance.\n")
+
+    # 1. Sharded sweep: each extraction shard resolves against its own shard copy first.
+    w_sharded = tmp_path / "sharded"
+    sweep_res = cli(
+        w_sharded,
+        "sweep",
+        "--source",
+        f"file:{file_a}",
+        "--source",
+        f"file:{file_b}",
+        "--shard-size",
+        "10",
+    )
+    assert sweep_res.returncode == 0, sweep_res.stderr
+    ext_sharded = tmp_path / "ext_sharded"
+    ext_sharded.mkdir()
+    (ext_sharded / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "a1",
+                    "source": "BACKLOG.md",
+                    "quote": "enforce strict isolation.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    (ext_sharded / "s02.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "b1",
+                    "source": "BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    vq_sharded = cli(
+        w_sharded, "verify-quotes", "--extractions", str(ext_sharded), "--strict"
+    )
+    assert vq_sharded.returncode == 0, vq_sharded.stderr + vq_sharded.stdout
+    catalog = {
+        row["id"]: row for row in json.loads((w_sharded / "intents.json").read_text())
+    }
+    assert set(catalog) == {"a1", "b1"}
+    assert catalog["a1"]["_shard"] == "s01"
+    assert catalog["b1"]["_shard"] == "s02"
+
+    # Cross-shard quote under bare basename must still fail against the local shard.
+    ext_mismatch = tmp_path / "ext_mismatch"
+    ext_mismatch.mkdir()
+    (ext_mismatch / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "wrong1",
+                    "source": "BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    w_mismatch = tmp_path / "sharded_mismatch"
+    assert (
+        cli(
+            w_mismatch,
+            "sweep",
+            "--source",
+            f"file:{file_a}",
+            "--source",
+            f"file:{file_b}",
+            "--shard-size",
+            "10",
+        ).returncode
+        == 0
+    )
+    vq_mismatch = cli(
+        w_mismatch, "verify-quotes", "--extractions", str(ext_mismatch), "--strict"
+    )
+    assert vq_mismatch.returncode == 1
+    assert (
+        "QUOTE NOT VERBATIM" in (w_mismatch / "verify-quotes.problems.txt").read_text()
+    )
+
+    # Unsharded extraction file name over sharded workdir must report collision, not guess.
+    ext_unmapped = tmp_path / "ext_unmapped"
+    ext_unmapped.mkdir()
+    (ext_unmapped / "combined.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "c1",
+                    "source": "BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    vq_unmapped = cli(
+        w_mismatch, "verify-quotes", "--extractions", str(ext_unmapped), "--strict"
+    )
+    assert vq_unmapped.returncode == 1
+    assert "AMBIGUOUS SOURCE" in (w_mismatch / "verify-quotes.problems.txt").read_text()
+
+    # 2. Unsharded sweep (--shard-size 0): bare basename raises explicit collision error,
+    # while explicit path / file: / disambiguated relative suffix verify cleanly.
+    w_noshard = tmp_path / "noshard"
+    assert (
+        cli(
+            w_noshard,
+            "sweep",
+            "--source",
+            f"file:{file_a}",
+            "--source",
+            f"file:{file_b}",
+            "--shard-size",
+            "0",
+        ).returncode
+        == 0
+    )
+    ext_bare = tmp_path / "ext_bare"
+    ext_bare.mkdir()
+    (ext_bare / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "amb1",
+                    "source": "BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    vq_bare = cli(
+        w_noshard, "verify-quotes", "--extractions", str(ext_bare), "--strict"
+    )
+    assert vq_bare.returncode == 1
+    assert "AMBIGUOUS SOURCE" in (w_noshard / "verify-quotes.problems.txt").read_text()
+
+    ext_explicit = tmp_path / "ext_explicit"
+    ext_explicit.mkdir()
+    (ext_explicit / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "exp_a",
+                    "source": str(file_a),
+                    "quote": "enforce strict isolation.",
+                    "kind": "constraint",
+                },
+                {
+                    "id": "exp_b",
+                    "source": f"file:{file_b}",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                },
+                {
+                    "id": "rel_b",
+                    "source": "b/BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                },
+            ]
+        )
+    )
+    vq_explicit = cli(
+        w_noshard, "verify-quotes", "--extractions", str(ext_explicit), "--strict"
+    )
+    assert vq_explicit.returncode == 0, vq_explicit.stderr + vq_explicit.stdout
+    assert {
+        row["id"] for row in json.loads((w_noshard / "intents.json").read_text())
+    } == {"exp_a", "exp_b", "rel_b"}
