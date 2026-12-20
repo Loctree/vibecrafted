@@ -121,6 +121,21 @@ An older token-only cache is inspected once for
 quota without invalidating all token history. Missing or malformed native
 observations remain unavailable, distinct from a measured exhausted window.
 
+Optional Tokscale readings (`runtime/telemetry/tokscale.py`) enrich
+`vc route --models` / `x9run route` with input/cache/output provenance.
+They never run on import or fleet_engine ticks. Startup consumes
+`$VIBECRAFTED_HOME/telemetry/tokscale/models.json` (raw Tokscale
+`models --json` or a wrapped reading). An explicit refresh
+(`VIBECRAFTED_TOKSCALE_REFRESH=1`) runs
+`tokscale --offline --home SOURCE --no-spinner models --json` against
+`VIBECRAFTED_TOKSCALE_HOME` or the operator home, then writes that cache.
+`VIBECRAFTED_TOKSCALE_JSON` imports a captured Tokscale JSON file without
+hand-authoring the vc schema. `--full` / `--workspace` / login / submit /
+config are never used. Provider `usage --json` is not an automatic account
+call and is skipped against the operator home because tokscale 4.21.0 may
+write `settings.json`. Unpriced Astra/Grok costs stay unknown. Tokscale
+does not block slots, switch providers, or write native `quota.json`.
+
 Claude, Grok, Junie, Copilot and OMP adapters currently expose local token
 usage, not remaining subscription capacity. Cursor has no local usage source.
 Kimi's existing adapter can expose 5h/month windows from its explicit source;

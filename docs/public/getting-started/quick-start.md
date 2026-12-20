@@ -20,6 +20,9 @@ Green means ready. Anything else, the doctor tells you what is weak and what to 
 
 ## 2. Orient your agent
 
+If this is your first interactive run, `vibecrafted config onboard` writes
+preferences first. Finish then names the command below.
+
 Go to any git repository and run init with the agent you use:
 
 ```bash

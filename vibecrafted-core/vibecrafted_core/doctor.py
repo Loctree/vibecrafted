@@ -88,14 +88,7 @@ def _vc_frame_windows_launcher_findings(path: Path) -> list[_Finding]:
 def _vc_frame_launcher_findings(
     which: Callable[[str], str | None] = shutil.which,
 ) -> list[_Finding]:
-    """PATH ``vc-frame`` must be the product wrapper, not a raw Mach-O.
-
-    A copied binary or an old wrapper without the Darwin ``/tmp`` pin is how
-    Claude/CLI keep overflowing macOS sockaddr_un after the app was fixed.
-    On Windows the product entry is a ``.cmd`` that launches
-    ``libexec\\vc-frame.exe`` — shebang + Darwin pin checks do not apply.
-    """
-
+    """Check the platform entry and use installer admission for external macOS Frame."""
     resolved = which("vc-frame")
     if not resolved:
         return [
@@ -118,10 +111,29 @@ def _vc_frame_launcher_findings(
     except OSError:
         target = path
     try:
-        head = path.read_text(encoding="utf-8", errors="ignore")[:4096]
+        with path.open("rb") as stream:
+            head = stream.read(4096).decode("utf-8", errors="ignore")
     except OSError as exc:
         return [_Finding("warn", "vc-frame:path", f"cannot read {path}: {exc}")]
     if not head.lstrip().startswith("#!"):
+        if sys.platform == "darwin" and _is_native_executable(target):
+            from .external_products import ProductUnavailable, resolve_frame
+
+            # Validate precisely this PATH winner. The resolver checks Developer ID
+            # before running --version and skips runtime-owned launchers.
+            try:
+                native = resolve_frame(search_path=str(path.absolute().parent))
+            except ProductUnavailable as exc:
+                return [_Finding("fail", "vc-frame:path", str(exc))]
+            if native != target:
+                return [
+                    _Finding("fail", "vc-frame:path", f"Frame path changed: {path}")
+                ]
+            return [
+                _Finding(
+                    "ok", "vc-frame:path", f"verified external vc-frame at {native}"
+                )
+            ]
         if sys.platform == "win32":
             return [
                 _Finding(
@@ -190,7 +202,8 @@ def _is_native_executable(path: Path) -> bool:
     try:
         if not path.is_file() or not os.access(path, os.X_OK):
             return False
-        magic = path.read_bytes()[:4]
+        with path.open("rb") as stream:
+            magic = stream.read(4)
     except OSError:
         return False
     return magic == b"\x7fELF" or magic in {
@@ -736,8 +749,10 @@ def _packaged_asset_findings() -> list[_Finding]:
     return findings
 
 
-def _config_entry_matches(candidate: Path, expected: Path) -> bool:
-    """True only for an unaliased physical copy with identical closed contents."""
+def _config_entry_matches(
+    candidate: Path, expected: Path, *, local_kdl: list[str] | None = None
+) -> bool:
+    """Require exact shipped contents. Optionally report additional flat KDL files."""
 
     def inventory(root: Path) -> dict[str, tuple[str, str, int]] | None:
         if root.is_symlink():
@@ -779,9 +794,23 @@ def _config_entry_matches(candidate: Path, expected: Path) -> bool:
 
     try:
         candidate_inventory = inventory(candidate)
-        return candidate_inventory is not None and candidate_inventory == inventory(
-            expected
-        )
+        defaults = inventory(expected)
+        if candidate_inventory is None or defaults is None:
+            return False
+        if local_kdl is None:
+            return candidate_inventory == defaults
+        extras = candidate_inventory.keys() - defaults.keys()
+        if any(
+            "/" in name
+            or not name.endswith(".kdl")
+            or candidate_inventory[name][0] != "file"
+            for name in extras
+        ):
+            return False
+        if not defaults.items() <= candidate_inventory.items():
+            return False
+        local_kdl.extend(sorted(extras))
+        return True
     except OSError:
         return False
 
@@ -803,7 +832,7 @@ def _vc_frame_delivery_findings(
     tools_home: Path | None = None,
     path_env: str | None = None,
 ) -> list[_Finding]:
-    """Inspect installer-owned copies, allowing preferences only in config.kdl."""
+    """Check shipped assets and distinguish additional local KDL files."""
     findings: list[_Finding] = []
     view = vc_frame_user_config_dir(home)
     repair = (
@@ -851,6 +880,7 @@ def _vc_frame_delivery_findings(
     names.update(path.name for path in generated.iterdir() if path.name != ".DS_Store")
     for name in sorted(names):
         path, default = view / name, generated / name
+        local_kdl = [] if name in {"layouts", "themes"} else None
         if name in {"layouts", "themes"}:
             expected_type = default.is_dir()
         elif name in {"config.kdl", *OPERATOR_SCRIPT_NAMES}:
@@ -890,12 +920,20 @@ def _vc_frame_delivery_findings(
             findings.append(
                 _Finding("ok", "vc-frame:view", f"physical {path}: {detail}")
             )
-        elif not _config_entry_matches(path, default):
+        elif not _config_entry_matches(path, default, local_kdl=local_kdl):
             findings.append(
                 _Finding(
                     "fail",
                     "vc-frame:view",
                     f"missing, modified or misrouted owned asset: {path}; {repair}",
+                )
+            )
+        elif local_kdl:
+            findings.append(
+                _Finding(
+                    "warn",
+                    "vc-frame:view",
+                    f"shipped assets match at {path}, additional local KDL files: {', '.join(local_kdl)}",
                 )
             )
         else:

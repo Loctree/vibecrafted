@@ -156,6 +156,20 @@ def test_core_surface_is_advertised_and_python_owned() -> None:
     assert 'cmd_core_cli settlements "$@"' in deck
 
 
+def test_config_route_reaches_the_core_parser(tmp_path: Path) -> None:
+    """The public deck must forward config argv without treating it as unknown."""
+    home = tmp_path / "home"
+    home.mkdir()
+    usage = _run(["config", "--json"], home=home)
+    onboard = _run(["config", "onboard", "--json"], home=home)
+
+    assert usage.returncode == 2
+    assert "unrecognized arguments: --json" in usage.stderr
+    assert UNKNOWN not in _strip(usage.stdout + usage.stderr)
+    assert onboard.returncode == 0, onboard.stderr
+    assert json.loads(onboard.stdout)["schema"] == "vibecrafted.user-onboarding.v1"
+
+
 def _help_argv(verb: str) -> list[str]:
     # ``uninstall --help`` is forwarded to the installer; probe the help
     # topic instead so the test cannot start a teardown.

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -216,22 +215,6 @@ def _call_dispatcher(
 ) -> int:
     """Run the dispatcher synchronously (blocking) and return its exit code."""
     return subprocess.call(
-        _dispatcher_command(run_id, root, worker_command),
-        cwd=str(root),
-        env=_env_for_dispatcher(run_id, skill_code, agent),
-    )
-
-
-def _popen_dispatcher(
-    *,
-    run_id: str,
-    skill_code: str,
-    agent: str,
-    root: Path,
-    worker_command: Sequence[str],
-) -> subprocess.Popen[bytes]:
-    """Launch the dispatcher non-blocking (for parallel research-lane fan-out)."""
-    return subprocess.Popen(
         _dispatcher_command(run_id, root, worker_command),
         cwd=str(root),
         env=_env_for_dispatcher(run_id, skill_code, agent),
@@ -585,107 +568,9 @@ def guard_main(argv: Sequence[str] | None = None) -> int:
     return supervised_skill_main("guard", argv)
 
 
-def _prepare_research(args: Sequence[str], run_id: str) -> tuple[int, str]:
-    """Run the deck's research-preparation step and capture its combined output.
-
-    Preparation announces per-agent launcher script paths on stdout, which
-    `_launcher_paths` later parses; it does not itself spawn the swarm.
-    """
-    command = [str(deck_path()), "research", *args]
-    if not _has_flag(args, "--runtime"):
-        command.extend(["--runtime", "headless"])
-    proc = subprocess.run(
-        command,
-        cwd=str(invocation_root()),
-        env=_env_for_run(run_id, "rsch"),
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    print(proc.stdout, end="")
-    return proc.returncode, proc.stdout
-
-
-def _launcher_paths(output: str) -> dict[str, Path]:
-    # Must recognise every supported agent: the default swarm is configurable
-    # (claude+codex+junie today) and uno mode can pick any single agent.
-    """Parse `<agent>: <path>.sh` lines from research-prep output into a dict."""
-    launchers: dict[str, Path] = {}
-    agent_alternation = "|".join(sorted(AGENTS))
-    pattern = re.compile(rf"\s*({agent_alternation}):\s+(.+\.sh)\s*$")
-    for line in output.splitlines():
-        match = pattern.match(line)
-        if match:
-            launchers[match.group(1)] = Path(match.group(2)).expanduser()
-    return launchers
-
-
 def research_main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry for `vibecrafted research`: prepares per-agent launcher scripts
-    then spawns exactly the agents that were actually prepared (not a fixed
-    six-agent set) under the dispatcher or microsandbox, and waits for all of them.
-    """
-    args, sandbox, sandbox_policy = _consume_sandbox_flags(
-        list(sys.argv[1:] if argv is None else argv)
-    )
-    if _help_requested(args):
-        return _print_workflow_help("research")
-    run_id = os.environ.get("VIBECRAFTED_RUN_ID") or _run_id("rsch")
-    code, output = _prepare_research(args, run_id)
-    if code != 0:
-        return code
-    launchers = _launcher_paths(output)
-    if not launchers:
-        # The old check demanded launchers for ALL six agents while the swarm
-        # prepares only the configured ones (three by default) — vc-research
-        # could never start. The honest contract: at least one prepared
-        # launcher, spawn exactly what was prepared.
-        print(
-            "vc-research: research preparation announced no launcher paths; "
-            "cannot spawn the swarm.",
-            file=sys.stderr,
-        )
-        return 1
-
-    root = invocation_root()
-    if sandbox:
-        supervisor = Supervisor()
-        handles = [
-            supervisor.spawn(
-                agent,
-                str(path),
-                skill="research",
-                mode="microsandbox",
-                root=root,
-                command=["bash", str(path)],
-                env=_env_for_dispatcher(run_id, "rsch", agent),
-                run_id=run_id,
-                sandbox=True,
-                sandbox_policy=sandbox_policy,
-            )
-            for agent, path in sorted(launchers.items())
-        ]
-        exit_codes = [handle.wait() for handle in handles]
-    else:
-        processes = [
-            _popen_dispatcher(
-                run_id=run_id,
-                skill_code="rsch",
-                agent=agent,
-                root=root,
-                worker_command=["bash", str(path)],
-            )
-            for agent, path in sorted(launchers.items())
-        ]
-        exit_codes = [process.wait() for process in processes]
-    append_event(
-        "research-finished",
-        run_id,
-        "research swarm finished",
-        {"exit_codes": dict(zip(sorted(launchers), exit_codes))},
-    )
-    return 0 if all(code == 0 for code in exit_codes) else 1
+    """CLI entry for `vc-research` / `vibecrafted research`."""
+    return _single_stage_main("research", argv)
 
 
 def research_await_main(argv: Sequence[str] | None = None) -> int:

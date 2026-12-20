@@ -139,12 +139,10 @@ Grounded in `vibecrafted_core.cli.LAUNCHERS` + shell wrappers + lifecycle meta. 
 
 ### Foundation (no core `vibecrafted <name> <agent>` worker of their own)
 
-These skills load **inside** other skills or interactive sessions. They do **not** get a fake `vibecrafted loctree claude` worker invented for symmetry.
+These skills load **inside** other skills or interactive sessions. They do **not** get a fake `vibecrafted loctree claude` worker invented for symmetry. Canonical `loctree` and `aicx` skills live in their own repositories rather than `vibecrafted-core/skills/`.
 
 | Skill                                             | Role                            |
 | ------------------------------------------------- | ------------------------------- |
-| [`vc-loctree`](vc-loctree/SKILL.md)               | Structural perception           |
-| [`vc-aicx`](vc-aicx/SKILL.md)                     | Intent / session retrieval      |
 | [`vc-prview`](vc-prview/SKILL.md)                 | PR artifact generation          |
 | [`vc-screenscribe`](vc-screenscribe/SKILL.md)     | Screencast → findings           |
 | [`vc-skillaunch`](vc-skillaunch/SKILL.md)         | Package a workflow into a skill |

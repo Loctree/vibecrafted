@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -294,6 +295,11 @@ def _payload(root: Path) -> dict[str, Any] | None:
         if not field:
             continue
         code = field[:2]
+        rel = field[3:]
+        if code == "??" and _is_regular_ds_store(root / rel):
+            counts["ignored"] += 1
+            paths.append(f"!! {rel}")
+            continue
         paths.append(field)
         if code == "??":
             counts["untracked"] += 1
@@ -737,6 +743,84 @@ def worktree_cleanup_view(
     }
 
 
+def _is_regular_ds_store(path: Path) -> bool:
+    """True only for a regular non-symlink macOS Finder .DS_Store file."""
+    if path.name != ".DS_Store":
+        return False
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _strip_regular_ds_store(directory: Path) -> None:
+    """Unlink regular .DS_Store files before git worktree remove runs."""
+    try:
+        if not directory.exists() or directory.is_symlink():
+            return
+    except OSError:
+        return
+    for current, _, files in os.walk(directory, topdown=False, followlinks=False):
+        if ".DS_Store" in files:
+            candidate = Path(current) / ".DS_Store"
+            if _is_regular_ds_store(candidate):
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+
+
+def _finish_ds_store_race_removal(root: Path, directory: Path) -> bool:
+    """Recover when macOS Finder stamps .DS_Store mid-unlink during git worktree remove.
+
+    Fail-closed: succeeds only if every remaining non-directory entry under
+    `directory` is a regular `.DS_Store` file and every directory then unlinks
+    via plain `os.rmdir` (never `rmtree`).
+    """
+    try:
+        st = os.lstat(directory)
+    except FileNotFoundError:
+        _run(root, "worktree", "prune")
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+
+    ds_stores: list[Path] = []
+    dirs_bottom_up: list[Path] = []
+    for current, dirnames, filenames in os.walk(
+        directory, topdown=False, followlinks=False
+    ):
+        cur_path = Path(current)
+        for dname in dirnames:
+            sub = cur_path / dname
+            try:
+                if not stat.S_ISDIR(os.lstat(sub).st_mode):
+                    return False
+            except OSError:
+                return False
+        for fname in filenames:
+            fpath = cur_path / fname
+            if not _is_regular_ds_store(fpath):
+                return False
+            ds_stores.append(fpath)
+        dirs_bottom_up.append(cur_path)
+
+    try:
+        for fpath in ds_stores:
+            if not _is_regular_ds_store(fpath):
+                return False
+            fpath.unlink()
+        for dpath in dirs_bottom_up:
+            os.rmdir(dpath)
+    except OSError:
+        return False
+
+    _run(root, "worktree", "prune")
+    return not directory.exists()
+
+
 def remove_worktrees(
     project: str | Path, paths: list[str], *, with_ignored: bool = False
 ) -> dict[str, Any]:
@@ -756,11 +840,27 @@ def remove_worktrees(
         if row["verdict"] not in allowed:
             refused.append({"path": row["path"], "reason": row["why"]})
             continue
-        result = _run(root, "worktree", "remove", "--", row["path"])
-        if result.returncode:
-            refused.append({"path": row["path"], "reason": result.stderr.strip()})
-        else:
+        wt_path = Path(row["path"])
+        result: subprocess.CompletedProcess[str] | None = None
+        cleaned = False
+        for _ in range(3):
+            _strip_regular_ds_store(wt_path)
+            result = _run(root, "worktree", "remove", "--", row["path"])
+            if result.returncode == 0 or _finish_ds_store_race_removal(root, wt_path):
+                cleaned = True
+                break
+            if not any(_is_regular_ds_store(p) for p in wt_path.rglob(".DS_Store")):
+                break
+        if cleaned:
             removed.append(row["path"])
+        else:
+            stderr = result.stderr.strip() if result is not None else ""
+            refused.append(
+                {
+                    "path": row["path"],
+                    "reason": stderr or "worktree removal refused",
+                }
+            )
     return {
         "schema": "vibecrafted.worktree-cleanup-result.v1",
         "removed": removed,

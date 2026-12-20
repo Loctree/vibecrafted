@@ -26,8 +26,7 @@ const SESSION_SCHEMA: &str = "vibecrafted.workspace-session.v1";
 /// Session records read per projection. Writers never delete a record, so the
 /// directory only grows. The newest records by modification time are read;
 /// older ones are history and are skipped. Exceeding the bound once refused
-/// the whole projection, and the App showed no projects at all (Maciej,
-/// 2026-11-23: 201 records, 145 of them older than 30 days).
+/// the whole projection and left the project list empty.
 const SESSION_LIMIT: usize = 200;
 const FRAME_RUNTIME: &str = "vc-frame";
 const FRAME_CONTRACT_DIR_PREFIX: &str = "contract_version_";
@@ -979,9 +978,7 @@ mod tests {
         );
         fs::remove_dir_all(home).ok();
     }
-    /// 201 records once refused the whole projection, and the App showed
-    /// "Projects unavailable" (Maciej, 2026-11-23). The projection reads the
-    /// newest SESSION_LIMIT records by modification time instead.
+    /// A full catalog still displays its newest records by modification time.
     #[test]
     fn sessions_beyond_the_limit_keep_the_newest_window_instead_of_refusing() {
         let home = temp_home();

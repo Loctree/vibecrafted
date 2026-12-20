@@ -13212,10 +13212,39 @@ def _runtime_root_contract_findings() -> list[DoctorFinding]:
     return findings
 
 
-def _load_runtime_generation_manifest(
+_RUNTIME_GENERATION_CORE_HASHES = frozenset(
+    {
+        Path("VERSION").as_posix(),
+        Path("scripts/distribution_manifest.py").as_posix(),
+        Path("scripts/vibecrafted").as_posix(),
+        Path("scripts/vetcoders_install.py").as_posix(),
+        _RUNTIME_GENERATION_ENTRYPOINT.as_posix(),
+    }
+)
+
+
+def _is_safe_manifest_relative_path(relative: str) -> bool:
+    if not relative or relative.startswith("/") or "\\" in relative:
+        return False
+    parts = relative.split("/")
+    return all(part and part not in {".", ".."} for part in parts)
+
+
+def _parse_runtime_generation_manifest(
     generation: Path,
+    *,
+    strict_hashes: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Load the one closed runtime-generation manifest used by publish and doctor."""
+    """Load and validate a runtime-generation manifest.
+
+    Current and incoming generations require exact ``hashes`` key parity with
+    ``_RUNTIME_GENERATION_REQUIRED_HASHES`` (``strict_hashes=True``). Previously
+    installed generations validated solely for three-way preference baselines
+    may predate newly added required files (for example 4.5.4 -> 4.6.1 adding
+    ``external_products.py`` and ``terminal_host.py``); with
+    ``strict_hashes=False``, the manifest must still satisfy the closed schema,
+    version, provenance, core hash keys, and 64-hex SHA-256 format checks.
+    """
     manifest_path = generation / _RUNTIME_GENERATION_MANIFEST
     try:
         manifest_raw = _capture_runtime_bound_file(manifest_path)
@@ -13238,6 +13267,29 @@ def _load_runtime_generation_manifest(
     source_revision = loaded.get("source_revision")
     source_payload = loaded.get("source_payload")
     hashes = loaded.get("hashes")
+    required_hashes = {path.as_posix() for path in _RUNTIME_GENERATION_REQUIRED_HASHES}
+    hashes_valid = (
+        isinstance(hashes, dict)
+        and (
+            set(hashes) == required_hashes
+            if strict_hashes
+            else (
+                bool(hashes)
+                and _RUNTIME_GENERATION_CORE_HASHES.issubset(hashes)
+                and all(
+                    isinstance(relative, str)
+                    and _is_safe_manifest_relative_path(relative)
+                    for relative in hashes
+                )
+            )
+        )
+        and all(
+            isinstance(relative, str)
+            and isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+            for relative, digest in hashes.items()
+        )
+    )
     if (
         set(loaded) != _RUNTIME_GENERATION_MANIFEST_KEYS
         or loaded.get("schema") != _RUNTIME_GENERATION_MANIFEST_SCHEMA
@@ -13253,15 +13305,7 @@ def _load_runtime_generation_manifest(
         or not isinstance(source_revision, str)
         or not re.fullmatch(r"[0-9a-f]{40}", source_revision)
         or loaded.get("entrypoint") != _RUNTIME_GENERATION_ENTRYPOINT.as_posix()
-        or not isinstance(hashes, dict)
-        or set(hashes)
-        != {path.as_posix() for path in _RUNTIME_GENERATION_REQUIRED_HASHES}
-        or any(
-            not isinstance(relative, str)
-            or not isinstance(digest, str)
-            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-            for relative, digest in hashes.items()
-        )
+        or not hashes_valid
     ):
         return None, "installed generation manifest does not satisfy the runtime schema"
     try:
@@ -13277,6 +13321,37 @@ def _load_runtime_generation_manifest(
         return None, "installed generation manifest does not satisfy the runtime schema"
     loaded["source_payload"] = canonical_provenance["payload"]
     return loaded, None
+
+
+def _load_runtime_generation_manifest(
+    generation: Path,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Load the one closed runtime-generation manifest used by publish and doctor."""
+    return _parse_runtime_generation_manifest(generation, strict_hashes=True)
+
+
+_DEFAULT_LOAD_RUNTIME_GENERATION_MANIFEST = _load_runtime_generation_manifest
+
+
+def _load_previous_runtime_generation_manifest(
+    generation: Path,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Load a previously installed generation manifest for preference baselines.
+
+    Calls ``_load_runtime_generation_manifest`` first so strict current-schema
+    manifests and test monkeypatches behave identically. When the default loader
+    rejects an older generation solely because newer releases added required
+    hash entries, fall back to subset-tolerant hash validation while preserving
+    all schema, version, provenance, core hash, and digest checks.
+    """
+    manifest, manifest_error = _load_runtime_generation_manifest(generation)
+    if (
+        manifest is None
+        and _load_runtime_generation_manifest
+        is _DEFAULT_LOAD_RUNTIME_GENERATION_MANIFEST
+    ):
+        return _parse_runtime_generation_manifest(generation, strict_hashes=False)
+    return manifest, manifest_error
 
 
 def _doctor_generation_ignored_bytecode(relative: str) -> bool:
@@ -18494,6 +18569,31 @@ def _runtime_retirement_references(
         if path.exists():
             collect("pending-update:" + pointer, json.loads(path.read_text()))
     # Only live session/supervisor metadata is meaningful, not archived transcripts.
+    # An empty or malformed record cannot establish that a generation is unused.
+    # Keep every release pinned while surfacing a redacted diagnostic instead of
+    # making a successful binary publication fail during best-effort retirement.
+    metadata_cleanup_deferred = False
+
+    def defer_metadata_cleanup(path: Path, reason: str, raw: bytes) -> None:
+        nonlocal metadata_cleanup_deferred
+        if diagnostics is not None:
+            diagnostics.append(
+                {
+                    "path": str(path),
+                    "action": "cleanup deferred; metadata preserved",
+                    "parse_error": reason,
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            )
+        if metadata_cleanup_deferred:
+            return
+        metadata_cleanup_deferred = True
+        releases_root = paths["runtime_home"] / "releases"
+        if releases_root.is_dir():
+            for generation in releases_root.iterdir():
+                if generation.name != ".DS_Store":
+                    references.append(("uncertain-runtime-metadata", str(generation)))
+
     for directory in (
         paths["crafted_home"] / "control_plane",
         paths["crafted_home"] / "run",
@@ -18501,16 +18601,50 @@ def _runtime_retirement_references(
         if not directory.exists():
             continue
         for path in directory.glob("**/*.json"):
+            # Isolated provider homes are not supervisor records. In particular
+            # never open or follow their credential file during retirement.
+            relative = path.relative_to(directory)
+            if (
+                directory.name == "control_plane"
+                and relative.match("runtime_runs/*/mcp-isolation/codex-home/auth.json")
+                and len(relative.parts) == 5
+            ):
+                continue
             if path.is_symlink():
                 raise RuntimeError(
                     "aliased session/supervisor reference; retirement refused"
                 )
-            document = json.loads(path.read_text())
-            owner_state = (
-                document.get("status", document.get("state"))
-                if isinstance(document, dict)
-                else None
-            )
+            raw = path.read_bytes()
+            if (
+                not raw
+                and directory.name == "control_plane"
+                and len(relative.parts) == 3
+                and relative.match("runtime_runs/*/sanitation-resume-receipt.json")
+            ):
+                # An empty historical sanitation receipt has no owner or path.
+                # Other unreadable/ambiguous state still stops deletion.
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {
+                            "path": str(path),
+                            "action": "empty sanitation receipt preserved",
+                            "parse_error": "empty",
+                            "sha256": hashlib.sha256(b"").hexdigest(),
+                        }
+                    )
+                continue
+            if not raw:
+                defer_metadata_cleanup(path, "empty JSON metadata", raw)
+                continue
+            try:
+                document = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                defer_metadata_cleanup(path, type(exc).__name__, raw)
+                continue
+            if not isinstance(document, dict):
+                defer_metadata_cleanup(path, "JSON metadata root is not an object", raw)
+                continue
+            owner_state = document.get("status", document.get("state"))
             if isinstance(owner_state, str) and owner_state in {
                 "active",
                 "running",
@@ -18753,6 +18887,22 @@ def _runtime_retirement_plan(
         )
         if reasons and entry["action"] in {"retire", "absent"}:
             entry.update(action="pinned", reasons=reasons)
+        if entry["action"] != "retire":
+            continue
+        # Reject a changed volume/directory before journalling a deletion and
+        # repeating the full process census for each old backup. A match here
+        # never authorizes removal. The descriptor checks still run at unlink.
+        raw = entry["path"]
+        expected = receipt.get("retirement_pending", {}).get(raw, entry["proof"])
+        try:
+            path = Path(raw)
+            _assert_runtime_physical_path(path)
+            root = path.lstat()
+            if [root.st_dev, root.st_ino] != expected["identity"]:
+                raise RuntimeError("retirement root identity drift")
+        except (OSError, RuntimeError, KeyError) as exc:
+            entry.update(action="residual", reasons=[str(exc)])
+            plan["residuals"].append({"path": raw, "reason": str(exc)})
     return plan
 
 
@@ -19103,7 +19253,13 @@ def _finish_runtime_retirement_locked(
             receipt.setdefault("retirement_copies", {})[entry["path"]] = entry["proof"]
     _checkpoint_runtime_install_receipt(runtime_home, receipt)
     for raw, proof in pending.items():
-        if raw in entries and entries[raw]["action"] == "pinned":
+        if raw in entries and (
+            entries[raw]["action"] == "pinned"
+            or (
+                entries[raw]["action"] == "residual"
+                and raw in receipt.get("retirement_copies", {})
+            )
+        ):
             continue
         result["residuals"] = [
             residual for residual in result["residuals"] if residual["path"] != raw
@@ -21273,7 +21429,9 @@ def _reconcile_runtime_preference(
                 elif choice not in PREFERENCE_CHOICES:
                     raise ValueError("previous shipped defaults are missing")
             else:
-                manifest, manifest_error = _load_runtime_generation_manifest(old_root)
+                manifest, manifest_error = _load_previous_runtime_generation_manifest(
+                    old_root
+                )
                 if manifest is None:
                     # An older generation's closed manifest predates this schema, so
                     # its bytes prove no baseline. That leaves the user's file
@@ -21800,6 +21958,11 @@ def _runtime_config_inventory(path: Path) -> dict[str, list[Any]] | None:
 
     visit(path, ".")
     return entries
+
+
+def _runtime_frame_script(name: str) -> bool:
+    """Only call for leaves owned by a verified Frame generation."""
+    return "/" not in name and (name.endswith((".sh", ".py")) or name == "pane-python")
 
 
 def _runtime_frame_managed_leaves(
@@ -25046,6 +25209,21 @@ def _stage_runtime_product_config(
             matches_incoming = occupant == incoming and incoming is not None
             absent_new = occupant is None and old_digest is None
             if not (unchanged or matches_incoming or absent_new):
+                # Restore previously shipped scripts, never adopt a colliding
+                # user file based on the incoming filename alone.
+                if (
+                    old_digest
+                    and _runtime_frame_script(name)
+                    and (occupant is None or occupant[0] == "file")
+                ):
+                    if occupant is not None:
+                        _backup_runtime_drift(
+                            frame / name,
+                            runtime_home=paths["runtime_home"],
+                            receipt=receipt,
+                            reason="restoring managed Frame script",
+                        )
+                    continue
                 _backup_runtime_drift(
                     frame,
                     runtime_home=paths["runtime_home"],
@@ -27008,10 +27186,8 @@ def _runtime_managed_config_plan(
 ) -> list[dict[str, str]]:
     """Installer-owned trees, compared exactly as publication staging compares them.
 
-    A missing tree is seedable. A tree that is present but different is *not*
-    auto-repairable: it may be a custom layout, theme or script, and staging
-    refuses to discard it. Saying so here keeps the plan honest about what an
-    apply would actually do.
+    Missing trees and generation-owned scripts are repairable. Preserve
+    conflicts for custom layouts, themes and unexpected path types.
     """
     entries: list[dict[str, str]] = []
     terminal_entry = product_config / "vc-terminal/vc-terminal.toml"
@@ -27062,6 +27238,22 @@ def _runtime_managed_config_plan(
             continue
         if relative == "vc-frame":
             installed, defaults = _runtime_frame_managed_leaves(installed, defaults)
+            for name, expected in defaults.items():
+                current = installed[name]
+                if (
+                    current != expected
+                    and _runtime_frame_script(name)
+                    and (current is None or current[0] == "file")
+                ):
+                    entries.append(
+                        {
+                            "path": str(destination / name),
+                            "action": "seed" if current is None else "repair",
+                            "reason": "restore script from the selected generation",
+                            "backup": "",
+                        }
+                    )
+                    installed[name] = expected
 
         if installed != defaults:
             entries.append(
@@ -29347,8 +29539,7 @@ def _install_runtime_pack(
     # Darwin prerequisite failures have already refused before publication.
     return (
         0
-        if not projection_conflicts
-        and foundations["status"] in ("installed", "skipped", "unsupported-platform")
+        if foundations["status"] in ("installed", "skipped", "unsupported-platform")
         else 1
     )
 

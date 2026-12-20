@@ -82,8 +82,7 @@ AGENTS_REQUIRED=0
 # releases, PyPI) — the Runtime Pack never carries them, precisely so an
 # install can never deliver a stale vendored copy. The channels exist to make
 # strictness safe: a foundation the channel cannot deliver is a HARD FAIL by
-# default (decyzja Macieja 2026-10-06; the 2026-09-25 "advisory" softening was
-# an agent rationalization, not a product decision). Set REQUIRE_FOUNDATIONS=0
+# default. Set REQUIRE_FOUNDATIONS=0
 # only for environments that knowingly run without the product spine, e.g.
 # hermetic CI exercising the installer itself. vc-frame joined them when it
 # got its own GitHub release (Vibecrafted 4.6.0 stopped carrying it).
@@ -199,12 +198,12 @@ verify_vcframe_cockpit() {
 
   ver="$(vc-frame --version 2>/dev/null | head -1 || true)"
   # Product identity: refuse stock zellij masquerading as the frame.
-  if printf '%s' "$ver" | grep -qiE '^zellij([[:space:]]|$)' \
-    && ! printf '%s' "$ver" | grep -qi 'vc-frame'; then
+  if printf '%s' "$ver" | grep -iE '^zellij([[:space:]]|$)' >/dev/null \
+    && ! printf '%s' "$ver" | grep -i 'vc-frame' >/dev/null; then
     warn "cockpit: binary looks like stock zellij ($ver), not product vc-frame"
     fails=1
   fi
-  if ! printf '%s' "$ver" | grep -qiE 'vc-frame|zellij'; then
+  if ! printf '%s' "$ver" | grep -iE 'vc-frame|zellij' >/dev/null; then
     # Unknown version string — still require build-info or setup to respond.
     if ! vc-frame --build-info >/dev/null 2>&1 && ! vc-frame setup --check >/dev/null 2>&1; then
       warn "cockpit: vc-frame produces no version/build-info/setup signal"
@@ -692,11 +691,60 @@ vcframe_link_is_managed() {
   [[ "$target" == "$VCFRAME_STORE/"*/vc-frame ]]
 }
 
-# S4: only the previous generation's receipt can authorize a legacy file.
-# Never derive the expected hash from the launcher being replaced.
+# Prints "major.minor.patch" from `vc-frame --version` (strips +g.../-rc... suffixes).
+vcframe_binary_version() {
+  local bin="$1" output
+  output="$("$bin" --version 2>/dev/null | head -n 1 || true)"
+  [[ -n "$output" && -n "$FOUNDATIONS_PYTHON" ]] || return 1
+  "$FOUNDATIONS_PYTHON" -I - "$output" <<'PY'
+import re
+import sys
+
+match = re.fullmatch(
+    r"vc-frame\s+(\d+\.\d+\.\d+)(?:[-+][0-9A-Za-z.-]+)?\s*",
+    sys.argv[1],
+)
+if not match:
+    raise SystemExit(1)
+print(match.group(1))
+PY
+}
+
+# Returns 0 when semver $1 < semver $2, 1 otherwise.
+semver_lt() {
+  [[ -n "$FOUNDATIONS_PYTHON" ]] || return 1
+  "$FOUNDATIONS_PYTHON" -I - "$1" "$2" <<'PY'
+import sys
+
+def parse(raw: str) -> tuple[int, int, int]:
+    parts = raw.strip().split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        raise ValueError(raw)
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+try:
+    raise SystemExit(0 if parse(sys.argv[1]) < parse(sys.argv[2]) else 1)
+except ValueError:
+    raise SystemExit(1)
+PY
+}
+
+# S4: only a managed store symlink, a receipted legacy file, or (on macOS)
+# an authentic Developer-ID-signed io.vetcoders.vc-frame binary may be
+# replaced during an upgrade. Never derive the expected hash from the
+# launcher being replaced.
+vcframe_link_is_signed_product() {
+  local link="$1"
+  [[ "$(detect_os)" == "macos" && -f "$link" && ! -L "$link" ]] || return 1
+  codesign --verify --strict \
+    -R "=anchor apple generic and identifier \"io.vetcoders.vc-frame\" and certificate leaf[subject.OU] = \"$PUBLISHER_MACOS_TEAM_ID\"" \
+    "$link" >/dev/null 2>&1
+}
+
 vcframe_link_is_replaceable() {
   local link="$1" expected="${VIBECRAFTED_LEGACY_VCFRAME_SHA256:-}"
   vcframe_link_is_managed "$link" && return 0
+  vcframe_link_is_signed_product "$link" && return 0
   [[ -f "$link" && ! -L "$link" && "$expected" =~ ^[[:xdigit:]]{64}$ ]] || return 1
   [[ "$(sha256_of "$link")" == "$expected" ]]
 }
@@ -710,15 +758,28 @@ vcframe_cockpit_or_hint() {
 }
 
 install_vcframe() {
-  local probe pin repository version target asset base link
-  if probe="$(vcframe_resolve)"; then
-    ok "vc-frame already installed: $probe"
-    # Keep the historical dry-run cockpit check; real provisioning precedes
-    # runtime config publication and is admitted solely by the S2 resolver.
-    if (( CHECK_ONLY )); then vcframe_cockpit_or_hint; else return 0; fi
-    return
-  fi
+  local probe="" pin="" repository version target asset base link
+  local installed_version="" downloaded_version="" needs_upgrade=0
   link="$LAUNCHER_PREFIX/vc-frame"
+  if probe="$(vcframe_resolve)"; then
+    if ! pin="$(source_component vc-frame 2>/dev/null)" || [[ "$pin" != *" "* ]]; then
+      ok "vc-frame already installed: $probe"
+      if (( CHECK_ONLY )); then vcframe_cockpit_or_hint; else return 0; fi
+      return
+    fi
+    version="${pin##* }"
+    installed_version="$(vcframe_binary_version "$probe" || true)"
+    if [[ -n "$installed_version" ]] && semver_lt "$installed_version" "$version"; then
+      needs_upgrade=1
+      info "vc-frame $installed_version at $probe is older than pinned $version; upgrading"
+    else
+      ok "vc-frame already installed: $probe"
+      # Keep the historical dry-run cockpit check; real provisioning precedes
+      # runtime config publication and is admitted solely by the S2 resolver.
+      if (( CHECK_ONLY )); then vcframe_cockpit_or_hint; else return 0; fi
+      return
+    fi
+  fi
   # Off macOS a Runtime Pack carries the vc-frame engine (libexec/vc-frame)
   # and publishes this launcher in front of it before foundations run. The
   # resolver skips runtime launchers by design; this one is the runtime's own
@@ -729,9 +790,11 @@ install_vcframe() {
     return 0
   fi
 
-  if ! pin="$(source_component vc-frame)" || [[ "$pin" != *" "* ]]; then
-    warn "This runtime pins no vc-frame release in $SOURCE_COMPONENTS."
-    return 1
+  if [[ -z "$pin" ]]; then
+    if ! pin="$(source_component vc-frame)" || [[ "$pin" != *" "* ]]; then
+      warn "This runtime pins no vc-frame release in $SOURCE_COMPONENTS."
+      return 1
+    fi
   fi
   repository="${pin% *}"
   version="${pin##* }"
@@ -743,8 +806,12 @@ install_vcframe() {
   asset="vc-frame-${target}.tar.gz"
 
   if (( CHECK_ONLY )); then
-    info "vc-frame: $probe"
-    info "Would install vc-frame $version from $base/$asset -> $VCFRAME_STORE/$version-<sha>/vc-frame, linked at $link"
+    if (( needs_upgrade )); then
+      info "Would upgrade vc-frame $installed_version -> $version from $base/$asset -> $VCFRAME_STORE/$version-<sha>/vc-frame, linked at $link"
+    else
+      info "vc-frame: $probe"
+      info "Would install vc-frame $version from $base/$asset -> $VCFRAME_STORE/$version-<sha>/vc-frame, linked at $link"
+    fi
     return 0
   fi
 
@@ -794,6 +861,12 @@ install_vcframe() {
     rm -rf "$work"
     return 1
   fi
+  downloaded_version="$(vcframe_binary_version "$work/stage/vc-frame" || true)"
+  if [[ -z "$downloaded_version" ]] || semver_lt "$downloaded_version" "$version"; then
+    warn "Downloaded vc-frame reports '${downloaded_version:-unknown}', older than pinned $version; refusing to install it."
+    rm -rf "$work"
+    return 1
+  fi
 
   # Content-addressed directory: a republished asset never rewrites the
   # binary that a running server was started from.
@@ -839,6 +912,11 @@ install_vcframe() {
   esac
   if ! probe="$(vcframe_resolve)"; then
     warn "vc-frame installed at $store, but this PATH still resolves: $probe"
+    return 1
+  fi
+  installed_version="$(vcframe_binary_version "$probe" || true)"
+  if [[ -n "$installed_version" ]] && semver_lt "$installed_version" "$version"; then
+    warn "vc-frame $version installed at $store, but PATH resolves older $installed_version at $probe"
     return 1
   fi
   ok "Installed vc-frame $version from $base/$asset: $link -> $store/vc-frame"

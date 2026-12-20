@@ -383,3 +383,161 @@ def test_cold_mac_failure_keeps_its_authenticated_interpreter_until_diagnostics(
         in (Path(env["VIBECRAFTED_HOME"]) / "install.log").read_text()
     )
     assert not list(Path(env["TMPDIR"]).glob("vibecrafted-bootstrap.*"))
+
+
+def _preference_conflict_fixture(tmp_path: Path):
+    fixture = _supplied_pack_fixture(tmp_path)
+    source = tmp_path / "source"
+    (source / "VERSION").write_text("9.9.9-test\n")
+    state_file = tmp_path / "pack-calls.log"
+    _write_executable(
+        source / "scripts/install-runtime-pack.sh",
+        "#!/bin/bash\n"
+        "set -euo pipefail\n"
+        f"state_file={str(state_file)!r}\n"
+        'printf "%s\\n" "$*" >> "$state_file"\n'
+        'choice="" path="" cur="" inc=""\n'
+        "while [[ $# -gt 0 ]]; do\n"
+        '  case "$1" in\n'
+        '    --resolve-preference) choice="$2"; shift ;;\n'
+        '    --preference-path) path="$2"; shift ;;\n'
+        '    --preference-current-sha256) cur="$2"; shift ;;\n'
+        '    --preference-incoming-sha256) inc="$2"; shift ;;\n'
+        "  esac\n"
+        "  shift\n"
+        "done\n"
+        f"done1={str(tmp_path / 'resolved-1')!r}\n"
+        f"done2={str(tmp_path / 'resolved-2')!r}\n"
+        'if [[ -n "$choice" ]]; then\n'
+        '  if [[ "$path" == "/tmp/fake-config/terminal-policy.toml" && "$cur" == "aaa111" && "$inc" == "bbb111" ]]; then\n'
+        '    printf "%s" "$choice" > "$done1"\n'
+        '  elif [[ "$path" == "/tmp/fake-config/vc-frame/config.kdl" && "$cur" == "ccc222" && "$inc" == "ddd222" ]]; then\n'
+        '    printf "%s" "$choice" > "$done2"\n'
+        "  else\n"
+        '    printf "unexpected bound preference retry: %s %s %s %s\\n" "$choice" "$path" "$cur" "$inc" >&2\n'
+        "    exit 9\n"
+        "  fi\n"
+        "fi\n"
+        'if [[ ! -f "$done1" && ! -f "$done2" ]]; then\n'
+        '  printf \'{"choices":["keep-current","use-incoming"],"files":[{"current_sha256":"aaa111","incoming_sha256":"bbb111","path":"/tmp/fake-config/terminal-policy.toml","reason":"settings conflict"},{"current_sha256":"ccc222","incoming_sha256":"ddd222","path":"/tmp/fake-config/vc-frame/config.kdl","reason":"KDL settings conflict"}],"message":"Your terminal-policy.toml, config.kdl overlaps the new defaults.","previous_runtime_available":true,"schema":"vibecrafted.preference-conflict.v1","status":"conflict"}\\n\'\n'
+        '  printf "Runtime preferences need a choice; resolve the reported conflict and retry Upgrade.\\n" >&2\n'
+        "  exit 2\n"
+        "fi\n"
+        'if [[ -f "$done1" && ! -f "$done2" ]]; then\n'
+        '  printf \'{"choices":["keep-current","use-incoming"],"files":[{"current_sha256":"ccc222","incoming_sha256":"ddd222","path":"/tmp/fake-config/vc-frame/config.kdl","reason":"KDL settings conflict"}],"message":"Your config.kdl overlaps the new defaults.","previous_runtime_available":true,"schema":"vibecrafted.preference-conflict.v1","status":"conflict"}\\n\'\n'
+        '  printf "Runtime preferences need a choice; resolve the reported conflict and retry Upgrade.\\n" >&2\n'
+        "  exit 2\n"
+        "fi\n"
+        'printf \'{"schema":"vibecrafted.runtime-install-result.v1","status":"installed"}\\n\'\n'
+        "exit 0\n",
+    )
+    _write_executable(
+        source / "scripts/install-foundations.sh",
+        "#!/bin/bash\nexit 0\n",
+    )
+    _write_distribution_manifest_stub(source)
+    _write_v2_archive(source, fixture["archive"], "vibecrafted-main")
+    env = _supplied_pack_env(tmp_path, fixture)
+    env.pop("VERBOSE", None)
+    env["TEST_PYTHON"] = sys.executable
+    env["TEST_SOURCE_ROOT"] = str(ROOT)
+    base_command = [
+        "bash",
+        str(BOOTSTRAP),
+        "--yes",
+        "--archive-file",
+        str(fixture["archive"]),
+        "--runtime-pack-file",
+        str(fixture["pack"]),
+    ]
+    return fixture, env, base_command, state_file
+
+
+def test_preference_conflict_non_tty_reports_files_and_retry_hint(tmp_path):
+    _, env, base_command, _ = _preference_conflict_fixture(tmp_path)
+    result = _run([*base_command, "install"], env, capture_output=True)
+    assert result.returncode == 2
+    assert (
+        "Your terminal-policy.toml, config.kdl overlaps the new defaults."
+        in result.stderr
+    )
+    assert "/tmp/fake-config/terminal-policy.toml" in result.stderr
+    assert "/tmp/fake-config/vc-frame/config.kdl" in result.stderr
+    assert "--resolve-preference keep-current" in result.stderr
+    assert "vibecrafted.preference-conflict.v1" not in result.stdout
+
+
+def test_preference_conflict_resolve_flag_iterates_bound_retries_to_success(tmp_path):
+    _, env, base_command, state_file = _preference_conflict_fixture(tmp_path)
+    result = _run(
+        [*base_command, "--resolve-preference", "keep-current", "install"],
+        env,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Installed Vibecrafted 9.9.9-test" in result.stdout
+    assert (tmp_path / "resolved-1").read_text() == "keep-current"
+    assert (tmp_path / "resolved-2").read_text() == "keep-current"
+    calls = state_file.read_text().splitlines()
+    assert len(calls) == 3
+
+
+def test_preference_conflict_interactive_tty_prompt_resolves_conflicts(tmp_path):
+    import pty
+    import select
+
+    _, env, base_command, _ = _preference_conflict_fixture(tmp_path)
+    env.pop("CI", None)
+    env.pop("VIBECRAFTED_NONINTERACTIVE", None)
+    # Remove --yes so attended TTY prompt is exercised on conflict.
+    command = [arg for arg in base_command if arg != "--yes"] + ["install"]
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        command,
+        env=env,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    collected = bytearray()
+    sent_consent = False
+    sent_choice = False
+    deadline = time.monotonic() + 30
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master_fd], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                collected.extend(chunk)
+                text = collected.decode("utf-8", errors="replace")
+                if not sent_consent and "Proceed? [y/N]" in text:
+                    os.write(master_fd, b"y\n")
+                    sent_consent = True
+                if (
+                    not sent_choice
+                    and "[k]eep current / [u]se incoming / [a]bort:" in text
+                ):
+                    os.write(master_fd, b"k\n")
+                    sent_choice = True
+            elif proc.poll() is not None:
+                break
+        rc = proc.wait(timeout=10)
+    finally:
+        os.close(master_fd)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    output = collected.decode("utf-8", errors="replace")
+    assert rc == 0, output
+    assert sent_choice, output
+    assert "/tmp/fake-config/terminal-policy.toml" in output
+    assert (tmp_path / "resolved-1").read_text() == "keep-current"
+    assert (tmp_path / "resolved-2").read_text() == "keep-current"

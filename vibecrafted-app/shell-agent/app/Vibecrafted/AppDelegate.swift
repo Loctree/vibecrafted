@@ -809,15 +809,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         self.reportWorkspaceLaunchFailure(
           "The installed Vibecrafted runtime cannot be used: \(reason). "
             + "Use Repair Runtime… to repair it.")
-      case .outdated(let installed):
-        // The installation is older than this App. Opening is still not
-        // installing: the upgrade stays the Founder's choice, and the reason
-        // names the action that performs it.
+      case .outdated:
         self.terminalLaunchInFlight = false
         self.applyResolution(resolution)
         self.renderServerStatus()
-        self.reportWorkspaceLaunchFailure(
-          runtimeOutdatedReason(installed: installed, carrier: self.carrierGeneration()))
+        // Share the startup offer with the dashboard. The existing installer
+        // rechecks the active generation and asks before changing anything.
+        self.offerRuntimePackReinstall(configuration: "", startup: true)
       }
     }
   }
@@ -1067,10 +1065,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       homeDirectory: host["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path)
   }
 
-  /// The generation this App carries — the same label the update identity
-  /// reports, so there is one reader of carrier identity.
+  /// The tray needs only the signed App label. Reading the full install receipt
+  /// on every redraw can decode tens of megabytes on the main thread.
   private func carrierGeneration() -> String {
-    currentProductUpdateIdentity().appGeneration
+    let version =
+      Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+    guard let source = signedCarrierRevisions?.source else { return version }
+    return productUpdateGenerationLabel(version: version, sourceRevision: source)
   }
 
   /// The generation the active pointer names, read without executing anything
@@ -1895,7 +1896,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     if canonicalInstall == nil, let reason = runtimeResolutionFailure {
       // An owed upgrade is not a failed inspection and will not fix itself.
       model.block(reason: outdatedRuntimeGeneration != nil ? reason
-        : "Runtime inspection unavailable: \(reason). VC Server availability is unknown; inspection will retry automatically.")
+        : "Runtime inspection unavailable: \(reason). VC Server availability is unknown; inspection will retry automatically.",
+        requiresUpgrade: outdatedRuntimeGeneration != nil)
     } else {
       model.refreshEndpoint(caretakerData: lastCaretakerData, runtimeReady: canonicalInstall != nil)
     }
@@ -2824,15 +2826,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   }
 
   private func currentProductUpdateIdentity() -> ProductUpdateIdentity {
-    let version =
-      Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
-    let source = signedCarrierRevisions?.source
-    let appGeneration =
-      source.map { productUpdateGenerationLabel(version: version, sourceRevision: $0) } ?? version
+    let observed = productUpdateObserveInstallerPublication(runtimeHome: currentRuntimeHome())
+    let livePackGeneration =
+      (observed.readable && !observed.generation.isEmpty)
+      ? observed.generation
+      : canonicalInstall?.root.lastPathComponent
     return ProductUpdateIdentity(
-      appGeneration: appGeneration,
-      packGeneration: canonicalInstall?.root.lastPathComponent,
-      sourceRevision: source,
+      appGeneration: carrierGeneration(),
+      packGeneration: livePackGeneration,
+      sourceRevision: signedCarrierRevisions?.source,
       terminalRevision: signedCarrierRevisions?.terminal,
       frameRevision: signedCarrierRevisions?.frame)
   }

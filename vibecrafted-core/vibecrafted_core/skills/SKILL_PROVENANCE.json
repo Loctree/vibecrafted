@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-04",
+  "generated_at": "2026-12-17",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -3419,6 +3419,7 @@
         "2a9e146a277d23235fe0e59c997fb74c34180bfa01115371e12257493220fdcb",
         "2fb7fc06d1847f9a1d5a02e58845e0f6e1f36ae48c40f09a8febac5620356cca",
         "3645b1d30f893e95bcd02af9ba9351197213691862806c020aa77160d6243681",
+        "3a657ffe034c6cb04037cc77d13f6ba468072df050149483eb05102ef130f140",
         "3ffc78129fda84795143349feb5b983a7b9f57b1ed2dc87756c4b1069efb0a3c",
         "5c9c132214f4875e2bb1f5a0f36227bb932e5ecaba754d162366250c429fe75f",
         "5d22ba2baf56f51449009faeae163b60220c9f5015d2004ce1eb22e28758e9dc",
@@ -3428,6 +3429,7 @@
         "86f0a404fb44433e02ed56a54c2c473f90cabfef6c8835347650222648688ff9",
         "8856e556217929182b812f92c2220ea56fa7cec6660e46b0894db6be051a15f5",
         "8c2d56cdba04a98ca57beafa8902b9be852412218d20ea7201bb265b34269788",
+        "91cab33be4a6c3bdc60e1a93b40ec965c3a4e51d5b8d795ce761ad2b5a390b31",
         "968048d6663eb017f77b7c17204ef00be5a9f3239d70d3938ddebeab3ce64a02",
         "a91ab350e61d38c9e162ea93e811d54464a302d49d767c3bdd62e807aad7f61b",
         "c1aa32dc8b3ade03b380111f84d0cdf422b4b0dc3cf151315987f1b7d3025ee9",
@@ -3454,6 +3456,8 @@
           "808cdfa35bcbd1946c3d3097056eb2339d577c7d",
           "a6161e361c773bb23059ed5f0e0e3be15dfe6427",
           "b291c38cc61a5f599bf5566743b62d9012ca292b",
+          "c1470783d4f890ad7b0d90fc778e60b68953c266",
+          "c4a9cfb28a1d490144ae10b4b83551b4bbb3f930",
           "df5e791b284ac32d33abdee14c8cedaa5bbcd140"
         ],
         "AWAIT.md": [
@@ -3499,9 +3503,11 @@
           "dd26675be927cc90fb7ac6615b993938a50921f1"
         ],
         "DISPATCH.md": [
+          "2aacaed4a57612f9968e47a3ae221a8dbd2b4148",
           "40fda0729ff32b4c81fba5e97ad1d31aaaf06b1f",
           "50423fe66a0dc386d50913be92ca7c7142cf7047",
           "5264a80dcb8973d41dbdc0698f855fe1927aa00c",
+          "75a5592dbd8ec2fc94c6be0a1b66c86edfa0eac0",
           "f37c0de9f93746a06ef0226b1e639fae8c2df7a6"
         ],
         "DISPATCH_TEMPLATE.md": [
@@ -3568,6 +3574,7 @@
           "0af86fe8def30bcba4a44b7f62885a77db05b3d1",
           "1a801641c847363176003c8141660ae8a419607c",
           "1ca1607bf553f913201368abd8aaf15338d1deb2",
+          "25150c6458c0628aa4c44e4f4943bf2dd1f5ad85",
           "3adcdbd4aacd223f38cf08b42729dff8efc3f2e6",
           "5e4d7d4d619729b7d9373a6cb0657a528c5c21f9",
           "65a4d8696f5975321f0072012b72be58fe616c82",
@@ -3576,6 +3583,7 @@
           "90bb2dcd216420372148059f862d5e3f256f0407",
           "9a76c6a517059c5093be6393bf80cb7d79855b9e",
           "d1c1d3e6a3c6de9734a27991e86f9549c9610b26",
+          "d20ea93ab9cd7c75b4105569d277290b613ec213",
           "d4f622d20da96d128156295d88eafc8889c7d6ab",
           "d770766f44c6b5c21477f041e24be8ef0683a0b7",
           "e7136b34f9c3ec5e0b2e0e9be18f16f3eba734f2",
@@ -3604,6 +3612,7 @@
           "1f2803d453688272297c405b90609910fa4eaeb8",
           "21fb7b8f5c61d4da3b85131b8fe79ab2eb0cb174",
           "51fc0c891ff9bd00216d333bb9cf685c91157882",
+          "5fa015a161ddc2ed85e9dbdff95781eca9e7912e",
           "64acb3a3a5b2876330c3637f657fcf12d12c77a1",
           "7448199225ba7029297bb4238973b07776d94b2a",
           "764e15781fe23e7d35e9670ea7225c68e781d975",
@@ -3611,6 +3620,7 @@
           "7b2973eab163c5568928d33bd01e047bf014e87c",
           "7df3a93c0b2c54573de1f906f363cb4cda76f35d",
           "80494d27ef9730c8bcfe3ec77923480ebd5fad93",
+          "859c22b880ffa001b440180b81023de5a1d65da1",
           "8def04b1856a138b01397cc8008492972767d2ec",
           "a7539059a28431999445fbedfe1efb8bf53053b2",
           "b47680152a103aa37195f066765de2732b0d2763",
@@ -3633,8 +3643,10 @@
           "ff66a6bc6b5d7822b9ab2d5271189ce7216c99e8"
         ],
         "WHY_MATRIX_TABLE.md": [
+          "14c0f2b614dc2bc139628f72fea79bed8a013474",
           "52d89b37a5cefb95df33c40ec3c4bb83de24a1d3",
           "6b24d234843d1efae738d5fc180fe11a96900343",
+          "76e157fab599edc77ba8cd010967e693ff16d97d",
           "9fc46cfb202c30de33c9b247082e48ea08ba7182",
           "c50cd564e7043375858ab4e18d9381c48670d4b5",
           "cda9c9dc3d0fb3d0ddd9a75377c0b330d1fc738d",
@@ -5421,20 +5433,24 @@
       "sha256": [
         "10c2e0b6e74f47b10e17f27126c4eb254c437d860cbc814322dbbd4deef3946a",
         "7df86dbc396395afe69360cc2f673b6bac9b6822d53c3c8e539b9624a40d8dd2",
+        "8684834228803c6c923c4181e4ade69fd557ecc37dcf5c4b74d60d4bf2aaf8ad",
         "a74ec4c449d7c31506f2d67a90fa2a49d8a7cc859ffa3b5acb3b56c79d6fac52"
       ],
       "files": {
         "FLOW.md": [
-          "61ec91970428749b70225dfc1527b3f358061724"
+          "61ec91970428749b70225dfc1527b3f358061724",
+          "b75de7627b5619d8d15657d5f170ad1024324ecb"
         ],
         "README.md": [
           "4ce152f2020bb7eb103f85cf5ed88deb405c43fd",
-          "f59608902c419416a2d64e03d3c3c8af0404847e"
+          "f59608902c419416a2d64e03d3c3c8af0404847e",
+          "fa29beb78a477ac5aeb3d4675965b352f3718e29"
         ],
         "SKILL.md": [
           "56dc64eb65a743eca9555d59e6a17886d644bd9f",
           "5abd5917f1d348a8fa0972b290ff21a076e614c4",
-          "8c8c25acbbd4d9023e0792670cf64d5732908fe7"
+          "8c8c25acbbd4d9023e0792670cf64d5732908fe7",
+          "8d64b756e6bc912d8251bb00b7a95dccc0fb930a"
         ],
         "config.default.toml": [
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
@@ -5447,7 +5463,8 @@
         ],
         "references/cold-scaffold-contract.md": [
           "bf6cfbe8fd2a119ce44c7095bf45afe90e2050e2",
-          "c200b66159dd82881e51a7bae7cdda577e87abac"
+          "c200b66159dd82881e51a7bae7cdda577e87abac",
+          "ff9b9d368b6fea281c1b3729404425d19165d6c3"
         ],
         "references/compile-embargo.md": [
           "09c0ca4f39331f716f7373e8a8b132bc1bdd409e",
@@ -5458,11 +5475,13 @@
           "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
         ],
         "references/outsourced-integrator.md": [
+          "0ea98582b95766b25930cdad0bf5f871090c8fdd",
           "988bcbc4b133bcf406704781d03a922b3762ba77",
           "db09d58275c22ae49b3df4a5febc1ffed3e0cb08"
         ],
         "references/worker-steering-and-quorum.md": [
           "0fa31edb3a8901cefdc29efb4f5134555e8c7fda",
+          "69d4e58e3ec2bf748ac68a527aa7107452065a63",
           "f2869a33dd7d689d80dff2a2d62ce29c421308a2"
         ],
         "scripts/atlas_gen.py": [
@@ -5470,20 +5489,24 @@
         ],
         "scripts/x9eval": [
           "9dc37d18416fda03af691e037092bd469b14fc5c",
+          "bb0a25aef47cfe4c4afb554d91fd377b361cc469",
           "d78ef3df06db2936d05fe08988f12c0aa34c22b7"
         ],
         "scripts/x9eval_ops.py": [
           "021cef9c59cdea9df0d110d84f74b4a6fc25c7dc",
           "42c52198cd66c6178889bf9cd91ad07e639c3e6e",
-          "95355356800c2ce25ce8f5fe5ced111f076411ee"
+          "95355356800c2ce25ce8f5fe5ced111f076411ee",
+          "eae39879d25e50f9ab7578221782f542f0721453"
         ],
         "tests/test_x9eval.py": [
+          "1a9a5b4e03d75744499be898df036f399a7eac09",
           "40a6d2ac8e67890898fa80b940cce6cf4cdfcd6b",
           "ed5783db1a0b1b34506231fd5bc646bec348a84c"
         ],
         "tests/test_x9eval_ops.py": [
           "2a246512609a5e878a93cd2d1b7283beb3dc5db7",
           "768afea6cd82c50c64580ac114161a3ac6fe4e21",
+          "76ae8e6788d0148fc4f4ae570a217b4edaebe9af",
           "ac5abdc889ae7d631573b005f06da7fd4b101a5b"
         ]
       }
@@ -5491,81 +5514,145 @@
     "x9run": {
       "sha256": [
         "1e5f1e73c2a0faf2ffe7de23584bcf75a8c4ca40d227441db362371b0c833fd2",
+        "20b9468e5e41b168bc2e2027c32de2630cfb688ecb6442623be987212c06ef55",
+        "240e4d670fdbe53eaec2ebaae12cce9625c4b63bcc377e56b243b312dba139be",
+        "3f55282bdb63300613b13368f647f86ed9efc447440159f129becafc62c70c45",
         "533802cacd515bfa0bc692f75de4a98bbaf8cb1ecdf0383095aa5edef6932c1b",
+        "6e3c67535c77e9c134ae044b4190fcc667e79dd1ea0cd8c566bc40e5d1c01818",
         "75fe4b94682077b0b5f7ac10498d598c0b985842705f100c80cdd55da284e07f",
         "760b49aee73b1293d29b805fe37feb66afeddfbea38d876202f36cefba1ed5d3",
-        "ef63ce1f6c71d6027d6ed1a2a76a5123f303454956759d4d1d009198a6d82ce7"
+        "8ae0b33d1550e87ce96308951b87b89f1a0502cab1b0d16f2ba4dd7cc5c844d8",
+        "ab5c512d856e3985607f21f663aae2abf79574b61c208a583a2146ab046f3236",
+        "cb0e545eb9e28845539fe7bfa354733792b1d369932f68ced44b61db308da2f2",
+        "cd1ff2c8d514197abcc8682f3e484ba20c2a63c53307a40971c8c62ab2d65bca",
+        "e113339909b8f196ad5118819d24c989387ea36b3ad8ad4ae7b0e23f1f8bd28e",
+        "ee18e73637fed4fcf46009320db9d622542295f5e14a069ffeb47557ee56e72c",
+        "ef63ce1f6c71d6027d6ed1a2a76a5123f303454956759d4d1d009198a6d82ce7",
+        "efe24b338bc60987317b0e9656d497d668821e01cf55b8b5555100dec255cb82",
+        "f00cbbf4a46eaecfa7d37c89e3a61a798f1f5646172fd0fa285ecf651234f484"
       ],
       "files": {
         "FLOW.md": [
+          "2cd4c68505f32599c636b47d551de237e2ffb5eb",
+          "63d0ae26b48e251c69cacc84515287ae24a20631",
           "b14b1799ffa18ccddd0fd8836d66b8a1e2c2a825"
         ],
         "README.md": [
           "20ea2c60f271a92ea4a0b590e13628dd01e7979e",
+          "2c65241b9e9cb3cd6ef90f0fbb19d0748e42d81b",
           "8d1bf3eded997fad46d80d25de927588270b6923",
-          "8e19398c659b7749029a70bc3c574a0508cb14d5"
+          "8e19398c659b7749029a70bc3c574a0508cb14d5",
+          "a311625f07ee453277c1b993f0b8e03439846f48",
+          "f871434b610fc372fad854d0683c36bab1481eb1"
         ],
         "SKILL.md": [
+          "01d948ebb2a4f0c9c814279c070e3c45c36a0216",
+          "159e47f14a04d36d92ece3063f6f72ff416fd652",
+          "18a8e35701f5db2eb5586f8fc507487d112872af",
+          "34ef1008da478b9bc9a100b4e68a9982b59e0b67",
           "3db81fff7158522e3aa11763140aced353b9626e",
+          "4b6ff5652d4529e06493dce8cde570be9c75d1bc",
+          "74f0eba5171fee4a0510d5c6fbf2cdb695d1b659",
+          "8097effce86ad60ecd81d45706f06591188a6a18",
+          "81622cf699bd2d2176e8fa09e685db433ebbcb8c",
           "98fd9b8fbd3314394a1086f42fa28c2841a305ab",
           "9f2cdb459ca99d1f012e3fb2870f98d0bc5ff557",
+          "c05b60ac9a349b8e98928a4e299267b1e4d8d578",
+          "c1de8ed60cc169428c917c9b837b2e83f2f7780e",
           "e93e753f2642bf4a392bc88ae90ceeaab088f42a",
-          "ef987b86a2005a7218fe5d5a84db0b395a1baf4a"
+          "ef987b86a2005a7218fe5d5a84db0b395a1baf4a",
+          "f9b170c1a65d14c1884067dba6081d52ef2aa663",
+          "fcd6ac3a3d69489c069634c36362b51188757b96"
         ],
         "config.default.toml": [
+          "303ecbc92ae1ad1d20db5970bf9bfe1e07dd28e8",
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
         ],
         "examples/sample-atlas.json": [
-          "6553370b85bee3b7a711ce1ea74f6b4bc9e91e2d"
+          "6553370b85bee3b7a711ce1ea74f6b4bc9e91e2d",
+          "f69cd0b38fae5a1752f5940b70482f97f7f792bb"
         ],
         "examples/sample-eval.json": [
           "5839855baecb0c7266b6425657cab50c5371e0b6"
         ],
         "examples/screenscribe-3x9-wave.md": [
-          "126cf85b583970a73d8f2e7a42c7b22132031bb8"
+          "126cf85b583970a73d8f2e7a42c7b22132031bb8",
+          "4808a8c0b19d424fca967a5086cca923098f2ab2",
+          "ae551e00339cacb84ad827fe321e4250cbabb82a"
         ],
         "references/cold-scaffold-contract.md": [
+          "8a7525476a4c05a2fb7567854e894367aa4c7f3c",
           "c200b66159dd82881e51a7bae7cdda577e87abac"
         ],
         "references/compile-embargo.md": [
-          "1fe95c3d47881f706cace7f573229d3249471a3f"
+          "1fe95c3d47881f706cace7f573229d3249471a3f",
+          "dcf26e93b85be383d598cfcdf6252054d23325a0"
         ],
         "references/eval-grading-sheet.md": [
+          "2e5ef3f0fa7420d1b547fb89fc54bff84e7ffad1",
           "6493d9625b728dd43f68f4534ee667ecbabd94bf",
           "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
         ],
         "references/html-gate-and-delivery.md": [
           "11a77868df230d0b09ab136d255762cdbab4da92",
-          "36c1b54178168fafc17599a6a0bbc883046941be"
+          "1e0f1470433a829e20d0057c0bdc6dd40fae4e0e",
+          "343ab2d5cc9c6619872b225a2e4a8ab5874379ca",
+          "36c1b54178168fafc17599a6a0bbc883046941be",
+          "68aeedb1298c9df1970d0db6455870d02cfe605b",
+          "bbeb40717748dff4cb79814c3580a1e107c6e6a2",
+          "f3fdc924916763f1c453afcdfd9213b743071ba5"
         ],
         "references/outsourced-integrator.md": [
-          "988bcbc4b133bcf406704781d03a922b3762ba77"
+          "25e41604f2ed2b1623180472d216e64c03b35e47",
+          "988bcbc4b133bcf406704781d03a922b3762ba77",
+          "e47aeeacbcd3d99af04f79191365345c462dbcb3"
         ],
         "references/pipeline-architecture.md": [
+          "023e921c46ece03b0106d94a581221fc3b607dbe",
           "20889befd5e5a6ffeb1bdffd5d4042f741ea6397",
           "73a5a89454af24f9b8c7646f4bc4b20e2042f96c",
-          "af14da7b36bb016ec297a925235d7e50576121e5"
+          "af14da7b36bb016ec297a925235d7e50576121e5",
+          "b2000576cc9efb9330602886fbb0e68f9ce55628"
         ],
         "references/professor-warm-resume.md": [
           "6c0b3a52ca4805336c1f8ba3796f7805d539d283",
+          "7319e7f483cd2aee5157cad409705570d74b663c",
           "9600e574c9fdf83cfdcb1e9409318aad65aa02e7",
+          "cf4d4d8a313d07a08e798adb9d24292d8ff14bb5",
           "f847cb4e1117ae03d18252bc1ca07e038557a6f1"
         ],
         "references/worker-steering-and-quorum.md": [
-          "0fa31edb3a8901cefdc29efb4f5134555e8c7fda"
+          "0fa31edb3a8901cefdc29efb4f5134555e8c7fda",
+          "3a86fe7b294c6d625d1034a34fc47544b2243f8f",
+          "6dbbcc6b756ded90e2352aa6fcb96c79d055511d"
         ],
         "scripts/atlas_gen.py": [
           "06f876fd604c15bdbfa44873d26c05115b25c4e2",
+          "5a2c1f351fcd145f8dd4ca56242c95e2e9fcb951",
+          "8b92e3f1170278a9badcde01c6b9f7d54b925952",
+          "97478d719a2898679ec0c13edc0fd5fd1ab69eff",
+          "ad9b60c2d54482fe39aa5e895f9bab7a43cedb56",
           "c1b17c93251933bc10826af8a0af620b2d6376fc",
-          "f274db5487edabab9556f9e496a97e742da80b77"
+          "f274db5487edabab9556f9e496a97e742da80b77",
+          "f7738a2350fca922d740b6c32babe0ef91a0f214"
         ],
         "scripts/x9run_ops.py": [
+          "3cdab21241d9d685f3cb9a29ef4111b078c2a327",
           "42c52198cd66c6178889bf9cd91ad07e639c3e6e",
-          "95355356800c2ce25ce8f5fe5ced111f076411ee"
+          "45422287e79e0cefcb7eeec7d5f94f6bc7c571d0",
+          "95355356800c2ce25ce8f5fe5ced111f076411ee",
+          "d62a68e82f274336bb09c77a2c2cac48f8893948",
+          "eae39879d25e50f9ab7578221782f542f0721453",
+          "f0ff02a8c5647e9372324a586f49463b3d4cd7f1"
         ],
         "scripts/x9run_wave.py": [
           "7f44845cf51e178ad54875db558fa35fa9d47ead",
+          "f30ff37755b07a11b74d873150e1004f43c03bd1",
           "f6d67ac2384af8af129a45dfd69e7174759beb8b"
+        ],
+        "templates/atlas-centrala.base.html": [
+          "87535e80e5894455df7f1ce82d263c565c0a5027",
+          "97d11442dd804665a0c1f841e68b511faf5b5e15"
         ],
         "templates/atlas-editorial.base.html": [
           "e3d196d6652bf4344732f022dd5854328ebae35c"
@@ -5577,17 +5664,28 @@
           "d48c9e438bb52741866fb83c44a8ef9773dda59b"
         ],
         "tests/test_atlas_gen.py": [
+          "0562889801cf9fa4d80d0d6d1b59a39cd981b489",
+          "2a7c3c4efdbe06d51589991562af7260497d9da7",
+          "3fdf3197479ae86dbe2166098a356c14cd85ca32",
           "568d851da8251ffba4eec3d29041dcd8e77e4b88",
+          "7015f8b97f47e8fff2d45a48b099549adfb53a38",
+          "862e84f374289407d2767f4861b198a69c3b57aa",
           "94b9623ba5017423a38e31d9b16dc642f85559f9",
+          "c0bf46acba39ca61524be11509638c41ff8ef58f",
           "c590c22da4202c6a907ed6b73b9dbd4315b22938"
         ],
         "tests/test_x9run_ops.py": [
+          "633ead3f5340f62ad918632e1738abc15c0cfcab",
+          "8478c3a4c6c46285ebc94e5b630cf0b6c34279f0",
           "8702587549dac74d36574bada135ceee4b92b604",
+          "9747e875bfad9f1c39a70fdfcb4dc95b92db62e8",
+          "9d5222f025d8ce5aef94592735b4a20e08116efa",
           "9db72fc3da96477c73a891817288260647e4f1e6",
           "fbcee51bf217e8aea3c2957d74b821c909fe07a1"
         ],
         "tests/test_x9run_wave.py": [
           "22e1869236eca2f900963cbe8d24a4222293e42c",
+          "785425b35d93113300049a667f42168164778f8c",
           "a8319dfd0896ba63601176e3dfdc8d43d7a34eb7"
         ]
       }

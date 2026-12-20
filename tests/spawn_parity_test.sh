@@ -103,7 +103,7 @@ unset VIBECRAFTED_SPAWN_ALLOW_DOWNGRADE 2>/dev/null || true
 
 out=$(expect_status 1 "spawn_check_parity opus->sonnet rejected" \
     spawn_check_parity "claude-opus-4-7" "claude-sonnet-4-7")
-if printf '%s' "$out" | grep -q "downgrade rejected"; then
+if printf '%s' "$out" | grep "downgrade rejected" >/dev/null; then
     ok "rejection diagnostic mentions 'downgrade rejected'"
 else
     bad "rejection diagnostic missing 'downgrade rejected' phrase"
@@ -112,13 +112,13 @@ fi
 
 out=$(expect_status 1 "spawn_require_parity opus->sonnet rejected" \
     spawn_require_parity "claude-opus-4-7" "claude-sonnet-4-7")
-if printf '%s' "$out" | grep -q "doctrine 2026-04-10"; then
+if printf '%s' "$out" | grep "doctrine 2026-04-10" >/dev/null; then
     ok "rejection diagnostic cites doctrine 2026-04-10"
 else
     bad "rejection diagnostic missing doctrine citation"
     printf '       got: %s\n' "$out" >&2
 fi
-if printf '%s' "$out" | grep -q "VIBECRAFTED_SPAWN_ALLOW_DOWNGRADE"; then
+if printf '%s' "$out" | grep "VIBECRAFTED_SPAWN_ALLOW_DOWNGRADE" >/dev/null; then
     ok "rejection diagnostic surfaces override env var"
 else
     bad "rejection diagnostic missing override env-var hint"
@@ -130,7 +130,7 @@ printf '\nscenario 3: Opus parent -> Sonnet child + override = ALLOW with warnin
 out=$(VIBECRAFTED_SPAWN_ALLOW_DOWNGRADE=1 \
     expect_status 0 "spawn_require_parity allowed under override" \
     spawn_require_parity "claude-opus-4-7" "claude-sonnet-4-7")
-if printf '%s' "$out" | grep -qi "warning"; then
+if printf '%s' "$out" | grep -i "warning" >/dev/null; then
     ok "override path emits warning"
 else
     bad "override path missing warning"
@@ -149,7 +149,7 @@ expect_status 0 "spawn_require_parity gpt-5.3->gpt-5.3 ok" \
 unset VIBECRAFTED_SPAWN_ALLOW_DOWNGRADE 2>/dev/null || true
 out=$(expect_status 1 "spawn_require_parity gpt-5.3->spark rejected by default" \
     spawn_require_parity "gpt-5.3-codex" "gpt-5.3-codex-spark")
-if printf '%s' "$out" | grep -qi "downgrade rejected\|BLOCKED"; then
+if printf '%s' "$out" | grep -i "downgrade rejected\|BLOCKED" >/dev/null; then
     ok "Spark downgrade rejected without override"
 else
     bad "Spark downgrade not rejected"
@@ -160,7 +160,7 @@ fi
 out=$(VIBECRAFTED_SPAWN_ALLOW_DOWNGRADE=1 \
     expect_status 0 "spawn_require_parity gpt-5.3->spark allowed under override" \
     spawn_require_parity "gpt-5.3-codex" "gpt-5.3-codex-spark")
-if printf '%s' "$out" | grep -qi "warning"; then
+if printf '%s' "$out" | grep -i "warning" >/dev/null; then
     ok "Spark override path emits warning"
 else
     bad "Spark override path missing warning"

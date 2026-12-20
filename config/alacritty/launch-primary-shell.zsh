@@ -95,6 +95,14 @@ resolve_vc_start() {
     printf '%s\n' "$candidate"
     return 0
   fi
+  # Copied installed profiles launched from Dock/Finder inherit bare launchd
+  # PATH (/usr/bin:/bin:/usr/sbin:/sbin) without ~/.local/bin. Fall back to the
+  # canonical user launcher before refusing workspace entry.
+  candidate="${HOME}/.local/bin/vc-start"
+  if [[ -x "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
   return 1
 }
 
@@ -106,7 +114,14 @@ run_product_entry() {
   # An interactive intermediate zsh takes the terminal foreground group. When
   # it exits, the final shell below can no longer read the orphaned PTY (EIO).
   # The command keeps its controlling terminal without an interactive parent.
-  /bin/zsh -d -lc '"$0" "$@"' "$product_entry" "$@"
+  # Dock may find the public launcher by absolute path. Its child still
+  # resolves the external vc-frame via PATH. Preserve existing precedence
+  # and keep the extra directory scoped to this entry.
+  local entry_path="$PATH"
+  if [[ "$product_entry" == "$HOME/.local/bin/vc-start" && ":$entry_path:" != *":$HOME/.local/bin:"* ]]; then
+    entry_path="${entry_path:+$entry_path:}$HOME/.local/bin"
+  fi
+  PATH="$entry_path" /bin/zsh -d -lc '"$0" "$@"' "$product_entry" "$@"
   product_entry_status=$?
   # vc-frame owns its own alternate-buffer lifecycle; clean sticky smcup.
   leave_alt_screen

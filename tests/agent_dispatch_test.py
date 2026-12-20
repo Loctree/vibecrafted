@@ -292,3 +292,23 @@ def test_python_matches_bash_for_canonical_cases():
     # Same-family downgrade rejected
     ok, _ = agent_dispatch.check_parity("gpt-5.3-codex", "gpt-4o")
     assert ok is False
+
+
+@pytest.mark.parametrize("language", ["", "pl"])
+def test_operator_uses_delegate_routing_without_overriding_runtime(
+    language: str,
+) -> None:
+    operator = _CORE_SRC / "vibecrafted_core" / "skills" / language / "vc-operator"
+    policy = "../vc-delegate/references/model-routing-policy.md"
+    assert (operator / policy).is_file()
+    for name in ("SKILL.md", "DISPATCH.md", "RUNNER.md", "WHY_MATRIX_TABLE.md"):
+        text = (operator / name).read_text(encoding="utf-8")
+        assert f"]({policy})" in text, name
+        for stale in (
+            "AGENT MODEL PARITY",
+            "same tier as the operator",
+            "parent Opus →",
+            "tier rodzica ustala",
+        ):
+            assert stale not in text, name
+        assert "VIBECRAFTED_SPAWN_ALLOW_DOWNGRADE=1" not in text

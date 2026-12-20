@@ -195,9 +195,9 @@ if [[ "$MODE" != "notarize" ]]; then
   export DONOR_SNAPSHOT_OWNER
 fi
 
-# Bind the approved GitHub default or exact caller override once (Founder
-# approval 2026-10-01). The same arguments configure the unsigned
-# App and verify it after signing; notarize-only gets verification, never writes.
+# Bind the live signed vibecrafted.io channel default or exact caller override once.
+# The same arguments configure the unsigned App and verify it after signing;
+# notarize-only gets verification, never writes.
 # Runtime-Pack-only produces no App and therefore has no feed requirement.
 UPDATE_CHANNEL_ARGS=()
 validate_update_channel() {
@@ -210,7 +210,7 @@ validate_update_channel() {
   elif [[ "$MODE" == "runtime-pack" ]]; then
     return
   else
-    UPDATE_CHANNEL_ARGS=(--feed-url "${VIBECRAFTED_UPDATE_FEED_URL-https://github.com/vetcoders/vibecrafted/releases/latest/download/release-output.json}")
+    UPDATE_CHANNEL_ARGS=(--feed-url "${VIBECRAFTED_UPDATE_FEED_URL-https://vibecrafted.io/release-output.json}")
   fi
   PYTHONPATH="$REPO_ROOT/vibecrafted-core" "$REPO_ROOT/scripts/project-python" \
     "$REPO_ROOT/scripts/unified_product_manifest.py" update-channel \
@@ -282,7 +282,7 @@ if [[ "$MODE" != "notarize" ]]; then
     || die "install the release toolchain: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal"
   for release_target in $VIBECRAFTED_RELEASE_RUST_TARGETS; do
     rustup target list --installed --toolchain "$RUSTUP_TOOLCHAIN" 2>/dev/null \
-      | grep -Fxq "$release_target" \
+      | grep -Fx "$release_target" >/dev/null \
       || die "rustup target $release_target is missing from $RUSTUP_TOOLCHAIN; run: rustup target add --toolchain $RUSTUP_TOOLCHAIN $release_target"
   done
 fi
@@ -501,12 +501,12 @@ prepare_signing_identity() {
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
       -k "$temp_password" "$TEMP_KEYCHAIN_PATH" >/dev/null
     security find-identity -v -p codesigning "$TEMP_KEYCHAIN_PATH" \
-      | grep -Fq "$SIGNING_IDENTITY" \
+      | grep -F "$SIGNING_IDENTITY" >/dev/null \
       || die "Developer ID identity is absent from temporary keychain"
     CODESIGN_KEYCHAIN_ARGS=(--keychain "$TEMP_KEYCHAIN_PATH")
     return
   fi
-  security find-identity -v -p codesigning | grep -Fq "$SIGNING_IDENTITY" \
+  security find-identity -v -p codesigning | grep -F "$SIGNING_IDENTITY" >/dev/null \
     || die "Developer ID identity is not available in the keychain"
 }
 
@@ -999,7 +999,7 @@ materialize_runtime_payload() {
   log "Stripping linker debug records from the Runtime Pack executables"
   strip_macho_debug_tree "$runtime/bin" "$runtime/libexec" "$runtime/python" \
     || die "Runtime Pack payload debug-record strip failed"
-  if find "$runtime" -type l -print -quit | grep -q .; then
+  if find "$runtime" -type l -print -quit | grep . >/dev/null; then
     die "Runtime Pack payload contains symlinks"
   fi
   assert_payload_is_anonymous "$runtime" "Runtime Pack payload"
@@ -1100,7 +1100,7 @@ build_product() {
   "$SOURCE_ROOT/scripts/build-vibecrafted-icon.sh" \
     "$ICON_SOURCE" "$resources/Vibecrafted.icns" "$ICON_REFERENCE"
   if find "$resources" -maxdepth 1 -type f -name '*.icns' \
-      ! -name 'Vibecrafted.icns' -print -quit | grep -q .; then
+      ! -name 'Vibecrafted.icns' -print -quit | grep . >/dev/null; then
     die "assembled app contains a non-canonical application icon"
   fi
   /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile Vibecrafted.icns" \
@@ -1125,7 +1125,7 @@ build_product() {
   mkdir -p "$APP/Contents/Helpers"
   /usr/bin/ditto "$RUNTIME_PAYLOAD" "$runtime"
   install -m 0755 "$SOURCE_ROOT/scripts/vc-app-update.sh" "$APP/Contents/Helpers/vc-app-update"
-  if find "$APP" -type l -print -quit | grep -q .; then
+  if find "$APP" -type l -print -quit | grep . >/dev/null; then
     die "assembled app contains symlinks"
   fi
 
@@ -1167,7 +1167,7 @@ build_product() {
   log "Probing the signed bundled Python without mutating the app seal"
   "$runtime/bin/python3" -c 'import jsonschema, yaml, vibecrafted_core.product_contract'
   if find "$APP/Contents" \( -type d -name __pycache__ -o -type f -name '*.py[co]' \) \
-      -print -quit | grep -q .; then
+      -print -quit | grep . >/dev/null; then
     die "bundled Python mutated the signed application payload"
   fi
   codesign --verify --deep --strict --verbose=2 "$APP"

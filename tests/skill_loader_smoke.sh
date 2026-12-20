@@ -96,12 +96,12 @@ check_frontmatter() {
   # Extract the YAML frontmatter block (between the delimiters).
   local frontmatter
   frontmatter="$(awk -v end="$closing_line" 'NR>1 && NR<end' "$skill_md")"
-  if ! printf '%s\n' "$frontmatter" | grep -qE '^name:[[:space:]]*[^[:space:]]'; then
+  if ! grep -qE '^name:[[:space:]]*[^[:space:]]' <<< "$frontmatter"; then
     echo "missing or empty 'name:' key" >&2
     return 1
   fi
   # description: may be multi-line (folded scalar with >), so just check key.
-  if ! printf '%s\n' "$frontmatter" | grep -qE '^description:'; then
+  if ! grep -qE '^description:' <<< "$frontmatter"; then
     echo "missing 'description:' key" >&2
     return 1
   fi

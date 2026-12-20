@@ -11,6 +11,22 @@ The first command you run decides whether the product feels finished. Vibecrafte
 entry points are built on one rule: **name the gap and hand over the command that
 closes it.** A missing dependency should never produce a silent non-zero exit.
 
+## Set preferences once
+
+On a first interactive CLI run, bare `vibecrafted` opens four
+sections — What it is, How it works, your preferences, Quick start — and Finish
+writes `~/.config/vibecrafted/config.toml`. The local HTTP wizard
+(`vibecrafted config onboard --http`) and the installer GUI `/user` page use
+the same writer. After Finish, the first action is:
+
+```bash
+vibecrafted init claude
+```
+
+Substitute the agent you chose in the wizard. Re-enter later with
+`vibecrafted config onboard`. The wizard does not run from help, JSON,
+CI, or noninteractive scripts.
+
 ## Orient an agent
 
 ```bash

@@ -652,7 +652,7 @@ def test_runtime_session_attachments_preserve_dead_frame_and_activate_replacemen
 def test_new_session_record_archives_the_oldest_unused_record_beyond_the_window(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Maciej, 2026-11-23: the App showed no projects at 201 records. The
+    # The projection must remain available past 200 records. The
     # window rolls: the oldest unused record moves to sessions-archive/ intact.
     monkeypatch.setattr(wc, "SESSION_RECORD_LIMIT", 3)
     first_root = tmp_path / "first"

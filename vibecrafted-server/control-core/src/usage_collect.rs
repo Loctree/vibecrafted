@@ -221,6 +221,7 @@ impl ControlPlane {
             return python;
         }
         let measured = crate::usage_ccusage::collect(&self.home());
+        let _ = crate::usage_tokscale::collect(&self.home());
         overlay_ccusage(agents, python, &measured)
     }
 
