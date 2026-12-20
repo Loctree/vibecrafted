@@ -149,26 +149,115 @@ def _source_date(name: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _is_explicit_source_path(name: str) -> bool:
+    return name.startswith(("file:", "~")) or "/" in name or "\\" in name
+
+
+def _source_matches(roots: list[Path], name: str | None) -> list[Path]:
+    """Return all matching files across `roots` in order, deduplicated by real path."""
+    if not isinstance(name, str) or not name:
+        return []
+    lookup = name[5:] if name.startswith("file:") and len(name) > 5 else name
+    explicit = _is_explicit_source_path(name)
+    m = SOURCE_DATE.match(lookup)
+    expanded = Path(lookup).expanduser()
+    matches: list[Path] = []
+    seen: set[Path] = set()
+
+    def record(candidate: Path) -> None:
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            matches.append(candidate)
+
+    for root in roots:
+        if root.is_file():
+            resolved_root = root.resolve()
+            if not explicit and root.name == lookup:
+                record(root)
+            elif expanded.is_absolute():
+                if resolved_root == expanded.resolve():
+                    record(root)
+            elif explicit and ".." not in expanded.parts:
+                rel_parts = expanded.parts
+                if (
+                    len(rel_parts) <= len(resolved_root.parts)
+                    and resolved_root.parts[-len(rel_parts) :] == rel_parts
+                ):
+                    record(root)
+            continue
+        if not root.is_dir():
+            continue
+        resolved_root = root.resolve()
+        if expanded.is_absolute():
+            if expanded.is_file() and expanded.resolve().is_relative_to(resolved_root):
+                record(expanded)
+            continue
+        cands = [root / lookup]
+        if m:
+            cands.append(root / m.group(1) / m.group(2))
+        for c in cands:
+            if c.is_file() and c.resolve().is_relative_to(resolved_root):
+                record(c)
+    return matches
+
+
 def source_path(roots: list[Path], name: str | None) -> Path | None:
     """`2026-01-02_061017_x_raw.txt` lives at `<root>/2026-01-02/061017_x_raw.txt`
     or flat at `<root>/2026-01-02_061017_x_raw.txt`. Both layouts are real.
     A root may also be a single file (e.g. from `--source file:<path>`)."""
-    if not isinstance(name, str) or not name:
-        return None
-    m = SOURCE_DATE.match(name)
-    expanded = Path(name).expanduser()
-    for root in roots:
-        if root.is_file():
-            if root.name == name or root.resolve() == expanded.resolve():
-                return root
-            continue
-        cands = [root / name]
-        if m:
-            cands.append(root / m.group(1) / m.group(2))
-        for c in cands:
-            if c.is_file():
-                return c
-    return None
+    matches = _source_matches(roots, name)
+    return matches[0] if matches else None
+
+
+def _resolve_verify_source(
+    roots: list[Path], shards_dir: Path, shard: str, name: str
+) -> tuple[Path | None, str | None]:
+    """Resolve an extraction `source` unambiguously: shard-local first for bare names,
+    otherwise across `roots` with explicit collision detection."""
+    if not _is_explicit_source_path(name):
+        shard_root = shards_dir / shard
+        if shard_root.is_dir():
+            local = _source_matches([shard_root], name)
+            if len(local) == 1:
+                return local[0], None
+            if len(local) > 1:
+                listed = ", ".join(str(p) for p in local)
+                return None, f"AMBIGUOUS SOURCE: {name} ({listed})"
+    matches = _source_matches(roots, name)
+    if not matches:
+        return None, f"source not found: {name}"
+    if len(matches) == 1:
+        return matches[0], None
+    shards_resolved = shards_dir.resolve() if shards_dir.exists() else None
+    shard_hits = [
+        p
+        for p in matches
+        if shards_resolved is not None and p.resolve().is_relative_to(shards_resolved)
+    ]
+    external_hits = [
+        p
+        for p in matches
+        if not (
+            shards_resolved is not None and p.resolve().is_relative_to(shards_resolved)
+        )
+    ]
+    if (
+        len(shard_hits) == 1
+        and len(external_hits) == 1
+        and _digest(shard_hits[0]) == _digest(external_hits[0])
+    ):
+        return shard_hits[0], None
+    listed = ", ".join(
+        str(p) for p in (external_hits if len(external_hits) > 1 else matches)
+    )
+    return (
+        None,
+        (
+            f"AMBIGUOUS SOURCE: {name} matches multiple files ({listed}); "
+            "use the full path or a shard-local extraction"
+        ),
+    )
 
 
 def toml_str(s: str) -> str:
@@ -667,7 +756,11 @@ def cmd_append(a: argparse.Namespace) -> None:
         if not shard.is_dir():
             continue
         for path in shard.iterdir():
-            if path.is_file() and path.suffix.lower() in (".txt", ".md"):
+            if (
+                path.is_file()
+                and path.suffix.lower() in (".txt", ".md")
+                and SOURCE_DATE.match(path.name)
+            ):
                 digest = _digest(path)
                 if path.name in known and known[path.name] != digest:
                     die(f"append collision in existing shards: {path.name}")
@@ -872,10 +965,16 @@ def cmd_verify_quotes(a: argparse.Namespace) -> None:
             except (ValueError, TypeError, OverflowError):
                 problems.append((shard, n, "UNPARSEABLE: invalid strength"))
                 continue
-            src = source_path(roots, e["source"])
+            src, resolve_err = _resolve_verify_source(
+                roots, work / "shards", shard, e["source"]
+            )
             if not src:
                 problems.append(
-                    (shard, e.get("id") or n, f"source not found: {e.get('source')}")
+                    (
+                        shard,
+                        e.get("id") or n,
+                        resolve_err or f"source not found: {e.get('source')}",
+                    )
                 )
                 continue
             body = norm(src.read_text(errors="ignore"))
@@ -888,7 +987,7 @@ def cmd_verify_quotes(a: argparse.Namespace) -> None:
                 )
                 continue
             ident = e.get("id") or f"{shard}-{n:03d}"
-            m = SOURCE_DATE.match(e["source"])
+            m = SOURCE_DATE.match(e["source"]) or SOURCE_DATE.match(src.name)
             candidate = {
                 "id": ident,
                 "date": e.get("date") or (m.group(1) if m else ""),
