@@ -44,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - name: Install shellcheck + protobuf on Linux
+      - name: Install protobuf and Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -64,15 +64,17 @@ jobs:
             protobuf-compiler \
             libgtk-3-dev \
             libxdo-dev \
-            libayatana-appindicator3-dev \
-            shellcheck
+            libayatana-appindicator3-dev
 
-      - name: Install shellcheck + protobuf on macOS
+      - name: Install protobuf on macOS
         if: runner.os == 'macOS'
         run: |
           # protobuf is required by `cargo install aicx` (lance-encoding ->
           # prost-build -> protoc). brew install is idempotent.
-          brew install shellcheck protobuf
+          brew install protobuf
+
+      - name: Install pinned ShellCheck
+        run: bash scripts/lib/install-shellcheck.sh
 
       - name: Lint smoke script
         run: shellcheck tests/skill_loader_smoke.sh
