@@ -1,31 +1,39 @@
 //! In-process provider usage, read by the `ccusage` adapters.
 //!
 //! Pricing comes only from the deflated snapshots in `pricing/`. This module
-//! never reaches the network. One adapter failure becomes that provider's
-//! `error` row and leaves its previous projection untouched.
+//! never reaches the network. Each provider keeps a compressed per-file cache
+//! (`ccusage-file-cache.v1.zst`) mirrored in memory; unchanged files are
+//! verified by `stat` alone, and full session reduction runs in memory with no
+//! date window truncation. One adapter failure becomes that provider's `error`
+//! row and leaves its previous projection untouched.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError};
+use std::time::Instant;
 
 use ccusage_core::LoadedEntry;
 use ccusage_core::cli::{AgentReportKind, CodexSpeed, CostMode, PricingOverride, SharedArgs};
 use ccusage_core::pricing::{EmbeddedSnapshots, Pricing, PricingMap};
-use chrono::{DateTime, Datelike, Days, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const PROJECTION_FILE: &str = "ccusage-sessions.json";
+use crate::usage_ccusage_cache::{
+    CACHE_FILE_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CachedProjection, FileCacheStore,
+    FileStamp, HomeCacheState, ProviderCollectStats, RefreshOutcome, SourceStamp, home_cache,
+    now_unix_sec, write_atomic, write_atomic_if_changed,
+};
+
+pub const PROJECTION_FILE: &str = "ccusage-sessions.json";
 const SCHEMA: &str = "vibecrafted.ccusage-sessions.v1";
-const SEALED_FILE: &str = "ccusage-sealed.json";
-const SEALED_SCHEMA: &str = "vibecrafted.ccusage-sealed.v1";
 // CodexGroup has no event count. Readers only check that it is greater
-// than zero, so skip the second full parse and keep one across merges.
+// than zero, so keep one across merges.
 const CODEX_EVENTS: u64 = 1;
 
-#[derive(Clone, Copy)]
-enum Provider {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Provider {
     Claude,
     Codex,
     Grok,
@@ -34,17 +42,18 @@ enum Provider {
     Agy,
 }
 
-const PROVIDERS: [Provider; 6] = [
-    Provider::Claude,
-    Provider::Codex,
-    Provider::Grok,
-    Provider::Kimi,
-    Provider::Copilot,
-    Provider::Agy,
-];
-
 impl Provider {
-    fn agent(self) -> &'static str {
+    pub const ALL: [Self; 6] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Grok,
+        Self::Kimi,
+        Self::Copilot,
+        Self::Agy,
+    ];
+
+    #[must_use]
+    pub fn agent(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
@@ -54,17 +63,30 @@ impl Provider {
             Self::Agy => "agy",
         }
     }
+
+    #[must_use]
+    pub fn from_agent(agent: &str) -> Option<Self> {
+        match agent {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "grok" => Some(Self::Grok),
+            "kimi" => Some(Self::Kimi),
+            "copilot" => Some(Self::Copilot),
+            "agy" => Some(Self::Agy),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProviderRow {
+pub struct ProviderRow {
     pub agent: &'static str,
     pub status: String,
     pub detail: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub(crate) struct ProjectedSession {
+pub struct ProjectedSession {
     pub id: String,
     pub model: String,
     pub recorded_at: String,
@@ -79,43 +101,22 @@ pub(crate) struct ProjectedSession {
     pub unpriced_models: Vec<String>,
 }
 
+/// Combined status rows and per-file cache metrics for one collection cycle.
+#[derive(Clone, Debug)]
+pub struct CollectReport {
+    pub rows: Vec<ProviderRow>,
+    pub stats: Vec<ProviderCollectStats>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct ProjectionFile {
     schema: String,
     sessions: Vec<ProjectedSession>,
 }
 
-/// One window's row, plus the per-model tokens a later window needs to
-/// choose the dominant model. The projection file stores only `projected`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct WindowSession {
-    #[serde(flatten)]
+struct CodexSessionRow {
     projected: ProjectedSession,
-    #[serde(default)]
     model_tokens: BTreeMap<String, u64>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SealedFile {
-    schema: String,
-    sealed_through: String,
-    sessions: Vec<WindowSession>,
-}
-
-#[derive(Clone, Copy)]
-struct ScanWindow {
-    since: Option<NaiveDate>,
-    until: Option<NaiveDate>,
-}
-
-enum PriorSeal {
-    /// `since` is the first day still to close. `None` reads from the beginning.
-    Resume {
-        sessions: Vec<WindowSession>,
-        since: Option<NaiveDate>,
-    },
-    /// `sealed_through` is already today minus two days.
-    Current { sessions: Vec<WindowSession> },
 }
 
 pub(crate) enum LoadedProjection {
@@ -159,14 +160,22 @@ pub(crate) fn price_base(
         .map(|price| priced(input, output, cache_read, cache_write, &price))
 }
 
-pub(crate) fn collect(home: &Path) -> Vec<ProviderRow> {
+#[must_use]
+pub fn collect(home: &Path) -> Vec<ProviderRow> {
+    collect_with_stats(home).rows
+}
+
+/// Runs incremental per-file collection for all six providers and returns both
+/// status rows and detailed per-provider I/O and cache statistics.
+#[must_use]
+pub fn collect_with_stats(home: &Path) -> CollectReport {
     if catch_unwind(AssertUnwindSafe(|| {
         install_snapshots();
         let _ = pricing_map();
     }))
     .is_err()
     {
-        return PROVIDERS
+        let rows = Provider::ALL
             .into_iter()
             .map(|provider| ProviderRow {
                 agent: provider.agent(),
@@ -174,13 +183,70 @@ pub(crate) fn collect(home: &Path) -> Vec<ProviderRow> {
                 detail: "pricing snapshots are unavailable".to_string(),
             })
             .collect();
+        let stats = Provider::ALL
+            .into_iter()
+            .map(|provider| ProviderCollectStats {
+                provider: provider.agent().to_string(),
+                ..ProviderCollectStats::default()
+            })
+            .collect();
+        return CollectReport { rows, stats };
     }
     let shared = shared_args();
     let pricing = pricing_map();
-    PROVIDERS
-        .into_iter()
-        .map(|provider| collect_provider(home, provider, &shared, pricing))
-        .collect()
+    let mut rows = Vec::with_capacity(Provider::ALL.len());
+    let mut stats = Vec::with_capacity(Provider::ALL.len());
+    for provider in Provider::ALL {
+        let (row, stat) = collect_provider(home, provider, &shared, pricing);
+        rows.push(row);
+        stats.push(stat);
+    }
+    CollectReport { rows, stats }
+}
+
+/// Full uncached collection for a single provider using the unmodified upstream
+/// `load_entries*` / `load_groups` entrypoints. Intended for parity tests and
+/// before/after benchmarks.
+pub fn collect_provider_full_uncached(provider: Provider) -> Result<Vec<ProjectedSession>, String> {
+    install_snapshots();
+    let shared = shared_args();
+    let pricing = pricing_map();
+    if !store_present(provider) {
+        return Ok(Vec::new());
+    }
+    match provider {
+        Provider::Claude => {
+            let entries = ccusage_adapter_claude::load_entries(&shared, None)
+                .map_err(|error| error.to_string())?;
+            Ok(sessions_from_entries("claude", &entries, pricing, false))
+        }
+        Provider::Codex => {
+            let groups = ccusage_adapter_codex::load_groups(&shared, AgentReportKind::Session)
+                .map_err(|error| error.to_string())?;
+            Ok(project_codex_groups(groups, pricing))
+        }
+        Provider::Grok => {
+            let entries = ccusage_adapter_grok::load_entries(&shared, pricing)
+                .map_err(|error| error.to_string())?;
+            Ok(sessions_from_entries("grok", &entries, pricing, false))
+        }
+        Provider::Kimi => {
+            let entries = ccusage_adapter_kimi::load_entries(&shared, pricing)
+                .map_err(|error| error.to_string())?;
+            Ok(sessions_from_entries("kimi", &entries, pricing, false))
+        }
+        Provider::Copilot => {
+            let entries = ccusage_adapter_copilot::load_entries(&shared, pricing)
+                .map_err(|error| error.to_string())?;
+            Ok(sessions_from_entries("copilot", &entries, pricing, true))
+        }
+        Provider::Agy => {
+            let (entries, _) =
+                ccusage_adapter_antigravity::load_entries_with_warnings(&shared, pricing)
+                    .map_err(|error| error.to_string())?;
+            Ok(sessions_from_entries("agy", &entries, pricing, false))
+        }
+    }
 }
 
 fn collect_provider(
@@ -188,204 +254,263 @@ fn collect_provider(
     provider: Provider,
     shared: &SharedArgs,
     pricing: &PricingMap,
-) -> ProviderRow {
+) -> (ProviderRow, ProviderCollectStats) {
+    let started = Instant::now();
     let agent = provider.agent();
+    let mut stats = ProviderCollectStats {
+        provider: agent.to_string(),
+        ..ProviderCollectStats::default()
+    };
     if !store_present(provider) {
-        return ProviderRow {
-            agent,
-            status: "unavailable".to_string(),
-            detail: format!("no {agent} session store"),
-        };
-    }
-    let dir = home.join("telemetry").join(agent);
-    let loaded = catch_unwind(AssertUnwindSafe(|| {
-        assemble(provider, shared, pricing, &dir.join(SEALED_FILE))
-    }));
-    let (sealed, sessions) = match loaded {
-        Ok(Ok(assembled)) => assembled,
-        _ => {
-            return ProviderRow {
+        stats.wall_ms = elapsed_ms(started);
+        return (
+            ProviderRow {
                 agent,
-                status: "error".to_string(),
-                detail: "ccusage adapter failed".to_string(),
-            };
-        }
-    };
-    let detail = if sessions.is_empty() {
-        "store has no measured sessions".to_string()
-    } else {
-        String::new()
-    };
-    let Ok(sealed_bytes) = serde_json::to_vec(&sealed) else {
-        return ProviderRow {
-            agent,
-            status: "error".to_string(),
-            detail: "ccusage projection could not be encoded".to_string(),
-        };
-    };
-    let projection = ProjectionFile {
-        schema: SCHEMA.to_string(),
-        sessions,
-    };
-    let Ok(projection_bytes) = serde_json::to_vec(&projection) else {
-        return ProviderRow {
-            agent,
-            status: "error".to_string(),
-            detail: "ccusage projection could not be encoded".to_string(),
-        };
-    };
-    // Sealed days land first. A projection write that then fails leaves the
-    // next run to repeat only the open window, not the closed history.
-    if !write_atomic(&dir, SEALED_FILE, &sealed_bytes)
-        || !write_atomic(&dir, PROJECTION_FILE, &projection_bytes)
-    {
-        return ProviderRow {
-            agent,
-            status: "error".to_string(),
-            detail: "ccusage projection could not be recorded".to_string(),
-        };
+                status: "unavailable".to_string(),
+                detail: format!("no {agent} session store"),
+            },
+            stats,
+        );
     }
-    ProviderRow {
-        agent,
-        status: "ok".to_string(),
-        detail,
-    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        collect_provider_incremental(home, provider, shared, pricing, &mut stats)
+    }));
+    stats.wall_ms = elapsed_ms(started);
+
+    let row = match result {
+        Ok(Ok(session_count)) => ProviderRow {
+            agent,
+            status: "ok".to_string(),
+            detail: if session_count == 0 {
+                "store has no measured sessions".to_string()
+            } else {
+                String::new()
+            },
+        },
+        Ok(Err(detail)) => ProviderRow {
+            agent,
+            status: "error".to_string(),
+            detail: detail.to_string(),
+        },
+        Err(_) => ProviderRow {
+            agent,
+            status: "error".to_string(),
+            detail: "ccusage adapter failed".to_string(),
+        },
+    };
+    (row, stats)
 }
 
-fn assemble(
+fn collect_provider_incremental(
+    home: &Path,
     provider: Provider,
     shared: &SharedArgs,
     pricing: &PricingMap,
-    sealed_path: &Path,
-) -> Result<(SealedFile, Vec<ProjectedSession>), ()> {
-    let today = Utc::now().date_naive();
-    let seal_to = today.checked_sub_days(Days::new(2)).ok_or(())?;
-    let open_from = today.checked_sub_days(Days::new(1)).ok_or(())?;
-    let codex = matches!(provider, Provider::Codex);
-    let sealed_sessions = match prior_seal(sealed_path, seal_to) {
-        PriorSeal::Current { sessions } => sessions,
-        PriorSeal::Resume { sessions, since } => {
-            let closed = load_window(
-                provider,
-                shared,
-                pricing,
-                ScanWindow {
-                    since,
-                    until: Some(seal_to),
-                },
-            )?;
-            merge_sessions(sessions, closed, codex)
-        }
+    stats: &mut ProviderCollectStats,
+) -> Result<usize, &'static str> {
+    let ctx = ProviderContext {
+        home,
+        agent: provider.agent(),
+        stats,
     };
-    let open = load_window(
-        provider,
-        shared,
-        pricing,
-        ScanWindow {
-            since: Some(open_from),
-            until: None,
-        },
-    )?;
-    let projected = merge_sessions(sealed_sessions.clone(), open, codex)
-        .into_iter()
-        .map(|session| session.projected)
-        .collect();
-    Ok((
-        SealedFile {
-            schema: SEALED_SCHEMA.to_string(),
-            sealed_through: yyyymmdd(seal_to),
-            sessions: sealed_sessions,
-        },
-        projected,
-    ))
-}
-
-/// A missing, unreadable, foreign, or future seal starts over with no lower bound.
-fn prior_seal(path: &Path, seal_to: NaiveDate) -> PriorSeal {
-    let reset = PriorSeal::Resume {
-        sessions: Vec::new(),
-        since: None,
-    };
-    let Ok(bytes) = fs::read(path) else {
-        return reset;
-    };
-    let Ok(file) = serde_json::from_slice::<SealedFile>(&bytes) else {
-        return reset;
-    };
-    if file.schema != SEALED_SCHEMA {
-        return reset;
-    }
-    let Some(through) = parse_yyyymmdd(&file.sealed_through) else {
-        return reset;
-    };
-    if through > seal_to {
-        return reset;
-    }
-    if through == seal_to {
-        return PriorSeal::Current {
-            sessions: file.sessions,
-        };
-    }
-    let Some(since) = through.checked_add_days(Days::new(1)) else {
-        return reset;
-    };
-    PriorSeal::Resume {
-        sessions: file.sessions,
-        since: Some(since),
-    }
-}
-
-fn load_window(
-    provider: Provider,
-    shared: &SharedArgs,
-    pricing: &PricingMap,
-    window: ScanWindow,
-) -> Result<Vec<WindowSession>, ()> {
-    let shared = scoped_args(shared, window);
     match provider {
-        Provider::Claude => {
-            let entries =
-                ccusage_adapter_claude::load_entries_since(&shared, None).map_err(|_| ())?;
-            Ok(sessions_from_entries(
-                "claude", &entries, pricing, false, window,
-            ))
+        Provider::Claude => run_cached_provider(
+            ctx,
+            |state| &mut state.claude,
+            ccusage_adapter_claude::discover_claude_files,
+            ccusage_adapter_claude::parse_claude_file,
+            |files| {
+                let entries =
+                    ccusage_adapter_claude::finalize_claude_files(files, shared, pricing)?;
+                Ok(sessions_from_entries("claude", &entries, pricing, false))
+            },
+        ),
+        Provider::Codex => run_cached_provider(
+            ctx,
+            |state| &mut state.codex,
+            ccusage_adapter_codex::discover_codex_files,
+            ccusage_adapter_codex::parse_codex_file,
+            |files| {
+                let groups = ccusage_adapter_codex::aggregate_cached_files(
+                    files,
+                    shared,
+                    AgentReportKind::Session,
+                )?;
+                Ok(project_codex_groups(groups, pricing))
+            },
+        ),
+        Provider::Grok => run_cached_provider(
+            ctx,
+            |state| &mut state.grok,
+            ccusage_adapter_grok::discover_grok_files,
+            ccusage_adapter_grok::parse_grok_file,
+            |files| {
+                let entries = ccusage_adapter_grok::finalize_grok_files(files, shared, pricing)?;
+                Ok(sessions_from_entries("grok", &entries, pricing, false))
+            },
+        ),
+        Provider::Kimi => run_cached_provider(
+            ctx,
+            |state| &mut state.kimi,
+            ccusage_adapter_kimi::discover_kimi_files,
+            ccusage_adapter_kimi::parse_kimi_file,
+            |files| {
+                let entries = ccusage_adapter_kimi::finalize_kimi_files(files, shared, pricing)?;
+                Ok(sessions_from_entries("kimi", &entries, pricing, false))
+            },
+        ),
+        Provider::Copilot => run_cached_provider(
+            ctx,
+            |state| &mut state.copilot,
+            ccusage_adapter_copilot::discover_copilot_files,
+            ccusage_adapter_copilot::parse_copilot_file,
+            |files| {
+                let entries =
+                    ccusage_adapter_copilot::finalize_copilot_files(files, shared, pricing)?;
+                Ok(sessions_from_entries("copilot", &entries, pricing, true))
+            },
+        ),
+        Provider::Agy => run_cached_provider(
+            ctx,
+            |state| &mut state.agy,
+            ccusage_adapter_antigravity::discover_db_paths,
+            |path| {
+                ccusage_adapter_antigravity::parse_db_file(path).map(Option::unwrap_or_default)
+            },
+            |files| {
+                let total_events: usize = files.iter().map(Vec::len).sum();
+                let mut all_events = Vec::with_capacity(total_events);
+                for file_events in files {
+                    all_events.extend_from_slice(file_events);
+                }
+                let entries =
+                    ccusage_adapter_antigravity::finalize_events(all_events, shared, pricing);
+                Ok(sessions_from_entries("agy", &entries, pricing, false))
+            },
+        ),
+    }
+}
+
+struct ProviderContext<'a> {
+    home: &'a Path,
+    agent: &'static str,
+    stats: &'a mut ProviderCollectStats,
+}
+
+fn run_cached_provider<S, V, Slot, Disc, Parse, Fin>(
+    ctx: ProviderContext<'_>,
+    slot_fn: Slot,
+    discover: Disc,
+    parse: Parse,
+    finalize: Fin,
+) -> Result<usize, &'static str>
+where
+    S: SourceStamp,
+    V: Clone + Serialize + serde::de::DeserializeOwned,
+    Slot: Fn(&mut HomeCacheState) -> &mut Option<FileCacheStore<S, V>>,
+    Disc: FnOnce() -> ccusage_core::Result<Vec<PathBuf>>,
+    Parse: FnMut(&Path) -> ccusage_core::Result<V>,
+    Fin: FnOnce(&[V]) -> ccusage_core::Result<Vec<ProjectedSession>>,
+{
+    let dir = ctx.home.join("telemetry").join(ctx.agent);
+    let cache_path = dir.join(CACHE_FILE_NAME);
+    let discovered = discover().map_err(|_| "ccusage adapter failed")?;
+
+    let home_state = home_cache(ctx.home);
+    let mut state = home_state.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let (mut store, was_corrupt) = match slot_fn(&mut state).take() {
+        Some(existing) => (existing, false),
+        None => FileCacheStore::load_from_disk(
+            &cache_path,
+            CACHE_SCHEMA_VERSION,
+            CACHE_PARSER_VERSION,
+        ),
+    };
+
+    let can_short_circuit = !was_corrupt
+        && state
+            .projections
+            .get(ctx.agent)
+            .is_some_and(|proj| proj.generation == store.generation());
+
+    let outcome =
+        store.refresh_or_unchanged(&discovered, now_unix_sec(), can_short_circuit, parse, ctx.stats);
+    let generation = store.generation();
+
+    match outcome {
+        RefreshOutcome::Unchanged => {
+            *slot_fn(&mut state) = Some(store);
+            let projection_path = dir.join(PROJECTION_FILE);
+            let Some(proj) = state.projections.get_mut(ctx.agent) else {
+                return Err("ccusage projection cache inconsistent");
+            };
+            if let Ok(current_stamp) = FileStamp::capture(&projection_path)
+                && current_stamp == proj.disk_stamp
+            {
+                ctx.stats.sessions_written = false;
+                return Ok(proj.session_count);
+            }
+            if !write_atomic(&dir, PROJECTION_FILE, &proj.bytes) {
+                return Err("ccusage projection could not be recorded");
+            }
+            if let Ok(new_stamp) = FileStamp::capture(&projection_path) {
+                proj.disk_stamp = new_stamp;
+            }
+            ctx.stats.sessions_written = true;
+            Ok(proj.session_count)
         }
-        Provider::Codex => load_codex(&shared, pricing),
-        Provider::Grok => {
-            let entries = ccusage_adapter_grok::load_entries(&shared, pricing).map_err(|_| ())?;
-            Ok(sessions_from_entries(
-                "grok", &entries, pricing, false, window,
-            ))
-        }
-        Provider::Kimi => {
-            let entries = ccusage_adapter_kimi::load_entries(&shared, pricing).map_err(|_| ())?;
-            Ok(sessions_from_entries(
-                "kimi", &entries, pricing, false, window,
-            ))
-        }
-        Provider::Copilot => {
-            let entries =
-                ccusage_adapter_copilot::load_entries(&shared, pricing).map_err(|_| ())?;
-            Ok(sessions_from_entries(
-                "copilot", &entries, pricing, true, window,
-            ))
-        }
-        Provider::Agy => {
-            let (entries, _) =
-                ccusage_adapter_antigravity::load_entries_with_warnings(&shared, pricing)
-                    .map_err(|_| ())?;
-            Ok(sessions_from_entries(
-                "agy", &entries, pricing, false, window,
-            ))
+        RefreshOutcome::Updated {
+            values,
+            cache_dirty,
+        } => {
+            if cache_dirty || was_corrupt {
+                if !store.save_to_disk(&dir, CACHE_FILE_NAME) {
+                    *slot_fn(&mut state) = Some(store);
+                    return Err("ccusage cache could not be recorded");
+                }
+                ctx.stats.cache_written = true;
+            }
+            *slot_fn(&mut state) = Some(store);
+
+            let sessions = finalize(&values).map_err(|_| "ccusage adapter failed")?;
+            let session_count = sessions.len();
+            let projection = ProjectionFile {
+                schema: SCHEMA.to_string(),
+                sessions,
+            };
+            let projection_bytes = serde_json::to_vec(&projection)
+                .map_err(|_| "ccusage projection could not be encoded")?;
+            let (written, disk_stamp, sha256) = write_atomic_if_changed(
+                &dir,
+                PROJECTION_FILE,
+                &projection_bytes,
+                state.projections.get(ctx.agent),
+            )
+            .map_err(|()| "ccusage projection could not be recorded")?;
+            ctx.stats.sessions_written = written;
+            state.projections.insert(
+                ctx.agent,
+                CachedProjection {
+                    generation,
+                    disk_stamp,
+                    sha256,
+                    bytes: projection_bytes,
+                    session_count,
+                },
+            );
+            Ok(session_count)
         }
     }
 }
 
-fn load_codex(shared: &SharedArgs, pricing: &PricingMap) -> Result<Vec<WindowSession>, ()> {
-    let groups =
-        ccusage_adapter_codex::load_groups(shared, AgentReportKind::Session).map_err(|_| ())?;
+fn project_codex_groups(
+    groups: BTreeMap<String, ccusage_adapter_codex::CodexGroup>,
+    pricing: &PricingMap,
+) -> Vec<ProjectedSession> {
     let speed = ccusage_adapter_codex::resolve_codex_speed(CodexSpeed::Auto);
-    let mut sessions = Vec::new();
+    let mut merged: BTreeMap<String, CodexSessionRow> = BTreeMap::new();
     for (raw_id, group) in groups {
         let id = session_key("codex", &raw_id);
         let input = ccusage_adapter_codex::non_cached_input_tokens(
@@ -428,9 +553,9 @@ fn load_codex(shared: &SharedArgs, pricing: &PricingMap) -> Result<Vec<WindowSes
             (None, "estimated:ccusage".to_string())
         };
         let recorded_at = group.last_activity.unwrap_or_default();
-        sessions.push(WindowSession {
+        let row = CodexSessionRow {
             projected: ProjectedSession {
-                id,
+                id: id.clone(),
                 model: dominant(&model_tokens),
                 recorded_at: stamp_text(&recorded_at, 0),
                 events: CODEX_EVENTS,
@@ -444,33 +569,18 @@ fn load_codex(shared: &SharedArgs, pricing: &PricingMap) -> Result<Vec<WindowSes
                 unpriced_models: unpriced,
             },
             model_tokens,
-        });
-    }
-    Ok(sessions)
-}
-
-fn merge_sessions(
-    base: Vec<WindowSession>,
-    extra: Vec<WindowSession>,
-    codex: bool,
-) -> Vec<WindowSession> {
-    let mut merged: BTreeMap<String, WindowSession> = BTreeMap::new();
-    for session in base {
-        merged.insert(session.projected.id.clone(), session);
-    }
-    for session in extra {
-        let id = session.projected.id.clone();
+        };
         if let Some(existing) = merged.remove(&id) {
-            merged.insert(id, merge_pair(existing, session, codex));
+            merged.insert(id, merge_codex_pair(existing, row));
         } else {
-            merged.insert(id, session);
+            merged.insert(id, row);
         }
     }
-    merged.into_values().collect()
+    merged.into_values().map(|row| row.projected).collect()
 }
 
-fn merge_pair(mut left: WindowSession, right: WindowSession, codex: bool) -> WindowSession {
-    let WindowSession {
+fn merge_codex_pair(mut left: CodexSessionRow, right: CodexSessionRow) -> CodexSessionRow {
+    let CodexSessionRow {
         projected: right_row,
         model_tokens: right_tokens,
     } = right;
@@ -494,11 +604,7 @@ fn merge_pair(mut left: WindowSession, right: WindowSession, codex: bool) -> Win
         .saturating_add(left.projected.cache_read)
         .saturating_add(left.projected.cache_write)
         .saturating_add(left.projected.output);
-    left.projected.events = if codex {
-        CODEX_EVENTS
-    } else {
-        left.projected.events.saturating_add(right_row.events)
-    };
+    left.projected.events = CODEX_EVENTS;
     left.projected.recorded_at = later_stamp(&left.projected.recorded_at, &right_row.recorded_at);
     left.projected.cost_amount = match (left.projected.cost_amount, right_row.cost_amount) {
         (Some(left_cost), Some(right_cost)) => Some(left_cost + right_cost),
@@ -511,8 +617,7 @@ fn merge_pair(mut left: WindowSession, right: WindowSession, codex: bool) -> Win
     unpriced.extend(left.projected.unpriced_models.iter().cloned());
     unpriced.extend(right_row.unpriced_models);
     left.projected.unpriced_models = unpriced.into_iter().collect();
-    let model = dominant(&left.model_tokens);
-    left.projected.model = model;
+    left.projected.model = dominant(&left.model_tokens);
     left
 }
 
@@ -541,50 +646,14 @@ fn later_stamp(left: &str, right: &str) -> String {
     .to_string()
 }
 
-fn scoped_args(shared: &SharedArgs, window: ScanWindow) -> SharedArgs {
-    let mut scoped = shared.clone();
-    scoped.since = window.since.map(yyyymmdd);
-    scoped.until = window.until.map(yyyymmdd);
-    scoped
-}
-
-fn yyyymmdd(date: NaiveDate) -> String {
-    format!("{:04}{:02}{:02}", date.year(), date.month(), date.day())
-}
-
-fn parse_yyyymmdd(value: &str) -> Option<NaiveDate> {
-    if value.len() != 8 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let year = value[..4].parse().ok()?;
-    let month = value[4..6].parse().ok()?;
-    let day = value[6..].parse().ok()?;
-    NaiveDate::from_ymd_opt(year, month, day)
-}
-
-fn entry_in_window(entry: &LoadedEntry, window: ScanWindow) -> bool {
-    let Some(date) = DateTime::<Utc>::from_timestamp_millis(entry.timestamp.as_millis()) else {
-        return false;
-    };
-    let date = date.date_naive();
-    window.since.is_none_or(|since| date >= since) && window.until.is_none_or(|until| date <= until)
-}
-
 fn sessions_from_entries(
     agent: &str,
     entries: &[LoadedEntry],
     pricing: &PricingMap,
     copilot: bool,
-    window: ScanWindow,
-) -> Vec<WindowSession> {
+) -> Vec<ProjectedSession> {
     let mut grouped: BTreeMap<String, Vec<&LoadedEntry>> = BTreeMap::new();
     for entry in entries {
-        // Claude prunes files by mtime and leaves every parsed entry. Grok,
-        // Kimi, and Agy do not look at the bounds at all. Keep the UTC day
-        // here so an entry is counted in exactly one of the two scans.
-        if !entry_in_window(entry, window) {
-            continue;
-        }
         let id = session_key(agent, entry.session_id.as_ref());
         grouped.entry(id).or_default().push(entry);
     }
@@ -599,7 +668,7 @@ fn project_session(
     entries: &[&LoadedEntry],
     pricing: &PricingMap,
     copilot: bool,
-) -> WindowSession {
+) -> ProjectedSession {
     let mut input = 0_u64;
     let mut cache_read = 0_u64;
     let mut cache_write = 0_u64;
@@ -637,25 +706,22 @@ fn project_session(
         }
     }
     let (cost_amount, cost_source, unpriced_models) = session_cost(entries, pricing, copilot);
-    WindowSession {
-        projected: ProjectedSession {
-            id,
-            model: dominant(&model_tokens),
-            recorded_at: stamp_text(&best_text, best_ms),
-            events: events.max(1),
-            input,
-            cache_read,
-            cache_write,
-            output,
-            total: input
-                .saturating_add(cache_read)
-                .saturating_add(cache_write)
-                .saturating_add(output),
-            cost_amount,
-            cost_source,
-            unpriced_models,
-        },
-        model_tokens,
+    ProjectedSession {
+        id,
+        model: dominant(&model_tokens),
+        recorded_at: stamp_text(&best_text, best_ms),
+        events: events.max(1),
+        input,
+        cache_read,
+        cache_write,
+        output,
+        total: input
+            .saturating_add(cache_read)
+            .saturating_add(cache_write)
+            .saturating_add(output),
+        cost_amount,
+        cost_source,
+        unpriced_models,
     }
 }
 
@@ -825,20 +891,8 @@ fn stamp_text(text: &str, millis: i64) -> String {
     stamp.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn write_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> bool {
-    if fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let target = dir.join(file_name);
-    let temporary = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    if fs::write(&temporary, bytes).is_err() {
-        return false;
-    }
-    if fs::rename(&temporary, &target).is_err() {
-        let _ = fs::remove_file(&temporary);
-        return false;
-    }
-    true
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn install_snapshots() {
@@ -870,6 +924,8 @@ fn shared_args() -> SharedArgs {
     shared.single_thread = true;
     shared.mode = CostMode::Auto;
     shared.timezone = Some("UTC".to_string());
+    shared.since = None;
+    shared.until = None;
     let rate = k3_rate();
     // `k3` is tried after `moonshot/k3` and `kimi/k3`. An exact override on
     // each of those ids stops the fuzzy fallthrough to `kimi-k3-fast`.
@@ -893,7 +949,8 @@ fn k3_rate() -> PricingOverride {
     }
 }
 
-fn store_present(provider: Provider) -> bool {
+#[must_use]
+pub fn store_present(provider: Provider) -> bool {
     match provider {
         Provider::Claude => claude_store_present(),
         Provider::Codex => named_store("CODEX_HOME", ".codex"),

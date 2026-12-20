@@ -1,0 +1,23 @@
+[package]
+name = "ccusage-adapter-codex"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+ccusage-adapter-common = { path = "../common" }
+ccusage-core = { path = "../../crates/ccusage-core" }
+compact_str = "0.10.0"
+jiff = { version = "0.2.38", default-features = false, features = [
+    "std",
+    "tz-system",
+    "tzdb-zoneinfo",
+    "tzdb-bundle-platform",
+] }
+memchr = "2.8.3"
+rustc-hash = "2.1.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
+zstd = { version = "0.14.3", default-features = false }

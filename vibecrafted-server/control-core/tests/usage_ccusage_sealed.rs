@@ -1,13 +1,13 @@
-//! A collection reads only what can still change, and every number stays whole.
+//! A collection reads only files that changed, and every number stays whole.
 //!
-//! Closed days live in `ccusage-sealed.json` beside the projection. A session's
-//! row is the sum of its sealed days and of the open window, so a session that
-//! crosses the boundary counts every event exactly once.
+//! Per-file parse results live in `ccusage-file-cache.v1.zst` beside the
+//! projection. A session's row is reduced in memory across all current files so
+//! a session crossing any date boundary counts every event exactly once, and
+//! edits or deletions to older files take effect immediately.
 //!
 //! These tests read the projection file, which the collection writes before it
 //! returns. A report is served from a cache refreshed in the background, so a
-//! stale read could pass over a double count. Dates follow the real clock because
-//! the window does.
+//! stale read could pass over a double count. Dates follow the real clock.
 
 #[path = "support/ccusage_env.rs"]
 mod ccusage_env;
@@ -20,12 +20,12 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Datelike, Days, SecondsFormat, Utc};
 use control_core::ControlPlane;
+use control_core::usage_ccusage_cache::{CACHE_FILE_NAME, clear_in_memory_cache};
 use serde_json::{Value, json};
 
 use ccusage_env::{point_provider_stores_at, private_dir};
 
 const PROJECTION: &str = "ccusage-sessions.json";
-const SEALED: &str = "ccusage-sealed.json";
 const OPUS: &str = "claude-opus-5-5";
 const SONNET: &str = "claude-sonnet-5-5";
 const UNPRICED: &str = "vendor-unreleased-99";
@@ -69,8 +69,14 @@ fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn compact_date(at: DateTime<Utc>) -> String {
-    at.format("%Y%m%d").to_string()
+fn age_file(path: &Path, secs_ago: u64) {
+    let past = SystemTime::now() - Duration::from_secs(secs_ago);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("session file")
+        .set_modified(past)
+        .expect("set mtime");
 }
 
 fn append(path: &Path, line: &str) {
@@ -193,8 +199,8 @@ fn codex_usage(path: &Path, at: DateTime<Utc>, last: [u64; 3], total: [u64; 3]) 
     );
 }
 
-fn sealed_path(home: &Path, agent: &str) -> PathBuf {
-    home.join("telemetry").join(agent).join(SEALED)
+fn cache_path(home: &Path, agent: &str) -> PathBuf {
+    home.join("telemetry").join(agent).join(CACHE_FILE_NAME)
 }
 
 fn projected(home: &Path, agent: &str, session: &str) -> Value {
@@ -228,14 +234,6 @@ fn cost(home: &Path, agent: &str, session: &str) -> f64 {
     row["cost_amount"]
         .as_f64()
         .unwrap_or_else(|| panic!("no cost in {row}"))
-}
-
-fn set_sealed_through(home: &Path, agent: &str, date: &str) {
-    let path = sealed_path(home, agent);
-    let mut sealed: Value =
-        serde_json::from_slice(&fs::read(&path).expect("sealed")).expect("json");
-    sealed["sealed_through"] = json!(date);
-    fs::write(&path, serde_json::to_vec(&sealed).expect("encode")).expect("rewrite sealed");
 }
 
 #[test]
@@ -310,77 +308,67 @@ fn a_codex_session_crossing_the_window_takes_the_right_deltas() {
 }
 
 #[test]
-fn a_sealed_day_is_not_read_again() {
+fn an_old_file_is_cached_and_re_parsed_when_appended() {
     let session = "c1a0de00-0000-4000-8000-000000000103";
-    let home = fresh_home("sealed-day");
+    let home = fresh_home("old-file-cache");
     let file = claude_file(session);
-    let age = SystemTime::now() - Duration::from_secs(5 * 86_400);
-    let set_age = || {
-        fs::File::options()
-            .write(true)
-            .open(&file)
-            .expect("session file")
-            .set_modified(age)
-            .expect("set mtime");
-    };
     append(
         &file,
         &claude_entry(session, "old", days_ago(5), OPUS, [10, 20, 30, 40]),
     );
-    set_age();
+    age_file(&file, 5 * 86_400);
 
     collect(&home);
-    assert_tokens(&home, "claude", session, [10, 20, 30, 40], "sealed");
+    assert_tokens(&home, "claude", session, [10, 20, 30, 40], "cached");
+    assert!(cache_path(&home, "claude").is_file());
 
+    // Even if mtime is reset to 5 days ago, size and ctime change so the
+    // per-file cache picks up the late append immediately.
     append(
         &file,
         &claude_entry(session, "late", days_ago(5), OPUS, [1000, 0, 0, 0]),
     );
-    set_age();
+    age_file(&file, 5 * 86_400);
     collect(&home);
-    assert_tokens(&home, "claude", session, [10, 20, 30, 40], "still sealed");
+    assert_tokens(&home, "claude", session, [1010, 20, 30, 40], "appended");
 
-    fs::remove_file(sealed_path(&home, "claude")).expect("drop sealed");
+    fs::remove_file(cache_path(&home, "claude")).expect("drop cache");
+    clear_in_memory_cache(&home);
     collect(&home);
     assert_tokens(&home, "claude", session, [1010, 20, 30, 40], "rebuilt");
 }
 
 #[test]
-fn a_day_closes_exactly_once() {
+fn a_session_counts_every_entry_once_across_restart_and_append() {
     let session = "c1a0de00-0000-4000-8000-000000000104";
-    let home = fresh_home("day-closes");
+    let home = fresh_home("restart-append");
     let file = claude_file(session);
     append(
         &file,
         &claude_entry(session, "old", days_ago(5), OPUS, [10, 20, 30, 40]),
     );
+    age_file(&file, 60);
     collect(&home);
     assert_tokens(&home, "claude", session, [10, 20, 30, 40], "first pass");
 
-    // As if the last collection ran before the next day was closed.
-    set_sealed_through(&home, "claude", &compact_date(days_ago(4)));
+    clear_in_memory_cache(&home);
+    collect(&home);
+    assert_tokens(&home, "claude", session, [10, 20, 30, 40], "after restart");
+
     append(
         &file,
         &claude_entry(session, "next", days_ago(3), OPUS, [1, 2, 3, 4]),
     );
+    age_file(&file, 60);
+    collect(&home);
+    assert_tokens(&home, "claude", session, [11, 22, 33, 44], "after append");
 
     collect(&home);
-    assert_tokens(&home, "claude", session, [11, 22, 33, 44], "day closed");
-    let sealed: Value =
-        serde_json::from_slice(&fs::read(sealed_path(&home, "claude")).expect("sealed"))
-            .expect("json");
-    assert_eq!(
-        sealed["sealed_through"].as_str(),
-        Some(compact_date(days_ago(2)).as_str()),
-        "the two most recent days stay open"
-    );
-
-    collect(&home);
-    assert_tokens(&home, "claude", session, [11, 22, 33, 44], "closed once");
+    assert_tokens(&home, "claude", session, [11, 22, 33, 44], "counted once");
 }
 
 #[test]
-fn a_damaged_sealed_file_is_rebuilt_not_added_to() {
+fn a_damaged_cache_file_is_rebuilt_not_added_to() {
     let session = "c1a0de00-0000-4000-8000-000000000105";
     let home = fresh_home("damaged");
     let file = claude_file(session);
@@ -392,32 +380,34 @@ fn a_damaged_sealed_file_is_rebuilt_not_added_to() {
         &file,
         &claude_entry(session, "new", Utc::now(), OPUS, [1, 2, 3, 4]),
     );
+    age_file(&file, 60);
     collect(&home);
-    let path = sealed_path(&home, "claude");
+    let path = cache_path(&home, "claude");
+    assert!(path.is_file(), "cache file should be written for aged file");
 
-    let mut other_schema: Value =
-        serde_json::from_slice(&fs::read(&path).expect("sealed")).expect("json");
-    other_schema["schema"] = json!("vibecrafted.ccusage-sealed.v0");
-    let damage: [(&str, Vec<u8>); 2] = [
-        ("not json", b"{ truncated".to_vec()),
-        (
-            "another schema",
-            serde_json::to_vec(&other_schema).expect("encode"),
-        ),
+    let wrong_schema = zstd::stream::encode_all(
+        serde_json::to_vec(&json!({
+            "schema_version": 999,
+            "parser_version": 1,
+            "entries": {}
+        }))
+        .expect("encode")
+        .as_slice(),
+        3,
+    )
+    .expect("zstd");
+    let invalid_json_zstd = zstd::stream::encode_all(&b"{ truncated"[..], 3).expect("zstd");
+    let damage: [(&str, Vec<u8>); 3] = [
+        ("not zstd", b"{ truncated".to_vec()),
+        ("corrupt json inside zstd", invalid_json_zstd),
+        ("another schema version", wrong_schema),
     ];
     for (label, bytes) in damage {
-        fs::write(&path, bytes).expect("damage sealed");
+        fs::write(&path, bytes).expect("damage cache");
+        clear_in_memory_cache(&home);
         collect(&home);
         assert_tokens(&home, "claude", session, [11, 22, 33, 44], label);
     }
-
-    // A clock moved back must not leave days counted by nobody or twice.
-    let ahead = Utc::now()
-        .checked_add_days(Days::new(3))
-        .expect("date in range");
-    set_sealed_through(&home, "claude", &compact_date(ahead));
-    collect(&home);
-    assert_tokens(&home, "claude", session, [11, 22, 33, 44], "date ahead");
 }
 
 #[test]

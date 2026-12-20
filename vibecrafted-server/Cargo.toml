@@ -5,6 +5,9 @@ members = [
     "web",
     "mcp-shim",
 ]
+exclude = [
+    "vendor",
+]
 
 [profile.release]
 opt-level = 3
