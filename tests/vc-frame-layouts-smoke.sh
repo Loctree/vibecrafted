@@ -113,7 +113,7 @@ else
     for l in "${layouts[@]}"; do
         name=$(basename "$l" .kdl)
         out=$(VC_FRAME_CONFIG_DIR="$CFG_DIR" "$vc_frame_bin" --layout "$name" setup --check 2>&1 || true)
-        if echo "$out" | grep -qiE "Failed to parse|error parsing|invalid layout"; then
+        if echo "$out" | grep -iE "Failed to parse|error parsing|invalid layout" >/dev/null; then
             fail "layout $name failed to parse" "$(echo "$out" | head -3)"
         else
             ok "layout $name parses"
@@ -136,7 +136,7 @@ else
     for theme_name in mesh-red mesh-purple mesh-cyan mesh-green; do
         sed -i.bak "s/^theme \".*\"$/theme \"$theme_name\"/" "$tmpcfg/config.kdl"
         out=$(VC_FRAME_CONFIG_DIR="$tmpcfg" "$vc_frame_bin" setup --check 2>&1 || true)
-        if echo "$out" | grep -qiE "Failed to parse|error parsing|invalid theme"; then
+        if echo "$out" | grep -iE "Failed to parse|error parsing|invalid theme" >/dev/null; then
             fail "theme $theme_name failed to parse" "$(echo "$out" | head -3)"
         else
             ok "theme $theme_name parses"

@@ -140,12 +140,10 @@ Oparty o `vibecrafted_core.cli.LAUNCHERS` + shell wrappers + meta lifecycle. Kat
 
 ### Fundament (bez własnego workera `vibecrafted <name> <agent>`)
 
-Te skille ładują się **wewnątrz** innych skilli albo sesji interaktywnych. Nie wymyślamy im fałszywego workera `vibecrafted loctree claude` dla symetrii.
+Te skille ładują się **wewnątrz** innych skilli albo sesji interaktywnych. Nie wymyślamy im fałszywego workera `vibecrafted loctree claude` dla symetrii. Kanoniczne skille `loctree` i `aicx` żyją we własnych repozytoriach, poza `vibecrafted-core/skills/`.
 
 | Skill                                                | Rola                         |
 | ---------------------------------------------------- | ---------------------------- |
-| [`vc-loctree`](../vc-loctree/SKILL.md)               | Percepcja strukturalna       |
-| [`vc-aicx`](../vc-aicx/SKILL.md)                     | Retrieval intencji / sesji   |
 | [`vc-prview`](../vc-prview/SKILL.md)                 | Generowanie artefaktów PR    |
 | [`vc-screenscribe`](../vc-screenscribe/SKILL.md)     | Screencast → ustalenia       |
 | [`vc-skillaunch`](../vc-skillaunch/SKILL.md)         | Zapakowanie workflow w skill |

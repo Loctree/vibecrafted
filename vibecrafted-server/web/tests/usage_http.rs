@@ -274,3 +274,102 @@ async fn usage_api_provider_filter_roundtrips_seeded_pool_names() {
         "a pool with no rows is honestly empty, not an error"
     );
 }
+
+#[tokio::test]
+async fn usage_api_surfaces_tokscale_cache_and_fails_open_on_malformed() {
+    let home = TestHome::new();
+
+    // Absent tokscale cache -> clean absent projection, 200 OK.
+    let (status, _, absent) = get(&home.0, "/api/usage?window=all").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(absent["tokscale"]["available"], false);
+    assert_eq!(absent["tokscale"]["status"], "absent");
+    assert_eq!(absent["tokscale"]["totals"]["pricing"], "unknown");
+
+    // Healthy wrapped tokscale cache with zero-cost and priced models.
+    let tokscale_dir = home.0.join("telemetry/tokscale");
+    fs::create_dir_all(&tokscale_dir).expect("tokscale dir");
+    fs::write(
+        tokscale_dir.join("models.json"),
+        serde_json::to_vec(&json!({
+            "schema": "vibecrafted.tokscale-usage.v1",
+            "status": "observed",
+            "reason": "models_ok",
+            "generated_at": "2026-12-17T18:00:00Z",
+            "source": "tokscale.cli",
+            "freshness": {"collected_at": "2026-12-17T18:00:00Z", "age_seconds": 0, "stale": false},
+            "models": [
+                {
+                    "client": "claude",
+                    "agent": "claude",
+                    "provider": "anthropic",
+                    "model": "claude-opus-5-5",
+                    "input": 1000,
+                    "output": 250,
+                    "cache_read": 50,
+                    "cache_write": 10,
+                    "reasoning": 0,
+                    "messages": 2,
+                    "pricing": "known",
+                    "cost": 0.0,
+                    "familiar_client": true
+                },
+                {
+                    "client": "codex",
+                    "agent": "codex",
+                    "provider": "openai",
+                    "model": "gpt-6.2-astra",
+                    "input": 2000,
+                    "output": 400,
+                    "cache_read": 100,
+                    "cache_write": 0,
+                    "reasoning": 0,
+                    "messages": 1,
+                    "pricing": "known",
+                    "cost": 0.75,
+                    "familiar_client": true
+                }
+            ],
+            "totals": {
+                "input": 3000,
+                "output": 650,
+                "cache_read": 150,
+                "cache_write": 10,
+                "messages": 3,
+                "cost": 0.75,
+                "pricing": "known",
+                "group_by": "client,model"
+            },
+            "diagnostics": []
+        }))
+        .expect("json"),
+    )
+    .expect("tokscale models.json");
+
+    let (status, _, healthy) = get(&home.0, "/api/usage?window=all").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(healthy["tokscale"]["available"], true);
+    assert_eq!(healthy["tokscale"]["status"], "observed");
+    assert_eq!(healthy["tokscale"]["source"], "tokscale.cli");
+    assert_eq!(healthy["tokscale"]["refreshed_at"], "2026-12-17T18:00:00Z");
+    assert_eq!(healthy["tokscale"]["totals"]["tokens_total"], 3810);
+    assert_eq!(healthy["tokscale"]["totals"]["cost"], 0.75);
+    assert_eq!(
+        healthy["tokscale"]["providers"].as_array().unwrap().len(),
+        2
+    );
+
+    let (status, _, filtered) = get(&home.0, "/api/usage?window=all&provider=anthropic").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered["tokscale"]["models"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["tokscale"]["totals"]["cost"], 0.0);
+    assert_eq!(filtered["tokscale"]["totals"]["pricing"], "known");
+
+    // Malformed tokscale cache -> fail-open 200 OK with error status.
+    fs::write(tokscale_dir.join("models.json"), b"{bad-json").expect("corrupt tokscale");
+    let (status, _, malformed) = get(&home.0, "/api/usage?window=all").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(malformed["tokscale"]["available"], false);
+    assert_eq!(malformed["tokscale"]["status"], "error");
+    assert_eq!(malformed["tokscale"]["reason"], "cache_malformed");
+}

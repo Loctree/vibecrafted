@@ -104,24 +104,17 @@ def test_vc_skills_preserve_init_and_loctree_orientation_contract() -> None:
     assert not missing, "\n".join(missing)
 
 
-def test_loctree_skills_match_literal_and_structural_runtime_truth() -> None:
-    paths = [
-        REPO_ROOT / "vibecrafted-core/vibecrafted_core/skills/vc-loctree/SKILL.md",
-        REPO_ROOT / "vibecrafted-core/vibecrafted_core/skills/pl/vc-loctree/SKILL.md",
+def test_colliding_loctree_and_aicx_projections_are_retired() -> None:
+    """Canonical loctree and aicx skills live in their own repos, not vibecrafted-core."""
+    store = REPO_ROOT / "vibecrafted-core" / "vibecrafted_core" / "skills"
+    retired = [
+        store / "vc-loctree",
+        store / "pl" / "vc-loctree",
+        store / "vc-aicx",
+        store / "pl" / "vc-aicx",
     ]
-    for path in paths:
-        text = path.read_text(encoding="utf-8")
-        assert "`loct find Identifier`" in text
-        assert "`loct find --discover Terms`" in text
-        assert "`loct find Identifier --where-symbol`" in text
-        assert "38/38" in text
-        assert "22/22" in text
-        assert (
-            "zero-consumer/dead result is a candidate" in text
-            or "Zero konsumentów/dead to kandydat" in text
-        )
-        assert "objective structural truth" not in text
-        assert "Every action must trace" not in text
+    present = [str(p.relative_to(REPO_ROOT)) for p in retired if p.exists()]
+    assert not present, f"Colliding skill projections must stay retired: {present}"
 
 
 def test_vc_operator_uses_one_repository_local_operator_journal() -> None:

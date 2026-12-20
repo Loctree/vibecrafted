@@ -470,7 +470,7 @@ func runtimeDowngradeRefusal(installed: String, carrier: String) -> String {
 /// Why an outdated installation is not usable from this App, in one line.
 func runtimeOutdatedReason(installed: String, carrier: String) -> String {
   "Upgrade to Vibecrafted \(runtimeGenerationVersion(carrier)) is required: the installed "
-    + "runtime \(installed) is older than this App. Choose Repair Runtime… to upgrade."
+    + "runtime \(installed) is older than this App. Choose Upgrade Runtime to review the update."
 }
 
 /// Presentation of the carrier confirmation, using the owner's current

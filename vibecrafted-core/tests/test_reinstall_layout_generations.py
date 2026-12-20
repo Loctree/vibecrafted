@@ -2,7 +2,7 @@
 
 from vibecrafted_core import frame_layout
 
-CONFIG = "/home/founder/.config/vibecrafted/vc-frame"
+CONFIG = "/workspace/tester/.config/vibecrafted/vc-frame"
 OLD = "/rt/releases/4.4.0+gd6482186"
 OTHER = "/rt/releases/4.4.0+ge95ae878"
 NEW = "/rt/releases/4.4.0+gb089b743"

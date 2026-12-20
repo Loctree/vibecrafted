@@ -327,13 +327,23 @@ func admitProductUpdateCandidate(
   return .admit(candidate)
 }
 
+func productUpdateInstalledLabel(_ installed: ProductUpdateIdentity) -> String {
+  guard let pack = installed.packGeneration, !pack.isEmpty else {
+    return installed.appGeneration
+  }
+  if pack == installed.appGeneration {
+    return pack
+  }
+  return "App \(installed.appGeneration) / Runtime Pack \(pack)"
+}
+
 func deriveProductUpdateProgress(
   phase: ProductUpdatePhase,
   installed: ProductUpdateIdentity,
   candidate: ProductUpdateCandidate?,
   detail: String? = nil
 ) -> ProductUpdateProgress {
-  let installedLabel = installed.packGeneration ?? installed.appGeneration
+  let installedLabel = productUpdateInstalledLabel(installed)
   let candidateLabel = candidate?.generation
   switch phase {
   case .idle:

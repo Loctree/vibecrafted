@@ -112,7 +112,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
         echo -e "  ${GREEN}✓${RESET} Załadowano LaunchAgent: $PLIST_PATH"
         sleep 1
 
-        if launchctl list | grep -q "com.kimi.monitor"; then
+        if launchctl list | grep "com.kimi.monitor" >/dev/null; then
             echo -e "  ${GREEN}✓${RESET} Daemon 'com.kimi.monitor' działa w tle."
         else
             echo -e "  ${YELLOW}!${RESET} Usługa zarejestrowana, sprawdź logi: $KIMI_HOME/logs/kimi-monitor.log"

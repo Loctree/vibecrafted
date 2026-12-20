@@ -17,6 +17,7 @@ final class AppModel {
   }
 
   private(set) var state: State
+  private var requiresUpgrade = false
   private(set) var endpoint: URL?
   private var lastLoadedURL: URL?
   private(set) var webState: WebConsoleLoadState = .idle
@@ -118,21 +119,23 @@ final class AppModel {
     return CommandDeckPresentation(
       phase: phase,
       problem: reason.map { CommandDeckProblem(
-        title: "Couldn't reach the server", summary: "\($0)", receipt: nil) },
+        title: requiresUpgrade ? "Runtime upgrade required" : "Couldn't reach the server",
+        summary: "\($0)", receipt: nil, requiresUpgrade: requiresUpgrade) },
       endpointCaption: endpoint.map { ($0.host ?? "Server") + (isNavigating ? " · Loading" : "") },
       availableActions: availableActions)
   }
 
-  func block(reason: String) {
+  func block(reason: String, requiresUpgrade: Bool = false) {
     invalidateEndpoint()
-    transition(to: .blocked(reason))
+    transition(to: .blocked(reason), requiresUpgrade: requiresUpgrade)
   }
 
   func setStateChangeHandler(_ handler: ((State) -> Void)?) {
     stateChangeHandler = handler
   }
 
-  private func transition(to newState: State) {
+  private func transition(to newState: State, requiresUpgrade: Bool = false) {
+    self.requiresUpgrade = requiresUpgrade
     state = newState
     stateChangeHandler?(newState)
   }

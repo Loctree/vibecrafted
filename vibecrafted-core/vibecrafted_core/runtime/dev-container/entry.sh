@@ -54,7 +54,7 @@ if [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
     # Wait until the daemon answers on its socket (up to ~15s) instead of a blind
     # sleep — and confirm the process actually stayed alive.
     for _i in $(seq 1 15); do
-        if tailscale status >/dev/null 2>&1 || tailscale status 2>&1 | grep -qi "stopped\|NeedsLogin\|logged out"; then
+        if tailscale status >/dev/null 2>&1 || tailscale status 2>&1 | grep -i "stopped\|NeedsLogin\|logged out" >/dev/null; then
             break
         fi
         kill -0 "$TAILSCALED_PID" 2>/dev/null || { warn "tailscaled exited early — see /var/log/tailscaled.log"; break; }

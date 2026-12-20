@@ -141,6 +141,8 @@ autorytet.
 
 ## Pętla operacyjna i Prawo dispatchu
 
+[Dobór modelu](../vc-delegate/references/model-routing-policy.md) — dobierz model do ryzyka zadania wśród dozwolonych opcji. Zachowaj jawny wybór użytkownika i ograniczenia runtime.
+
 Realizuj 16-krokową pętlę falową (skonsumuj `vc-init` -> zbuduj wave atlas -> weryfikuj przez Loctree -> dobierz agentów przez `WHY_MATRIX_TABLE.md` -> wyrenderuj briefy -> skanuj hard-stopy -> odpalaj po jednej fali przez `vibecrafted <skill> <agent> --file <brief>` -> czekaj na trwałe artefakty -> zweryfikuj bramki/gałąź/SHA/sekrety -> odzyskuj przy zacięciach -> dziennik -> zamknięcie fali -> stop przy niedozwolonym operator button). Każdy zwykły dispatch floty domyślnie idzie jako `headless` (`runtime="visible"` / `--runtime terminal` tylko dla ścieżek wymagających TTY); nigdy nie zastępuj telemetrii workerów natywnymi subagentami.
 
 Pełna pętla i granica workera headless: [references/operating-protocol.md](references/operating-protocol.md).

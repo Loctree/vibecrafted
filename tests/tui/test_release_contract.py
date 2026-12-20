@@ -367,6 +367,9 @@ def test_darwin_linker_wrapper_uses_measured_xcode_pair_without_ld_classic(
     [
         ("2100.3.34.2", "27037.1", True),
         ("2100.4.1.1", "27106.1", True),
+        ("2100.5.3.3", "27200", True),
+        ("2100.5.3.3", "27106.1", False),
+        ("2100.4.1.1", "27200", False),
         ("2100.3.34.2", "27106.1", False),
         ("2100.4.1.1", "27037.1", False),
         ("2100.3.27.1", "27036.1", False),  # observed Xcode beta
@@ -1560,8 +1563,7 @@ def test_release_bundle_binds_the_vibecrafted_app_icon() -> None:
     assert '- "Vibecrafted.icns"' in project
     assert "<key>CFBundleIconFile</key>" in info_plist
     assert "<string>Vibecrafted.icns</string>" in info_plist
-    # Decyzja Macieja 2026-10-06: full Dock identity; the accessory key stays
-    # declared and explicitly false so a regression back to tray-only is loud.
+    # Full Dock identity requires an explicit false accessory key.
     assert "\t<key>LSUIElement</key>\n\t<false/>" in info_plist
     assert "<key>CFBundleShortVersionString</key>" in info_plist
     assert "<string>$(MARKETING_VERSION)</string>" in info_plist

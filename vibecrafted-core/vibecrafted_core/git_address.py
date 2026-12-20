@@ -28,6 +28,7 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,8 @@ from .git_worktrees import _path_key, _run, refuse_repo_env_overrides
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 SHORT = 10
 TRUNK_NAMES = ("main", "master", "develop", "trunk", "dev")
+ARG_MAX_BYTES = 65536
+ARG_MAX_ITEMS = 500
 _HEX = re.compile(r"[0-9a-f]{4,64}")
 _PINNED = re.compile(r"^(?P<name>.+?)@(?P<pin>[0-9a-f]{7,64})$")
 _STASH = re.compile(r"^stash@\{(?P<n>\d+)\}(?:@(?P<pin>[0-9a-f]{7,64}))?$")
@@ -129,6 +132,33 @@ _STABLE_OUTPUT = (
     "-c",
     "log.decorate=no",
 )
+
+
+def _chunk_args(
+    items: Iterable[str],
+    *,
+    max_bytes: int | None = None,
+    max_items: int | None = None,
+) -> list[list[str]]:
+    """Split ``items`` into argv-safe chunks bounded by byte size and item count."""
+    byte_limit = ARG_MAX_BYTES if max_bytes is None else max(1, max_bytes)
+    item_limit = ARG_MAX_ITEMS if max_items is None else max(1, max_items)
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    current_bytes = 0
+    for item in items:
+        item_bytes = len(item.encode("utf-8", errors="surrogateescape")) + 1
+        if current and (
+            len(current) >= item_limit or current_bytes + item_bytes > byte_limit
+        ):
+            chunks.append(current)
+            current = []
+            current_bytes = 0
+        current.append(item)
+        current_bytes += item_bytes
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def git(root: Path, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -318,9 +348,10 @@ def unreachable_part(
         "--no-commit-header",
         "--format=%m%x00%H%x00%ae%x00%at",
         sha,
+        "--stdin",
         "--not",
         "--all",
-        *stashes,
+        input="".join(f"^{s}\n" for s in stashes),
     )
     own: list[tuple[str, str, str]] = []
     boundary = None
@@ -618,14 +649,10 @@ def tree_entries(
 ) -> dict[str, tuple[str, str]]:
     """``path -> (mode, oid)`` for blobs, links and gitlinks in one tree."""
     entries: dict[str, tuple[str, str]] = {}
-    chunks = (
-        [None]
-        if paths is None
-        else [paths[i : i + 500] for i in range(0, len(paths), 500)]
+    chunks: list[list[str] | None] = (
+        [None] if paths is None else list(_chunk_args(paths))
     )
     for chunk in chunks:
-        if chunk == []:
-            continue
         args = ["ls-tree", "-r", "-z", "--full-tree", rev]
         if chunk is not None:
             args += ["--", *[f":(literal){p}" for p in chunk]]
@@ -814,20 +841,20 @@ def file_patch(change: Changes, paths: list[str]) -> str:
         return ""
     if work.worktree is not None:
         location = work.worktree
-        tracked = {
-            p
+        tracked: set[str] = set()
+        for chunk in _chunk_args(paths):
             for p in git_out(
-                location, "ls-files", "-z", "--", *[f":(literal){p}" for p in paths]
-            ).split("\0")
-            if p
-        }
+                location, "ls-files", "-z", "--", *[f":(literal){p}" for p in chunk]
+            ).split("\0"):
+                if p:
+                    tracked.add(p)
         in_base = (
             set(tree_entries(location, old, paths)) if old != EMPTY_TREE else set()
         )
         known = tracked | in_base
         parts = []
         listed = [p for p in paths if p in known]
-        if listed:
+        for chunk in _chunk_args(listed):
             parts.append(
                 git_out(
                     location,
@@ -835,7 +862,7 @@ def file_patch(change: Changes, paths: list[str]) -> str:
                     *DIFF_FLAGS,
                     old,
                     "--",
-                    *[f":(literal){p}" for p in listed],
+                    *[f":(literal){p}" for p in chunk],
                 )
             )
         for path in paths:
@@ -855,7 +882,7 @@ def file_patch(change: Changes, paths: list[str]) -> str:
     )
     parts = []
     tracked_paths = [p for p in paths if p not in untracked]
-    if tracked_paths:
+    for chunk in _chunk_args(tracked_paths):
         parts.append(
             git_out(
                 work.root,
@@ -864,22 +891,23 @@ def file_patch(change: Changes, paths: list[str]) -> str:
                 old,
                 work.tip or EMPTY_TREE,
                 "--",
-                *[f":(literal){p}" for p in tracked_paths],
+                *[f":(literal){p}" for p in chunk],
             )
         )
     extra = [p for p in paths if p in untracked]
     if extra and work.stash_untracked:
-        parts.append(
-            git_out(
-                work.root,
-                "diff",
-                *DIFF_FLAGS,
-                EMPTY_TREE,
-                work.stash_untracked,
-                "--",
-                *[f":(literal){p}" for p in extra],
+        for chunk in _chunk_args(extra):
+            parts.append(
+                git_out(
+                    work.root,
+                    "diff",
+                    *DIFF_FLAGS,
+                    EMPTY_TREE,
+                    work.stash_untracked,
+                    "--",
+                    *[f":(literal){p}" for p in chunk],
+                )
             )
-        )
     return "".join(parts)
 
 

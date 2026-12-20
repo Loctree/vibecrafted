@@ -233,7 +233,7 @@ validate_transaction_id() {
       exit 2
       ;;
   esac
-  if ! printf '%s' "$id" | /usr/bin/grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$'; then
+  if ! printf '%s' "$id" | /usr/bin/grep -E '^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$' >/dev/null; then
     echo "refusing unsafe --transaction" >&2
     exit 2
   fi

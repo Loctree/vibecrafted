@@ -16,7 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 PRODUCER = ROOT / "scripts/unified_product_manifest.py"
 FEED = "https://updates.example.org/stable/release-output.json?channel=stable&build=4"
-APPROVED_FEED = "https://github.com/vetcoders/vibecrafted/releases/latest/download/release-output.json"
+APPROVED_FEED = "https://vibecrafted.io/release-output.json"
 
 
 def channel(*args: str) -> subprocess.CompletedProcess[str]:

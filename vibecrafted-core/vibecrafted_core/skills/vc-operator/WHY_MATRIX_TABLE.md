@@ -46,7 +46,7 @@ Don't dispatch by round-robin; dispatch by fit.
 
 ## Model-aware dispatch granularity
 
-Model parity is the floor; granularity controls how much coherent work one
+Granularity controls how much coherent work one
 dispatch owns. Use `agent_dispatch.dispatch_granularity(model)` instead of
 treating every model as an equally sized anonymous worker.
 
@@ -59,15 +59,14 @@ treating every model as an equally sized anonymous worker.
 
 Provider-reported cost wins. Otherwise accept only a named
 `cost_source: estimated:<rate-card>` estimate; never silently convert unknown
-cost to zero. Cost informs cut shape but never authorizes a model downgrade.
+cost to zero. Preserve the required quality margin.
 
 ## Footer Notes
 
 - AGENT PEER PARITY: Claude, Codex, and Gemini are peer frontier workers. Route
   by task fit and tooling ergonomics; do not treat tooling friction as model
   inferiority.
-- AGENT MODEL PARITY: parent tier sets worker tier. Opus parent -> Opus worker;
-  no cheap scans, no lower-tier parallel shortcuts.
+- [Model routing](../vc-delegate/references/model-routing-policy.md) — select the model before sizing the work.
 - AGENT FAIRNESS: every commit's `Authored-By:` matches the agent whose hands
   wrote the code. No round-robin, no quota; just honest attribution.
 - RUNNER.md step 4 consumes this table as `(task_kind, sensitivity) -> agent`.

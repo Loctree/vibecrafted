@@ -41,7 +41,7 @@ def _dispatcher_env() -> dict[str, str]:
     """A fake dispatcher environment: contract vars plus secrets that must die."""
     return {
         "PATH": "/usr/bin:/bin",
-        "HOME": "/Users/dispatcher",
+        "HOME": "/workspace/tester",
         "LANG": "en_US.UTF-8",
         "LC_CTYPE": "en_US.UTF-8",
         "TERM": "xterm-256color",
@@ -49,7 +49,7 @@ def _dispatcher_env() -> dict[str, str]:
         "VIBECRAFTED_AGENT": "claude",
         "VIBECRAFTED_SESSION_ID": _SESSION_ID,
         "OPENAI_API_KEY": "sk-codex-test",
-        "CODEX_HOME": "/Users/dispatcher/.codex",
+        "CODEX_HOME": "/workspace/tester/.codex",
         "CLAUDE_CODE_MESSAGING_SOCKET": _LEAK_SOCKET,
         "CLAUDE_CODE_MESSAGING_TOKEN": _LEAK_TOKEN,
         "CLAUDE_CODE_SESSION_ID": "parent-claude-session",

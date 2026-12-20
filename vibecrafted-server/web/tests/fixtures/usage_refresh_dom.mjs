@@ -232,7 +232,7 @@ const splitScripts = (doc) => {
   const bodies = [];
   let markup = "",
     last = 0;
-  for (const m of doc.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
+  for (const m of doc.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/gi)) {
     bodies.push(m[1]);
     markup += doc.slice(last, m.index);
     last = m.index + m[0].length;

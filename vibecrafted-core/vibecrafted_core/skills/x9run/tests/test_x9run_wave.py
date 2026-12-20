@@ -469,3 +469,60 @@ def test_runner_failure_with_an_allocated_run_keeps_the_receipt(wave, monkeypatc
     assert payload["finalized"] is False
     assert payload["runs"][0]["run_id"] == "work-261127-100000-00001"
     assert payload["runs"][0]["launch_rc"] == 7
+
+
+def test_wave_blocks_quota_exhausted_slot_and_auto_reroute_substitutes_peer(
+    wave, tmp_path, monkeypatch
+):
+    run, calls, manifest, _ = wave
+    snap = tmp_path / "telemetry.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "claude:fable": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "anthropic:7d:fable",
+                    }
+                },
+                "providers": {
+                    "claude": {
+                        "remaining_ratio": 0.90,
+                        "stale": False,
+                        "window_id": "anthropic:7d",
+                    },
+                    "codex": {
+                        "remaining_ratio": 0.85,
+                        "stale": False,
+                        "window_id": "codex:7d",
+                    },
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("X9RUN_TELEMETRY_FILE", str(snap))
+
+    blocked = run(
+        "claude:claude-fable-5-2:high", "-p", "check", "--manifest", str(manifest)
+    )
+    assert blocked.returncode == 2
+    assert "Telemetry policy blocked slot(s)" in blocked.stderr
+    assert not calls.exists()
+
+    rerouted = run(
+        "claude:claude-fable-5-2:high",
+        "-p",
+        "check",
+        "--auto-reroute",
+        "--manifest",
+        str(manifest),
+    )
+    assert rerouted.returncode == 0, rerouted.stderr
+    launched_calls = read_calls(calls)
+    assert len(launched_calls) == 1
+    assert "claude-fable-5-2" not in launched_calls[0]["argv"]
+    payload = json.loads(manifest.read_text())
+    assert payload["telemetry_policy"]["auto_reroute"] is True
+    assert payload["slots"][0]["agent"] == "claude"
+    assert payload["slots"][0]["model"] != "claude-fable-5-2"
