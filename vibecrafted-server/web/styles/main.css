@@ -4522,17 +4522,20 @@ html[data-native-shell] .overview-open-project {
     padding: 0 8px;
     border-right: 0;
     border-bottom: var(--stroke-width) solid var(--border-subtle);
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
+    /* Narrow desktops wrap the doors onto a second row; no door is ever
+       clipped behind an invisible scroller. */
+    flex-wrap: wrap;
+    overflow: hidden;
   }
 
   .server-sidebar-nav,
   .server-sidebar-footer {
     display: flex;
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
     align-items: stretch;
     gap: 2px;
+    min-width: 0;
     padding: 0;
   }
 
@@ -4545,8 +4548,8 @@ html[data-native-shell] .overview-open-project {
   }
 
   .server-sidebar .server-nav-link {
-    min-height: 36px;
-    padding: 0 12px;
+    min-height: 34px;
+    padding: 0 11px;
     border: 0;
     border-radius: 0;
     background: transparent;
@@ -4569,6 +4572,21 @@ html[data-native-shell] .overview-open-project {
     flex: 0 1 auto;
     margin: 0 0 0 8px;
     padding: 0 4px;
+  }
+
+  @media (max-width: 1180px) {
+    .server-sidebar .server-nav-link {
+      padding: 0 7px;
+    }
+
+    .server-sidebar .server-nav-link strong {
+      font-size: 11px;
+    }
+
+    /* The navbar already carries the Fleet/Project focus. */
+    .server-sidebar-note {
+      display: none;
+    }
   }
 
   .server-route-main {
@@ -4613,13 +4631,25 @@ html[data-native-shell] .overview-open-project {
   .server-console-shell.usage-dashboard {
     display: grid;
     grid-template-rows: auto auto minmax(0, 1fr);
+    gap: 0;
     overflow: hidden;
+    padding: 0;
+  }
+
+  .usage-dashboard > .usage-toolbar {
+    padding: 8px 16px 4px;
+  }
+
+  .usage-dashboard > .usage-summary-grid {
+    padding: 2px 16px 8px;
   }
 
   .usage-stage {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
-    grid-template-rows: minmax(0, auto) minmax(0, 1fr);
+    /* The quota board takes what its cards need; the panes below keep a
+       usable floor and scroll on their own. */
+    grid-template-rows: minmax(0, max-content) minmax(8rem, 1fr);
     grid-template-areas:
       "quota quota"
       "charts detail";
@@ -4637,8 +4667,21 @@ html[data-native-shell] .overview-open-project {
 
   .usage-stage > .quota-board {
     grid-area: quota;
-    max-height: 44vh;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
     margin: 0;
+    padding-bottom: 10px;
+  }
+
+  .usage-stage > .quota-board > .control-panel-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px 0;
+  }
+
+  .usage-stage > .quota-board > .control-panel-head > span {
+    flex: 1 1 auto;
   }
 
   .usage-stage > .usage-charts {
@@ -4657,25 +4700,83 @@ html[data-native-shell] .overview-open-project {
     margin: 0 12px 12px;
   }
 
-  .usage-detail .usage-split {
+  /* Sections keep their natural height; the pane scrolls, they never
+     squash into each other. */
+  .usage-detail > * {
     flex: 0 0 auto;
   }
 }
 
-/* Live quota: every agent family side by side. */
+/* Live quota: every agent family side by side, eight across on a laptop. */
 .quota-agents {
-  grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
-  padding: 0 var(--space-4) var(--space-4);
+  grid-template-columns: repeat(auto-fit, minmax(8.75rem, 1fr));
+  align-items: start;
+  gap: 8px;
+  padding: 0 12px;
 }
 
 .quota-card {
   align-content: start;
+  gap: 6px;
+  padding: 10px;
   border-radius: var(--radius-surface);
 }
 
-.quota-card-quiet .quota-headline {
-  color: var(--text-muted);
-  font-size: var(--type-body);
+.quota-card-head {
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.quota-card-head h3 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.quota-pill {
+  font-size: 9px;
+}
+
+.quota-card .quota-headline {
+  margin: 0;
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quota-card .quota-detail {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.35;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.quota-drain-banner,
+.quota-routing-strip {
+  margin: 0 12px;
+  padding: 4px 10px;
+}
+
+.quota-routing-strip:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.quota-routing-head {
+  flex: 0 0 auto;
+}
+
+.quota-routing-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .quota-card[data-state="exhausted"] .quota-headline {
@@ -4688,11 +4789,29 @@ html[data-native-shell] .overview-open-project {
 }
 
 .quota-bars {
-  gap: 4px;
+  gap: 6px;
 }
 
 .quota-bar {
-  grid-template-columns: 4rem minmax(0, 1fr) 5.5rem;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+}
+
+.quota-bar-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.quota-bar-head .quota-reset {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .quota-track {
@@ -4711,8 +4830,9 @@ html[data-native-shell] .overview-open-project {
 
 .quota-stats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px 8px;
+  grid-template-columns: repeat(3, auto);
+  justify-content: space-between;
+  gap: 4px 6px;
   margin: 0;
   padding-top: var(--space-2);
   border-top: var(--stroke-width) solid var(--border-subtle);
@@ -4720,7 +4840,7 @@ html[data-native-shell] .overview-open-project {
 
 .quota-stats dt {
   color: var(--text-muted);
-  font: 10px/1.2 var(--font-mono);
+  font: 9px/1.2 var(--font-mono);
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
@@ -4729,7 +4849,7 @@ html[data-native-shell] .overview-open-project {
   margin: 2px 0 0;
   overflow: hidden;
   color: var(--text-primary);
-  font: 550 13px/1.2 var(--font-mono);
+  font: 550 11px/1.2 var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

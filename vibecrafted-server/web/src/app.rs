@@ -1192,6 +1192,13 @@ fn quota_dashboard_script() -> &'static str {
     const rel = d > 0 ? d + 'd ' + h + 'h' : h > 0 ? h + 'h ' + m + 'm' : Math.max(1, m) + 'm';
     return 'Resets in ' + rel + ' · ' + local;
   };
+  const resetShort = (epochSeconds) => {
+    if (!epochSeconds || !Number.isFinite(Number(epochSeconds))) return '';
+    const delta = Math.round(Number(epochSeconds) - Date.now() / 1000);
+    if (delta <= 0) return 'reset due';
+    const d = Math.floor(delta / 86400), h = Math.floor((delta % 86400) / 3600), m = Math.floor((delta % 3600) / 60);
+    return 'resets ' + (d > 0 ? d + 'd ' + h + 'h' : h > 0 ? h + 'h ' + m + 'm' : Math.max(1, m) + 'm');
+  };
   const drainSummary = (agent) => {
     const drain = agent.drain || {};
     const state = String(drain.state || drain.level || drain.severity || '').toLowerCase();
@@ -1266,19 +1273,35 @@ fn quota_dashboard_script() -> &'static str {
       headline.textContent = stateWords(agent);
       detail.textContent = [plainHint(agent), drain.text].filter(Boolean).join(' · ');
     }
+    headline.hidden = !measured;
+    if (headline.textContent) headline.setAttribute('title', headline.textContent);
     detail.hidden = !detail.textContent;
+    if (detail.textContent) detail.setAttribute('title', detail.textContent);
+    else detail.removeAttribute('title');
     article.append(head, headline, detail);
     const bars = document.createElement('div');
     bars.className = 'quota-bars';
     for (const bar of agent.bars || []) {
       const row = document.createElement('div');
       row.className = 'quota-bar';
+      const known = typeof bar.ratio === 'number' && Number.isFinite(bar.ratio);
+      const ratio = known ? Math.max(0, Math.min(1, bar.ratio)) : 0;
+      const line = document.createElement('div');
+      line.className = 'quota-bar-head';
       const label = document.createElement('span');
       label.className = 'quota-bar-label';
       label.textContent = windowWords(bar);
+      const reset = document.createElement('small');
+      reset.className = 'quota-reset';
+      reset.hidden = !bar.resets_at;
+      reset.textContent = bar.resets_at ? resetShort(bar.resets_at) : '';
+      if (bar.resets_at) reset.setAttribute('title', countdownText(bar.resets_at));
+      else reset.removeAttribute('title');
+      const value = document.createElement('span');
+      value.className = 'quota-bar-value';
+      value.textContent = known ? Math.round(ratio * 100) + '% used' + (bar.stale ? ' · old' : '') : 'No reading';
+      line.append(label, reset, value);
       const track = document.createElement('div');
-      const known = typeof bar.ratio === 'number' && Number.isFinite(bar.ratio);
-      const ratio = known ? Math.max(0, Math.min(1, bar.ratio)) : 0;
       // An unknown window is not an empty one: it gets its own track, no fill.
       track.className = known ? 'quota-track' : 'quota-track quota-track-unknown';
       track.dataset.level = known ? (bar.level || (ratio >= 0.9 ? 'blocked' : ratio >= 0.75 ? 'warn' : 'ok')) : 'unknown';
@@ -1293,16 +1316,8 @@ fn quota_dashboard_script() -> &'static str {
       fill.style.setProperty('--ratio', String(ratio));
       fill.hidden = !known;
       track.append(fill);
-      const value = document.createElement('span');
-      value.className = 'quota-bar-value';
-      value.textContent = known ? Math.round(ratio * 100) + '% used' + (bar.stale ? ' · old' : '') : 'No reading';
-      row.append(label, track, value);
+      row.append(line, track);
       bars.append(row);
-      const reset = document.createElement('small');
-      reset.className = 'quota-reset';
-      reset.hidden = !bar.resets_at;
-      reset.textContent = bar.resets_at ? countdownText(bar.resets_at) : '';
-      bars.append(reset);
     }
     bars.hidden = !(agent.bars || []).length;
     article.append(bars);
@@ -1319,8 +1334,8 @@ fn quota_dashboard_script() -> &'static str {
     };
     stats.append(
       stat('Tokens', compactTok(agent.tokens).replace(' tok', '')),
-      stat('Est. spend', spendText(agent.cost_usd)),
-      stat('Checked', ageText(agent.age_s))
+      stat('Spend', spendText(agent.cost_usd)),
+      stat('Seen', ageText(agent.age_s).replace(' ago', ''))
     );
     article.append(stats);
     const meta = document.createElement('p');
@@ -1428,6 +1443,7 @@ fn quota_dashboard_script() -> &'static str {
         top.reason || ''
       ].filter(Boolean).join(' · ') : '';
       text(routingBody, 'Recommended: ' + data.recommended_agent + (meta ? ' (' + meta + ')' : '') + (chain ? '  |  Fallback: ' + chain : ''));
+      routingBody.setAttribute('title', routingBody.textContent);
       routingStrip.hidden = false;
     } catch (_) {
       routingStrip.hidden = true;
