@@ -242,3 +242,21 @@ def test_doctor_run_includes_guard_findings(home, monkeypatch):
         item.component == "loctree-guard:claude" and item.level == "fail"
         for item in doctor.doctor_run()
     )
+
+
+def test_codex_post_tool_use_context_flag_counts_as_recording(home):
+    _guard(home)
+    adapter = _write(
+        home / ".codex/hooks/loctree-adopted/loct-codex-adapter.py",
+        "from loctree_first_guard_v2 import main\n",
+    )
+    _config(
+        home,
+        ".codex/hooks.json",
+        [_hook("*", f"python3 {shlex.quote(str(adapter))}")],
+        [_hook("*", f"python3 {shlex.quote(str(adapter))} --context")],
+    )
+    findings = _check(home, "codex")
+    assert [(row.component, row.level) for row in findings] == [
+        ("loctree-guard:codex", "ok")
+    ]
