@@ -114,6 +114,8 @@ def test_message_help_names_codex_queue_and_the_inbox_honestly() -> None:
     assert "provider_accepted is not an agent ACK" in display
     assert "Claude steering" not in display
     assert "--run-id <id>" in output
+    assert "(--file <path> | --text <text>)" in output
+    assert "(--run-id <id> | --session <id>) --resolve-run" in output
     assert "--receive" in output
     assert "--ack <message-id>" in output
     assert "--inspect <message-id>" in output
