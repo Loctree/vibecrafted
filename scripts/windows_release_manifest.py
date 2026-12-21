@@ -12,6 +12,11 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+if __package__:
+    from . import windows_signing
+else:
+    import windows_signing
+
 SCHEMA = "io.vetcoders.vibecrafted.windows-release-output.v1"
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 # The product repository moved from vetcoders to Loctree; a receipt binds the
@@ -76,6 +81,69 @@ def _native_carriers(msi: Path, exe: Path) -> None:
             raise ValueError("EXE has an unsupported PE machine")
 
 
+def _authenticode(
+    directory: Path,
+    installers: list[dict],
+    receipt_path: Path | None,
+    required: bool,
+    ci_hash: str | None,
+) -> dict:
+    if receipt_path is None:
+        if required or ci_hash is not None:
+            raise ValueError("--require-authenticode needs --signing-receipt")
+        for installer in installers:
+            if windows_signing.authenticode_present(directory / installer["path"]):
+                raise ValueError(
+                    f"{installer['path']} needs an Authenticode signing receipt"
+                )
+        return {"status": "unsigned"}
+
+    _regular(receipt_path)
+    receipt = windows_signing.validate_signing_receipt(
+        json.loads(receipt_path.read_text(encoding="utf-8"))
+    )
+    rows = {row["name"]: row for row in receipt["artifacts"]}
+    artifacts = {}
+    for installer in installers:
+        name = installer["path"]
+        row = rows.get(name)
+        if row is None:
+            raise ValueError(f"signing receipt does not cover {name}")
+        if (row["sha256_after"], row["size_after"]) != (
+            installer["sha256"],
+            installer["size"],
+        ):
+            raise ValueError(f"signing receipt hash or size mismatch for {name}")
+        if not windows_signing.authenticode_present(directory / name):
+            raise ValueError(f"{name} carries no Authenticode signature")
+        evidence = row["authenticode"]
+        artifacts[name] = {
+            "status": evidence["status"],
+            "subject": evidence["subject"],
+            "thumbprint": evidence["thumbprint"],
+            "sha256_before": row["sha256_before"],
+            "timestamp": {
+                "protocol": evidence["timestamp"]["protocol"],
+                "authority": evidence["timestamp"]["authority"],
+                "digest": receipt["timestamp_digest"],
+            },
+        }
+    block = {
+        "status": "verified",
+        "recorded_at": receipt["signed_at"],
+        "artifacts": artifacts,
+    }
+    if ci_hash is not None:
+        if receipt.get("ci_release_receipt") != {
+            "path": windows_signing.CI_RECEIPT_NAME,
+            "sha256": ci_hash,
+            "bound": sorted(artifacts),
+        }:
+            raise ValueError("signing receipt does not bind this CI Windows manifest")
+        block["ci_manifest_sha256"] = ci_hash
+    return block
+
+
 def build_manifest(
     directory: Path,
     public_key: Path,
@@ -89,6 +157,9 @@ def build_manifest(
     run_attempt: int,
     request_id: str,
     verification: dict[str, str],
+    signing_receipt: Path | None = None,
+    require_authenticode: bool = False,
+    ci_manifest_sha256: str | None = None,
 ) -> dict:
     for value in (source_sha, terminal_sha, frame_sha, controller_sha):
         if not _SHA.fullmatch(value):
@@ -117,6 +188,13 @@ def build_manifest(
         for name, path in (("runtime_pack", pack), ("msi", msi), ("exe", exe))
     }
     _native_carriers(msi, exe)
+    authenticode = _authenticode(
+        directory,
+        [records["msi"], records["exe"]],
+        signing_receipt,
+        require_authenticode,
+        ci_manifest_sha256,
+    )
     signature = Path(f"{pack}.sig")
     _regular(signature)
     _regular(public_key)
@@ -181,8 +259,64 @@ def build_manifest(
             "request_id": request_id,
         },
         "verification": verification,
-        "signing": {"runtime_pack": "product-key", "authenticode": "unsigned"},
+        "signing": {
+            "runtime_pack": "product-key",
+            "authenticode": authenticode["status"],
+        },
+        "authenticode": authenticode,
     }
+
+
+def _read_ci_manifest(path: Path, public_key: Path) -> tuple[dict, str]:
+    signature = Path(f"{path}.sig")
+    for candidate in (path, signature, public_key):
+        _regular(candidate)
+    raw = path.read_bytes()
+    result = subprocess.run(
+        [
+            "openssl",
+            "dgst",
+            "-sha256",
+            "-verify",
+            str(public_key),
+            "-signature",
+            str(signature),
+        ],
+        input=raw,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        raise ValueError("CI Windows manifest is not signed by the product key")
+    ci = json.loads(raw)
+    if (
+        not isinstance(ci, dict)
+        or ci.get("schema") != SCHEMA
+        or ci.get("signing")
+        != {"runtime_pack": "product-key", "authenticode": "unsigned"}
+    ):
+        raise ValueError("expected an unsigned-draft CI Windows manifest")
+    return ci, hashlib.sha256(raw).hexdigest()
+
+
+def _bind_ci_manifest(manifest: dict, ci: dict) -> None:
+    artifacts = manifest["authenticode"]["artifacts"]
+    for key in (
+        "product",
+        "source_revisions",
+        "runtime_pack",
+        "workflow",
+        "verification",
+    ):
+        if manifest[key] != ci[key]:
+            raise ValueError(f"{key} disagrees with the CI Windows manifest")
+    for role in ("msi", "exe"):
+        name = manifest[role]["path"]
+        if (
+            ci[role]["path"] != name
+            or ci[role]["sha256"] != artifacts[name]["sha256_before"]
+        ):
+            raise ValueError(f"{name} does not match the CI-attested unsigned bytes")
 
 
 def main() -> int:
@@ -197,37 +331,93 @@ def main() -> int:
         "repository",
         "request-id",
     ):
-        parser.add_argument(f"--{name}", required=True)
-    parser.add_argument("--run-id", required=True, type=int)
-    parser.add_argument("--run-attempt", required=True, type=int)
+        parser.add_argument(f"--{name}")
+    parser.add_argument("--run-id", type=int)
+    parser.add_argument("--run-attempt", type=int)
     for name in ("cold-install", "msi-install", "exe-install"):
-        parser.add_argument(f"--{name}", required=True)
+        parser.add_argument(f"--{name}")
+    parser.add_argument("--signing-receipt", type=Path)
+    parser.add_argument("--require-authenticode", action="store_true")
+    parser.add_argument(
+        "--ci-manifest", type=Path, help="product-key signed CI draft manifest"
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="verify an existing manifest"
+    )
     args = parser.parse_args()
     try:
-        receipt = build_manifest(
+        if (args.require_authenticode or args.ci_manifest) and not args.signing_receipt:
+            raise ValueError("Authenticode required: provide --signing-receipt")
+        identity = {
+            key: getattr(args, key)
+            for key in (
+                "source_sha",
+                "terminal_sha",
+                "frame_sha",
+                "controller_sha",
+                "repository",
+                "run_id",
+                "run_attempt",
+                "request_id",
+            )
+        }
+        verification = {
+            key: getattr(args, key)
+            for key in ("cold_install", "msi_install", "exe_install")
+        }
+        ci = None
+        ci_hash = None
+        if args.ci_manifest:
+            ci, ci_hash = _read_ci_manifest(args.ci_manifest, args.public_key)
+            revisions = ci["source_revisions"]
+            ci_identity = {
+                **ci["workflow"],
+                "terminal_sha": revisions["vc-terminal"],
+                "frame_sha": revisions["vc-frame"],
+            }
+            for key, expected in (identity | verification).items():
+                observed = (ci_identity | ci["verification"])[key]
+                if expected is not None and observed != expected:
+                    raise ValueError(f"{key} disagrees with the CI Windows manifest")
+            identity = {key: ci_identity[key] for key in identity}
+            verification = ci["verification"]
+        elif missing := [
+            key for key, value in (identity | verification).items() if value is None
+        ]:
+            parser.error(
+                "missing " + ", ".join("--" + key.replace("_", "-") for key in missing)
+            )
+        manifest = build_manifest(
             args.directory,
             args.public_key,
-            source_sha=args.source_sha,
-            terminal_sha=args.terminal_sha,
-            frame_sha=args.frame_sha,
-            controller_sha=args.controller_sha,
-            repository=args.repository,
-            run_id=args.run_id,
-            run_attempt=args.run_attempt,
-            request_id=args.request_id,
-            verification={
-                "cold_install": args.cold_install,
-                "msi_install": args.msi_install,
-                "exe_install": args.exe_install,
-            },
+            **identity,
+            verification=verification,
+            signing_receipt=args.signing_receipt,
+            require_authenticode=args.require_authenticode,
+            ci_manifest_sha256=ci_hash,
         )
+        if ci is not None:
+            _bind_ci_manifest(manifest, ci)
         output = args.directory / "windows-release.json"
-        if output.exists() or output.is_symlink():
+        if args.check:
+            _regular(output)
+            if json.loads(output.read_text(encoding="utf-8")) != manifest:
+                raise ValueError(
+                    "Windows release manifest does not match the verified inputs"
+                )
+        elif output.exists() or output.is_symlink():
             raise ValueError("release receipt already exists")
-        output.write_text(
-            json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8"
-        )
-    except (OSError, ValueError, tarfile.TarError) as exc:
+        else:
+            with output.open("x", encoding="utf-8") as stream:
+                stream.write(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        tarfile.TarError,
+        windows_signing.SigningError,
+    ) as exc:
         parser.exit(1, f"Windows release refused: {exc}\n")
     return 0
 

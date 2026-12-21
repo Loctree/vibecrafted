@@ -156,6 +156,15 @@ class FakeHost:
                     "sha256_before": before,
                     "sha256_after": sha(path),
                     "verified": True,
+                    "authenticode": {
+                        "status": "Valid",
+                        "subject": "CN=Fixture Publisher",
+                        "thumbprint": thumbprint,
+                        "timestamp": {
+                            "protocol": "RFC3161",
+                            "authority": "CN=Fixture Timestamp Authority",
+                        },
+                    },
                 }
             )
         if self.failure == "tamper_after":
@@ -327,7 +336,7 @@ def test_signtool_invocation_uses_sha256_and_rfc3161_and_verifies_pa() -> None:
     body = HOST_SCRIPT.read_text(encoding="ascii")
     assert '"sign", "/sha1", $Thumbprint, "/fd", "sha256"' in body
     assert '"/tr", $TimestampUrl, "/td", "sha256", "/v", $item.Path' in body
-    assert '@("verify", "/pa", "/v", $item.Path)' in body
+    assert '@("verify", "/pa", "/tw", "/v", $item.Path)' in body
     assert r"Windows Kits\10\bin" in body and r"x64\signtool.exe" in body
     for name in (
         "VC_WIN_CERT_THUMBPRINT",
@@ -645,10 +654,10 @@ def test_local_mode_signs_a_copy_in_output_dir(
 
 def test_host_script_writes_checksums_only_after_all_verified() -> None:
     body = HOST_SCRIPT.read_text(encoding="ascii")
-    verify = body.index('@("verify", "/pa", "/v", $item.Path)')
+    verify = body.index('@("verify", "/pa", "/tw", "/v", $item.Path)')
     sums = body.index('Join-Path $StagingDir "SHA256SUMS.windows"')
     sidecar = body.index('Join-Path $StagingDir "$name.sha256"')
-    receipt = body.index("Write-AsciiFile $ReceiptPath")
+    receipt = body.index("[System.IO.File]::WriteAllText($ReceiptPath")
     assert verify < sidecar < sums < receipt
     assert "NotSigned" in body, "pre-signed input must be refused on the host too"
 
