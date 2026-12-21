@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-17",
+  "generated_at": "2026-12-21",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5434,7 +5434,8 @@
         "10c2e0b6e74f47b10e17f27126c4eb254c437d860cbc814322dbbd4deef3946a",
         "7df86dbc396395afe69360cc2f673b6bac9b6822d53c3c8e539b9624a40d8dd2",
         "8684834228803c6c923c4181e4ade69fd557ecc37dcf5c4b74d60d4bf2aaf8ad",
-        "a74ec4c449d7c31506f2d67a90fa2a49d8a7cc859ffa3b5acb3b56c79d6fac52"
+        "a74ec4c449d7c31506f2d67a90fa2a49d8a7cc859ffa3b5acb3b56c79d6fac52",
+        "e46366b1c2094bb2e94fd859314216c712988dc2fea0f9263bb94a25b5a6fd2b"
       ],
       "files": {
         "FLOW.md": [
@@ -5444,13 +5445,15 @@
         "README.md": [
           "4ce152f2020bb7eb103f85cf5ed88deb405c43fd",
           "f59608902c419416a2d64e03d3c3c8af0404847e",
-          "fa29beb78a477ac5aeb3d4675965b352f3718e29"
+          "fa29beb78a477ac5aeb3d4675965b352f3718e29",
+          "fb171768600f243ee5c74605b8598d429e26287f"
         ],
         "SKILL.md": [
           "56dc64eb65a743eca9555d59e6a17886d644bd9f",
           "5abd5917f1d348a8fa0972b290ff21a076e614c4",
           "8c8c25acbbd4d9023e0792670cf64d5732908fe7",
-          "8d64b756e6bc912d8251bb00b7a95dccc0fb930a"
+          "8d64b756e6bc912d8251bb00b7a95dccc0fb930a",
+          "be038822fbfe46300bcf6e834e24800f4c300087"
         ],
         "config.default.toml": [
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
@@ -5471,6 +5474,7 @@
           "1fe95c3d47881f706cace7f573229d3249471a3f"
         ],
         "references/eval-grading-sheet.md": [
+          "39a9588c3f20a4d764742f43464087c6001d8b3c",
           "6493d9625b728dd43f68f4534ee667ecbabd94bf",
           "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
         ],
@@ -5523,6 +5527,7 @@
         "760b49aee73b1293d29b805fe37feb66afeddfbea38d876202f36cefba1ed5d3",
         "8ae0b33d1550e87ce96308951b87b89f1a0502cab1b0d16f2ba4dd7cc5c844d8",
         "ab5c512d856e3985607f21f663aae2abf79574b61c208a583a2146ab046f3236",
+        "c8f7337283b8cda61193c6788432d8663ef10982de21d877b76dbd9a1b379358",
         "cb0e545eb9e28845539fe7bfa354733792b1d369932f68ced44b61db308da2f2",
         "cd1ff2c8d514197abcc8682f3e484ba20c2a63c53307a40971c8c62ab2d65bca",
         "e113339909b8f196ad5118819d24c989387ea36b3ad8ad4ae7b0e23f1f8bd28e",
@@ -5543,6 +5548,7 @@
           "8d1bf3eded997fad46d80d25de927588270b6923",
           "8e19398c659b7749029a70bc3c574a0508cb14d5",
           "a311625f07ee453277c1b993f0b8e03439846f48",
+          "d0ba4b81695be99f6d17dfe3ea794eacd982a792",
           "f871434b610fc372fad854d0683c36bab1481eb1"
         ],
         "SKILL.md": [
@@ -5557,6 +5563,7 @@
           "81622cf699bd2d2176e8fa09e685db433ebbcb8c",
           "98fd9b8fbd3314394a1086f42fa28c2841a305ab",
           "9f2cdb459ca99d1f012e3fb2870f98d0bc5ff557",
+          "b69a25725350920fa852ca85967f742f48c2d0a1",
           "c05b60ac9a349b8e98928a4e299267b1e4d8d578",
           "c1de8ed60cc169428c917c9b837b2e83f2f7780e",
           "e93e753f2642bf4a392bc88ae90ceeaab088f42a",
@@ -5591,7 +5598,8 @@
         "references/eval-grading-sheet.md": [
           "2e5ef3f0fa7420d1b547fb89fc54bff84e7ffad1",
           "6493d9625b728dd43f68f4534ee667ecbabd94bf",
-          "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
+          "87f14850c8fefbcb347bd4deb8e9defc011b2cb1",
+          "bde3397e6ee868f51c7c0405a87681d4d6d09b34"
         ],
         "references/html-gate-and-delivery.md": [
           "11a77868df230d0b09ab136d255762cdbab4da92",
@@ -5600,7 +5608,8 @@
           "36c1b54178168fafc17599a6a0bbc883046941be",
           "68aeedb1298c9df1970d0db6455870d02cfe605b",
           "bbeb40717748dff4cb79814c3580a1e107c6e6a2",
-          "f3fdc924916763f1c453afcdfd9213b743071ba5"
+          "f3fdc924916763f1c453afcdfd9213b743071ba5",
+          "f9ea7797bfd0063ae5e0e71c72aeee754201d6f5"
         ],
         "references/outsourced-integrator.md": [
           "25e41604f2ed2b1623180472d216e64c03b35e47",
@@ -5628,6 +5637,7 @@
         ],
         "scripts/atlas_gen.py": [
           "06f876fd604c15bdbfa44873d26c05115b25c4e2",
+          "3437a323c10251f71d2e7220f49bb3836d051865",
           "5a2c1f351fcd145f8dd4ca56242c95e2e9fcb951",
           "8b92e3f1170278a9badcde01c6b9f7d54b925952",
           "97478d719a2898679ec0c13edc0fd5fd1ab69eff",
@@ -5652,7 +5662,8 @@
         ],
         "templates/atlas-centrala.base.html": [
           "87535e80e5894455df7f1ce82d263c565c0a5027",
-          "97d11442dd804665a0c1f841e68b511faf5b5e15"
+          "97d11442dd804665a0c1f841e68b511faf5b5e15",
+          "a9c646ef9d1b8e35c2e0c92681d82ba10b1972c1"
         ],
         "templates/atlas-editorial.base.html": [
           "e3d196d6652bf4344732f022dd5854328ebae35c"
@@ -5668,6 +5679,7 @@
           "2a7c3c4efdbe06d51589991562af7260497d9da7",
           "3fdf3197479ae86dbe2166098a356c14cd85ca32",
           "568d851da8251ffba4eec3d29041dcd8e77e4b88",
+          "6d647836aaef3af4d7aa1b76ff112dee893728d7",
           "7015f8b97f47e8fff2d45a48b099549adfb53a38",
           "862e84f374289407d2767f4861b198a69c3b57aa",
           "94b9623ba5017423a38e31d9b16dc642f85559f9",

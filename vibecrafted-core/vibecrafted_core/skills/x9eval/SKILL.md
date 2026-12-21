@@ -24,7 +24,7 @@ metadata:
 > | Classic Launcher | `x9eval [--auto-reroute] --file <plan.md> --repo <path> --base <SHA> --manifest <json>`                     | Classic 3×3 matrix gated by live + historical telemetry (`--only`, `--claude-only`, `--c1..--g3`).                                          |
 > | Telemetry Route  | `x9eval route [x9] [--json]`                                                                                | Also `uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py route ...`. Ranks & gates slots from telemetry.                                  |
 > | Integrator Ops   | `uv run ~/.agents/skills/x9eval/scripts/x9eval_ops.py <subcommand>`                                         | `route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                                                           |
-> | Grading Sheet    | `uv run ~/.agents/skills/x9eval/scripts/atlas_gen.py render-eval --input <eval.json> --output <sheet.html>` | Shared offline HTML engine (4 mineral shades, LaTeX→HTML, 0 CDN).                                                                           |
+> | Grading Sheet    | `uv run ~/.agents/skills/x9eval/scripts/atlas_gen.py render-eval --input <eval.json> --output <sheet.html>` | Shared Centrala Editable Canvas offline HTML engine (`[data-editable]`, LaTeX→HTML, 0 CDN).                                                 |
 >
 > For TOML multi-tier fleets (`student..profesor`, `x3`/`x6`/`x12`, `xai`) and Phase 0.5 HTML Decision Atlases, use `/x9run` (`x9run wave`). Reference: [Delegation Matrix](../DELEGATION_MATRIX.md).
 

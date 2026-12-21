@@ -1,6 +1,6 @@
 # Blind Evaluation Sharding, Honest Self-Audit & Offline Grading Sheets
 
-`atlas_gen.py render-eval` extends the exact same 4-mineral-shade offline HTML system to **domain benchmarks** (e.g., VistaBrain 65-case clinical evaluation suites, multi-tier Gateway routing calibration).
+`atlas_gen.py render-eval` renders on the exact same **Centrala Editable Canvas** offline HTML system (inline `[data-editable]` field edit controls, OS `prefers-color-scheme` auto-dark/light, live post-edit Markdown copy, `Pobierz czysty HTML`) for **domain benchmarks** (e.g., VistaBrain 65-case clinical evaluation suites, multi-tier Gateway routing calibration).
 
 ## 1. Strict Blindness & Zero-Leakage Protocol
 

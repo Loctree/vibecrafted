@@ -3,7 +3,7 @@
 `x9eval` provides two focused surfaces:
 
 1. **Classic 9-Model Divergent Coding Wave (`3× Claude + 3× Codex + 3× AGY`)** with one Designated Integrator under `COMPILE_EMBARGO`, using the classic pre-27.11 CLI flags (`--only`, `--claude-only`, `--codex-only`, `--agy-only`, `--c1..--c3`, `--o1..--o3`, `--g1..--g3`, env overrides `C/O/G/C1..G3`).
-2. **Blind Domain / Multi-Tier Routing Eval** with zero-leakage hygiene and offline interactive HTML Grading Sheets via the shared `atlas_gen.py render-eval` engine (4 mineral shades, offline LaTeX→HTML, zero CDN, `<5/5` filter, `Kopiuj werdykt`).
+2. **Blind Domain / Multi-Tier Routing Eval** with zero-leakage hygiene and offline interactive HTML Grading Sheets via the shared `atlas_gen.py render-eval` engine (Centrala Editable Canvas with `[data-editable]` field controls, OS light/dark auto-theme, offline LaTeX→HTML, zero CDN, `<5/5` filter, `Kopiuj werdykt`).
 
 For TOML-configured multi-tier fleets (`student`, `absolwent`, `magister`, `doktor`, `profesor`, `x12`, `xai`) and Phase 0.5 HTML Decision Atlases, use `/x9run` (`x9run wave` / `x9run atlas`).
 

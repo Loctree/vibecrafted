@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{{TITLE}}</title>
   <style>
-    /* Centrala technical report chrome — tokens from live app.css, system font
+    /* Centrala Editable Canvas report chrome — tokens from live app.css, system font
        fallbacks only. Zero CDN. Zero copied private font files.
-       One shell for report, atlas and eval. Mode CSS lands in EXTRA_CSS;
-       aliases + post-overrides keep reading flow and compact chrome identical. */
+       One shell for report, atlas and eval. Auto-detects shared centrala_theme_v1
+       or OS prefers-color-scheme before first paint. */
     :root {
       --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
       --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -162,6 +162,63 @@
       cursor: pointer;
     }
     .export-btn:hover { border-color: var(--accent); }
+    .export-btn.secondary {
+      background: var(--raised);
+      color: var(--ink);
+      border-color: var(--line);
+    }
+    .export-btn.secondary:hover { border-color: var(--ink); }
+
+    /* Editable canvas field controls */
+    [data-editable] {
+      position: relative;
+      transition: outline-color 120ms ease, background-color 120ms ease;
+    }
+    [data-editable].is-editing {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+      background: var(--bg);
+    }
+    [data-editable] .edit-content:focus { outline: none; }
+    .edit-tools {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      display: inline-flex;
+      gap: 4px;
+      opacity: 0.45;
+      z-index: 12;
+      transition: opacity 120ms ease;
+    }
+    [data-editable]:hover > .edit-tools,
+    [data-editable]:focus-within > .edit-tools,
+    [data-editable].is-editing > .edit-tools { opacity: 1; }
+    .edit-btn {
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--border-strong);
+      border-radius: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 600 12px/1 var(--font-mono);
+      cursor: pointer;
+    }
+    .edit-btn:hover { border-color: var(--ink); color: var(--ink-red); }
+    .edit-btn.is-done { border-color: var(--teal); color: var(--teal); }
+    .edit-btn.is-del { color: var(--muted); }
+    .edit-btn.is-del:hover { border-color: var(--accent); color: var(--ink-red); }
+    .edited-badge {
+      font: 600 10.5px/1 var(--font-mono);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-red);
+      display: none;
+    }
+    .edited-badge.is-visible { display: inline-block; }
 
     .wrap {
       width: min(var(--page-max), calc(100% - 2rem));
@@ -170,7 +227,6 @@
       padding: 18px 0 56px;
       overflow-wrap: anywhere;
     }
-    /* The desktop nav can wrap to two rows; leave a measured-safe clearance. */
     section { scroll-margin-top: 10rem; margin-bottom: 16px; }
     .panel, .spec-block, .decision {
       position: relative;
@@ -273,6 +329,7 @@
       margin: 0 0 8px;
       letter-spacing: 0.01em;
       overflow-wrap: anywhere;
+      padding-right: 54px;
     }
     .hero p {
       margin: 0;
@@ -313,12 +370,14 @@
     }
     .score-strip { min-width: 0; }
     .kpi-l, .score-lbl { overflow-wrap: anywhere; }
-    .dec-badge, .qnav-chip, .case-id, .warn-chip, .alias-pill,
+    .dec-badge, .qnav-chip, .case-id, .warn-chip, .alias-pill, .wave-pill, .slots-pill, .bugs-pill,
+    .v-btn, .grade-btn, .filter-pill, .track-badge, .tag,
     .answer-body .md-pre, .md-pre, .math-block, .answer-body .ans-bq, .dec-rec {
       border-radius: 0;
     }
     .dec-badge { flex-shrink: 0; white-space: nowrap; }
-    .dec-head h3 { min-width: 0; }
+    .dec-head h3 { min-width: 0; padding-right: 54px; }
+    .band-head, .case-head { padding-right: 68px; }
     .hero, .hero-top, .panel, .controls-bar, .pill-row, .quick-nav,
     .audit-grid, .dec-grid, .band-cols, .case-grid, .band-card, .case-card, .dec-card,
     .band-head, .band-head-left, .case-head, .case-id-group, .dec-head, .answer-meta {
@@ -328,6 +387,7 @@
     .search-box, .note-input, select, textarea, input, button {
       max-width: 100%;
       min-width: 0;
+      border-radius: 0;
     }
     .search-box { min-width: 0; }
     .band-head-left { min-width: 0; }
@@ -368,6 +428,15 @@
       }
     }
   </style>
+  <script data-theme-init>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("centrala_theme_v1"); } catch (_) {}
+      var sysDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      var dark = saved === "dark" ? true : (saved === "light" ? false : sysDark);
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    })();
+  </script>
 </head>
 <body>
   <header class="topbar">
@@ -377,12 +446,15 @@
         <div class="brand-sub">{{TOPBAR_SUB}}</div>
       </div>
       <nav class="nav-links" aria-label="Sekcje">{{NAV_LINKS}}</nav>
-      <div class="topbar-right">
-        <div class="theme-group" role="group" aria-label="Motyw">
+      <div class="topbar-right" data-editor-chrome>
+        <span class="edited-badge" id="edited-badge">Edytowano</span>
+        <div class="theme-group" role="group" aria-label="Motyw" title="Kliknij: Jasny/Ciemny · Alt+Klik: Auto (System)">
           <button type="button" class="theme-btn active" data-theme="light">Jasny</button>
           <button type="button" class="theme-btn" data-theme="dark">Ciemny</button>
         </div>
-        <button type="button" class="export-btn" id="copy-markdown">Copy as markdown · sam plan</button>
+        <button type="button" class="export-btn secondary" id="copy-markdown">Copy as markdown · po edycji</button>
+        <button type="button" class="export-btn secondary" id="export-clean-html">Pobierz czysty HTML</button>
+        <button type="button" class="export-btn secondary" id="reset-canvas" title="Przywróć wyjściowy draft">Reset</button>
         <button type="button" class="export-btn" id="copy-export">{{EXPORT_LABEL}}</button>
       </div>
     </div>
@@ -396,45 +468,426 @@
     </footer>
   </main>
 
-  <dialog id="markdown-dialog" aria-label="Copy as markdown">
+  <dialog id="markdown-dialog" data-editor-chrome aria-label="Copy as markdown">
     <p>Skopiuj zaznaczony tekst (⌘C lub Ctrl+C).</p>
     <textarea readonly aria-label="Markdown"></textarea>
     <form method="dialog"><button class="export-btn">Zamknij</button></form>
   </dialog>
-  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="toast" id="toast" data-editor-chrome role="status" aria-live="polite"></div>
 
-  <script>
+  <script data-editor-script>
     (function () {
-      const markdown = new TextDecoder().decode(Uint8Array.from(atob({{MARKDOWN_JSON}}), c => c.charCodeAt(0)));
-      document.getElementById("copy-markdown").addEventListener("click", async () => {
+      const THEME_KEY = "centrala_theme_v1";
+      const LEGACY_SHADE_KEY = {{SHADE_KEY_JSON}};
+      const CANVAS_KEY = LEGACY_SHADE_KEY + "_editable_canvas_v1";
+      const mql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+      function readSavedTheme() {
         try {
-          await navigator.clipboard.writeText(markdown);
-          toast("Skopiowano sam plan bez zaznaczeń i uwag");
-        } catch {
-          const dialog = document.getElementById("markdown-dialog");
-          const field = dialog.querySelector("textarea");
-          field.value = markdown;
-          dialog.showModal();
-          field.focus();
-          field.select();
-        }
-      });
-      const SHADE_KEY = {{SHADE_KEY_JSON}};
-      function setTheme(theme) {
+          const v = localStorage.getItem(THEME_KEY) || localStorage.getItem(LEGACY_SHADE_KEY);
+          if (v === "dark" || v === "light") return v;
+        } catch {}
+        return null;
+      }
+      function effectiveTheme() {
+        const saved = readSavedTheme();
+        if (saved === "dark" || saved === "light") return saved;
+        return (mql && mql.matches) ? "dark" : "light";
+      }
+      function syncThemeUI() {
+        const theme = effectiveTheme();
         document.documentElement.setAttribute("data-theme", theme);
-        try { localStorage.setItem(SHADE_KEY, theme); } catch {}
         document.querySelectorAll(".theme-btn").forEach((b) => b.classList.toggle("active", b.dataset.theme === theme));
       }
-      let savedTheme;
-      try { savedTheme = localStorage.getItem(SHADE_KEY); } catch {}
-      if (savedTheme === "light" || savedTheme === "dark") setTheme(savedTheme);
-      document.querySelectorAll(".theme-btn").forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.theme)));
+      syncThemeUI();
+      if (mql && mql.addEventListener) {
+        mql.addEventListener("change", () => { if (!readSavedTheme()) syncThemeUI(); });
+      }
+      document.querySelectorAll(".theme-btn").forEach((b) => b.addEventListener("click", (ev) => {
+        if (ev.altKey) {
+          try { localStorage.removeItem(THEME_KEY); localStorage.removeItem(LEGACY_SHADE_KEY); } catch {}
+        } else {
+          try { localStorage.setItem(THEME_KEY, b.dataset.theme); } catch {}
+        }
+        syncThemeUI();
+      }));
 
       function toast(msg) {
         const el = document.getElementById("toast");
+        if (!el) return;
         el.textContent = msg;
         el.classList.add("show");
         setTimeout(() => el.classList.remove("show"), 2200);
+      }
+
+      /* Editable Canvas per-block [data-editable] mechanics */
+      const editedBadge = document.getElementById("edited-badge");
+      let canvasState = { html: {}, deleted: {} };
+      try {
+        const raw = localStorage.getItem(CANVAS_KEY);
+        if (raw) canvasState = Object.assign(canvasState, JSON.parse(raw));
+      } catch {}
+
+      function saveCanvas() {
+        const dirty = Object.keys(canvasState.html || {}).length > 0 || Object.keys(canvasState.deleted || {}).length > 0;
+        if (editedBadge) editedBadge.classList.toggle("is-visible", dirty);
+        try { localStorage.setItem(CANVAS_KEY, JSON.stringify(canvasState)); } catch {}
+      }
+
+      function finishEditing(block, commit) {
+        const content = block.querySelector(".edit-content");
+        if (!content) return;
+        if (commit) {
+          const id = block.getAttribute("data-editable");
+          if (id) canvasState.html[id] = content.innerHTML;
+          saveCanvas();
+        }
+        content.removeAttribute("contenteditable");
+        block.classList.remove("is-editing");
+        const btn = block.querySelector(".edit-btn[data-action='toggle']");
+        if (btn) {
+          btn.textContent = "✎";
+          btn.classList.remove("is-done");
+          btn.title = "Edytuj ten blok";
+        }
+      }
+
+      function startEditing(block) {
+        document.querySelectorAll("[data-editable].is-editing").forEach((other) => {
+          if (other !== block) finishEditing(other, true);
+        });
+        const content = block.querySelector(".edit-content");
+        if (!content) return;
+        block.classList.add("is-editing");
+        content.setAttribute("contenteditable", "true");
+        content.focus();
+        const btn = block.querySelector(".edit-btn[data-action='toggle']");
+        if (btn) {
+          btn.textContent = "✓";
+          btn.classList.add("is-done");
+          btn.title = "Zapisz (Cmd+Enter)";
+        }
+      }
+
+      function attachBlockTools(block) {
+        if (block.querySelector(":scope > .edit-tools")) return;
+        const tools = document.createElement("div");
+        tools.className = "edit-tools";
+        tools.setAttribute("data-editor-chrome", "");
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "edit-btn";
+        toggleBtn.setAttribute("data-action", "toggle");
+        toggleBtn.textContent = "✎";
+        toggleBtn.title = "Edytuj ten blok";
+        toggleBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (block.classList.contains("is-editing")) finishEditing(block, true);
+          else startEditing(block);
+        });
+        tools.appendChild(toggleBtn);
+
+        if (!block.hasAttribute("data-no-delete")) {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "edit-btn is-del";
+          delBtn.setAttribute("data-action", "delete");
+          delBtn.textContent = "×";
+          delBtn.title = "Usuń ten blok z draftu";
+          delBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const id = block.getAttribute("data-editable");
+            if (id) canvasState.deleted[id] = true;
+            block.remove();
+            saveCanvas();
+          });
+          tools.appendChild(delBtn);
+        }
+
+        block.appendChild(tools);
+        const content = block.querySelector(".edit-content");
+        if (content) {
+          content.addEventListener("dblclick", () => {
+            if (!block.classList.contains("is-editing")) startEditing(block);
+          });
+          content.addEventListener("keydown", (ev) => {
+            if (!block.classList.contains("is-editing")) return;
+            if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+              ev.preventDefault();
+              finishEditing(block, true);
+            } else if (ev.key === "Escape") {
+              ev.preventDefault();
+              finishEditing(block, true);
+            }
+          });
+        }
+      }
+
+      document.querySelectorAll("[data-editable]").forEach((block) => {
+        const id = block.getAttribute("data-editable");
+        if (id && canvasState.deleted && canvasState.deleted[id]) {
+          block.remove();
+          return;
+        }
+        if (id && canvasState.html && typeof canvasState.html[id] === "string") {
+          const content = block.querySelector(".edit-content");
+          if (content) content.innerHTML = canvasState.html[id];
+        }
+        attachBlockTools(block);
+      });
+      saveCanvas();
+
+      /* Lossless recursive live-DOM -> Markdown serializer (reflects all post-edit text & deletions) */
+      function isIgnored(node) {
+        if (!node || node.nodeType !== 1) return false;
+        const tag = node.tagName.toLowerCase();
+        if (tag === "script" || tag === "style" || tag === "footer" || tag === "nav") return true;
+        if (node.hasAttribute("data-editor-chrome")) return true;
+        if (node.classList && (
+          node.classList.contains("edit-tools") ||
+          node.classList.contains("controls-bar") ||
+          node.classList.contains("verdict-group") ||
+          node.classList.contains("grade-bar")
+        )) return true;
+        return false;
+      }
+
+      function normWs(s) {
+        return String(s || "").replace(/\u00a0/g, " ").replace(/[ \t]+/g, " ");
+      }
+
+      function serializeInline(node) {
+        if (!node) return "";
+        if (node.nodeType === 3) return normWs(node.nodeValue);
+        if (node.nodeType !== 1 || isIgnored(node)) return "";
+        const tag = node.tagName.toLowerCase();
+        if (tag === "br") return "\n";
+        if (tag === "input" || tag === "select" || tag === "textarea") return "";
+        if (tag === "code") {
+          const raw = (node.textContent || "").replace(/\s+/g, " ").trim();
+          return raw ? "`" + raw + "`" : "";
+        }
+        const inner = Array.from(node.childNodes).map(serializeInline).join("");
+        if (tag === "strong" || tag === "b") {
+          const t = inner.trim();
+          return t ? "**" + t + "**" : "";
+        }
+        if (tag === "em" || tag === "i") {
+          const e = inner.trim();
+          return e ? "*" + e + "*" : "";
+        }
+        if (tag === "a") {
+          const href = node.getAttribute("href") || "";
+          const lbl = inner.trim();
+          return (href && !href.startsWith("#")) ? "[" + (lbl || href) + "](" + href + ")" : lbl;
+        }
+        return inner;
+      }
+
+      function serializeTable(table) {
+        const rows = Array.from(table.querySelectorAll("tr"));
+        if (!rows.length) return "";
+        const matrix = rows.map((tr) =>
+          Array.from(tr.querySelectorAll("th, td")).map((cell) =>
+            serializeInline(cell).replace(/\s*\n\s*/g, " ").replace(/\|/g, "\\|").trim()
+          )
+        ).filter((r) => r.length > 0);
+        if (!matrix.length) return "";
+        const cols = Math.max(...matrix.map((r) => r.length));
+        const pad = (r) => {
+          const copy = r.slice();
+          while (copy.length < cols) copy.push("");
+          return "| " + copy.join(" | ") + " |";
+        };
+        const out = [pad(matrix[0]), "| " + new Array(cols).fill("---").join(" | ") + " |"];
+        for (let i = 1; i < matrix.length; i++) out.push(pad(matrix[i]));
+        return out.join("\n");
+      }
+
+      const BLOCK_TAGS = new Set([
+        "p", "div", "section", "article", "header", "aside", "main", "form",
+        "ul", "ol", "li", "table", "details", "blockquote", "pre", "h1", "h2", "h3", "h4"
+      ]);
+
+      function hasBlockChildren(el) {
+        return Array.from(el.children || []).some((c) => !isIgnored(c) && BLOCK_TAGS.has(c.tagName.toLowerCase()));
+      }
+
+      function serializeBlocks(container) {
+        const chunks = [];
+        let inlineBuf = [];
+        function flushInline() {
+          const text = inlineBuf.join("").replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").trim();
+          inlineBuf = [];
+          if (text) chunks.push(text);
+        }
+        Array.from(container.childNodes).forEach((child) => {
+          if (child.nodeType === 3) {
+            const t = normWs(child.nodeValue);
+            if (t.trim()) inlineBuf.push(t);
+            return;
+          }
+          if (child.nodeType !== 1 || isIgnored(child)) return;
+          const tag = child.tagName.toLowerCase();
+          if (tag === "input") {
+            if (child.type === "text" && (child.value || "").trim()) {
+              flushInline();
+              chunks.push("> **Uwaga:** " + child.value.trim());
+            }
+            return;
+          }
+          if (!BLOCK_TAGS.has(tag)) {
+            inlineBuf.push(serializeInline(child));
+            return;
+          }
+          flushInline();
+          const cls = child.classList;
+          if (tag === "h1") chunks.push("# " + serializeInline(child).replace(/\s+/g, " ").trim());
+          else if (tag === "h2") chunks.push("## " + serializeInline(child).replace(/\s+/g, " ").trim());
+          else if (tag === "h3") chunks.push("### " + serializeInline(child).replace(/\s+/g, " ").trim());
+          else if (tag === "h4") chunks.push("#### " + serializeInline(child).replace(/\s+/g, " ").trim());
+          else if (tag === "p") {
+            const pt = serializeInline(child).trim();
+            if (pt) chunks.push(pt);
+          } else if (tag === "pre") {
+            chunks.push("```\n" + (child.textContent || "").replace(/\n+$/, "") + "\n```");
+          } else if (tag === "blockquote") {
+            const bq = serializeBlocks(child).split("\n").map((l) => "> " + l).join("\n");
+            if (bq.trim()) chunks.push(bq);
+          } else if (tag === "table") {
+            const tbl = serializeTable(child);
+            if (tbl) chunks.push(tbl);
+          } else if (tag === "details") {
+            const sum = child.querySelector(":scope > summary");
+            const sumTxt = sum ? serializeInline(sum).trim() : "";
+            const rest = Array.from(child.children).filter((c) => c !== sum && !isIgnored(c)).map(serializeBlocks).filter(Boolean).join("\n\n");
+            chunks.push((sumTxt ? "#### " + sumTxt + "\n\n" : "") + rest);
+          } else if (cls && cls.contains("kpi-strip")) {
+            const kLines = Array.from(child.querySelectorAll(":scope > .kpi")).map((k) => {
+              const v = k.querySelector(".kpi-v");
+              const l = k.querySelector(".kpi-l");
+              return "- **" + (l ? serializeInline(l).trim() : "") + ":** `" + (v ? (v.textContent || "").trim() : "") + "`";
+            });
+            if (kLines.length) chunks.push(kLines.join("\n"));
+          } else if (cls && cls.contains("dec-opts")) {
+            const checked = child.querySelector('input[type="radio"]:checked');
+            const opts = Array.from(child.querySelectorAll("label.dec-opt")).map((lbl) => {
+              const inp = lbl.querySelector("input");
+              const mark = (inp && inp === checked) ? "[x]" : "[ ]";
+              return "- " + mark + " " + serializeInline(lbl).trim();
+            });
+            if (opts.length) chunks.push(opts.join("\n"));
+          } else if (tag === "ul" || tag === "ol") {
+            const ordered = tag === "ol";
+            const items = Array.from(child.children).filter((c) => c.tagName && c.tagName.toLowerCase() === "li" && !isIgnored(c)).map((li, idx) => {
+              const prefix = ordered ? (idx + 1) + ". " : "- ";
+              const liBody = hasBlockChildren(li) ? serializeBlocks(li).replace(/\n/g, "\n  ") : serializeInline(li).trim();
+              return prefix + liBody;
+            });
+            if (items.length) chunks.push(items.join("\n"));
+          } else {
+            const sub = hasBlockChildren(child) ? serializeBlocks(child) : serializeInline(child).trim();
+            if (sub) chunks.push(sub);
+          }
+        });
+        flushInline();
+        return chunks.filter(Boolean).join("\n\n");
+      }
+
+      function buildLiveMarkdown() {
+        document.querySelectorAll("[data-editable].is-editing").forEach((b) => finishEditing(b, true));
+        const main = document.querySelector("main.wrap") || document.body;
+        return serializeBlocks(main).replace(/\n{3,}/g, "\n\n").trim() + "\n";
+      }
+
+      async function copyToClipboard(text, successMsg) {
+        try {
+          await navigator.clipboard.writeText(text);
+          toast(successMsg);
+          return;
+        } catch {}
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand("copy"); } catch {}
+        ta.remove();
+        if (ok) {
+          toast(successMsg);
+          return;
+        }
+        const dialog = document.getElementById("markdown-dialog");
+        const field = dialog.querySelector("textarea");
+        field.value = text;
+        dialog.showModal();
+        field.focus();
+        field.select();
+      }
+
+      document.getElementById("copy-markdown").addEventListener("click", () => {
+        const liveMd = buildLiveMarkdown();
+        copyToClipboard(liveMd, "Skopiowano aktualny Markdown (po edycjach)");
+      });
+
+      const exportCleanBtn = document.getElementById("export-clean-html");
+      if (exportCleanBtn) {
+        exportCleanBtn.addEventListener("click", () => {
+          document.querySelectorAll("[data-editable].is-editing").forEach((b) => finishEditing(b, true));
+          const clone = document.documentElement.cloneNode(true);
+          clone.querySelectorAll("[data-editor-chrome], [data-editor-script]").forEach((n) => n.remove());
+          clone.querySelectorAll("[data-editable]").forEach((n) => {
+            n.removeAttribute("data-editable");
+            n.removeAttribute("data-no-delete");
+            n.classList.remove("is-editing");
+          });
+          clone.querySelectorAll("[contenteditable]").forEach((n) => n.removeAttribute("contenteditable"));
+          const topbarInner = clone.querySelector(".topbar-inner");
+          if (topbarInner) {
+            const right = document.createElement("div");
+            right.className = "topbar-right";
+            right.innerHTML =
+              '<div class="theme-group" role="group" aria-label="Motyw">' +
+              '<button type="button" class="theme-btn" data-theme="light">Jasny</button>' +
+              '<button type="button" class="theme-btn" data-theme="dark">Ciemny</button></div>';
+            topbarInner.appendChild(right);
+          }
+          const cleanScript = document.createElement("script");
+          cleanScript.textContent =
+            '(function(){var k="centrala_theme_v1",m=window.matchMedia?window.matchMedia("(prefers-color-scheme: dark)"):null;' +
+            'function s(){try{var v=localStorage.getItem(k);if(v==="dark"||v==="light")return v;}catch(_){}return null;}' +
+            'function t(){var v=s();return v||(m&&m.matches?"dark":"light");}' +
+            'function u(){var x=t();document.documentElement.setAttribute("data-theme",x);' +
+            'document.querySelectorAll(".theme-btn").forEach(function(b){b.classList.toggle("active",b.dataset.theme===x);});}' +
+            'u();if(m&&m.addEventListener)m.addEventListener("change",function(){if(!s())u();});' +
+            'document.querySelectorAll(".theme-btn").forEach(function(b){b.addEventListener("click",function(e){' +
+            'if(e.altKey){try{localStorage.removeItem(k);}catch(_){}}else{try{localStorage.setItem(k,b.dataset.theme);}catch(_){}}u();});});})();';
+          clone.querySelector("body").appendChild(cleanScript);
+
+          const slug = (document.title || "raport").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "raport";
+          const blob = new Blob(["<!DOCTYPE html>\n" + clone.outerHTML], { type: "text/html;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = slug + "-clean.html";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+      }
+
+      const resetBtn = document.getElementById("reset-canvas");
+      if (resetBtn) {
+        resetBtn.addEventListener("click", () => {
+          if (!window.confirm("Przywrócić wyjściowy draft i skasować lokalne poprawki?")) return;
+          try { localStorage.removeItem(CANVAS_KEY); } catch {}
+          window.location.reload();
+        });
       }
 
       {{SCRIPT_BODY}}

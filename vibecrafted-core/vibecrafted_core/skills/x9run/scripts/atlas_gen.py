@@ -3,8 +3,8 @@
 
 Subcommands:
   init-atlas    Write a starter atlas.json file.
-  render-atlas  Render a 100% offline 4-mineral-shade Extraction Atlas HTML (+ optional MD).
-  render-eval   Render a 100% offline 4-mineral-shade Blind Eval Grading Sheet HTML (+ optional MD).
+  render-atlas  Render a 100% offline Centrala Editable Canvas Extraction Atlas HTML (+ optional MD).
+  render-eval   Render a 100% offline Centrala Editable Canvas Blind Eval Grading Sheet HTML (+ optional MD).
   validate      Check zero external CDNs, zero raw LaTeX leaks, valid inline JS (`node --check`).
   deliver       Open HTML in browser (focused) + optionally send clickable path via x9say / x9bus.
 
@@ -323,7 +323,7 @@ def render_shell(
     shade_key: str,
     script_body: str,
     markdown: str = "",
-    template: pathlib.Path = EDITORIAL_BASE_TEMPLATE,
+    template: pathlib.Path = CENTRALA_BASE_TEMPLATE,
 ) -> str:
     shell = template.read_text(encoding="utf-8")
     tokens = {
@@ -526,13 +526,16 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
     ]
 
     kpis_html = "".join(
-        f'<div class="kpi"><div class="kpi-v">{html.escape(k["value"])}</div>'
-        f'<div class="kpi-l">{html.escape(k["label"])}</div></div>'
-        for k in (meta.get("kpis") or [])
+        f'<div class="kpi" data-editable="kpi-{idx}" data-no-delete><div class="edit-content">'
+        f'<div class="kpi-v">{html.escape(k["value"])}</div>'
+        f'<div class="kpi-l">{html.escape(k["label"])}</div></div></div>'
+        for idx, k in enumerate(meta.get("kpis") or [])
     )
     sections.append(
-        f'<section class="panel hero"><h1>{html.escape(meta["hero_heading"])}</h1>'
-        f"<p>{html.escape(meta['hero_lead'])}</p>"
+        f'<section class="panel hero">'
+        f'<div data-editable="hero-lead" data-no-delete><div class="edit-content">'
+        f"<h1>{html.escape(meta['hero_heading'])}</h1>"
+        f"<p>{html.escape(meta['hero_lead'])}</p></div></div>"
         + (f'<div class="kpi-strip">{kpis_html}</div>' if kpis_html else "")
         + "</section>"
     )
@@ -590,13 +593,14 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             md += ["", f"**Luka P0:** {routing['p0_alert']}"]
         md.append("")
         sections.append(
-            f'<section class="panel" id="routing">'
+            f'<section class="panel" id="routing" data-editable="routing-panel">'
+            f'<div class="edit-content">'
             f'<h2 class="sec-title">{html.escape(routing.get("title", "Routing AI"))}</h2>'
             f'<p class="sec-lead">{html.escape(routing.get("lead", ""))}</p>'
             f'<div class="table-wrap"><table><thead><tr>'
             "<th>Zadanie</th><th>Alias</th><th>Target &amp; Fallback</th><th>Lokalny</th><th>Zasada</th>"
             f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table></div>"
-            f"{contract_html}{p0_html}</section>"
+            f"{contract_html}{p0_html}</div></section>"
         )
 
     audit = data.get("engine_audit")
@@ -609,17 +613,18 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             f"<li>{html.escape(x)}</li>" for x in (audit.get("limits") or [])
         )
         v_box = (
-            f'<div class="verdict-strip"><strong>Werdykt:</strong> {html.escape(audit["verdict"])}</div>'
+            f'<div class="verdict-strip" data-editable="audit-verdict"><div class="edit-content"><strong>Werdykt:</strong> {html.escape(audit["verdict"])}</div></div>'
             if audit.get("verdict")
             else ""
         )
         sections.append(
             f'<section class="panel" id="engine-audit">'
+            f'<div data-editable="audit-head" data-no-delete><div class="edit-content">'
             f'<h2 class="sec-title">{html.escape(audit.get("title", "Ocena silnika"))}</h2>'
-            f'<p class="sec-lead">{html.escape(audit.get("lead", ""))}</p>'
+            f'<p class="sec-lead">{html.escape(audit.get("lead", ""))}</p></div></div>'
             f'<div class="audit-grid">'
-            f'<div class="audit-box good"><h3>{html.escape(audit.get("strengths_title", "Mocne strony"))}</h3><ul>{s_li}</ul></div>'
-            f'<div class="audit-box limit"><h3>{html.escape(audit.get("limits_title", "Limity"))}</h3><ul>{l_li}</ul></div>'
+            f'<div class="audit-box good" data-editable="audit-good"><div class="edit-content"><h3>{html.escape(audit.get("strengths_title", "Mocne strony"))}</h3><ul>{s_li}</ul></div></div>'
+            f'<div class="audit-box limit" data-editable="audit-limit"><div class="edit-content"><h3>{html.escape(audit.get("limits_title", "Limity"))}</h3><ul>{l_li}</ul></div></div>'
             f"</div>{v_box}</section>"
         )
         md += [f"## {audit.get('title', 'Ocena silnika')}", ""]
@@ -643,14 +648,17 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
                 f"<span>{html.escape(opt)}</span></label>"
                 for idx, opt in enumerate(d["options"])
             )
+            dec_id = html.escape(d["id"])
             dec_cards.append(
-                f'<div class="dec-card" data-dec-id="{html.escape(d["id"])}">'
-                f'<div class="dec-head"><span class="dec-badge">{html.escape(d["id"])}</span>'
+                f'<div class="dec-card" data-dec-id="{dec_id}" data-editable="dec-{dec_id}">'
+                f'<div class="edit-content">'
+                f'<div class="dec-head"><span class="dec-badge">{dec_id}</span>'
                 f"<h3>{html.escape(d['title'])}</h3></div>"
                 f'<p class="dec-q">{html.escape(d["question"])}</p>'
                 f'<div class="dec-rec"><strong>Stanowisko inżynierskie:</strong> {html.escape(d["recommendation"])}</div>'
+                f"</div>"
                 f'<div class="dec-opts">{opts_html}</div>'
-                f'<input type="text" class="note-input" data-dec-note="{html.escape(d["id"])}" '
+                f'<input type="text" class="note-input" data-dec-note="{dec_id}" '
                 'placeholder="Opcjonalna uwaga..." /></div>'
             )
             md.append(
@@ -660,7 +668,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         sections.append(
             f'<section id="decisions" aria-label="Formularz decyzji"><div class="panel" style="margin-bottom:14px">'
             f'<h2 class="sec-title">Decyzje ({len(decisions)})</h2>'
-            f'<p class="sec-lead" style="margin:0">Aby przekazać wybory, użyj „Kopiuj decyzje i uwagi”. „Copy as markdown” kopiuje sam plan bez zaznaczeń i uwag.</p>'
+            f'<p class="sec-lead" style="margin:0">Kliknij ✎ na dowolnym polu, aby przeedytować treść. „Copy as markdown · po edycji” kopiuje aktualny dokument po wszystkich edycjach, a „Kopiuj decyzje i uwagi” eksportuje wybrane opcje.</p>'
             f'</div><form class="dec-grid" aria-label="Decyzje">{"".join(dec_cards)}</form></section>'
         )
 
@@ -688,22 +696,22 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         )
         band_cards.append(
             f'<article class="band-card" id="{bid}" data-band-id="{bid}">'
-            f'<header class="band-head"><div class="band-head-left"><div class="band-meta-row">'
+            f'<header class="band-head"><div class="band-head-left" data-editable="band-head-{bid}" data-no-delete><div class="edit-content"><div class="band-meta-row">'
             f'<span class="wave-pill">{html.escape(b["wave"])}</span>'
             f'<span class="slots-pill">Sloty: {html.escape(b["slots_rec"])}</span>'
             f'<span class="bugs-pill">{bugs_count} bugów/luk</span></div>'
-            f"<h2>{html.escape(b['title'])}</h2>{route_html}</div>"
+            f"<h2>{html.escape(b['title'])}</h2>{route_html}</div></div>"
             f'<div class="verdict-group" role="group">'
             f'<button type="button" class="v-btn active" data-band="{bid}" data-v="approve">Zatwierdzam</button>'
             f'<button type="button" class="v-btn" data-band="{bid}" data-v="adjust">Z poprawką</button>'
             f'<button type="button" class="v-btn" data-band="{bid}" data-v="defer">Na później</button>'
             f"</div></header>"
-            f'<p class="band-summary">{html.escape(b["summary"])}</p>'
+            f'<div class="band-summary" data-editable="band-sum-{bid}"><div class="edit-content"><p style="margin:0">{html.escape(b["summary"])}</p></div></div>'
             f'<div class="band-cols">'
-            f'<div class="col-box keep-box"><div class="col-title">Bierzemy / Przebudowa</div><ul>{keeps}</ul></div>'
+            f'<div class="col-box keep-box" data-editable="band-keep-{bid}"><div class="edit-content"><div class="col-title">Bierzemy / Przebudowa</div><ul>{keeps}</ul></div></div>'
             f'<div class="col-box right-stack">'
-            f'<div class="sub-box drop-box"><div class="col-title">Świadomie tniemy (OUT)</div><ul>{drops}</ul></div>'
-            f'<div class="sub-box cuts-box"><div class="col-title">Atomowe Cuty (Profesor → x9eval)</div><ol>{cuts}</ol></div>'
+            f'<div class="sub-box drop-box" data-editable="band-drop-{bid}"><div class="edit-content"><div class="col-title">Świadomie tniemy (OUT)</div><ul>{drops}</ul></div></div>'
+            f'<div class="sub-box cuts-box" data-editable="band-cuts-{bid}"><div class="edit-content"><div class="col-title">Atomowe Cuty (Profesor → x9eval)</div><ol>{cuts}</ol></div></div>'
             f"</div></div>{bugs_html}"
             f'<div class="band-foot"><input type="text" class="note-input" data-band-note="{bid}" '
             f'placeholder="Uwaga do {bid.upper()}..." /></div></article>'
@@ -960,32 +968,33 @@ def build_eval(data: dict[str, Any]) -> tuple[str, str]:
         qnav.append(
             f'<a href="#case-{html.escape(cid)}" class="qnav-chip" data-qnav="{html.escape(cid)}">{html.escape(cid)}</a>'
         )
+        ecid = html.escape(cid)
         cards.append(
-            f'<article class="case-card" id="case-{html.escape(cid)}" data-id="{html.escape(cid)}" '
+            f'<article class="case-card" id="case-{ecid}" data-id="{ecid}" '
             f'data-track="{html.escape(cat)}" data-subfive="{1 if subfive else 0}" data-search="{search_blob}">'
-            f'<header class="case-head"><div class="case-id-group">'
-            f'<span class="case-id">{html.escape(cid)}</span>'
+            f'<header class="case-head"><div class="case-id-group" data-editable="eval-head-{ecid}" data-no-delete><div class="edit-content" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">'
+            f'<span class="case-id">{ecid}</span>'
             f'<span class="track-badge">Track {html.escape(cat)}</span>'
-            f'<h3 class="case-title">{html.escape(c["name"])}</h3>{tags_html}</div>'
+            f'<h3 class="case-title">{html.escape(c["name"])}</h3>{tags_html}</div></div>'
             f'<div class="grade-bar" role="group">'
-            f'<button type="button" class="grade-btn" data-grade="pass" data-case="{html.escape(cid)}">Zdał</button>'
-            f'<button type="button" class="grade-btn" data-grade="warn" data-case="{html.escape(cid)}">Z zastrzeżeniem</button>'
-            f'<button type="button" class="grade-btn" data-grade="fail" data-case="{html.escape(cid)}">Oblał</button>'
+            f'<button type="button" class="grade-btn" data-grade="pass" data-case="{ecid}">Zdał</button>'
+            f'<button type="button" class="grade-btn" data-grade="warn" data-case="{ecid}">Z zastrzeżeniem</button>'
+            f'<button type="button" class="grade-btn" data-grade="fail" data-case="{ecid}">Oblał</button>'
             f"</div></header>"
             f'<div class="case-grid"><aside class="rubric-col">'
-            f'<div class="block-label">Pytanie</div><div class="query-box">{html.escape(c["query"])}</div>'
-            f'<div class="block-label">Rubryka</div><div class="rubric-box">'
+            f'<div class="block-label">Pytanie</div><div class="query-box" data-editable="eval-query-{ecid}"><div class="edit-content">{html.escape(c["query"])}</div></div>'
+            f'<div class="block-label">Rubryka</div><div class="rubric-box" data-editable="eval-rubric-{ecid}"><div class="edit-content">'
             f'<div class="rubric-sub">expected_focus</div><ul class="focus-list">{focus_li}</ul>'
             f'<div class="rubric-sub">required_warnings</div><div class="warn-row">{warn_chips}</div>'
             f'<div class="rubric-sub">judge_notes</div><p class="judge-note">{html.escape(c.get("judge_notes") or "—")}</p>'
-            f"</div>{mv_html}"
-            f'<label class="block-label" for="note-{html.escape(cid)}">Notatka oceniającego</label>'
-            f'<input type="text" class="note-input vet-note" id="note-{html.escape(cid)}" '
-            f'data-note-for="{html.escape(cid)}" placeholder="Krótka uwaga..." /></aside>'
+            f"</div></div>{mv_html}"
+            f'<label class="block-label" for="note-{ecid}">Notatka oceniającego</label>'
+            f'<input type="text" class="note-input vet-note" id="note-{ecid}" '
+            f'data-note-for="{ecid}" placeholder="Krótka uwaga..." /></aside>'
             f'<section class="answer-col"><div class="answer-meta">'
             f'<span class="block-label" style="margin:0">Odpowiedź verbatim</span>'
             f'<span class="meta-pill">{html.escape(meta["model"])} · {len(str(c["answer"]))} znaków</span></div>'
-            f'<div class="answer-body">{ans_html}</div></section></div></article>'
+            f'<div class="answer-body" data-editable="eval-ans-{ecid}"><div class="edit-content">{ans_html}</div></div></section></div></article>'
         )
 
         md.append(f"### {cid} · {c['name']}")
@@ -998,9 +1007,9 @@ def build_eval(data: dict[str, Any]) -> tuple[str, str]:
     caveats_html = ""
     if meta.get("caveats"):
         caveats_html = (
-            '<div class="honesty-banner"><strong>Nota metodologiczna i self-audit:</strong><ul>'
+            '<div class="honesty-banner" data-editable="eval-caveats"><div class="edit-content"><strong>Nota metodologiczna i self-audit:</strong><ul>'
             + "".join(f"<li>{html.escape(x)}</li>" for x in meta["caveats"])
-            + "</ul></div>"
+            + "</ul></div></div>"
         )
 
     cat_pills = "".join(
@@ -1013,9 +1022,9 @@ def build_eval(data: dict[str, Any]) -> tuple[str, str]:
         else ""
     )
     main_html = (
-        f'<section class="panel hero"><div class="hero-top"><div>'
+        f'<section class="panel hero"><div class="hero-top"><div data-editable="eval-hero" data-no-delete><div class="edit-content">'
         f"<h1>{html.escape(meta['title'])}</h1>"
-        f"<p>{html.escape(meta['subtitle'])}</p></div>"
+        f"<p>{html.escape(meta['subtitle'])}</p></div></div>"
         f'<div class="score-strip">'
         f'<div class="score-cell pass"><div class="score-num" id="cnt-pass">0</div><div class="score-lbl">Zdał</div></div>'
         f'<div class="score-cell warn"><div class="score-num" id="cnt-warn">0</div><div class="score-lbl">Z zastrzeżeniem</div></div>'
@@ -1120,6 +1129,7 @@ def build_eval(data: dict[str, Any]) -> tuple[str, str]:
       refreshUI();
     """
 
+    markdown_doc = "\n".join(md) + "\n"
     html_doc = render_shell(
         title=meta["title"],
         topbar_title=meta["title"],
@@ -1131,8 +1141,10 @@ def build_eval(data: dict[str, Any]) -> tuple[str, str]:
         extra_css=EVAL_EXTRA_CSS,
         shade_key=f"{storage_key}_shade",
         script_body=script_body,
+        markdown=markdown_doc,
+        template=CENTRALA_BASE_TEMPLATE,
     )
-    return html_doc, "\n".join(md) + "\n"
+    return html_doc, markdown_doc
 
 
 # ---------------------------------------------------------------------------

@@ -20,13 +20,13 @@ metadata:
 
 > **Invocation for `x9run` (Meta / Multi-Stage Fleet Orchestration skill)**
 >
-> | Path            | Literal                                                                      | Notes                                                                                                 |
-> | --------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-> | Interactive     | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                            | Current agent acts as Conductor / Integrator. Never invent a fake `vibecrafted x9run <agent>` worker. |
-> | Wave Launcher   | `x9run wave [SELECTION] [--auto-reroute] --file <plan.md> --manifest <json>` | TOML fleets gated by live + historical telemetry (`x3`/`x6`/`x9`/`x12`/`xai`/tiers).                  |
-> | Telemetry Route | `x9run route --tier <tier> [--json]`                                         | Also `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py route <selection>` (telemetry rank & gate).  |
-> | HTML Engine     | `x9run atlas <init-atlas\|render-atlas\|render-eval\|validate\|deliver>`     | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. 0 CDN; Atlas=Centrala, eval=Mineral.   |
-> | Wave Ops        | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`            | `route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                     |
+> | Path            | Literal                                                                      | Notes                                                                                                          |
+> | --------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+> | Interactive     | `/x9run` (load `~/.agents/skills/x9run/SKILL.md`)                            | Current agent acts as Conductor / Integrator. Never invent a fake `vibecrafted x9run <agent>` worker.          |
+> | Wave Launcher   | `x9run wave [SELECTION] [--auto-reroute] --file <plan.md> --manifest <json>` | TOML fleets gated by live + historical telemetry (`x3`/`x6`/`x9`/`x12`/`xai`/tiers).                           |
+> | Telemetry Route | `x9run route --tier <tier> [--json]`                                         | Also `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py route <selection>` (telemetry rank & gate).           |
+> | HTML Engine     | `x9run atlas <init-atlas\|render-atlas\|render-eval\|validate\|deliver>`     | Also `uv run ~/.agents/skills/x9run/scripts/atlas_gen.py ...`. 0 CDN; Centrala Editable Canvas (Atlas + Eval). |
+> | Wave Ops        | `uv run ~/.agents/skills/x9run/scripts/x9run_ops.py <subcommand>`            | `route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`.                              |
 >
 > Classic fixed 3×3 9-model waves & Blind Domain Evals live in `/x9eval`. Reference: [Delegation Matrix](../DELEGATION_MATRIX.md).
 

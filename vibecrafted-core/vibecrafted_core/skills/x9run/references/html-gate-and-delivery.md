@@ -1,9 +1,11 @@
 # Stage 1.5 HTML Gate: Design System, Simplification Law & Delivery Contract
 
-`render-atlas` defaults to the offline Centrala shell: compact monochrome square
-cards, red accents, Geist/system fallbacks, persisted light/dark choice, separate
-**Copy as markdown** and **Kopiuj decyzje** controls. The legacy Mineral Editorial
-shell remains the compatibility surface for `render-eval`.
+`render-atlas` and `render-eval` both render on the offline **Centrala Editable Canvas**
+shell: compact monochrome square cards (`#ffffff` / `#050505` + `#ff0000` accents),
+`Geist` / `Geist Mono` / `Departure Mono` system fallbacks, automatic OS `prefers-color-scheme`
+light/dark detection persisted via shared `centrala_theme_v1`, inline `[data-editable]` field
+edit/save/delete buttons (`✎` / `✓` / `×`), live post-edit **Copy as markdown · po edycji**,
+**Pobierz czysty HTML**, and **Kopiuj decyzje** / **Kopiuj werdykt** controls.
 
 ## 1. Zero-CDN 100% Offline Editorial Law
 

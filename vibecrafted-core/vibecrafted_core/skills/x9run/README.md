@@ -1,6 +1,6 @@
 # x9run — Config-Driven Multi-Wave & HTML-Gated Pipeline Skill
 
-`x9run` orchestrates TOML-configured divergent fleet waves (`x9run wave`), an offline Centrala Decision Atlas plus Mineral Editorial Grading Sheet engine (`x9run atlas`), and W0–W4 wave operations (`scripts/x9run_ops.py`) with one Designated Integrator under `COMPILE_EMBARGO`.
+`x9run` orchestrates TOML-configured divergent fleet waves (`x9run wave`), an offline Centrala Editable Canvas Decision Atlas & Eval Grading Sheet engine (`x9run atlas`), and W0–W4 wave operations (`scripts/x9run_ops.py`) with one Designated Integrator under `COMPILE_EMBARGO`.
 
 For the classic fixed 3×3 (`3x Claude + 3x Codex + 3x AGY`) wave launcher and Blind Domain / Multi-Tier Routing Evals, use `/x9eval`.
 
@@ -76,7 +76,7 @@ uv run ~/.agents/skills/x9run/scripts/x9run_ops.py cleanup-wave --repo <repo> --
 - `scripts/x9run_wave.py` — TOML wave launcher (`x9run wave`).
 - `scripts/x9run_ops.py` — Integrator & worker ops CLI (`route`, `preflight`, `watch-inbox`, `warn-worker`, `audit-wave`, `cleanup-wave`).
 - `scripts/atlas_gen.py` — Shared stdlib-only offline HTML engine (`x9run atlas`, also backing `/x9eval` `render-eval`).
-- `templates/` — 4-mineral-shade editorial HTML base template and JSON schemas.
+- `templates/` — Centrala Editable Canvas HTML base template (`atlas-centrala.base.html`) and JSON schemas.
 - `references/` — Deep protocols for Phase 0.5 HTML Gate, Conceptual Specs & Warm Professor Resume, 2-Wave Atomic Cuts, Blind Eval Grading, `COMPILE_EMBARGO`, Megaphone Steering, and Outsourced Integration.
 - `examples/` & `tests/` — Worked examples and full test coverage.
 
