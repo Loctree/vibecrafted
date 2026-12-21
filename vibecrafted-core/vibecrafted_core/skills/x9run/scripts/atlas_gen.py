@@ -338,12 +338,11 @@ def render_shell(
         "{{MAIN_HTML}}": main_html,
         "{{FOOTER_LEFT}}": footer_left,
         "{{EXTRA_CSS}}": extra_css,
-        "{{SHADE_KEY_JSON}}": json.dumps(shade_key),
+        "{{SHADE_KEY_JSON}}": json.dumps(shade_key).replace("<", "\\u003c"),
         "{{SCRIPT_BODY}}": script_body,
     }
-    for key, val in tokens.items():
-        shell = shell.replace(key, val, 1)
-    return shell
+    placeholders = re.compile("|".join(map(re.escape, tokens)))
+    return placeholders.sub(lambda match: tokens[match[0]], shell)
 
 
 def _html_chrome_style(html_text: str) -> str:
@@ -492,6 +491,7 @@ ATLAS_EXTRA_CSS = """
     .forensics-fold summary { cursor: pointer; font-weight: 600; color: var(--terra); padding: 4px 0; }
     .forensics-fold ul { margin: 6px 0 0 18px; padding: 0; }
     .band-foot { padding: 0 18px 15px; }
+    #routing .verdict-strip ul { margin: 6px 0 0 18px; padding: 0; }
 """
 
 
@@ -525,14 +525,43 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         "",
     ]
 
+    def editable(
+        block_id: str,
+        content: str,
+        start: int,
+        *,
+        css_class: str = "",
+        no_delete: bool = False,
+        prefix: str = "",
+        section_id: str = "",
+    ) -> str:
+        # JS slices UTF-16 strings, including when a line contains non-BMP characters.
+        def md_offset(lines: list[str]) -> int:
+            return len("\n".join([*lines, ""]).encode("utf-16-le")) // 2
+
+        tag = "section" if section_id else "div"
+        section_attr = f' id="{section_id}"' if section_id else ""
+        return (
+            f'<{tag}{section_attr} class="{css_class}" data-editable="{html.escape(block_id)}" '
+            f'data-md-start="{md_offset(md[:start])}" data-md-end="{md_offset(md)}"'
+            + (f' data-md-prefix="{html.escape(prefix)}"' if prefix else "")
+            + (" data-no-delete" if no_delete else "")
+            + f'><div class="edit-content">{content}</div></{tag}>'
+        )
+
     kpis_html = "".join(
         f'<div class="kpi"><div class="kpi-v">{html.escape(k["value"])}</div>'
         f'<div class="kpi-l">{html.escape(k["label"])}</div></div>'
         for k in (meta.get("kpis") or [])
     )
+    hero = editable(
+        "hero-prose",
+        f"<h1>{html.escape(meta['hero_heading'])}</h1><p>{html.escape(meta['hero_lead'])}</p>",
+        len(md) - 2,
+        no_delete=True,
+    )
     sections.append(
-        f'<section class="panel hero"><h1>{html.escape(meta["hero_heading"])}</h1>'
-        f"<p>{html.escape(meta['hero_lead'])}</p>"
+        f'<section class="panel hero">{hero}'
         + (f'<div class="kpi-strip">{kpis_html}</div>' if kpis_html else "")
         + "</section>"
     )
@@ -542,6 +571,11 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         nav_links.append('<a class="nav-a" href="#routing">Routing AI</a>')
         rows_html = []
         md += [f"## {routing.get('title', 'Routing AI')}", ""]
+        routing_prose = editable(
+            "routing-prose",
+            f'<p class="sec-lead">{html.escape(routing.get("lead", ""))}</p>',
+            len(md),
+        )
         md.append("| Zadanie | Alias | Target / Fallback | Lokalny | Zasada |")
         md.append("|---|---|---|---|---|")
         for r in routing["rows"]:
@@ -569,6 +603,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
                 + (f" (fallback `{r['fallback']}`)" if r.get("fallback") else "")
                 + f" | {r['local']} | {r['policy']} |"
             )
+        details_start = len(md)
         contract_html = ""
         if routing.get("contract_points"):
             pts = "".join(
@@ -576,7 +611,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             )
             contract_html = (
                 '<div class="verdict-strip"><strong>Kontrakt klienta:</strong>'
-                f'<ul style="margin:6px 0 0 18px;padding:0">{pts}</ul></div>'
+                f"<ul>{pts}</ul></div>"
             )
             md += ["", "**Kontrakt klienta:**"] + [
                 f"- {p}" for p in routing["contract_points"]
@@ -588,15 +623,20 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         )
         if routing.get("p0_alert"):
             md += ["", f"**Luka P0:** {routing['p0_alert']}"]
+        details = (
+            editable("routing-details", contract_html + p0_html, details_start)
+            if contract_html or p0_html
+            else ""
+        )
         md.append("")
         sections.append(
             f'<section class="panel" id="routing">'
             f'<h2 class="sec-title">{html.escape(routing.get("title", "Routing AI"))}</h2>'
-            f'<p class="sec-lead">{html.escape(routing.get("lead", ""))}</p>'
+            f"{routing_prose}"
             f'<div class="table-wrap"><table><thead><tr>'
             "<th>Zadanie</th><th>Alias</th><th>Target &amp; Fallback</th><th>Lokalny</th><th>Zasada</th>"
             f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table></div>"
-            f"{contract_html}{p0_html}</section>"
+            f"{details}</section>"
         )
 
     audit = data.get("engine_audit")
@@ -613,21 +653,26 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             if audit.get("verdict")
             else ""
         )
-        sections.append(
-            f'<section class="panel" id="engine-audit">'
-            f'<h2 class="sec-title">{html.escape(audit.get("title", "Ocena silnika"))}</h2>'
-            f'<p class="sec-lead">{html.escape(audit.get("lead", ""))}</p>'
-            f'<div class="audit-grid">'
-            f'<div class="audit-box good"><h3>{html.escape(audit.get("strengths_title", "Mocne strony"))}</h3><ul>{s_li}</ul></div>'
-            f'<div class="audit-box limit"><h3>{html.escape(audit.get("limits_title", "Limity"))}</h3><ul>{l_li}</ul></div>'
-            f"</div>{v_box}</section>"
-        )
+        audit_start = len(md)
         md += [f"## {audit.get('title', 'Ocena silnika')}", ""]
         md += [f"- **Mocne strony:** {'; '.join(audit.get('strengths') or [])}"]
         md += [f"- **Limity:** {'; '.join(audit.get('limits') or [])}"]
         if audit.get("verdict"):
             md += [f"- **Werdykt:** {audit['verdict']}"]
         md.append("")
+        audit_prose = editable(
+            "engine-audit",
+            f'<h2 class="sec-title">{html.escape(audit.get("title", "Ocena silnika"))}</h2>'
+            f'<p class="sec-lead">{html.escape(audit.get("lead", ""))}</p>'
+            f'<div class="audit-grid">'
+            f'<div class="audit-box good"><h3>{html.escape(audit.get("strengths_title", "Mocne strony"))}</h3><ul>{s_li}</ul></div>'
+            f'<div class="audit-box limit"><h3>{html.escape(audit.get("limits_title", "Limity"))}</h3><ul>{l_li}</ul></div>'
+            f"</div>{v_box}",
+            audit_start,
+            css_class="panel",
+            section_id="engine-audit",
+        )
+        sections.append(audit_prose)
 
     decisions = data.get("decisions") or []
     if decisions:
@@ -637,6 +682,20 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         dec_cards = []
         md += ["## Decyzje", ""]
         for d in decisions:
+            prose_start = len(md)
+            identity = f"- **{d['id']} — {d['title']}:** "
+            md.append(
+                f"{identity}{d['question']} (*Rekomendacja:* {d['recommendation']})"
+            )
+            prose = editable(
+                f"dec-prose-{d['id']}",
+                f'<p class="dec-q">{html.escape(d["question"])}</p>'
+                f'<div class="dec-rec"><strong>Stanowisko inżynierskie:</strong> {html.escape(d["recommendation"])}</div>',
+                prose_start,
+                css_class="dec-prose",
+                no_delete=True,
+                prefix=identity,
+            )
             opts_html = "".join(
                 f'<label class="dec-opt"><input type="radio" name="dec-{html.escape(d["id"])}" '
                 f'value="{html.escape(opt)}" {"checked" if idx == 0 else ""} />'
@@ -647,14 +706,10 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
                 f'<div class="dec-card" data-dec-id="{html.escape(d["id"])}">'
                 f'<div class="dec-head"><span class="dec-badge">{html.escape(d["id"])}</span>'
                 f"<h3>{html.escape(d['title'])}</h3></div>"
-                f'<p class="dec-q">{html.escape(d["question"])}</p>'
-                f'<div class="dec-rec"><strong>Stanowisko inżynierskie:</strong> {html.escape(d["recommendation"])}</div>'
+                f"{prose}"
                 f'<div class="dec-opts">{opts_html}</div>'
                 f'<input type="text" class="note-input" data-dec-note="{html.escape(d["id"])}" '
                 'placeholder="Opcjonalna uwaga..." /></div>'
-            )
-            md.append(
-                f"- **{d['id']} — {d['title']}:** {d['question']} (*Rekomendacja:* {d['recommendation']})"
             )
         md.append("")
         sections.append(
@@ -669,9 +724,52 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
     md += ["## Plan Bandów", ""]
     for b in bands:
         bid = html.escape(b["id"])
-        keeps = "".join(f"<li>{html.escape(x)}</li>" for x in b["keep_redesign"])
-        drops = "".join(f"<li>{html.escape(x)}</li>" for x in b["drop"])
-        cuts = "".join(f"<li>{html.escape(x)}</li>" for x in b["cuts"])
+        md += [
+            f"### {b['title']}",
+            f"- **Fala / Sloty:** {b['wave']} · `{b['slots_rec']}`",
+        ]
+        summary_start = len(md)
+        summary_prefix = "- **Cel:** "
+        md.append(summary_prefix + b["summary"])
+        summary = editable(
+            f"band-summary-{b['id']}",
+            f'<p class="band-summary">{html.escape(b["summary"])}</p>',
+            summary_start,
+            prefix=summary_prefix,
+        )
+        boxes = []
+        for kind, field, label, md_label, tag, css in (
+            (
+                "keep",
+                "keep_redesign",
+                "Bierzemy / Przebudowa",
+                "Bierzemy / Przebudowa",
+                "ul",
+                "col-box",
+            ),
+            ("drop", "drop", "Świadomie tniemy (OUT)", "Tniemy (OUT)", "ul", "sub-box"),
+            (
+                "cuts",
+                "cuts",
+                "Atomowe Cuty (Profesor → x9eval)",
+                "Atomowe Cuty",
+                "ol",
+                "sub-box",
+            ),
+        ):
+            start = len(md)
+            md += [f"- **{md_label}:**"] + [f"  - {x}" for x in b[field]]
+            items = "".join(f"<li>{html.escape(x)}</li>" for x in b[field])
+            boxes.append(
+                editable(
+                    f"band-{kind}-{b['id']}",
+                    f'<div class="col-title">{label}</div><{tag}>{items}</{tag}>',
+                    start,
+                    css_class=f"{css} {kind}-box",
+                )
+            )
+        keep_box, drop_box, cuts_box = boxes
+        md.append("")
         bugs_preview = b.get("bugs_preview") or []
         bugs_count = b.get("bugs_count", len(bugs_preview))
         bugs_html = ""
@@ -698,35 +796,25 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             f'<button type="button" class="v-btn" data-band="{bid}" data-v="adjust">Z poprawką</button>'
             f'<button type="button" class="v-btn" data-band="{bid}" data-v="defer">Na później</button>'
             f"</div></header>"
-            f'<p class="band-summary">{html.escape(b["summary"])}</p>'
-            f'<div class="band-cols">'
-            f'<div class="col-box keep-box"><div class="col-title">Bierzemy / Przebudowa</div><ul>{keeps}</ul></div>'
-            f'<div class="col-box right-stack">'
-            f'<div class="sub-box drop-box"><div class="col-title">Świadomie tniemy (OUT)</div><ul>{drops}</ul></div>'
-            f'<div class="sub-box cuts-box"><div class="col-title">Atomowe Cuty (Profesor → x9eval)</div><ol>{cuts}</ol></div>'
+            f'{summary}<div class="band-cols">{keep_box}'
+            f'<div class="col-box right-stack">{drop_box}{cuts_box}'
             f"</div></div>{bugs_html}"
             f'<div class="band-foot"><input type="text" class="note-input" data-band-note="{bid}" '
             f'placeholder="Uwaga do {bid.upper()}..." /></div></article>'
         )
-        md += [
-            f"### {b['title']}",
-            f"- **Fala / Sloty:** {b['wave']} · `{b['slots_rec']}`",
-            f"- **Cel:** {b['summary']}",
-        ]
-        md += ["- **Bierzemy / Przebudowa:**"] + [
-            f"  - {x}" for x in b["keep_redesign"]
-        ]
-        md += ["- **Tniemy (OUT):**"] + [f"  - {x}" for x in b["drop"]]
-        md += ["- **Atomowe Cuty:**"] + [f"  - {x}" for x in b["cuts"]] + [""]
 
     sections.append(f'<section id="bands">{"".join(band_cards)}</section>')
 
     storage_key = meta.get("storage_key") or "vc_extract_atlas_state_v1"
+    state_key_js = json.dumps(storage_key).replace("<", "\\u003c")
+    title_js = json.dumps(meta["title"]).replace("<", "\\u003c")
     script_body = f"""
-      const STATE_KEY = {json.dumps(storage_key)};
+      const STATE_KEY = {state_key_js};
       let state = {{ bands: {{}}, bandNotes: {{}}, decs: {{}}, decNotes: {{}} }};
       try {{ state = Object.assign(state, JSON.parse(localStorage.getItem(STATE_KEY) || "{{}}")); }} catch (e) {{}}
-      function save() {{ localStorage.setItem(STATE_KEY, JSON.stringify(state)); }}
+      function save() {{
+        try {{ localStorage.setItem(STATE_KEY, JSON.stringify(state)); }} catch {{}}
+      }}
 
       function applyBands() {{
         document.querySelectorAll(".band-card").forEach((card) => {{
@@ -758,7 +846,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
       }});
       document.getElementById("copy-export").addEventListener("click", async () => {{
         const labels = {{ approve: "ZATWIERDZAM", adjust: "Z POPRAWKĄ", defer: "NA PÓŹNIEJ" }};
-        const out = ["# Decyzje — " + {json.dumps(meta["title"])}, ""];
+        const out = ["# Decyzje — " + {title_js}, ""];
         const decs = document.querySelectorAll(".dec-card");
         if (decs.length) {{
           out.push("## Decyzje kluczowe");
