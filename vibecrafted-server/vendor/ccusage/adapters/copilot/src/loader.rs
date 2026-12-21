@@ -39,8 +39,8 @@ pub fn parse_copilot_file(path: &Path) -> Result<CopilotCachedFile> {
 }
 
 /// Reconciles cached Copilot OTel and session-state files identically to [`load_entries`].
-pub fn finalize_copilot_files(
-    files: &[CopilotCachedFile],
+pub fn finalize_copilot_files<T: std::borrow::Borrow<CopilotCachedFile>>(
+    files: &[T],
     shared: &crate::cli::SharedArgs,
     pricing: &crate::PricingMap,
 ) -> Result<Vec<LoadedEntry>> {
@@ -48,6 +48,7 @@ pub fn finalize_copilot_files(
     let mut session_state_entries = Vec::new();
     let mut credit_snapshots = Vec::new();
     for file in files {
+        let file = file.borrow();
         match file.kind {
             CopilotSourceKind::Otel => otel_entries.extend(file.entries.iter().cloned()),
             CopilotSourceKind::SessionState => {

@@ -57,8 +57,8 @@ pub fn parse_kimi_file(path: &Path) -> Result<KimiCachedFile> {
 }
 
 /// Deduplicates, prices, and sorts cached Kimi files identically to [`load_entries`].
-pub fn finalize_kimi_files(
-    files: &[KimiCachedFile],
+pub fn finalize_kimi_files<T: std::borrow::Borrow<KimiCachedFile>>(
+    files: &[T],
     shared: &SharedArgs,
     pricing: &PricingMap,
 ) -> Result<Vec<LoadedEntry>> {
@@ -66,7 +66,7 @@ pub fn finalize_kimi_files(
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for file in files {
-        for entry in &file.entries {
+        for entry in &file.borrow().entries {
             let key = kimi_entry_key(entry);
             if seen.insert(key) {
                 entries.push(kimi_entry_to_loaded(

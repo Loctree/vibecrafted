@@ -20,7 +20,9 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Datelike, Days, SecondsFormat, Utc};
 use control_core::ControlPlane;
-use control_core::usage_ccusage_cache::{CACHE_FILE_NAME, clear_in_memory_cache};
+use control_core::usage_ccusage_cache::{
+    CACHE_DIR_NAME, clear_in_memory_cache, path_cache_key, shard_file_name, shard_index,
+};
 use serde_json::{Value, json};
 
 use ccusage_env::{point_provider_stores_at, private_dir};
@@ -199,8 +201,13 @@ fn codex_usage(path: &Path, at: DateTime<Utc>, last: [u64; 3], total: [u64; 3]) 
     );
 }
 
-fn cache_path(home: &Path, agent: &str) -> PathBuf {
-    home.join("telemetry").join(agent).join(CACHE_FILE_NAME)
+fn cache_dir(home: &Path, agent: &str) -> PathBuf {
+    home.join("telemetry").join(agent).join(CACHE_DIR_NAME)
+}
+
+fn cache_shard_path(home: &Path, agent: &str, source_file: &Path) -> PathBuf {
+    let key = path_cache_key(source_file);
+    cache_dir(home, agent).join(shard_file_name(shard_index(&key)))
 }
 
 fn projected(home: &Path, agent: &str, session: &str) -> Value {
@@ -320,7 +327,7 @@ fn an_old_file_is_cached_and_re_parsed_when_appended() {
 
     collect(&home);
     assert_tokens(&home, "claude", session, [10, 20, 30, 40], "cached");
-    assert!(cache_path(&home, "claude").is_file());
+    assert!(cache_shard_path(&home, "claude", &file).is_file());
 
     // Even if mtime is reset to 5 days ago, size and ctime change so the
     // per-file cache picks up the late append immediately.
@@ -332,7 +339,7 @@ fn an_old_file_is_cached_and_re_parsed_when_appended() {
     collect(&home);
     assert_tokens(&home, "claude", session, [1010, 20, 30, 40], "appended");
 
-    fs::remove_file(cache_path(&home, "claude")).expect("drop cache");
+    fs::remove_dir_all(cache_dir(&home, "claude")).expect("drop cache");
     clear_in_memory_cache(&home);
     collect(&home);
     assert_tokens(&home, "claude", session, [1010, 20, 30, 40], "rebuilt");
@@ -382,8 +389,8 @@ fn a_damaged_cache_file_is_rebuilt_not_added_to() {
     );
     age_file(&file, 60);
     collect(&home);
-    let path = cache_path(&home, "claude");
-    assert!(path.is_file(), "cache file should be written for aged file");
+    let path = cache_shard_path(&home, "claude", &file);
+    assert!(path.is_file(), "cache shard should be written for aged file");
 
     let wrong_schema = zstd::stream::encode_all(
         serde_json::to_vec(&json!({

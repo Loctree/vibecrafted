@@ -4,6 +4,7 @@
 #[path = "support/ccusage_env.rs"]
 mod ccusage_env;
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,8 @@ use control_core::usage_ccusage::{
     PROJECTION_FILE, ProjectedSession, Provider, collect_provider_full_uncached, collect_with_stats,
 };
 use control_core::usage_ccusage_cache::{
-    CACHE_FILE_NAME, FileStamp, ProviderCollectStats, SourceStamp, clear_in_memory_cache,
+    CACHE_DIR_NAME, FileStamp, LEGACY_CACHE_FILE_NAME, ProviderCollectStats, SourceStamp,
+    clear_in_memory_cache, path_cache_key, shard_file_name, shard_index,
 };
 use serde_json::{Value, json};
 
@@ -673,13 +675,25 @@ fn cold_warm_and_restart_match_full_uncached_across_all_six_providers() {
         assert_eq!(stat.files_volatile, 0, "{stat:?}");
         assert!(stat.cache_written, "{stat:?}");
         assert!(stat.sessions_written, "{stat:?}");
-        assert!(
-            rig.home
-                .join("telemetry")
-                .join(provider.agent())
-                .join(CACHE_FILE_NAME)
-                .is_file()
-        );
+        let shard_dir = rig
+            .home
+            .join("telemetry")
+            .join(provider.agent())
+            .join(CACHE_DIR_NAME);
+        assert!(shard_dir.is_dir(), "expected shard dir {}", shard_dir.display());
+        assert!(stat.shards_written > 0, "{stat:?}");
+        assert!(stat.cache_bytes_written > 0, "{stat:?}");
+        let shard_files: usize = fs::read_dir(&shard_dir)
+            .expect("read shard dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("shard-") && name.ends_with(".zst"))
+            })
+            .count();
+        assert_eq!(shard_files, stat.shards_written, "{stat:?}");
         assert_exact_parity(&rig.home, provider, "cold");
     }
     assert!(
@@ -1190,4 +1204,256 @@ fn rotation_same_length_overwrite_rename_and_codex_zst_swap_stay_in_sync() {
     assert_eq!(codex_restored.files_parsed, 1, "{codex_restored:?}");
     assert_eq!(codex_restored.files_removed, 1, "{codex_restored:?}");
     assert_exact_parity(&rig.home, Provider::Codex, "jsonl.zst -> jsonl");
+}
+
+#[test]
+fn sharded_cache_writes_only_mutated_shard_gc_removes_empty_shard_and_restart_hits_all() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("sharded-gc-restart");
+    let old = days_ago(6);
+    let newer = days_ago(1);
+
+    let mut files = Vec::new();
+    let mut bucket_counts: HashMap<u8, usize> = HashMap::new();
+    for idx in 0..24_usize {
+        let session = format!("c1a0de00-0000-4000-8000-000000007{:03}", idx);
+        let path = claude_path(&rig.store, &session);
+        append_line(
+            &path,
+            &claude_line(
+                &session,
+                &format!("m-{idx}"),
+                &format!("r-{idx}"),
+                old,
+                "claude-opus-5-5",
+                [100 + idx as u64, 200, 30, 40],
+            ),
+        );
+        age_file(&path, 60);
+        let bucket = shard_index(&path_cache_key(&path));
+        *bucket_counts.entry(bucket).or_default() += 1;
+        files.push((session, path, bucket));
+    }
+
+    // Plant a legacy v1 monolithic cache file and verify v2 save cleans it up.
+    let claude_telemetry = rig.home.join("telemetry/claude");
+    fs::create_dir_all(&claude_telemetry).expect("telemetry dir");
+    let legacy_path = claude_telemetry.join(LEGACY_CACHE_FILE_NAME);
+    fs::write(&legacy_path, b"legacy-v1-bytes").expect("write legacy");
+
+    let cold = collect_with_stats(&rig.home);
+    let cold_stat = stat_for(&cold.stats, Provider::Claude);
+    assert_eq!(cold_stat.files_discovered, 24);
+    assert_eq!(cold_stat.files_parsed, 24);
+    assert_eq!(cold_stat.shards_written, bucket_counts.len());
+    assert!(!legacy_path.exists(), "legacy v1 cache file should be removed");
+    assert_exact_parity(&rig.home, Provider::Claude, "sharded cold");
+
+    let shard_dir = claude_telemetry.join(CACHE_DIR_NAME);
+    let mut stamps_before: BTreeMap<u8, FileStamp> = BTreeMap::new();
+    for &bucket in bucket_counts.keys() {
+        let path = shard_dir.join(shard_file_name(bucket));
+        assert!(path.is_file(), "missing shard {}", path.display());
+        stamps_before.insert(bucket, FileStamp::capture(&path).expect("shard stamp"));
+    }
+
+    // Pick a file whose bucket has count == 1 for later GC deletion, and a different file to mutate.
+    let sole_pos = files
+        .iter()
+        .position(|(_, _, bucket)| bucket_counts[bucket] == 1)
+        .expect("at least one singleton shard among 24 files in 128 buckets");
+    let mutate_pos = files
+        .iter()
+        .position(|(_, _, bucket)| *bucket != files[sole_pos].2)
+        .expect("a file in a different shard");
+
+    std::thread::sleep(Duration::from_millis(20));
+    let (mutate_session, mutate_path, mutate_bucket) = &files[mutate_pos];
+    append_line(
+        mutate_path,
+        &claude_line(
+            mutate_session,
+            "m-delta",
+            "r-delta",
+            newer,
+            "claude-opus-5-5",
+            [777, 111, 22, 33],
+        ),
+    );
+    age_file(mutate_path, 60);
+
+    let after_mutate = collect_with_stats(&rig.home);
+    let mutate_stat = stat_for(&after_mutate.stats, Provider::Claude);
+    assert_eq!(mutate_stat.files_parsed, 1, "{mutate_stat:?}");
+    assert_eq!(mutate_stat.files_cache_hit, 23, "{mutate_stat:?}");
+    assert_eq!(mutate_stat.shards_written, 1, "{mutate_stat:?}");
+    assert_eq!(mutate_stat.shards_removed, 0, "{mutate_stat:?}");
+    assert!(mutate_stat.cache_bytes_written > 0, "{mutate_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Claude, "sharded single mutate");
+
+    for (&bucket, old_stamp) in &stamps_before {
+        let path = shard_dir.join(shard_file_name(bucket));
+        let now_stamp = FileStamp::capture(&path).expect("shard stamp after mutate");
+        if bucket == *mutate_bucket {
+            assert_ne!(now_stamp, *old_stamp, "mutated shard must be rewritten");
+        } else {
+            assert_eq!(
+                now_stamp, *old_stamp,
+                "untouched shard {bucket:02x} must not be rewritten"
+            );
+        }
+    }
+
+    // Delete the sole file in its shard: GC must remove that shard file from disk.
+    let (_, sole_path, sole_bucket) = &files[sole_pos];
+    let sole_shard_file = shard_dir.join(shard_file_name(*sole_bucket));
+    assert!(sole_shard_file.is_file());
+    fs::remove_file(sole_path).expect("remove sole file");
+
+    let after_gc = collect_with_stats(&rig.home);
+    let gc_stat = stat_for(&after_gc.stats, Provider::Claude);
+    assert_eq!(gc_stat.files_discovered, 23, "{gc_stat:?}");
+    assert_eq!(gc_stat.files_cache_hit, 23, "{gc_stat:?}");
+    assert_eq!(gc_stat.files_parsed, 0, "{gc_stat:?}");
+    assert_eq!(gc_stat.files_removed, 1, "{gc_stat:?}");
+    assert_eq!(gc_stat.shards_written, 0, "{gc_stat:?}");
+    assert_eq!(gc_stat.shards_removed, 1, "{gc_stat:?}");
+    assert!(gc_stat.cache_written, "{gc_stat:?}");
+    assert!(
+        !sole_shard_file.exists(),
+        "emptied shard file must be deleted by GC"
+    );
+    assert_exact_parity(&rig.home, Provider::Claude, "sharded gc empty shard");
+
+    // Restart process: reload v2 shards from disk and get 100% cache hits with exact parity.
+    clear_in_memory_cache(&rig.home);
+    let after_restart = collect_with_stats(&rig.home);
+    let restart_stat = stat_for(&after_restart.stats, Provider::Claude);
+    assert_eq!(restart_stat.files_discovered, 23, "{restart_stat:?}");
+    assert_eq!(restart_stat.files_cache_hit, 23, "{restart_stat:?}");
+    assert_eq!(restart_stat.files_parsed, 0, "{restart_stat:?}");
+    assert_eq!(restart_stat.shards_written, 0, "{restart_stat:?}");
+    assert!(!restart_stat.cache_written, "{restart_stat:?}");
+    assert!(!restart_stat.sessions_written, "{restart_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Claude, "sharded restart");
+}
+
+#[test]
+fn volatile_transition_on_previously_cached_file_skips_shard_write_until_settled() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("cached-volatile-settled");
+    let old = days_ago(4);
+
+    let session_a = "c1a0de00-0000-4000-8000-000000008001";
+    let session_b = "c1a0de00-0000-4000-8000-000000008002";
+    let file_a = claude_path(&rig.store, session_a);
+    let file_b = claude_path(&rig.store, session_b);
+
+    append_line(
+        &file_a,
+        &claude_line(
+            session_a,
+            "m-a1",
+            "r-a1",
+            old,
+            "claude-opus-5-5",
+            [100, 50, 10, 20],
+        ),
+    );
+    append_line(
+        &file_b,
+        &claude_line(
+            session_b,
+            "m-b1",
+            "r-b1",
+            old,
+            "claude-opus-5-5",
+            [300, 60, 15, 25],
+        ),
+    );
+    age_file(&file_a, 60);
+    age_file(&file_b, 60);
+
+    let cold = collect_with_stats(&rig.home);
+    let cold_stat = stat_for(&cold.stats, Provider::Claude);
+    assert_eq!(cold_stat.files_parsed, 2);
+    assert!(cold_stat.shards_written >= 1);
+    assert_exact_parity(&rig.home, Provider::Claude, "volatile-test cold");
+
+    let shard_a = rig
+        .home
+        .join("telemetry/claude")
+        .join(CACHE_DIR_NAME)
+        .join(shard_file_name(shard_index(&path_cache_key(&file_a))));
+    let shard_stamp_before = FileStamp::capture(&shard_a).expect("shard stamp before volatile");
+
+    // Append to previously cached `file_a` with mtime == NOW (< 2s volatile window).
+    std::thread::sleep(Duration::from_millis(20));
+    append_line(
+        &file_a,
+        &claude_line(
+            session_a,
+            "m-a2",
+            "r-a2",
+            Utc::now(),
+            "claude-opus-5-5",
+            [500, 100, 0, 80],
+        ),
+    );
+
+    let vol = collect_with_stats(&rig.home);
+    let vol_stat = stat_for(&vol.stats, Provider::Claude);
+    assert_eq!(vol_stat.files_discovered, 2, "{vol_stat:?}");
+    assert_eq!(vol_stat.files_cache_hit, 1, "{vol_stat:?}");
+    assert_eq!(vol_stat.files_parsed, 1, "{vol_stat:?}");
+    assert_eq!(vol_stat.files_volatile, 1, "{vol_stat:?}");
+    assert!(
+        !vol_stat.cache_written,
+        "volatile transition on cached file must NOT write cache shards: {vol_stat:?}"
+    );
+    assert_eq!(vol_stat.shards_written, 0, "{vol_stat:?}");
+    assert_eq!(vol_stat.shards_removed, 0, "{vol_stat:?}");
+    assert_eq!(vol_stat.cache_bytes_written, 0, "{vol_stat:?}");
+    assert!(
+        vol_stat.sessions_written,
+        "projection must reflect fresh volatile tokens: {vol_stat:?}"
+    );
+    assert_eq!(
+        FileStamp::capture(&shard_a).expect("shard stamp during volatile"),
+        shard_stamp_before,
+        "on-disk shard must remain untouched during volatile cycle"
+    );
+    assert_exact_parity(&rig.home, Provider::Claude, "cached -> volatile");
+
+    // Once `file_a` settles past the 2s window, exactly 1 shard is persisted.
+    age_file(&file_a, 60);
+    let settled = collect_with_stats(&rig.home);
+    let settled_stat = stat_for(&settled.stats, Provider::Claude);
+    assert_eq!(settled_stat.files_discovered, 2, "{settled_stat:?}");
+    assert_eq!(settled_stat.files_cache_hit, 1, "{settled_stat:?}");
+    assert_eq!(settled_stat.files_parsed, 1, "{settled_stat:?}");
+    assert_eq!(settled_stat.files_volatile, 0, "{settled_stat:?}");
+    assert!(settled_stat.cache_written, "{settled_stat:?}");
+    assert_eq!(settled_stat.shards_written, 1, "{settled_stat:?}");
+    assert!(settled_stat.cache_bytes_written > 0, "{settled_stat:?}");
+    assert!(
+        !settled_stat.sessions_written,
+        "projection bytes already matched the volatile cycle: {settled_stat:?}"
+    );
+    assert_ne!(
+        FileStamp::capture(&shard_a).expect("shard stamp after settle"),
+        shard_stamp_before,
+        "on-disk shard must be updated once settled"
+    );
+    assert_exact_parity(&rig.home, Provider::Claude, "volatile -> settled");
+
+    // Subsequent idle cycle short-circuits cleanly with zero reads and zero writes.
+    let idle = collect_with_stats(&rig.home);
+    let idle_stat = stat_for(&idle.stats, Provider::Claude);
+    assert_eq!(idle_stat.files_cache_hit, 2, "{idle_stat:?}");
+    assert_eq!(idle_stat.files_parsed, 0, "{idle_stat:?}");
+    assert_eq!(idle_stat.logical_bytes_read, 0, "{idle_stat:?}");
+    assert!(!idle_stat.cache_written, "{idle_stat:?}");
+    assert!(!idle_stat.sessions_written, "{idle_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Claude, "post-settled idle");
 }

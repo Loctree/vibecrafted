@@ -1,11 +1,11 @@
 //! In-process provider usage, read by the `ccusage` adapters.
 //!
 //! Pricing comes only from the deflated snapshots in `pricing/`. This module
-//! never reaches the network. Each provider keeps a compressed per-file cache
-//! (`ccusage-file-cache.v1.zst`) mirrored in memory; unchanged files are
-//! verified by `stat` alone, and full session reduction runs in memory with no
-//! date window truncation. One adapter failure becomes that provider's `error`
-//! row and leaves its previous projection untouched.
+//! never reaches the network. Each provider keeps a sharded compressed
+//! per-file cache (`ccusage-file-cache.v2/shard-XX.zst`) mirrored in memory;
+//! unchanged files are verified by `stat` alone, and full session reduction
+//! runs in memory with no date window truncation. One adapter failure becomes
+//! that provider's `error` row and leaves its previous projection untouched.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,8 +21,8 @@ use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::usage_ccusage_cache::{
-    CACHE_FILE_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CachedProjection, FileCacheStore,
-    FileStamp, HomeCacheState, ProviderCollectStats, RefreshOutcome, SourceStamp, home_cache,
+    CACHE_DIR_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CachedProjection, FileCacheStore,
+    FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp, home_cache,
     now_unix_sec, write_atomic, write_atomic_if_changed,
 };
 
@@ -379,7 +379,7 @@ fn collect_provider_incremental(
                 ccusage_adapter_antigravity::parse_db_file(path).map(Option::unwrap_or_default)
             },
             |files| {
-                let total_events: usize = files.iter().map(Vec::len).sum();
+                let total_events: usize = files.iter().map(|file_events| file_events.len()).sum();
                 let mut all_events = Vec::with_capacity(total_events);
                 for file_events in files {
                     all_events.extend_from_slice(file_events);
@@ -407,15 +407,17 @@ fn run_cached_provider<S, V, Slot, Disc, Parse, Fin>(
 ) -> Result<usize, &'static str>
 where
     S: SourceStamp,
-    V: Clone + Serialize + serde::de::DeserializeOwned,
+    V: Serialize + serde::de::DeserializeOwned,
     Slot: Fn(&mut HomeCacheState) -> &mut Option<FileCacheStore<S, V>>,
     Disc: FnOnce() -> ccusage_core::Result<Vec<PathBuf>>,
     Parse: FnMut(&Path) -> ccusage_core::Result<V>,
-    Fin: FnOnce(&[V]) -> ccusage_core::Result<Vec<ProjectedSession>>,
+    Fin: FnOnce(&[&V]) -> ccusage_core::Result<Vec<ProjectedSession>>,
 {
     let dir = ctx.home.join("telemetry").join(ctx.agent);
-    let cache_path = dir.join(CACHE_FILE_NAME);
+    let shard_dir = dir.join(CACHE_DIR_NAME);
+    let discover_started = Instant::now();
     let discovered = discover().map_err(|_| "ccusage adapter failed")?;
+    ctx.stats.discover_ms = elapsed_ms(discover_started);
 
     let home_state = home_cache(ctx.home);
     let mut state = home_state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -423,7 +425,7 @@ where
     let (mut store, was_corrupt) = match slot_fn(&mut state).take() {
         Some(existing) => (existing, false),
         None => FileCacheStore::load_from_disk(
-            &cache_path,
+            &shard_dir,
             CACHE_SCHEMA_VERSION,
             CACHE_PARSER_VERSION,
         ),
@@ -435,12 +437,17 @@ where
             .get(ctx.agent)
             .is_some_and(|proj| proj.generation == store.generation());
 
-    let outcome =
-        store.refresh_or_unchanged(&discovered, now_unix_sec(), can_short_circuit, parse, ctx.stats);
+    let plan = store.refresh_in_place(
+        &discovered,
+        now_unix_sec(),
+        can_short_circuit,
+        parse,
+        ctx.stats,
+    );
     let generation = store.generation();
 
-    match outcome {
-        RefreshOutcome::Unchanged => {
+    match plan {
+        RefreshPlan::Unchanged => {
             *slot_fn(&mut state) = Some(store);
             let projection_path = dir.join(PROJECTION_FILE);
             let Some(proj) = state.projections.get_mut(ctx.agent) else {
@@ -459,22 +466,39 @@ where
                 proj.disk_stamp = new_stamp;
             }
             ctx.stats.sessions_written = true;
+            ctx.stats.projection_bytes_written =
+                u64::try_from(proj.bytes.len()).unwrap_or(u64::MAX);
             Ok(proj.session_count)
         }
-        RefreshOutcome::Updated {
-            values,
-            cache_dirty,
-        } => {
-            if cache_dirty || was_corrupt {
-                if !store.save_to_disk(&dir, CACHE_FILE_NAME) {
+        RefreshPlan::Updated(refreshed) => {
+            if store.has_dirty_shards() {
+                let save_started = Instant::now();
+                let Ok(save_stats) = store.save_dirty_shards(&dir) else {
                     *slot_fn(&mut state) = Some(store);
                     return Err("ccusage cache could not be recorded");
-                }
-                ctx.stats.cache_written = true;
+                };
+                ctx.stats.cache_save_ms = elapsed_ms(save_started);
+                ctx.stats.shards_written = save_stats.shards_written;
+                ctx.stats.shards_removed = save_stats.shards_removed;
+                ctx.stats.cache_bytes_written = save_stats.bytes_written;
+                ctx.stats.cache_written =
+                    save_stats.shards_written > 0 || save_stats.shards_removed > 0;
+            } else if was_corrupt
+                && let Ok(meta) = fs::symlink_metadata(&shard_dir)
+                && !meta.is_dir()
+            {
+                let _ = fs::remove_file(&shard_dir);
             }
+
+            let reduce_started = Instant::now();
+            let refs = store.resolve_refs(&refreshed);
+            let sessions_res = finalize(&refs);
+            ctx.stats.reduce_ms = elapsed_ms(reduce_started);
+            drop(refs);
+            drop(refreshed);
             *slot_fn(&mut state) = Some(store);
 
-            let sessions = finalize(&values).map_err(|_| "ccusage adapter failed")?;
+            let sessions = sessions_res.map_err(|_| "ccusage adapter failed")?;
             let session_count = sessions.len();
             let projection = ProjectionFile {
                 schema: SCHEMA.to_string(),
@@ -490,6 +514,10 @@ where
             )
             .map_err(|()| "ccusage projection could not be recorded")?;
             ctx.stats.sessions_written = written;
+            if written {
+                ctx.stats.projection_bytes_written =
+                    u64::try_from(projection_bytes.len()).unwrap_or(u64::MAX);
+            }
             state.projections.insert(
                 ctx.agent,
                 CachedProjection {

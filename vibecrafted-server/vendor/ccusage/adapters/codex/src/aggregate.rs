@@ -87,13 +87,14 @@ pub fn load_groups(
 /// into grouped usage totals identically to [`load_groups`], including full
 /// parent-replay and compaction deduplication even when a parent file lies
 /// outside the `since` date window.
-pub fn aggregate_cached_files(
-    files: &[parser::CodexCachedFile],
+pub fn aggregate_cached_files<T: std::borrow::Borrow<parser::CodexCachedFile>>(
+    files: &[T],
     shared: &SharedArgs,
     kind: AgentReportKind,
 ) -> Result<BTreeMap<String, CodexGroup>> {
     let mut files_by_session_id: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for (index, file) in files.iter().enumerate() {
+        let file = file.borrow();
         if let Some(session_id) = file.meta_session_id.as_deref() {
             files_by_session_id
                 .entry(session_id)
@@ -115,6 +116,7 @@ pub fn aggregate_cached_files(
     };
 
     for (file_index, file) in files.iter().enumerate() {
+        let file = file.borrow();
         let parent_index = file.parent_id.as_deref().and_then(|parent_id| {
             files_by_session_id
                 .get(parent_id)?
@@ -126,7 +128,7 @@ pub fn aggregate_cached_files(
             parent_streams.entry(pidx).or_insert_with(|| {
                 let mut timestamps = Vec::new();
                 let mut usage = Vec::new();
-                for event in &files[pidx].events {
+                for event in &files[pidx].borrow().events {
                     if event.response_id.is_some() {
                         continue;
                     }
@@ -164,7 +166,7 @@ pub fn aggregate_cached_files(
             |event| {
                 if let (Some(pidx), Some(response_id)) = (parent_index, event.response_id.as_deref())
                     && let Some(compaction_timestamp) =
-                        files[pidx].compaction_history.get(response_id)
+                        files[pidx].borrow().compaction_history.get(response_id)
                     && file.meta_timestamp.is_none_or(|forked_at| {
                         compaction_timestamp.is_none_or(|timestamp| timestamp <= forked_at)
                     })

@@ -51,21 +51,21 @@ fn load_entries_inner(shared: &SharedArgs, pricing: &PricingMap) -> Result<Vec<L
 
 /// Joins cached Grok `updates.jsonl` and `summary.json` files, deduplicates,
 /// prices, and sorts entries identically to [`load_entries`].
-pub fn finalize_grok_files(
-    files: &[GrokCachedFile],
+pub fn finalize_grok_files<T: std::borrow::Borrow<GrokCachedFile>>(
+    files: &[T],
     shared: &SharedArgs,
     pricing: &PricingMap,
 ) -> Result<Vec<LoadedEntry>> {
     let tz = parse_tz(shared.timezone.as_deref());
     let mut summaries: HashMap<&Path, &GrokCachedSummary> = HashMap::new();
     for file in files {
-        if let GrokCachedFile::Summary(summary) = file {
+        if let GrokCachedFile::Summary(summary) = file.borrow() {
             summaries.insert(summary.session_dir.as_path(), summary);
         }
     }
     let mut entries = Vec::new();
     for file in files {
-        if let GrokCachedFile::Updates(updates) = file {
+        if let GrokCachedFile::Updates(updates) = file.borrow() {
             let summary = summaries.get(updates.session_dir.as_path()).copied();
             entries.extend(materialize_cached_updates(
                 updates,

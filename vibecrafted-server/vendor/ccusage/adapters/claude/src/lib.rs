@@ -130,18 +130,19 @@ pub fn parse_claude_file(path: &Path) -> Result<ClaudeCachedFile> {
 }
 
 /// Prices and deduplicates cached Claude files identically to [`load_entries`].
-pub fn finalize_claude_files(
-    files: &[ClaudeCachedFile],
+pub fn finalize_claude_files<T: std::borrow::Borrow<ClaudeCachedFile>>(
+    files: &[T],
     shared: &SharedArgs,
     pricing: &PricingMap,
 ) -> Result<Vec<LoadedEntry>> {
     let effective_pricing = (shared.mode != CostMode::Display).then_some(pricing);
     let tz = parse_tz(shared.timezone.as_deref());
     let mode = shared.mode;
-    let total_entries = files.iter().map(|file| file.entries.len()).sum();
+    let total_entries = files.iter().map(|file| file.borrow().entries.len()).sum();
     let mut deduped_indexes: FxHashMap<u64, DedupeIndexVec> = FxHashMap::default();
     let mut deduped: Vec<LoadedEntry> = Vec::with_capacity(total_entries);
     for file in files {
+        let file = file.borrow();
         let project: Arc<str> = Arc::from(file.project.as_str());
         let session_id: Arc<str> = Arc::from(file.session_id.as_str());
         let project_path: Arc<str> = Arc::from(file.project_path.as_str());
