@@ -204,10 +204,11 @@ Download the **tag's** Windows pack, MSI/EXE and sidecars into `dist/`; verify
 their exact SHA/date/version stem agrees with the macOS receipt.
 
 CI MSI/EXE are unsigned drafts. Authenticode signing with the Certum hardware
-certificate is an operator step on the card host, run before
-`windows-release.json` is built: follow
+certificate is an operator step on the card host:
 [release/WINDOWS_CERTUM_SIGNING.md](release/WINDOWS_CERTUM_SIGNING.md)
-(`scripts/windows_signing.py`, fail-closed, writes `windows-signing-receipt.json`).
+(`scripts/windows_signing.py`, fail-closed, writes `windows-signing-receipt.json`
+bound to the CI `windows-release.json`). The publisher does not yet accept the
+signed carriers; until it does, releases ship the unsigned set above.
 
 Before publication, inspect the latest source-gate run and require zero open
 CodeQL alerts on `main`. A historical green run is not candidate evidence.

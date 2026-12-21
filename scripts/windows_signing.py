@@ -42,9 +42,9 @@ HOST_RECEIPT_NAME = "windows-signing-host-receipt.json"
 SUMS_NAME = "SHA256SUMS.windows"
 SIGNER_SCRIPT = Path(__file__).resolve().with_name("sign-windows-release.ps1")
 DEFAULT_TIMESTAMP_URL = "http://time.certum.pl"
-# Pre-sign release receipts pin unsigned hashes; signing must happen before
-# scripts/windows_release_manifest.py runs (or that receipt is rebuilt).
-STALE_BINDINGS = ("windows-release.json", RECEIPT_NAME, HOST_RECEIPT_NAME, SUMS_NAME)
+CI_RECEIPT_NAME = "windows-release.json"
+# Outputs of an earlier signing run must never be mistaken for fresh input.
+STALE_BINDINGS = (RECEIPT_NAME, HOST_RECEIPT_NAME, SUMS_NAME)
 
 EXIT_INPUT = 2
 EXIT_SIGN = 3
@@ -114,9 +114,7 @@ class Artifact:
 
 
 def default_runner(argv: Sequence[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        list(argv), capture_output=True, text=True, check=False
-    )  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+    return subprocess.run(list(argv), capture_output=True, text=True, check=False)
 
 
 def sha256_file(path: Path) -> str:
@@ -249,18 +247,55 @@ def discover(staging: Path) -> list[Artifact]:
     return artifacts
 
 
+def bind_ci_receipt(staging: Path, artifacts: list[Artifact]) -> dict | None:
+    """Bind the drafts to the CI release receipt when it sits beside them.
+
+    ``windows-release.json`` (product-key signed in CI) pins the unsigned
+    MSI/EXE hashes that the native install jobs exercised. Signing input must
+    be exactly those bytes, so the chain CI-attested -> sha256_before ->
+    sha256_after stays provable. The receipt signature itself is not checked
+    here.
+    """
+    path = staging / CI_RECEIPT_NAME
+    if not path.exists():
+        return None
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        attested = {
+            receipt[key]["path"]: receipt[key]["sha256"] for key in ("msi", "exe")
+        }
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SigningError(
+            f"{CI_RECEIPT_NAME} is unreadable: {exc}", EXIT_INPUT
+        ) from exc
+    drafts = {item.name: item.sha256 for item in artifacts}
+    for name, digest in attested.items():
+        if drafts.get(name) != digest:
+            raise SigningError(
+                f"unsigned draft {name} is not the CI-attested build in {CI_RECEIPT_NAME}",
+                EXIT_VERIFY,
+            )
+    return {
+        "path": CI_RECEIPT_NAME,
+        "sha256": sha256_file(path),
+        "bound": sorted(attested),
+    }
+
+
 def build_plan(
     staging: Path, thumbprint: str | None, timestamp_url: str | None
 ) -> tuple[dict, list[Artifact]]:
     thumb = normalize_thumbprint(thumbprint)
     url = validate_timestamp_url(timestamp_url)
     artifacts = discover(staging)
+    ci_receipt = bind_ci_receipt(staging, artifacts)
     plan = {
         "schema": PLAN_SCHEMA,
         "thumbprint": thumb,
         "timestamp_url": url,
         "digest": "sha256",
         "timestamp_digest": "sha256",
+        "ci_release_receipt": ci_receipt,
         "artifacts": [
             {
                 "order": index,
@@ -539,6 +574,7 @@ def verify_output(plan: dict, artifacts: list[Artifact], output: Path) -> dict:
         "digest": "sha256",
         "timestamp_digest": "sha256",
         "checksums_file": SUMS_NAME,
+        "ci_release_receipt": plan.get("ci_release_receipt"),
         "signed_at": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "verified": True,
         "unsigned_leftovers": [],
@@ -578,15 +614,60 @@ def run(
             f"{powershell} not found; --mode local runs on the Windows signing host",
             EXIT_INPUT,
         )
+    created = not output.exists()
     _prepare_output(output)
+    try:
+        _sign_and_verify(
+            artifacts,
+            plan,
+            output,
+            mode=mode,
+            runner=runner,
+            ssh_host=ssh_host or "",
+            remote_dir=remote_dir or "",
+            signtool=signtool,
+            powershell=powershell,
+            keep_remote=keep_remote,
+        )
+    except BaseException:
+        # A failed run must not leave an upload-ready directory behind.
+        _purge_output(output, remove=created)
+        raise
+    return json.loads((output / RECEIPT_NAME).read_text(encoding="utf-8"))
+
+
+def _purge_output(output: Path, *, remove: bool) -> None:
+    if remove:
+        shutil.rmtree(output, ignore_errors=True)
+        return
+    for entry in output.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            entry.unlink(missing_ok=True)
+
+
+def _sign_and_verify(
+    artifacts: list[Artifact],
+    plan: dict,
+    output: Path,
+    *,
+    mode: str,
+    runner: Runner,
+    ssh_host: str,
+    remote_dir: str,
+    signtool: str | None,
+    powershell: str,
+    keep_remote: bool,
+) -> None:
     if mode == "ssh":
         sign_ssh(
             artifacts,
             plan,
             output,
             runner=runner,
-            host=ssh_host or "",
-            remote_dir=remote_dir or "",
+            host=ssh_host,
+            remote_dir=remote_dir,
             signtool=signtool,
             keep_remote=keep_remote,
         )
@@ -603,7 +684,6 @@ def run(
     (output / RECEIPT_NAME).write_text(
         json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    return receipt
 
 
 def main(argv: Sequence[str] | None = None, runner: Runner = default_runner) -> int:

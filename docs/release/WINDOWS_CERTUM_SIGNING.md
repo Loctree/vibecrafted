@@ -20,9 +20,13 @@ aborts the run with a non-zero exit and no signed artifact is accepted.
 
 ## Release flow
 
-1. **CI builds unsigned drafts.** Download the tag's `windows-x64-installers`
-   artifact (`Vibecrafted_<version>-<date>-<sha8>-windows-x64.msi`/`.exe` and
-   their `.sha256` sidecars) into a fresh directory, e.g. `dist/windows-unsigned/`.
+1. **CI builds unsigned drafts.** Download the tag's `windows-x64-release`
+   artifact (`Vibecrafted_<version>-<date>-<sha8>-windows-x64.msi`/`.exe`, their
+   `.sha256` sidecars and the product-key-signed `windows-release.json`) into a
+   fresh directory, e.g. `dist/windows-unsigned/`. When `windows-release.json`
+   is present the wrapper refuses any draft whose hash differs from the
+   CI-attested MSI/EXE (the bytes the native install jobs exercised) and records
+   the binding in its receipt. It does not check `windows-release.json.sig`.
 2. **Plan (offline).**
 
    ```bash
@@ -61,13 +65,17 @@ aborts the run with a non-zero exit and no signed artifact is accepted.
    `sha256_before`, `sha256_after`, thumbprint, timestamp URL and
    `verified: true` per artifact.
 
-5. **Bind and publish.** Build `windows-release.json` with
-   `scripts/windows_release_manifest.py` **from the signed directory** (the
-   wrapper refuses a staging directory that already contains
-   `windows-release.json`, because that receipt pins the unsigned hashes), then
-   upload the signed `.exe`/`.msi`, their `.sha256` sidecars and
-   `SHA256SUMS.windows` to the GitHub Release through the normal publisher.
-   The unsigned drafts in `dist/windows-unsigned/` are never modified.
+5. **Publish: not wired yet.** The signed set (`.exe`/`.msi`, `.sha256`
+   sidecars, `SHA256SUMS.windows`, `windows-signing-receipt.json`) is produced
+   and verified, and the unsigned drafts in `dist/windows-unsigned/` are never
+   modified. But the CI `windows-release.json` is signed with the product key
+   in CI and pins the **unsigned** hashes, and `make publish-release` binds
+   the Windows assets to it. Neither can be rebuilt on the operator machine.
+   Publishing signed carriers therefore needs a follow-up change to
+   `scripts/windows_release_manifest.py` and the publisher that accepts the
+   chain CI-attested hash = `sha256_before` -> `sha256_after` from
+   `windows-signing-receipt.json`. Until that lands, do not hand-upload signed
+   carriers next to a receipt that names other hashes.
 
 ## Signing order
 
@@ -136,17 +144,20 @@ or `VC_WIN_CERT_THUMBPRINT` does not match the card certificate; check it with
 
 ## Known limits
 
-- **Burn bundle engine.** The outer EXE is a WiX 3 Burn bundle. Signing it
-  directly signs the bundle, but the Burn engine extracted at run time stays
-  unsigned. The WiX-recommended full chain is `insignia -ib` (detach engine),
-  sign the engine, `insignia -ab` (reattach), then sign the bundle. That needs
-  the WiX toolset on the signing host and is not implemented here yet.
+- **Burn bundle engine (unverified).** The outer EXE is a WiX 3 Burn bundle.
+  This flow signs the bundle file directly with `signtool`; whether that alone
+  yields a bundle that installs cleanly, and whether the Burn engine it
+  extracts at run time is signed, has not been verified. The WiX documentation
+  describes a fuller chain: `insignia -ib` (detach engine), sign the engine,
+  `insignia -ab` (reattach), then sign the bundle. That needs the WiX toolset
+  on the signing host and is not implemented. Before the first signed
+  publication, install and uninstall the signed EXE (and MSI) on a clean
+  Windows machine.
 - **MSI inside the bundle.** The MSI embedded in the Burn bundle is the CI
   copy and stays unsigned; only the standalone `.msi` asset is signed. Signing
   the embedded copy requires signing the MSI before `light` links the bundle.
 - **`windows-release.json`.** `scripts/windows_release_manifest.py` still
-  records `"authenticode": "unsigned"`; after this flow the record should be
-  taught to read `windows-signing-receipt.json`.
+  records `"authenticode": "unsigned"` and pins the unsigned hashes; see step 5.
 - The build script's optional `VIBECRAFTED_WINDOWS_AUTHENTICODE_THUMBPRINT`
   hook (`scripts/build-windows-installers.ps1`) is a separate, in-build path
   for software certificates; the hardware card uses this operator flow.
