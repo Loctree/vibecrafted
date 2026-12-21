@@ -2,7 +2,7 @@
 
 `render-atlas` defaults to the offline Centrala shell: compact monochrome square
 cards, red accents, Geist/system fallbacks, persisted light/dark choice, separate
-**Copy as markdown** and **Kopiuj decyzje** controls. The legacy Mineral Editorial
+**Kopiuj MD** and **Kopiuj decyzje i uwagi** controls. The legacy Mineral Editorial
 shell remains the compatibility surface for `render-eval`.
 
 ## 1. Zero-CDN 100% Offline Editorial Law
@@ -43,15 +43,17 @@ Design constraint: a large atlas of granular checkboxes creates cognitive paraly
    - Two balanced columns: _Bierzemy i przebudowujemy_ vs _Świadomie tniemy (OUT)_ + _Atomowe Cuty (3–4)_
    - Collapsible `<details>` block holding forensic bugs & `file:line` anchors (out of the way until clicked!)
    - One-line note input
-   - Sticky top-right **`Kopiuj decyzje`** button exporting clean Markdown to clipboard.
 
 ### 3.1 Product-Only Gate (Zero Engineering-Trivia Padding)
 
 This rule is non-negotiable for every Phase 0.5 / Integrated Decision Atlas:
 
-- **Product & Class-1 only (target 0–3 cards):** Decision Cards are strictly reserved for genuine **product, business, user-facing, or Class-1 approval** decisions (pricing, UX behavior, scope cuts, public releases, irreversible deletes).
-- **Principal Engineer owns engineering choices:** Bug fixes, CI repair, PR consolidation/rebase order, internal refactors, model/slot routing, dependency hygiene, and test/skill sync belong to the Principal Engineer. Decide them autonomously, launch Class-0 execution immediately, and present them in a **read-only Execution Plan table** — never pad the atlas with fake votes like _"fix bug vs leave broken"_.
-- **Zero-decision case:** If there are **0 genuine product decisions**, do not invent filler cards to populate `#decisions`. Emit a concise **Execution Brief / Status view** instead.
+- **Product & Class-1 only (target 0–3 cards).** Each `decisions[]` card requires `decision_class` (`product` or `class1_boundary`) and `owner_impact`, one plain sentence about product, UX, cost or Class-1 impact. Update older JSON explicitly when rendering reports either field missing.
+- **Engineering log.** Use `engineering_decisions[]` for bug fixes, internal refactors, CI repair, routing, and other engineering choices. Each entry requires `id`, `title`, `decision`, `rationale`, and `scope` (`minor` or `significant`). The read-only section appears in **Kopiuj MD**. Votes, notes, and the decision counter are independent of this log.
+- **Peer reviews.** Significant decisions need a `peer_confronted` entry with `peer`, `family`, an `OK` or `POPRAW` verdict, and a real `bus_message_id` (at least six characters). `channel` is optional. Set `meta.operator` and `meta.author_family` to enforce independent identity and a cross-family review. Any `STOP` blocks rendering, including on minor decisions.
+- **Zero product questions.** Use `decisions: []`. The report keeps **Kopiuj MD** and **Pobierz czysty HTML**. The voting cards, vote export, and decision counter are omitted.
+
+See the [Atlas input schema](../templates/atlas-v2.schema.json) and [sample Atlas](../examples/sample-atlas.json).
 
 ## 4. HTML Delivery Contract
 
