@@ -695,7 +695,7 @@ def _guard_hook_command(command: str, home: Path) -> tuple[bool, bool, bool]:
                 foreign |= _has_foreign_hook_home(source, home)
         if is_guard:
             invokes_guard = True
-            records |= "--record" in argv
+            records |= any(flag in {"--record", "--context"} for flag in argv)
     return invokes_guard, records, foreign
 
 
