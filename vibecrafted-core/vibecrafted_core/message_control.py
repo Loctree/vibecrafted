@@ -119,14 +119,15 @@ def _run_identity(meta: dict[str, Any]) -> tuple[str, str, str]:
     """Extract the provider, native session and runtime session from checked metadata."""
 
     agent = str(meta.get("agent") or "").strip().lower()
-    session = str(meta.get("agent_session_id") or "").strip()
+    raw_session = str(meta.get("agent_session_id") or "").strip()
+    if not raw_session or raw_session.lower() in _PLACEHOLDER_IDS:
+        raw_session = str(meta.get("provider_session_id") or "").strip()
+    session = "" if raw_session.lower() in _PLACEHOLDER_IDS else raw_session
     runtime_session = str(
         meta.get("runtime_session_id") or meta.get("vibecrafted_session_id") or ""
     ).strip()
     if not agent:
         raise MessageControlError("provider_missing")
-    if session.lower() in _PLACEHOLDER_IDS:
-        session = ""
     if runtime_session and session == runtime_session:
         raise MessageControlError("provider_session_is_runtime_session")
     return agent, session, runtime_session
@@ -158,6 +159,7 @@ def resolve_message_run(*, run_id: str = "", session: str = "") -> str:
         identities = {
             native,
             runtime,
+            str(meta.get("provider_session_id") or "").strip(),
             str(meta.get("session_id") or "").strip(),
             str(meta.get("vibecrafted_session_id") or "").strip(),
         }
@@ -178,6 +180,7 @@ def resolve_message_run(*, run_id: str = "", session: str = "") -> str:
                 str(meta.get(key) or "").strip()
                 for key in (
                     "agent_session_id",
+                    "provider_session_id",
                     "runtime_session_id",
                     "vibecrafted_session_id",
                     "session_id",
