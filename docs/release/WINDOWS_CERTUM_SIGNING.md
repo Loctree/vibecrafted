@@ -60,22 +60,47 @@ aborts the run with a non-zero exit and no signed artifact is accepted.
    differs from the draft and equals the host-verified hash; every file
    carries an Authenticode structure (PE security directory / MSI
    `DigitalSignature` stream); every `.sha256` sidecar and `SHA256SUMS.windows`
-   match the signed bytes. It then writes `windows-signing-receipt.json`
+   match the signed bytes. The host checks that each signature is `Valid`,
+   uses the requested certificate, and carries a timestamp issued during
+   RFC 3161 signing. It records the signer and timestamp authority subjects.
+   The wrapper then writes `windows-signing-receipt.json`
    (schema `io.vetcoders.vibecrafted.windows-signing-receipt.v1`) with
-   `sha256_before`, `sha256_after`, thumbprint, timestamp URL and
-   `verified: true` per artifact.
+   `sha256_before`, `sha256_after`, signed-file verification evidence, and
+   `verified: true` per artifact. Receipts from older signers without this
+   evidence cannot generate a verified release manifest.
 
-5. **Publish: not wired yet.** The signed set (`.exe`/`.msi`, `.sha256`
-   sidecars, `SHA256SUMS.windows`, `windows-signing-receipt.json`) is produced
-   and verified, and the unsigned drafts in `dist/windows-unsigned/` are never
-   modified. But the CI `windows-release.json` is signed with the product key
-   in CI and pins the **unsigned** hashes, and `make publish-release` binds
-   the Windows assets to it. Neither can be rebuilt on the operator machine.
-   Publishing signed carriers therefore needs a follow-up change to
-   `scripts/windows_release_manifest.py` and the publisher that accepts the
-   chain CI-attested hash = `sha256_before` -> `sha256_after` from
-   `windows-signing-receipt.json`. Until that lands, do not hand-upload signed
-   carriers next to a receipt that names other hashes.
+5. **Generate the publication manifest.** Keep the original CI manifest and
+   its detached signature in `dist/windows-unsigned/`. Stage the signed
+   installers and their new sidecars in `dist/` with the original CI
+   Runtime Pack, its checksum and signature, and the signing receipt.
+
+   ```bash
+   cp dist/windows-signed/*-windows-x64.msi dist/windows-signed/*-windows-x64.exe \
+     dist/windows-signed/*-windows-x64.msi.sha256 dist/windows-signed/*-windows-x64.exe.sha256 \
+     dist/windows-signed/windows-signing-receipt.json dist/
+   cp dist/windows-unsigned/*-win32-x64.tar.gz{,.sha256,.sig} dist/
+   python3 scripts/windows_release_manifest.py \
+     --directory dist \
+     --public-key vibecrafted-core/vibecrafted_core/trust/vibecrafted-signing-v1.pub \
+     --ci-manifest dist/windows-unsigned/windows-release.json \
+     --signing-receipt dist/windows-signing-receipt.json \
+     --require-authenticode
+   ```
+
+   This writes a new `dist/windows-release.json` with the signed installer
+   hashes and per-installer Authenticode evidence, bound to the product-key
+   signature on the original CI manifest and its unsigned installer hashes.
+   The new JSON is a publication manifest. The detached product-key signature
+   stays with the original CI manifest. `recorded_at` is the receipt time.
+
+6. **Publish the signed release.** After installing and uninstalling both
+   signed installers on clean Windows, run
+   `VIBECRAFTED_REQUIRE_WINDOWS_AUTHENTICODE=1 make publish-release` with the
+   rest of the release assets staged. The publisher checks the manifest,
+   receipt and artifact binding before upload and against the downloaded draft
+   before publication. A present receipt always activates validation. With
+   unsigned installers and no receipt, the usual unsigned publication path
+   remains available.
 
 ## Signing order
 
@@ -93,7 +118,7 @@ Inside one class, names sort ordinally (locale independent).
 
 ```text
 signtool.exe sign /sha1 <thumbprint> /fd sha256 /tr <timestamp-url> /td sha256 /v <file>
-signtool.exe verify /pa /v <file>
+signtool.exe verify /pa /tw /v <file>
 ```
 
 `signtool.exe` is taken from `VC_WIN_SIGNTOOL_PATH` or auto-discovered as the
@@ -156,8 +181,6 @@ or `VC_WIN_CERT_THUMBPRINT` does not match the card certificate; check it with
 - **MSI inside the bundle.** The MSI embedded in the Burn bundle is the CI
   copy and stays unsigned; only the standalone `.msi` asset is signed. Signing
   the embedded copy requires signing the MSI before `light` links the bundle.
-- **`windows-release.json`.** `scripts/windows_release_manifest.py` still
-  records `"authenticode": "unsigned"` and pins the unsigned hashes; see step 5.
 - The build script's optional `VIBECRAFTED_WINDOWS_AUTHENTICODE_THUMBPRINT`
   hook (`scripts/build-windows-installers.ps1`) is a separate, in-build path
   for software certificates; the hardware card uses this operator flow.

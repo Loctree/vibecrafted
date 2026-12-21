@@ -18,7 +18,7 @@
     Within one class, files sort by ordinal name.
 
     Every artifact is signed with SHA-256 + RFC 3161 SHA-256 timestamp and then
-    verified with `signtool verify /pa /v` immediately. Any failure aborts the
+    verified with `signtool verify /pa /tw /v` immediately. Any failure aborts the
     whole run before checksums are rewritten. Sibling <artifact>.sha256 files
     (`<hex>  <name>`) and SHA256SUMS.windows are written only after every
     artifact passed verification, followed by the host receipt JSON.
@@ -290,10 +290,20 @@ foreach ($item in $plan) {
         if (Test-SmartcardFailure $sign.Output) { Fail-Smartcard $item.Name $sign.Output }
         Fail $ExitSign "signtool sign failed for $($item.Name) (exit $($sign.ExitCode))"
     }
-    $verify = Invoke-SignTool $signTool @("verify", "/pa", "/v", $item.Path)
+    $verify = Invoke-SignTool $signTool @("verify", "/pa", "/tw", "/v", $item.Path)
     Write-Host $verify.Output
     if ($verify.ExitCode -ne 0) {
         Fail $ExitVerify "signtool verify /pa failed for $($item.Name) (exit $($verify.ExitCode))"
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $item.Path
+    if ($signature.Status -ne "Valid" -or
+        $signature.SignatureType -ne "Authenticode" -or
+        -not $signature.SignerCertificate -or
+        $signature.SignerCertificate.Thumbprint -ne $Thumbprint -or
+        -not $signature.SignerCertificate.Subject -or
+        -not $signature.TimeStamperCertificate -or
+        -not $signature.TimeStamperCertificate.Subject) {
+        Fail $ExitVerify "$($item.Name) lacks a valid timestamped Authenticode signature from the requested certificate"
     }
     $after = Get-Sha256Hex $item.Path
     if ($after -eq $before) {
@@ -307,6 +317,15 @@ foreach ($item in $plan) {
         sha256_after = $after
         size_after = (Get-Item -LiteralPath $item.Path).Length
         verified = $true
+        authenticode = [ordered]@{
+            status = [string]$signature.Status
+            subject = $signature.SignerCertificate.Subject
+            thumbprint = $signature.SignerCertificate.Thumbprint
+            timestamp = [ordered]@{
+                protocol = "RFC3161"
+                authority = $signature.TimeStamperCertificate.Subject
+            }
+        }
     }
 }
 
@@ -335,6 +354,6 @@ $receipt = [ordered]@{
     verified = $true
     artifacts = $records
 }
-Write-AsciiFile $ReceiptPath (($receipt | ConvertTo-Json -Depth 5) + "`n")
+[System.IO.File]::WriteAllText($ReceiptPath, (($receipt | ConvertTo-Json -Depth 6) + "`n"))
 Write-Host "signed and verified $($records.Count) artifact(s); receipt: $ReceiptPath"
 exit 0

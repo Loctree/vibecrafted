@@ -54,6 +54,7 @@ EXIT_TRANSPORT = 6
 
 ROLE_ORDER = ("inner", "msi", "outer")
 _THUMBPRINT = re.compile(r"[0-9A-F]{40}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _TIMESTAMP_URL = re.compile(
     r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~/-]*)?\Z"
 )
@@ -173,7 +174,7 @@ def _pe_security_directory_size(data: bytes) -> int | None:
     if len(data) < 64 or data[:2] != b"MZ":
         return None
     offset = struct.unpack_from("<I", data, 0x3C)[0]
-    if offset + 24 > len(data) or data[offset : offset + 4] != b"PE\0\0":
+    if offset + 26 > len(data) or data[offset : offset + 4] != b"PE\0\0":
         return None
     optional = offset + 24
     magic = struct.unpack_from("<H", data, optional)[0]
@@ -183,9 +184,13 @@ def _pe_security_directory_size(data: bytes) -> int | None:
         directories = optional + 112
     else:
         return None
-    count = struct.unpack_from("<I", data, directories - 4)[0]
     entry = directories + 4 * 8  # IMAGE_DIRECTORY_ENTRY_SECURITY
-    if count <= 4 or entry + 8 > len(data):
+    if directories > len(data):
+        return None
+    count = struct.unpack_from("<I", data, directories - 4)[0]
+    if count <= 4:
+        return 0
+    if entry + 8 > len(data):
         return None
     return struct.unpack_from("<I", data, entry + 4)[0]
 
@@ -483,6 +488,87 @@ def sign_ssh(
                 )
 
 
+def _validate_authenticode(evidence: object, thumbprint: str, name: str) -> None:
+    if not isinstance(evidence, dict) or evidence.get("status") != "Valid":
+        raise SigningError(f"receipt does not attest Valid Authenticode for {name}")
+    subject = evidence.get("subject")
+    if (
+        not isinstance(subject, str)
+        or not subject.strip()
+        or evidence.get("thumbprint") != thumbprint
+    ):
+        raise SigningError(f"invalid Authenticode signer identity for {name}")
+    timestamp = evidence.get("timestamp")
+    if not isinstance(timestamp, dict) or timestamp.get("protocol") != "RFC3161":
+        raise SigningError(f"missing RFC 3161 timestamp for {name}")
+    authority = timestamp.get("authority")
+    if not isinstance(authority, str) or not authority.strip():
+        raise SigningError(f"missing timestamp authority for {name}")
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+
+
+def validate_signing_receipt(receipt: object) -> dict:
+    """Validate the wrapper receipt, including the host's per-file evidence."""
+    if not isinstance(receipt, dict) or receipt.get("schema") != RECEIPT_SCHEMA:
+        raise SigningError("Windows signing receipt has an unexpected schema")
+    if receipt.get("verified") is not True or receipt.get("unsigned_leftovers") != []:
+        raise SigningError("Windows signing receipt does not attest the complete set")
+    thumbprint = receipt.get("thumbprint")
+    timestamp_url = receipt.get("timestamp_url")
+    if (
+        not isinstance(thumbprint, str)
+        or not _THUMBPRINT.fullmatch(thumbprint)
+        or not isinstance(timestamp_url, str)
+        or not _TIMESTAMP_URL.fullmatch(timestamp_url)
+        or receipt.get("digest") != "sha256"
+        or receipt.get("timestamp_digest") != "sha256"
+        or receipt.get("checksums_file") != SUMS_NAME
+    ):
+        raise SigningError("invalid Windows signing receipt parameters")
+    try:
+        _dt.datetime.strptime(receipt.get("signed_at"), "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError) as exc:
+        raise SigningError("invalid Windows signing receipt time") from exc
+
+    rows = receipt.get("artifacts")
+    if not isinstance(rows, list) or not rows:
+        raise SigningError("Windows signing receipt has no artifact list")
+    actual = []
+    for index, row in enumerate(rows, 1):
+        name = row.get("name") if isinstance(row, dict) else None
+        if (
+            not isinstance(name, str)
+            or any(character in name for character in "/\\:")
+            or Path(name).suffix.lower() not in (".msi", ".exe")
+        ):
+            raise SigningError("invalid artifact name in Windows signing receipt")
+        if (
+            type(row.get("order")) is not int
+            or row["order"] != index
+            or row.get("verified") is not True
+            or row.get("authenticode_present") is not True
+            or not _is_sha256(row.get("sha256_before"))
+            or not _is_sha256(row.get("sha256_after"))
+            or row["sha256_before"] == row["sha256_after"]
+            or any(
+                type(row.get(size)) is not int or row[size] <= 0
+                for size in ("size_before", "size_after")
+            )
+        ):
+            raise SigningError(f"invalid Windows signing receipt artifact: {name}")
+        _validate_authenticode(row.get("authenticode"), thumbprint, name)
+        actual.append((name, row.get("role")))
+    names = [name for name, _ in actual]
+    if len({name.lower() for name in names}) != len(names) or classify(names) != actual:
+        raise SigningError(
+            "invalid Windows signing receipt artifact set or signing order"
+        )
+    return receipt
+
+
 def verify_output(plan: dict, artifacts: list[Artifact], output: Path) -> dict:
     """Re-verify the signed set locally; never trust the host receipt alone."""
     host_path = output / HOST_RECEIPT_NAME
@@ -506,7 +592,7 @@ def verify_output(plan: dict, artifacts: list[Artifact], output: Path) -> dict:
     rows = host.get("artifacts")
     if isinstance(rows, dict):  # PowerShell 5.1 collapses one-element arrays
         rows = [rows]
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise SigningError("host signing receipt has no artifact list")
     expected = [(item.name, item.role) for item in artifacts]
     actual = [(row.get("name"), row.get("role")) for row in rows]
@@ -555,6 +641,7 @@ def verify_output(plan: dict, artifacts: list[Artifact], output: Path) -> dict:
                 "size_after": path.stat().st_size,
                 "authenticode_present": True,
                 "verified": True,
+                "authenticode": row.get("authenticode"),
             }
         )
     sums_path = output / SUMS_NAME
@@ -567,19 +654,21 @@ def verify_output(plan: dict, artifacts: list[Artifact], output: Path) -> dict:
     )
     if lines != sorted(" ".join(line.split()) for line in sums):
         raise SigningError(f"{SUMS_NAME} disagrees with the signed artifacts")
-    return {
-        "schema": RECEIPT_SCHEMA,
-        "thumbprint": plan["thumbprint"],
-        "timestamp_url": plan["timestamp_url"],
-        "digest": "sha256",
-        "timestamp_digest": "sha256",
-        "checksums_file": SUMS_NAME,
-        "ci_release_receipt": plan.get("ci_release_receipt"),
-        "signed_at": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "verified": True,
-        "unsigned_leftovers": [],
-        "artifacts": records,
-    }
+    return validate_signing_receipt(
+        {
+            "schema": RECEIPT_SCHEMA,
+            "thumbprint": plan["thumbprint"],
+            "timestamp_url": plan["timestamp_url"],
+            "digest": "sha256",
+            "timestamp_digest": "sha256",
+            "checksums_file": SUMS_NAME,
+            "ci_release_receipt": plan.get("ci_release_receipt"),
+            "signed_at": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "verified": True,
+            "unsigned_leftovers": [],
+            "artifacts": records,
+        }
+    )
 
 
 def run(
