@@ -199,7 +199,7 @@ if command -v prview >/dev/null 2>&1; then ok "prview present: $(prview --versio
 else
   case "$(uname -m)" in
     x86_64)        pv_triple="x86_64-unknown-linux-gnu" ;;
-    aarch64|arm64) pv_triple="aarch64-unknown-linux-gnu" ;;
+    aarch64|arm64) pv_triple="aarch64-unknown-linux-musl" ;;
     *)             pv_triple="" ;;
   esac
   pv_ok=0

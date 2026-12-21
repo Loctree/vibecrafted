@@ -1131,6 +1131,7 @@ prview_release_target() {
   case "$(detect_os)-$(detect_arch)" in
     macos-aarch64) printf 'aarch64-apple-darwin\n' ;;
     linux-x86_64)  printf 'x86_64-unknown-linux-gnu\n' ;;
+    linux-aarch64) printf 'aarch64-unknown-linux-musl\n' ;;
     *) return 1 ;;
   esac
 }
