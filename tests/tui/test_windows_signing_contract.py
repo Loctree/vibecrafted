@@ -240,6 +240,13 @@ class FakeHost:
         raise AssertionError(f"unexpected command: {argv}")
 
 
+def leftovers(out: Path) -> list[str]:
+    """Upload-ready files a failed run left behind (must always be empty)."""
+    if not out.exists():
+        return []
+    return sorted(p.name for p in out.iterdir())
+
+
 def ssh_run(staging: Path, out: Path, host: FakeHost, **kw):
     host.unsigned_dir = str(staging)
     return ws.run(
@@ -364,8 +371,7 @@ def test_signer_failures_abort_and_accept_nothing(
     with pytest.raises(ws.SigningError) as exc:
         ssh_run(staging, out, host)
     assert exc.value.code == code
-    assert not (out / ws.RECEIPT_NAME).exists()
-    assert not any(p.suffix in (".exe", ".msi") for p in out.iterdir())
+    assert leftovers(out) == []
     assert host.cleaned, "remote staging must be removed even after failure"
     assert host.sign_order == [INNER], "first failure must stop the run"
 
@@ -431,7 +437,35 @@ def test_wrapper_does_not_trust_host_receipt(
     with pytest.raises(ws.SigningError) as exc:
         ssh_run(staging, out, host)
     assert exc.value.code == ws.EXIT_VERIFY
-    assert not (out / ws.RECEIPT_NAME).exists()
+    assert leftovers(out) == [], "failed verification must purge the output"
+
+
+def test_failed_run_into_existing_empty_dir_keeps_dir_but_purges_contents(
+    staging: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "signed"
+    out.mkdir()
+    with pytest.raises(ws.SigningError):
+        ssh_run(staging, out, FakeHost(tmp_path / "host", failure="stale_sums"))
+    assert out.is_dir() and leftovers(out) == []
+
+
+def test_local_mode_sign_failure_leaves_no_half_signed_copies(
+    staging: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ws.shutil, "which", lambda name: f"/fake/{name}")
+    out = tmp_path / "signed"
+    with pytest.raises(ws.SigningError) as exc:
+        ws.run(
+            staging=staging,
+            output=out,
+            mode="local",
+            thumbprint=THUMB,
+            timestamp_url=None,
+            runner=FakeHost(tmp_path / "host", failure="verify"),
+        )
+    assert exc.value.code == ws.EXIT_VERIFY
+    assert leftovers(out) == []
 
 
 def test_already_signed_input_is_refused_as_mixed_state(staging: Path) -> None:
@@ -446,9 +480,39 @@ def test_tampered_unsigned_draft_is_refused(staging: Path) -> None:
         ws.build_plan(staging, THUMB, TS_URL)
 
 
-def test_prebuilt_release_receipt_is_refused(staging: Path) -> None:
-    (staging / "windows-release.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(ws.SigningError, match="windows-release.json"):
+def _write_ci_receipt(staging: Path, *, msi_sha: str | None = None) -> None:
+    receipt = {
+        "schema": "io.vetcoders.vibecrafted.windows-release-output.v1",
+        "msi": {"path": MSI, "sha256": msi_sha or sha(staging / MSI)},
+        "exe": {"path": OUTER, "sha256": sha(staging / OUTER)},
+        "signing": {"runtime_pack": "product-key", "authenticode": "unsigned"},
+    }
+    (staging / "windows-release.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+
+def test_ci_release_receipt_binds_drafts_into_the_signing_receipt(
+    staging: Path, tmp_path: Path
+) -> None:
+    _write_ci_receipt(staging)
+    plan, _ = ws.build_plan(staging, THUMB, TS_URL)
+    assert plan["ci_release_receipt"]["bound"] == sorted([MSI, OUTER])
+    receipt = ssh_run(staging, tmp_path / "signed", FakeHost(tmp_path / "host"))
+    bound = receipt["ci_release_receipt"]
+    assert bound["sha256"] == sha(staging / "windows-release.json")
+    before = {row["name"]: row["sha256_before"] for row in receipt["artifacts"]}
+    ci = json.loads((staging / "windows-release.json").read_text(encoding="utf-8"))
+    assert before[MSI] == ci["msi"]["sha256"] and before[OUTER] == ci["exe"]["sha256"]
+
+
+def test_drafts_that_differ_from_ci_attested_build_are_refused(staging: Path) -> None:
+    _write_ci_receipt(staging, msi_sha="0" * 64)
+    with pytest.raises(ws.SigningError, match="not the CI-attested build"):
+        ws.build_plan(staging, THUMB, TS_URL)
+
+
+def test_previous_signing_outputs_are_refused_as_input(staging: Path) -> None:
+    (staging / "SHA256SUMS.windows").write_text("", encoding="ascii")
+    with pytest.raises(ws.SigningError, match="SHA256SUMS.windows"):
         ws.build_plan(staging, THUMB, TS_URL)
 
 
