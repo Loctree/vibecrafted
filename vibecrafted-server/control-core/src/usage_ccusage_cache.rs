@@ -580,9 +580,14 @@ where
         }
 
         stats.parse_ms = u64::try_from(parse_elapsed.as_millis()).unwrap_or(u64::MAX);
+        let was_volatile = self.projection_includes_volatile;
         self.projection_includes_volatile = stats.files_volatile > 0;
 
-        if self.has_dirty_shards() || stats.files_parsed > 0 || stats.files_volatile > 0 {
+        if self.has_dirty_shards()
+            || stats.files_parsed > 0
+            || stats.files_volatile > 0
+            || was_volatile
+        {
             self.generation = self.generation.wrapping_add(1);
         }
 
@@ -846,7 +851,11 @@ impl<W: Write> Write for CountingWriter<W> {
 
 fn parse_shard_index(file_name: &str) -> Option<usize> {
     let hex = file_name.strip_prefix("shard-")?.strip_suffix(".zst")?;
-    if hex.len() != 2 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if hex.len() != 2
+        || !hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return None;
     }
     let idx = usize::from_str_radix(hex, 16).ok()?;
@@ -1107,16 +1116,65 @@ mod tests {
     fn store_recovers_cleanly_from_corrupt_and_mismatched_shards_keeping_healthy_ones() {
         let dir = temp_dir("corrupt-shards");
         let shard_dir = dir.join(CACHE_DIR_NAME);
-        fs::create_dir_all(&shard_dir).unwrap();
+
+        // Seed one healthy cached file on a shard index != 0x03.
+        let healthy_file = (0_usize..)
+            .map(|idx| dir.join(format!("healthy-{idx}.jsonl")))
+            .find(|path| shard_index(&path_cache_key(path)) != 0x03)
+            .expect("path outside shard 0x03");
+        let healthy_shard_idx = shard_index(&path_cache_key(&healthy_file));
+        fs::write(&healthy_file, b"healthy-payload").unwrap();
+        age_file(&healthy_file, 60);
+
+        let mut seed = FileCacheStore::<FileStamp, String>::new(2, 1);
+        let mut seed_stats = ProviderCollectStats::default();
+        let _ = seed.refresh_in_place(
+            std::slice::from_ref(&healthy_file),
+            now_unix_sec(),
+            false,
+            |p| fs::read_to_string(p),
+            &mut seed_stats,
+        );
+        let seed_save = seed.save_dirty_shards(&dir).expect("seed save");
+        assert_eq!(seed_save.shards_written, 1);
+        let healthy_shard_path = shard_dir.join(shard_file_name(healthy_shard_idx));
+        assert!(healthy_shard_path.is_file());
+
+        // Uppercase shard hex filenames must be rejected by parse_shard_index.
+        assert_eq!(parse_shard_index("shard-0a.zst"), Some(0x0a));
+        assert_eq!(parse_shard_index("shard-0A.zst"), None);
 
         let bad_shard = shard_dir.join(shard_file_name(0x03));
         fs::write(&bad_shard, b"not-zstd-bytes").unwrap();
-        let (store, corrupt) =
+        let (mut store, corrupt) =
             FileCacheStore::<FileStamp, String>::load_from_disk(&shard_dir, 2, 1);
-        assert!(store.is_empty());
+        assert_eq!(store.len(), 1, "healthy shard entry must survive");
         assert!(corrupt);
         assert!(store.has_dirty_shards());
         assert_eq!(store.dirty_shard_count(), 1);
+        assert!(store.dirty_shards[0x03]);
+        assert!(!store.dirty_shards[usize::from(healthy_shard_idx)]);
+
+        // Healthy entry serves a cache hit without re-parsing.
+        let mut hit_stats = ProviderCollectStats::default();
+        let plan = store.refresh_in_place(
+            std::slice::from_ref(&healthy_file),
+            now_unix_sec(),
+            false,
+            |_| -> io::Result<String> { panic!("healthy entry must hit cache") },
+            &mut hit_stats,
+        );
+        match plan {
+            RefreshPlan::Updated(refreshed) => {
+                assert_eq!(
+                    store.resolve_refs(&refreshed),
+                    vec![&"healthy-payload".to_string()]
+                );
+            }
+            RefreshPlan::Unchanged => panic!("expected updated while corrupt shard is dirty"),
+        }
+        assert_eq!(hit_stats.files_cache_hit, 1);
+        assert_eq!(hit_stats.files_parsed, 0);
 
         let wrong_version = CacheEnvelope::<FileStamp, String> {
             schema_version: 99,
@@ -1131,15 +1189,18 @@ mod tests {
         fs::write(&bad_shard, encoded).unwrap();
         let (mut store, corrupt) =
             FileCacheStore::<FileStamp, String>::load_from_disk(&shard_dir, 2, 1);
-        assert!(store.is_empty());
+        assert_eq!(store.len(), 1, "healthy shard entry must survive version mismatch");
         assert!(corrupt);
         assert_eq!(store.dirty_shard_count(), 1);
+        assert!(store.dirty_shards[0x03]);
+        assert!(!store.dirty_shards[usize::from(healthy_shard_idx)]);
 
-        // Saving removes the empty corrupt shard file.
+        // Saving removes only the empty corrupt shard file, keeping the healthy shard intact.
         let save = store.save_dirty_shards(&dir).expect("save dirty");
         assert_eq!(save.shards_written, 0);
         assert_eq!(save.shards_removed, 1);
         assert!(!bad_shard.exists());
+        assert!(healthy_shard_path.is_file());
 
         fs::remove_dir_all(dir).ok();
     }
@@ -1277,6 +1338,101 @@ mod tests {
         assert_eq!(saved3.shards_written, 0);
         assert_eq!(saved3.shards_removed, 1);
         assert!(!shard_path.exists());
+
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn exiting_volatile_without_dirty_shards_advances_generation() {
+        let dir = temp_dir("volatile-exit-gen");
+        let stable_f = dir.join("stable-f.jsonl");
+        let volatile_g = dir.join("volatile-g.jsonl");
+        fs::write(&stable_f, b"stable-F").unwrap();
+        age_file(&stable_f, 60);
+
+        let mut store = FileCacheStore::<FileStamp, String>::new(2, 1);
+        let mut stats1 = ProviderCollectStats::default();
+        let plan1 = store.refresh_in_place(
+            std::slice::from_ref(&stable_f),
+            now_unix_sec(),
+            false,
+            |p| fs::read_to_string(p),
+            &mut stats1,
+        );
+        assert!(matches!(plan1, RefreshPlan::Updated(_)));
+        let _ = store.save_dirty_shards(&dir).expect("save F");
+        let gen_stable = store.generation();
+        assert!(!store.has_dirty_shards());
+
+        // New volatile file G appears: generation advances and projection includes G.
+        fs::write(&volatile_g, b"volatile-G").unwrap();
+        let mut stats2 = ProviderCollectStats::default();
+        let plan2 = store.refresh_in_place(
+            &[stable_f.clone(), volatile_g.clone()],
+            now_unix_sec(),
+            true,
+            |p| fs::read_to_string(p),
+            &mut stats2,
+        );
+        match plan2 {
+            RefreshPlan::Updated(refreshed) => {
+                assert_eq!(
+                    store.resolve_refs(&refreshed),
+                    vec![&"stable-F".to_string(), &"volatile-G".to_string()]
+                );
+            }
+            RefreshPlan::Unchanged => panic!("expected updated when volatile G appears"),
+        }
+        assert_eq!(stats2.files_volatile, 1);
+        assert!(!store.has_dirty_shards());
+        let gen_with_g = store.generation();
+        assert_ne!(gen_with_g, gen_stable);
+
+        // Volatile file G vanishes before settling: 0 parses, 0 volatile, 0 dirty shards,
+        // yet store.generation() MUST advance so a stale projection tagged with `gen_with_g`
+        // can never short-circuit even if persisting the new projection transiently fails.
+        fs::remove_file(&volatile_g).unwrap();
+        let mut stats3 = ProviderCollectStats::default();
+        let plan3 = store.refresh_in_place(
+            std::slice::from_ref(&stable_f),
+            now_unix_sec(),
+            true,
+            |_| -> io::Result<String> { panic!("F must remain a cache hit") },
+            &mut stats3,
+        );
+        match plan3 {
+            RefreshPlan::Updated(refreshed) => {
+                assert_eq!(
+                    store.resolve_refs(&refreshed),
+                    vec![&"stable-F".to_string()]
+                );
+            }
+            RefreshPlan::Unchanged => {
+                panic!("must not short-circuit on the cycle exiting volatile state")
+            }
+        }
+        assert_eq!(stats3.files_cache_hit, 1);
+        assert_eq!(stats3.files_parsed, 0);
+        assert_eq!(stats3.files_volatile, 0);
+        assert!(!store.has_dirty_shards());
+        let gen_after_exit = store.generation();
+        assert_ne!(
+            gen_after_exit, gen_with_g,
+            "generation must advance when exiting volatile state so stale projections cannot short-circuit"
+        );
+
+        // Once the caller records a projection at `gen_after_exit`, the next idle cycle short-circuits.
+        let mut stats4 = ProviderCollectStats::default();
+        let plan4 = store.refresh_in_place(
+            std::slice::from_ref(&stable_f),
+            now_unix_sec(),
+            true,
+            |_| -> io::Result<String> { panic!("must short-circuit once clean") },
+            &mut stats4,
+        );
+        assert!(matches!(plan4, RefreshPlan::Unchanged));
+        assert_eq!(stats4.files_cache_hit, 1);
+        assert_eq!(stats4.files_parsed, 0);
 
         fs::remove_dir_all(dir).ok();
     }

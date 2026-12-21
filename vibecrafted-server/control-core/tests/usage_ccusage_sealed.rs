@@ -1,6 +1,6 @@
 //! A collection reads only files that changed, and every number stays whole.
 //!
-//! Per-file parse results live in `ccusage-file-cache.v1.zst` beside the
+//! Per-file parse results live in `ccusage-file-cache.v2/` beside the
 //! projection. A session's row is reduced in memory across all current files so
 //! a session crossing any date boundary counts every event exactly once, and
 //! edits or deletions to older files take effect immediately.
