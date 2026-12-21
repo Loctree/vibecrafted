@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from html.parser import HTMLParser
 
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = SKILL_ROOT / "scripts" / "atlas_gen.py"
@@ -11,6 +12,62 @@ EXAMPLES = SKILL_ROOT / "examples"
 
 sys.path.insert(0, str(SKILL_ROOT / "scripts"))
 import atlas_gen
+
+
+class AtlasStructure(HTMLParser):
+    VOID_TAGS = frozenset(
+        [
+            "area",
+            "base",
+            "br",
+            "col",
+            "embed",
+            "hr",
+            "img",
+            "input",
+            "link",
+            "meta",
+            "param",
+            "source",
+            "track",
+            "wbr",
+        ]
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stack = []
+        self.editable_ids = set()
+        self.violations = []
+
+    def handle_starttag(self, tag, attrs) -> None:
+        attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        inside_editor = any(
+            "data-editable" in parent
+            or "edit-content" in (parent.get("class") or "").split()
+            for _, parent in self.stack
+        )
+        if "data-editable" in attrs:
+            block_id = attrs["data-editable"]
+            if inside_editor or block_id in self.editable_ids:
+                self.violations.append(("nested or duplicate editor", block_id))
+            self.editable_ids.add(block_id)
+        if inside_editor and (
+            attrs.get("type") == "radio"
+            or "data-dec-note" in attrs
+            or "data-band-note" in attrs
+            or "dec-opts" in classes
+            or "v-btn" in classes
+            or "band-foot" in classes
+        ):
+            self.violations.append((tag, attrs))
+        if tag not in self.VOID_TAGS:
+            self.stack.append((tag, attrs))
+
+    def handle_endtag(self, tag) -> None:
+        if self.stack and self.stack[-1][0] == tag:
+            self.stack.pop()
 
 
 class TestAtlasGen(unittest.TestCase):
@@ -90,6 +147,47 @@ class TestAtlasGen(unittest.TestCase):
         )
         result = atlas_gen.validate_html_content(html_text)
         self.assertTrue(result["ok"], result["errors"])
+
+    def test_decision_controls_and_editable_prose_share_the_offline_atlas(self) -> None:
+        sample = json.loads(
+            (EXAMPLES / "sample-atlas.json").read_text(encoding="utf-8")
+        )
+        html_text, _ = atlas_gen.build_atlas(sample)
+        for marker in (
+            'type="radio"',
+            "data-dec-note=",
+            "data-band-note=",
+            "Kopiuj decyzje i uwagi",
+            'class="edit-content"',
+            "Pobierz czysty HTML",
+            ">Reset</button>",
+            "<script data-theme-init>",
+            "centrala_theme_v1",
+            "prefers-color-scheme",
+        ):
+            self.assertIn(marker, html_text)
+        self.assertLess(
+            html_text.index("<script data-theme-init>"), html_text.index("<style>")
+        )
+
+        structure = AtlasStructure()
+        structure.feed(html_text)
+        structure.close()
+        self.assertFalse(structure.stack)
+        self.assertEqual(structure.violations, [])
+        self.assertTrue(
+            {"hero-prose", "routing-prose", "engine-audit"} <= structure.editable_ids
+        )
+        for decision in sample["decisions"]:
+            self.assertIn(f"dec-prose-{decision['id']}", structure.editable_ids)
+        for band in sample["bands"]:
+            for field in ("summary", "keep", "drop", "cuts"):
+                self.assertIn(f"band-{field}-{band['id']}", structure.editable_ids)
+
+        result = atlas_gen.validate_html_content(html_text)
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertTrue(result["js_checked"])
+        self.assertNotRegex(html_text, r"(?i)https?://|(?:src|href)\s*=\s*[\"']//")
 
     def test_render_eval_converts_latex_and_injects_machine_grades(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-17",
+  "generated_at": "2026-12-21",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5633,6 +5633,7 @@
           "97478d719a2898679ec0c13edc0fd5fd1ab69eff",
           "ad9b60c2d54482fe39aa5e895f9bab7a43cedb56",
           "c1b17c93251933bc10826af8a0af620b2d6376fc",
+          "e9db4ae1275f42ec7edb79c0b6ee27c426116322",
           "f274db5487edabab9556f9e496a97e742da80b77",
           "f7738a2350fca922d740b6c32babe0ef91a0f214"
         ],
@@ -5651,6 +5652,7 @@
           "f6d67ac2384af8af129a45dfd69e7174759beb8b"
         ],
         "templates/atlas-centrala.base.html": [
+          "1c5c47480ed2a1b3863813353205cdd2ef8f0657",
           "87535e80e5894455df7f1ce82d263c565c0a5027",
           "97d11442dd804665a0c1f841e68b511faf5b5e15"
         ],
@@ -5671,6 +5673,7 @@
           "7015f8b97f47e8fff2d45a48b099549adfb53a38",
           "862e84f374289407d2767f4861b198a69c3b57aa",
           "94b9623ba5017423a38e31d9b16dc642f85559f9",
+          "b1380b6d64c30f2895aa7036f776e004f2e6fe55",
           "c0bf46acba39ca61524be11509638c41ff8ef58f",
           "c590c22da4202c6a907ed6b73b9dbd4315b22938"
         ],
