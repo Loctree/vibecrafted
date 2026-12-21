@@ -723,18 +723,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         actionInFlight: nil, runtimeReady: true).canStop else { return false }
     let activity: String
     switch activeRunSummary() {
-    case .available(let summary): activity = "\(summary.lanes) active or stalled lanes; \(summary.worktrees) use worktrees."
-    case .unavailable: activity = "Active lane counts are unavailable."
+    case .available(let summary): activity = "Agents working or paused right now: \(summary.lanes) (\(summary.worktrees) in worktrees)."
+    case .unavailable: activity = "Could not count the agents working right now."
     }
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "Stop Runtime service?"
-    alert.informativeText = "This stops the shared VC Server through its service owner. "
-      + "The App loses its web canvas and other clients lose server access. "
-      + "It does not stop terminal sessions or agents. \(activity) "
-      + "Generation: \(install.root.lastPathComponent)."
+    alert.messageText = "Stop background service?"
+    alert.informativeText = "Vibecrafted's dashboard goes offline here and in any other connected app "
+      + "until you start the service again. "
+      + "It does not stop terminal sessions or agents. \(activity)"
     alert.addButton(withTitle: "Cancel")
-    alert.addButton(withTitle: "Stop Runtime Service")
+    alert.addButton(withTitle: "Stop Service")
     guard alert.runModal() == .alertSecondButtonReturn else { return false }
     confirmedStopRoot = install.root
     return true
@@ -2483,7 +2482,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
           } else {
             let alert = NSAlert()
             alert.alertStyle = .critical
-            alert.messageText = "Vibecrafted could not \(action.rawValue) VC Server"
+            alert.messageText = "Vibecrafted could not \(action.rawValue) the background service"
             alert.informativeText = detail
             alert.addButton(withTitle: "OK")
             alert.runModal()
@@ -2502,24 +2501,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       renderServerStatus()
       let alert = NSAlert()
       alert.alertStyle = .critical
-      alert.messageText = "Vibecrafted could not \(action.rawValue) VC Server"
+      alert.messageText = "Vibecrafted could not \(action.rawValue) the background service"
       alert.informativeText = error.localizedDescription
       alert.runModal()
     }
   }
 
-  /// Restart cannot rewrite the LaunchAgent. Hash drift is a reconcile job.
+  /// Restart cannot rewrite the LaunchAgent; hash drift is a reconcile job.
+  /// The person sees one plain choice: repair the background service.
   private func offerReconcileAfterServiceHashMismatch(
     action: ServerLifecycleAction, detail: String
   ) {
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "Vibecrafted could not \(action.rawValue) VC Server"
+    alert.messageText = "Background service needs a repair"
     alert.informativeText =
-      detail
-      + "\n\nRestart cannot rewrite the LaunchAgent. Reconcile updates it to the current launcher."
-    alert.addButton(withTitle: "OK")
-    alert.addButton(withTitle: "Reconcile LaunchAgent")
+      "Vibecrafted could not \(action.rawValue) the background service because its setup "
+      + "is from an older version. Repair brings it up to date; your settings are kept."
+      + "\n\nDetails: \(detail)"
+    alert.addButton(withTitle: "Not Now")
+    alert.addButton(withTitle: "Repair Background Service")
     guard alert.runModal() == .alertSecondButtonReturn else { return }
     guard let install = canonicalInstall, let environment = canonicalRuntimeEnvironment else {
       return
