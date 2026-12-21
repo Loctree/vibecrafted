@@ -83,7 +83,16 @@ if [[ -f "$KIMI_HOME/kimi-monitor.toml" && "$FORCE" -eq 0 ]]; then
     echo -e "  ${YELLOW}!${RESET} Istniejący $KIMI_HOME/kimi-monitor.toml zachowany (użyj --force, aby nadpisać)"
 else
     if [[ -f "$KIMI_HOME/kimi-monitor.toml" ]]; then
-        cp "$KIMI_HOME/kimi-monitor.toml" "$KIMI_HOME/kimi-monitor.toml.$(date +%Y%m%d%H%M%S).bak"
+        backup="$KIMI_HOME/kimi-monitor.toml.bak"
+        if [[ -L "$backup" || ( -e "$backup" && ! -f "$backup" ) ]]; then
+            echo "Refusing to overwrite an unsafe backup: $backup" >&2
+            exit 1
+        fi
+        staged_backup="$(mktemp "${backup}.XXXXXX")"
+        if ! cp "$KIMI_HOME/kimi-monitor.toml" "$staged_backup" || ! mv -f "$staged_backup" "$backup"; then
+            rm -f "$staged_backup"
+            exit 1
+        fi
     fi
     cp "$SCRIPT_DIR/kimi-monitor.toml" "$KIMI_HOME/kimi-monitor.toml"
     echo -e "  ${GREEN}✓${RESET} Zainstalowano $KIMI_HOME/kimi-monitor.toml"

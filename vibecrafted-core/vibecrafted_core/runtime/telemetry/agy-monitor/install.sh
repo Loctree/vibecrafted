@@ -83,7 +83,16 @@ if [[ "$SCRIPT_DIR" != "$AGY_HOME" ]]; then
         echo -e "  ${YELLOW}!${RESET} Istniejący $AGY_HOME/agy-monitor.toml zachowany (użyj --force, aby nadpisać)"
     else
         if [[ -f "$AGY_HOME/agy-monitor.toml" ]]; then
-            cp "$AGY_HOME/agy-monitor.toml" "$AGY_HOME/agy-monitor.toml.$(date +%Y%m%d%H%M%S).bak"
+            backup="$AGY_HOME/agy-monitor.toml.bak"
+            if [[ -L "$backup" || ( -e "$backup" && ! -f "$backup" ) ]]; then
+                echo "Refusing to overwrite an unsafe backup: $backup" >&2
+                exit 1
+            fi
+            staged_backup="$(mktemp "${backup}.XXXXXX")"
+            if ! cp "$AGY_HOME/agy-monitor.toml" "$staged_backup" || ! mv -f "$staged_backup" "$backup"; then
+                rm -f "$staged_backup"
+                exit 1
+            fi
         fi
         cp "$SCRIPT_DIR/agy-monitor.toml" "$AGY_HOME/agy-monitor.toml"
         echo -e "  ${GREEN}✓${RESET} Zainstalowano $AGY_HOME/agy-monitor.toml"

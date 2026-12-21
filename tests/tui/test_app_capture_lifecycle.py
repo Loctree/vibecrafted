@@ -531,7 +531,12 @@ def test_live_and_delayed_handoff_not_pruned(lane):
             assert process.poll() is None
             assert time.monotonic() < deadline
             time.sleep(0.05)
-        lock = parent / ".vc-update.lock/held"
+        destination = parent / "Vibecrafted.app"
+        digest = hashlib.sha256(os.fsencode(destination.resolve())).hexdigest()[:16]
+        lock = (
+            Path(env["HOME"])
+            / f".local/state/vibecrafted/app-update-locks/dest-{digest}.lock/held"
+        )
         inode = lock.stat().st_ino
         refused = run([*args, "--mode", "settle"], env)
         assert refused.returncode == 13
