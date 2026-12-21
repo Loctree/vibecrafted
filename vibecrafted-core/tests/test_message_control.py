@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -1047,3 +1048,32 @@ def test_resolve_run_falls_back_to_provider_session_id_when_agent_session_id_emp
         session="claude-native-uuid-42"
     )
     assert by_session == by_run
+
+
+def test_resolve_run_infers_active_from_live_headless_worker_pid(
+    monkeypatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    _run(home, "impl-headless-1", agent="codex", session="codex-native-1")
+    meta_path = home / "control_plane/runtime_runs/impl-headless-1/meta.json"
+    payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    payload.pop("status", None)
+    payload["runtime"] = "headless"
+    payload["worker_pid"] = os.getpid()
+    meta_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+
+    live = message_control.resolve_message_run_info(run_id="impl-headless-1")
+    assert live["status"] == "active"
+    assert live["active"] is True
+
+    monkeypatch.setattr(message_control, "_pid_is_alive", lambda _pid: False)
+    orphaned = message_control.resolve_message_run_info(run_id="impl-headless-1")
+    assert orphaned["status"] == ""
+    assert orphaned["active"] is False
+
+    monkeypatch.setattr(message_control, "_pid_is_alive", lambda _pid: True)
+    payload["exit_code"] = 0
+    meta_path.write_text(json.dumps(payload), encoding="utf-8")
+    finished = message_control.resolve_message_run_info(run_id="impl-headless-1")
+    assert finished["active"] is False

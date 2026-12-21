@@ -17,6 +17,7 @@ from typing import Any
 
 from .control_plane import (
     RunNotResolved,
+    _pid_is_alive,
     _read_json,
     _write_json_durable,
     control_plane_home,
@@ -216,18 +217,56 @@ def pending_messages(*, run_id: str = "", session: str = "") -> list[dict[str, A
     )
 
 
+def _coerce_positive_pid(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _worker_process_alive(meta: dict[str, Any]) -> bool:
+    worker_pid = _coerce_positive_pid(meta.get("worker_pid"))
+    if worker_pid is not None and _pid_is_alive(worker_pid):
+        return True
+    worker_pgid = _coerce_positive_pid(meta.get("worker_pgid"))
+    if worker_pgid is not None and hasattr(os, "killpg"):
+        try:
+            os.killpg(worker_pgid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def _resolve_run_status(meta: dict[str, Any]) -> str:
+    """Resolve explicit status or fall back to OS worker liveness for headless runs."""
+    status = str(meta.get("status") or meta.get("state") or "").strip().lower()
+    if status:
+        return status
+    if meta.get("exit_code") is not None or meta.get("completed_at"):
+        return ""
+    if _worker_process_alive(meta):
+        return "active"
+    return ""
+
+
 def resolve_message_run_info(*, run_id: str = "", session: str = "") -> dict[str, Any]:
     """Describe the exact coaching target and its injection-eligible inbox."""
     target = resolve_message_run(run_id=run_id, session=session)
     meta = _read_message_run_meta(target)
     agent, native, runtime = _run_identity(meta)
-    status = str(meta.get("status") or "")
+    status = _resolve_run_status(meta)
     command = f"vibecrafted message --run-id {target}"
     return {
         "run_id": target,
         "agent": agent,
         "status": status,
-        "active": status in {"active", "running", "starting", "queued"},
+        "active": status in {"active", "running", "starting", "queued", "launching"},
         "provider_session_id": native,
         "runtime_session_id": runtime,
         "root": str(meta.get("root") or ""),
