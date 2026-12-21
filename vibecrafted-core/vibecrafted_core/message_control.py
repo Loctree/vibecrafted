@@ -102,9 +102,7 @@ def _idempotency_path(key: str) -> Path:
     return directory / f"{_digest(key)}.json"
 
 
-def _run_identity(run_id: str) -> tuple[str, str, str]:
-    """Read the provider, native session and runtime session from one run."""
-
+def _read_message_run_meta(run_id: str) -> dict[str, Any]:
     try:
         resolved = resolve_run(run_id)
     except (RunNotResolved, OSError, ValueError) as exc:
@@ -112,9 +110,14 @@ def _run_identity(run_id: str) -> tuple[str, str, str]:
     if resolved.meta is None:
         raise MessageControlError("run_meta_missing")
     try:
-        meta = read_run_meta(resolved.meta, expected_run_id=run_id)
+        return read_run_meta(resolved.meta, expected_run_id=run_id)
     except (OSError, RunMetaMutationError) as exc:
         raise MessageControlError("run_identity_mismatch") from exc
+
+
+def _run_identity(meta: dict[str, Any]) -> tuple[str, str, str]:
+    """Extract the provider, native session and runtime session from checked metadata."""
+
     agent = str(meta.get("agent") or "").strip().lower()
     session = str(meta.get("agent_session_id") or "").strip()
     runtime_session = str(
@@ -150,9 +153,8 @@ def resolve_message_run(*, run_id: str = "", session: str = "") -> str:
     if token.lower() in _PLACEHOLDER_IDS:
         raise MessageControlError("invalid_session_id")
     if target:
-        _, native, runtime = _run_identity(target)
-        resolved = resolve_run(target)
-        meta = _read_json(resolved.meta) if resolved.meta else {}
+        meta = _read_message_run_meta(target)
+        _, native, runtime = _run_identity(meta)
         identities = {
             native,
             runtime,
@@ -209,6 +211,27 @@ def pending_messages(*, run_id: str = "", session: str = "") -> list[dict[str, A
     return sorted(
         result, key=lambda row: (str(row.get("created_at")), str(row.get("message_id")))
     )
+
+
+def resolve_message_run_info(*, run_id: str = "", session: str = "") -> dict[str, Any]:
+    """Describe the exact coaching target and its injection-eligible inbox."""
+    target = resolve_message_run(run_id=run_id, session=session)
+    meta = _read_message_run_meta(target)
+    agent, native, runtime = _run_identity(meta)
+    status = str(meta.get("status") or "")
+    command = f"vibecrafted message --run-id {target}"
+    return {
+        "run_id": target,
+        "agent": agent,
+        "status": status,
+        "active": status in {"active", "running", "starting", "queued"},
+        "provider_session_id": native,
+        "runtime_session_id": runtime,
+        "root": str(meta.get("root") or ""),
+        "pending_count": len(pending_messages(run_id=target)),
+        "send_command": f"{command} --text '<hint>'",
+        "receive_command": f"{command} --receive",
+    }
 
 
 def receive_messages(*, run_id: str = "", session: str = "") -> list[dict[str, Any]]:
@@ -487,7 +510,9 @@ def send_message(
                 return {**prior, "idempotent_replay": True}
             record = prior
         else:
-            provider, native_session, runtime_session = _run_identity(target)
+            provider, native_session, runtime_session = _run_identity(
+                _read_message_run_meta(target)
+            )
             if provider not in _INBOX_PROVIDERS and provider != "codex":
                 raise MessageControlError(f"provider_steering_unsupported:{provider}")
             inbox = provider in _INBOX_PROVIDERS or not native_session
