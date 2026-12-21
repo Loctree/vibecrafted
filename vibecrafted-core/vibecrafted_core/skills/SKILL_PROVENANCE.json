@@ -5513,6 +5513,7 @@
     },
     "x9run": {
       "sha256": [
+        "02ea224239bc593296a9c44453a588f4946885a04149622549f4bc8189e180c3",
         "1e5f1e73c2a0faf2ffe7de23584bcf75a8c4ca40d227441db362371b0c833fd2",
         "20b9468e5e41b168bc2e2027c32de2630cfb688ecb6442623be987212c06ef55",
         "240e4d670fdbe53eaec2ebaae12cce9625c4b63bcc377e56b243b312dba139be",
@@ -5553,6 +5554,7 @@
           "3db81fff7158522e3aa11763140aced353b9626e",
           "4b6ff5652d4529e06493dce8cde570be9c75d1bc",
           "74f0eba5171fee4a0510d5c6fbf2cdb695d1b659",
+          "7ce530de20d21efa2d9f993ad08808bfe2250c90",
           "8097effce86ad60ecd81d45706f06591188a6a18",
           "81622cf699bd2d2176e8fa09e685db433ebbcb8c",
           "98fd9b8fbd3314394a1086f42fa28c2841a305ab",
@@ -5569,6 +5571,7 @@
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
         ],
         "examples/sample-atlas.json": [
+          "4ab919555c9bf97b6aaeeee0350ee00daafde50d",
           "6553370b85bee3b7a711ce1ea74f6b4bc9e91e2d",
           "f69cd0b38fae5a1752f5940b70482f97f7f792bb"
         ],
@@ -5594,6 +5597,7 @@
           "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
         ],
         "references/html-gate-and-delivery.md": [
+          "0cc6c561f631da0d3c966aebed1b270afd25824e",
           "11a77868df230d0b09ab136d255762cdbab4da92",
           "1e0f1470433a829e20d0057c0bdc6dd40fae4e0e",
           "343ab2d5cc9c6619872b225a2e4a8ab5874379ca",
@@ -5631,6 +5635,7 @@
           "5a2c1f351fcd145f8dd4ca56242c95e2e9fcb951",
           "8b92e3f1170278a9badcde01c6b9f7d54b925952",
           "97478d719a2898679ec0c13edc0fd5fd1ab69eff",
+          "9807961ac14042368920569828b495b546c35a09",
           "ad9b60c2d54482fe39aa5e895f9bab7a43cedb56",
           "c1b17c93251933bc10826af8a0af620b2d6376fc",
           "e9db4ae1275f42ec7edb79c0b6ee27c426116322",
@@ -5654,12 +5659,14 @@
         "templates/atlas-centrala.base.html": [
           "1c5c47480ed2a1b3863813353205cdd2ef8f0657",
           "87535e80e5894455df7f1ce82d263c565c0a5027",
-          "97d11442dd804665a0c1f841e68b511faf5b5e15"
+          "97d11442dd804665a0c1f841e68b511faf5b5e15",
+          "adad3f42b9ed717ec77c7e7abd871f2bda0c2f32"
         ],
         "templates/atlas-editorial.base.html": [
           "e3d196d6652bf4344732f022dd5854328ebae35c"
         ],
         "templates/atlas-v2.schema.json": [
+          "2486409fa28e446895230a0ea63c7cd631280a8f",
           "564d9349c19b2caf63073bf50fb8859dcda8235a"
         ],
         "templates/eval-grading.schema.json": [
@@ -5669,6 +5676,7 @@
           "0562889801cf9fa4d80d0d6d1b59a39cd981b489",
           "2a7c3c4efdbe06d51589991562af7260497d9da7",
           "3fdf3197479ae86dbe2166098a356c14cd85ca32",
+          "4041a691535c19b61b01b5bdaa7f46de6f68588c",
           "568d851da8251ffba4eec3d29041dcd8e77e4b88",
           "7015f8b97f47e8fff2d45a48b099549adfb53a38",
           "862e84f374289407d2767f4861b198a69c3b57aa",
