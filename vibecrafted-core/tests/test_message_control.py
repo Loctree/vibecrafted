@@ -1023,3 +1023,27 @@ def test_cli_coaching_actions_keep_guest_rejection(action, capsys, monkeypatch):
     monkeypatch.setenv("VIBECRAFTED_MESSAGE_BRIDGE_REQUIRED", "1")
     assert cli.main(["message", "--run-id", "run-1", *action]) == 2
     assert "bridge_action_unsupported" in capsys.readouterr().err
+
+
+def test_resolve_run_falls_back_to_provider_session_id_when_agent_session_id_empty(
+    monkeypatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    _run(home, "init-claude-1", agent="claude", session="")
+    meta_path = home / "control_plane/runtime_runs/init-claude-1/meta.json"
+    payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    payload["agent_session_id"] = ""
+    payload["provider_session_id"] = "claude-native-uuid-42"
+    payload["status"] = "active"
+    meta_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+
+    by_run = message_control.resolve_message_run_info(run_id="init-claude-1")
+    assert by_run["run_id"] == "init-claude-1"
+    assert by_run["provider_session_id"] == "claude-native-uuid-42"
+    assert by_run["active"] is True
+
+    by_session = message_control.resolve_message_run_info(
+        session="claude-native-uuid-42"
+    )
+    assert by_session == by_run
