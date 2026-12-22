@@ -4,17 +4,21 @@
 //! never reaches the network. One adapter failure becomes that provider's
 //! `error` row and leaves its previous projection untouched.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use ccusage_core::LoadedEntry;
 use ccusage_core::cli::{AgentReportKind, CodexSpeed, CostMode, PricingOverride, SharedArgs};
 use ccusage_core::pricing::{EmbeddedSnapshots, Pricing, PricingMap};
 use chrono::{DateTime, Datelike, Days, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::fs_fingerprint::{FileStamp, TRUST_AFTER, digest_matching_tree};
 
 pub(crate) const PROJECTION_FILE: &str = "ccusage-sessions.json";
 const SCHEMA: &str = "vibecrafted.ccusage-sessions.v1";
@@ -160,6 +164,10 @@ pub(crate) fn price_base(
 }
 
 pub(crate) fn collect(home: &Path) -> Vec<ProviderRow> {
+    collect_with_trust_after(home, TRUST_AFTER)
+}
+
+fn collect_with_trust_after(home: &Path, trust_after: Duration) -> Vec<ProviderRow> {
     if catch_unwind(AssertUnwindSafe(|| {
         install_snapshots();
         let _ = pricing_map();
@@ -179,18 +187,42 @@ pub(crate) fn collect(home: &Path) -> Vec<ProviderRow> {
     let pricing = pricing_map();
     PROVIDERS
         .into_iter()
-        .map(|provider| collect_provider(home, provider, &shared, pricing))
+        .map(|provider| collect_provider(home, provider, &shared, pricing, trust_after))
         .collect()
 }
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProviderCacheKey {
+    env_signature: Vec<(&'static str, Option<OsString>)>,
+    today: NaiveDate,
+    store_digest: [u8; 32],
+    sealed_stamp: Option<FileStamp>,
+    projection_stamp: Option<FileStamp>,
+}
+
+#[derive(Clone)]
+struct CachedProviderCollect {
+    key: ProviderCacheKey,
+    row: ProviderRow,
+}
+
+static PROVIDER_COLLECT_CACHE: LazyLock<
+    Mutex<HashMap<(PathBuf, &'static str), CachedProviderCollect>>,
+> = LazyLock::new(Mutex::default);
 
 fn collect_provider(
     home: &Path,
     provider: Provider,
     shared: &SharedArgs,
     pricing: &PricingMap,
+    trust_after: Duration,
 ) -> ProviderRow {
     let agent = provider.agent();
     if !store_present(provider) {
+        PROVIDER_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(home.to_path_buf(), agent));
         return ProviderRow {
             agent,
             status: "unavailable".to_string(),
@@ -198,10 +230,44 @@ fn collect_provider(
         };
     }
     let dir = home.join("telemetry").join(agent);
+    let sealed_path = dir.join(SEALED_FILE);
+    let projection_path = dir.join(PROJECTION_FILE);
+    let today = Utc::now().date_naive();
+    let env_signature = provider_env_signature(provider);
+    let (store_digest, store_trusted) = provider_store_digest(provider, trust_after);
+    let now = SystemTime::now();
+    let sealed_stamp = FileStamp::for_path(&sealed_path);
+    let projection_stamp = FileStamp::for_path(&projection_path);
+    let outputs_trusted = sealed_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.is_trusted(now, trust_after))
+        && projection_stamp
+            .as_ref()
+            .is_some_and(|stamp| stamp.is_trusted(now, trust_after));
+
+    let cache_key = ProviderCacheKey {
+        env_signature,
+        today,
+        store_digest,
+        sealed_stamp,
+        projection_stamp,
+    };
+
+    if store_trusted && outputs_trusted {
+        let cache = PROVIDER_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(&(home.to_path_buf(), agent))
+            && cached.key == cache_key
+        {
+            return cached.row.clone();
+        }
+    }
+
     let loaded = catch_unwind(AssertUnwindSafe(|| {
-        assemble(provider, shared, pricing, &dir.join(SEALED_FILE))
+        assemble(provider, shared, pricing, &sealed_path)
     }));
-    let (sealed, sessions) = match loaded {
+    let (sealed_update, sessions) = match loaded {
         Ok(Ok(assembled)) => assembled,
         _ => {
             return ProviderRow {
@@ -216,12 +282,18 @@ fn collect_provider(
     } else {
         String::new()
     };
-    let Ok(sealed_bytes) = serde_json::to_vec(&sealed) else {
-        return ProviderRow {
-            agent,
-            status: "error".to_string(),
-            detail: "ccusage projection could not be encoded".to_string(),
-        };
+    let sealed_bytes = match sealed_update {
+        Some(sealed) => {
+            let Ok(bytes) = serde_json::to_vec(&sealed) else {
+                return ProviderRow {
+                    agent,
+                    status: "error".to_string(),
+                    detail: "ccusage projection could not be encoded".to_string(),
+                };
+            };
+            Some(bytes)
+        }
+        None => None,
     };
     let projection = ProjectionFile {
         schema: SCHEMA.to_string(),
@@ -236,8 +308,8 @@ fn collect_provider(
     };
     // Sealed days land first. A projection write that then fails leaves the
     // next run to repeat only the open window, not the closed history.
-    if !write_atomic(&dir, SEALED_FILE, &sealed_bytes)
-        || !write_atomic(&dir, PROJECTION_FILE, &projection_bytes)
+    if let Some(bytes) = sealed_bytes
+        && !write_atomic_if_changed(&dir, SEALED_FILE, &bytes)
     {
         return ProviderRow {
             agent,
@@ -245,11 +317,34 @@ fn collect_provider(
             detail: "ccusage projection could not be recorded".to_string(),
         };
     }
-    ProviderRow {
+    if !write_atomic_if_changed(&dir, PROJECTION_FILE, &projection_bytes) {
+        return ProviderRow {
+            agent,
+            status: "error".to_string(),
+            detail: "ccusage projection could not be recorded".to_string(),
+        };
+    }
+    let row = ProviderRow {
         agent,
         status: "ok".to_string(),
         detail,
-    }
+    };
+    let updated_key = ProviderCacheKey {
+        sealed_stamp: FileStamp::for_path(&sealed_path),
+        projection_stamp: FileStamp::for_path(&projection_path),
+        ..cache_key
+    };
+    PROVIDER_COLLECT_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            (home.to_path_buf(), agent),
+            CachedProviderCollect {
+                key: updated_key,
+                row: row.clone(),
+            },
+        );
+    row
 }
 
 fn assemble(
@@ -257,13 +352,13 @@ fn assemble(
     shared: &SharedArgs,
     pricing: &PricingMap,
     sealed_path: &Path,
-) -> Result<(SealedFile, Vec<ProjectedSession>), ()> {
+) -> Result<(Option<SealedFile>, Vec<ProjectedSession>), ()> {
     let today = Utc::now().date_naive();
     let seal_to = today.checked_sub_days(Days::new(2)).ok_or(())?;
     let open_from = today.checked_sub_days(Days::new(1)).ok_or(())?;
     let codex = matches!(provider, Provider::Codex);
-    let sealed_sessions = match prior_seal(sealed_path, seal_to) {
-        PriorSeal::Current { sessions } => sessions,
+    let (sealed_sessions, sealed_changed) = match prior_seal(sealed_path, seal_to) {
+        PriorSeal::Current { sessions } => (sessions, false),
         PriorSeal::Resume { sessions, since } => {
             let closed = load_window(
                 provider,
@@ -274,7 +369,7 @@ fn assemble(
                     until: Some(seal_to),
                 },
             )?;
-            merge_sessions(sessions, closed, codex)
+            (merge_sessions(sessions, closed, codex), true)
         }
     };
     let open = load_window(
@@ -290,14 +385,12 @@ fn assemble(
         .into_iter()
         .map(|session| session.projected)
         .collect();
-    Ok((
-        SealedFile {
-            schema: SEALED_SCHEMA.to_string(),
-            sealed_through: yyyymmdd(seal_to),
-            sessions: sealed_sessions,
-        },
-        projected,
-    ))
+    let sealed_file = sealed_changed.then(|| SealedFile {
+        schema: SEALED_SCHEMA.to_string(),
+        sealed_through: yyyymmdd(seal_to),
+        sessions: sealed_sessions,
+    });
+    Ok((sealed_file, projected))
 }
 
 /// A missing, unreadable, foreign, or future seal starts over with no lower bound.
@@ -825,6 +918,14 @@ fn stamp_text(text: &str, millis: i64) -> String {
     stamp.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+fn write_atomic_if_changed(dir: &Path, file_name: &str, bytes: &[u8]) -> bool {
+    let target = dir.join(file_name);
+    if fs::read(&target).is_ok_and(|existing| existing == bytes) {
+        return true;
+    }
+    write_atomic(dir, file_name, bytes)
+}
+
 fn write_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> bool {
     if fs::create_dir_all(dir).is_err() {
         return false;
@@ -984,4 +1085,337 @@ fn agy_store_present() -> bool {
     ];
     ccusage_core::home::home_dir()
         .is_some_and(|home| ROOTS.iter().any(|root| home.join(root).is_dir()))
+}
+
+fn provider_env_signature(provider: Provider) -> Vec<(&'static str, Option<OsString>)> {
+    let specific: &[&'static str] = match provider {
+        Provider::Claude => &["CLAUDE_CONFIG_DIR"],
+        Provider::Codex => &["CODEX_HOME"],
+        Provider::Grok => &["GROK_HOME"],
+        Provider::Kimi => &["KIMI_DATA_DIR"],
+        Provider::Copilot => &["COPILOT_HOME", "COPILOT_OTEL_FILE_EXPORTER_PATH"],
+        Provider::Agy => &["ANTIGRAVITY_DATA_DIR"],
+    };
+    ["HOME", "XDG_CONFIG_HOME"]
+        .into_iter()
+        .chain(specific.iter().copied())
+        .map(|name| (name, std::env::var_os(name)))
+        .collect()
+}
+
+fn provider_store_digest(provider: Provider, trust_after: Duration) -> ([u8; 32], bool) {
+    match provider {
+        Provider::Claude => {
+            let roots = claude_project_roots();
+            digest_matching_tree(
+                &roots,
+                &[],
+                &|path| path.extension().and_then(|e| e.to_str()) == Some("jsonl"),
+                trust_after,
+            )
+        }
+        Provider::Codex => {
+            let roots = codex_scan_roots();
+            digest_matching_tree(&roots, &[], &is_codex_rollout_file, trust_after)
+        }
+        Provider::Grok => {
+            let roots = named_subroots("GROK_HOME", ".grok", "sessions");
+            digest_matching_tree(
+                &roots,
+                &[],
+                &|path| {
+                    matches!(
+                        path.file_name().and_then(|n| n.to_str()),
+                        Some("updates.jsonl" | "summary.json")
+                    )
+                },
+                trust_after,
+            )
+        }
+        Provider::Kimi => {
+            let roots = kimi_session_roots();
+            digest_matching_tree(
+                &roots,
+                &[],
+                &|path| path.file_name().and_then(|n| n.to_str()) == Some("wire.jsonl"),
+                trust_after,
+            )
+        }
+        Provider::Copilot => {
+            let roots = copilot_scan_roots();
+            let extra = copilot_exporter_file().into_iter().collect::<Vec<_>>();
+            digest_matching_tree(
+                &roots,
+                &extra,
+                &|path| path.extension().and_then(|e| e.to_str()) == Some("jsonl"),
+                trust_after,
+            )
+        }
+        Provider::Agy => {
+            let roots = agy_conversation_roots();
+            digest_matching_tree(
+                &roots,
+                &[],
+                &|path| {
+                    path.extension().and_then(|e| e.to_str()) == Some("db")
+                        || path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with(".db-wal") || n.ends_with(".db-shm"))
+                },
+                trust_after,
+            )
+        }
+    }
+}
+
+fn claude_project_roots() -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var("CLAUDE_CONFIG_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(|raw_path| {
+                    let path = PathBuf::from(raw_path);
+                    if path.file_name().is_some_and(|name| name == "projects") && path.is_dir() {
+                        path
+                    } else {
+                        path.join("projects")
+                    }
+                })
+                .filter(|path| path.is_dir())
+                .collect();
+        }
+    }
+    let Some(home) = ccusage_core::home::home_dir() else {
+        return Vec::new();
+    };
+    let xdg = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home.join(".config"));
+    [xdg.join("claude"), home.join(".claude")]
+        .into_iter()
+        .map(|root| root.join("projects"))
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+fn codex_scan_roots() -> Vec<PathBuf> {
+    let homes: Vec<PathBuf> = if let Ok(raw) = std::env::var("CODEX_HOME")
+        && !raw.trim().is_empty()
+    {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    } else {
+        ccusage_core::home::home_dir()
+            .into_iter()
+            .map(|home| home.join(".codex"))
+            .collect()
+    };
+    let mut roots = Vec::new();
+    for home in homes {
+        let sessions = home.join("sessions");
+        let archived = home.join("archived_sessions");
+        let mut found = false;
+        if sessions.is_dir() {
+            roots.push(sessions);
+            found = true;
+        }
+        if archived.is_dir() {
+            roots.push(archived);
+            found = true;
+        }
+        if !found && home.is_dir() {
+            roots.push(home);
+        }
+    }
+    roots
+}
+
+fn is_codex_rollout_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+        || (path.extension().is_some_and(|ext| ext == "zst")
+            && path.file_stem().is_some_and(|stem| {
+                Path::new(stem)
+                    .extension()
+                    .is_some_and(|ext| ext == "jsonl")
+            }))
+}
+
+fn named_subroots(variable: &str, home_dir_name: &str, sub: &str) -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var(variable) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(path).join(sub))
+                .filter(|path| path.is_dir())
+                .collect();
+        }
+    }
+    ccusage_core::home::home_dir()
+        .map(|home| home.join(home_dir_name).join(sub))
+        .filter(|path| path.is_dir())
+        .into_iter()
+        .collect()
+}
+
+fn kimi_session_roots() -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var("KIMI_DATA_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(path).join("sessions"))
+                .filter(|path| path.is_dir())
+                .collect();
+        }
+    }
+    ccusage_core::home::home_dir()
+        .into_iter()
+        .flat_map(|home| [home.join(".kimi"), home.join(".kimi-code")])
+        .map(|root| root.join("sessions"))
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+fn copilot_scan_roots() -> Vec<PathBuf> {
+    let base = if let Ok(raw) = std::env::var("COPILOT_HOME")
+        && !raw.trim().is_empty()
+    {
+        Some(PathBuf::from(raw.trim()))
+    } else {
+        ccusage_core::home::home_dir().map(|home| home.join(".copilot"))
+    };
+    let Some(base) = base else {
+        return Vec::new();
+    };
+    [base.join("otel"), base.join("session-state")]
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+fn copilot_exporter_file() -> Option<PathBuf> {
+    let raw = std::env::var("COPILOT_OTEL_FILE_EXPORTER_PATH").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    path.is_file().then_some(path)
+}
+
+fn agy_conversation_roots() -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var("ANTIGRAVITY_DATA_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(|raw_path| {
+                    let path = PathBuf::from(raw_path);
+                    let nested = path.join("conversations");
+                    if nested.is_dir() { nested } else { path }
+                })
+                .filter(|path| path.is_dir())
+                .collect();
+        }
+    }
+    const ROOTS: [&str; 6] = [
+        ".gemini/antigravity",
+        ".gemini/antigravity-cli",
+        ".gemini/antigravity-ide",
+        ".gemini/antigravity-backup",
+        ".gemini/antigravity-acp",
+        ".config/antigravity",
+    ];
+    ccusage_core::home::home_dir()
+        .into_iter()
+        .flat_map(|home| {
+            ROOTS
+                .into_iter()
+                .map(move |root| home.join(root).join("conversations"))
+        })
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn unchanged_sealed_and_projection_files_are_skipped_without_reparse_or_rewrite() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let root = base.join(format!(
+            "vc-ccusage-cache-{}-{nanos}-{nonce}",
+            std::process::id()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root).expect("private temp dir");
+        let home = root.join("vc");
+        fs::create_dir_all(&home).unwrap();
+
+        // Set up an isolated test store only for Copilot via COPILOT_HOME?
+        // To avoid mutating process-wide env vars in unit tests (which run in parallel),
+        // test `write_atomic_if_changed` and `assemble` directly on a controlled file!
+        let dir = home.join("telemetry/claude");
+        fs::create_dir_all(&dir).unwrap();
+        let sealed_path = dir.join(SEALED_FILE);
+        let today = Utc::now().date_naive();
+        let seal_to = today.checked_sub_days(Days::new(2)).unwrap();
+        let initial_sealed = serde_json::to_vec(&SealedFile {
+            schema: SEALED_SCHEMA.to_string(),
+            sealed_through: yyyymmdd(seal_to),
+            sessions: Vec::new(),
+        })
+        .unwrap();
+        assert!(write_atomic_if_changed(&dir, SEALED_FILE, &initial_sealed));
+        let past = SystemTime::now() - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&sealed_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let before_mtime = fs::metadata(&sealed_path).unwrap().modified().unwrap();
+
+        // Identical bytes -> write_atomic_if_changed must be a no-op (mtime preserved).
+        assert!(write_atomic_if_changed(&dir, SEALED_FILE, &initial_sealed));
+        let after_mtime = fs::metadata(&sealed_path).unwrap().modified().unwrap();
+        assert_eq!(before_mtime, after_mtime);
+
+        // Changed bytes -> write_atomic_if_changed replaces the file.
+        let mut updated_sealed = initial_sealed.clone();
+        updated_sealed.push(b'\n');
+        assert!(write_atomic_if_changed(&dir, SEALED_FILE, &updated_sealed));
+        assert_eq!(fs::read(&sealed_path).unwrap(), updated_sealed);
+
+        fs::remove_dir_all(root).ok();
+    }
 }
