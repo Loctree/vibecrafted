@@ -17,6 +17,7 @@ from typing import Any
 
 from .control_plane import (
     RunNotResolved,
+    _pid_is_alive,
     _read_json,
     _write_json_durable,
     control_plane_home,
@@ -102,9 +103,7 @@ def _idempotency_path(key: str) -> Path:
     return directory / f"{_digest(key)}.json"
 
 
-def _run_identity(run_id: str) -> tuple[str, str, str]:
-    """Read the provider, native session and runtime session from one run."""
-
+def _read_message_run_meta(run_id: str) -> dict[str, Any]:
     try:
         resolved = resolve_run(run_id)
     except (RunNotResolved, OSError, ValueError) as exc:
@@ -112,18 +111,24 @@ def _run_identity(run_id: str) -> tuple[str, str, str]:
     if resolved.meta is None:
         raise MessageControlError("run_meta_missing")
     try:
-        meta = read_run_meta(resolved.meta, expected_run_id=run_id)
+        return read_run_meta(resolved.meta, expected_run_id=run_id)
     except (OSError, RunMetaMutationError) as exc:
         raise MessageControlError("run_identity_mismatch") from exc
+
+
+def _run_identity(meta: dict[str, Any]) -> tuple[str, str, str]:
+    """Extract the provider, native session and runtime session from checked metadata."""
+
     agent = str(meta.get("agent") or "").strip().lower()
-    session = str(meta.get("agent_session_id") or "").strip()
+    raw_session = str(meta.get("agent_session_id") or "").strip()
+    if not raw_session or raw_session.lower() in _PLACEHOLDER_IDS:
+        raw_session = str(meta.get("provider_session_id") or "").strip()
+    session = "" if raw_session.lower() in _PLACEHOLDER_IDS else raw_session
     runtime_session = str(
         meta.get("runtime_session_id") or meta.get("vibecrafted_session_id") or ""
     ).strip()
     if not agent:
         raise MessageControlError("provider_missing")
-    if session.lower() in _PLACEHOLDER_IDS:
-        session = ""
     if runtime_session and session == runtime_session:
         raise MessageControlError("provider_session_is_runtime_session")
     return agent, session, runtime_session
@@ -150,12 +155,12 @@ def resolve_message_run(*, run_id: str = "", session: str = "") -> str:
     if token.lower() in _PLACEHOLDER_IDS:
         raise MessageControlError("invalid_session_id")
     if target:
-        _, native, runtime = _run_identity(target)
-        resolved = resolve_run(target)
-        meta = _read_json(resolved.meta) if resolved.meta else {}
+        meta = _read_message_run_meta(target)
+        _, native, runtime = _run_identity(meta)
         identities = {
             native,
             runtime,
+            str(meta.get("provider_session_id") or "").strip(),
             str(meta.get("session_id") or "").strip(),
             str(meta.get("vibecrafted_session_id") or "").strip(),
         }
@@ -176,6 +181,7 @@ def resolve_message_run(*, run_id: str = "", session: str = "") -> str:
                 str(meta.get(key) or "").strip()
                 for key in (
                     "agent_session_id",
+                    "provider_session_id",
                     "runtime_session_id",
                     "vibecrafted_session_id",
                     "session_id",
@@ -209,6 +215,65 @@ def pending_messages(*, run_id: str = "", session: str = "") -> list[dict[str, A
     return sorted(
         result, key=lambda row: (str(row.get("created_at")), str(row.get("message_id")))
     )
+
+
+def _coerce_positive_pid(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _worker_process_alive(meta: dict[str, Any]) -> bool:
+    worker_pid = _coerce_positive_pid(meta.get("worker_pid"))
+    if worker_pid is not None and _pid_is_alive(worker_pid):
+        return True
+    worker_pgid = _coerce_positive_pid(meta.get("worker_pgid"))
+    if worker_pgid is not None and hasattr(os, "killpg"):
+        try:
+            os.killpg(worker_pgid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def _resolve_run_status(meta: dict[str, Any]) -> str:
+    """Resolve explicit status or fall back to OS worker liveness for headless runs."""
+    status = str(meta.get("status") or meta.get("state") or "").strip().lower()
+    if status:
+        return status
+    if meta.get("exit_code") is not None or meta.get("completed_at"):
+        return ""
+    if _worker_process_alive(meta):
+        return "active"
+    return ""
+
+
+def resolve_message_run_info(*, run_id: str = "", session: str = "") -> dict[str, Any]:
+    """Describe the exact coaching target and its injection-eligible inbox."""
+    target = resolve_message_run(run_id=run_id, session=session)
+    meta = _read_message_run_meta(target)
+    agent, native, runtime = _run_identity(meta)
+    status = _resolve_run_status(meta)
+    command = f"vibecrafted message --run-id {target}"
+    return {
+        "run_id": target,
+        "agent": agent,
+        "status": status,
+        "active": status in {"active", "running", "starting", "queued", "launching"},
+        "provider_session_id": native,
+        "runtime_session_id": runtime,
+        "root": str(meta.get("root") or ""),
+        "pending_count": len(pending_messages(run_id=target)),
+        "send_command": f"{command} --text '<hint>'",
+        "receive_command": f"{command} --receive",
+    }
 
 
 def receive_messages(*, run_id: str = "", session: str = "") -> list[dict[str, Any]]:
@@ -487,7 +552,9 @@ def send_message(
                 return {**prior, "idempotent_replay": True}
             record = prior
         else:
-            provider, native_session, runtime_session = _run_identity(target)
+            provider, native_session, runtime_session = _run_identity(
+                _read_message_run_meta(target)
+            )
             if provider not in _INBOX_PROVIDERS and provider != "codex":
                 raise MessageControlError(f"provider_steering_unsupported:{provider}")
             inbox = provider in _INBOX_PROVIDERS or not native_session
