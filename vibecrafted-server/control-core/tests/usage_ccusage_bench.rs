@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use control_core::usage_ccusage::{
-    PROJECTION_FILE, ProjectedSession, Provider, collect_provider_full_uncached, collect_with_stats,
-    store_present,
+    PROJECTION_FILE, ProjectedSession, Provider, collect_provider_full_uncached,
+    collect_with_stats, store_present,
 };
 use control_core::usage_ccusage_cache::{ProviderCollectStats, clear_in_memory_cache};
 use serde_json::Value;
@@ -153,16 +153,17 @@ struct ExpectedProjection<'a> {
     sessions: &'a [ProjectedSession],
 }
 
-fn compare_parity(
-    home: &Path,
-    baseline: &BTreeMap<Provider, Vec<ProjectedSession>>,
-) -> String {
+fn compare_parity(home: &Path, baseline: &BTreeMap<Provider, Vec<ProjectedSession>>) -> String {
     let mut diffs = Vec::new();
     for provider in Provider::ALL {
         let expected = baseline.get(&provider).map_or(&[][..], Vec::as_slice);
         if !store_present(provider) {
             if !expected.is_empty() {
-                diffs.push(format!("{}(missing_store,full={})", provider.agent(), expected.len()));
+                diffs.push(format!(
+                    "{}(missing_store,full={})",
+                    provider.agent(),
+                    expected.len()
+                ));
             }
             continue;
         }
@@ -244,7 +245,15 @@ fn print_provider_breakdown(title: &str, stats: &[ProviderCollectStats]) {
     eprintln!("\n--- Per-provider breakdown: {title} ---");
     eprintln!(
         "{:<10} {:>8} {:>8} {:>8} {:>8} {:>14} {:>8} {:>8} {:>8}",
-        "provider", "disc", "hit", "parsed", "volatile", "logical_read", "sess_wr", "cache_wr", "wall_ms"
+        "provider",
+        "disc",
+        "hit",
+        "parsed",
+        "volatile",
+        "logical_read",
+        "sess_wr",
+        "cache_wr",
+        "wall_ms"
     );
     for item in stats {
         eprintln!(
@@ -313,7 +322,10 @@ fn benchmark_per_file_cache_vs_full_uncached() {
     };
 
     let rows = [full_row, cold_row, warm1_row, warm2_row, restart_row];
-    eprintln!("\n=== ccusage Per-File Cache Benchmark (home: {}) ===", home.display());
+    eprintln!(
+        "\n=== ccusage Per-File Cache Benchmark (home: {}) ===",
+        home.display()
+    );
     eprintln!(
         "{:<26} {:>8} {:>11} {:>10} {:>17} {:>20} {:>14} {:>8} {:>8} {:>8} {:>14}  parity_vs_full",
         "run",

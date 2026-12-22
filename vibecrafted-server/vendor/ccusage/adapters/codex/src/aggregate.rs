@@ -164,7 +164,8 @@ pub fn aggregate_cached_files<T: std::borrow::Borrow<parser::CodexCachedFile>>(
             replay_prefix,
             file.rewritten_burst_start,
             |event| {
-                if let (Some(pidx), Some(response_id)) = (parent_index, event.response_id.as_deref())
+                if let (Some(pidx), Some(response_id)) =
+                    (parent_index, event.response_id.as_deref())
                     && let Some(compaction_timestamp) =
                         files[pidx].borrow().compaction_history.get(response_id)
                     && file.meta_timestamp.is_none_or(|forked_at| {
@@ -185,7 +186,12 @@ pub fn aggregate_cached_files<T: std::borrow::Borrow<parser::CodexCachedFile>>(
         )?;
     }
 
-    apply_recorded_usage_entries(&mut aggregation.groups, aggregation.seen.iter(), shared, kind);
+    apply_recorded_usage_entries(
+        &mut aggregation.groups,
+        aggregation.seen.iter(),
+        shared,
+        kind,
+    );
     Ok(aggregation.groups)
 }
 

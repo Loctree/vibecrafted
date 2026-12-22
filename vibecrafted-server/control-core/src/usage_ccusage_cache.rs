@@ -393,8 +393,8 @@ where
         }
 
         let shard_dir = parent_dir.join(CACHE_DIR_NAME);
-        let needs_dir = (0..SHARD_COUNT)
-            .any(|idx| self.dirty_shards[idx] && !self.shards[idx].is_empty());
+        let needs_dir =
+            (0..SHARD_COUNT).any(|idx| self.dirty_shards[idx] && !self.shards[idx].is_empty());
         if needs_dir {
             if let Ok(meta) = fs::symlink_metadata(&shard_dir)
                 && !meta.is_dir()
@@ -409,8 +409,8 @@ where
             if !self.dirty_shards[idx] {
                 continue;
             }
-            let shard_byte = u8::try_from(idx)
-                .map_err(|_| io::Error::other("shard index exceeds u8 range"))?;
+            let shard_byte =
+                u8::try_from(idx).map_err(|_| io::Error::other("shard index exceeds u8 range"))?;
             let file_name = shard_file_name(shard_byte);
             if self.shards[idx].is_empty() {
                 let target = shard_dir.join(&file_name);
@@ -469,9 +469,8 @@ where
         stats.files_discovered = discovered.len();
 
         let total_cached = self.len();
-        let allow_short_circuit = can_short_circuit
-            && !self.projection_includes_volatile
-            && !self.has_dirty_shards();
+        let allow_short_circuit =
+            can_short_circuit && !self.projection_includes_volatile && !self.has_dirty_shards();
 
         if allow_short_circuit && discovered.len() == total_cached {
             let mut seen = HashSet::with_capacity(discovered.len());
@@ -874,8 +873,7 @@ where
     let file = fs::File::open(path).map_err(|_| ())?;
     let decoder = zstd::stream::read::Decoder::new(BufReader::new(file)).map_err(|_| ())?;
     let limited = BufReader::new(decoder.take(MAX_SHARD_DECOMPRESSED_BYTES));
-    let envelope =
-        serde_json::from_reader::<_, CacheEnvelope<S, V>>(limited).map_err(|_| ())?;
+    let envelope = serde_json::from_reader::<_, CacheEnvelope<S, V>>(limited).map_err(|_| ())?;
     if envelope.schema_version != schema_version || envelope.parser_version != parser_version {
         return Err(());
     }
@@ -1189,7 +1187,11 @@ mod tests {
         fs::write(&bad_shard, encoded).unwrap();
         let (mut store, corrupt) =
             FileCacheStore::<FileStamp, String>::load_from_disk(&shard_dir, 2, 1);
-        assert_eq!(store.len(), 1, "healthy shard entry must survive version mismatch");
+        assert_eq!(
+            store.len(),
+            1,
+            "healthy shard entry must survive version mismatch"
+        );
         assert!(corrupt);
         assert_eq!(store.dirty_shard_count(), 1);
         assert!(store.dirty_shards[0x03]);

@@ -163,11 +163,14 @@ impl CodexReplayPlan {
 
         let mut files_by_session_id =
             index_probed_session_paths(&available_files, &metadata_by_path);
-        let all_resolved = children.iter().zip(&child_metadata).all(|((child, _), meta)| {
-            meta.parent_id.as_deref().is_none_or(|parent_id| {
-                first_non_child_path(&files_by_session_id, parent_id, child).is_some()
-            })
-        });
+        let all_resolved = children
+            .iter()
+            .zip(&child_metadata)
+            .all(|((child, _), meta)| {
+                meta.parent_id.as_deref().is_none_or(|parent_id| {
+                    first_non_child_path(&files_by_session_id, parent_id, child).is_some()
+                })
+            });
 
         // Fallback: if any referenced parent_id did not match a filename UUID
         // (e.g. non-UUID filenames or missing parent), scan the remaining
@@ -302,10 +305,13 @@ fn extract_rollout_uuid(path: &Path) -> Option<String> {
         return None;
     }
     let candidate = &stem[start..];
-    let is_uuid = candidate.bytes().enumerate().all(|(index, byte)| match index {
-        8 | 13 | 18 | 23 => byte == b'-',
-        _ => byte.is_ascii_hexdigit(),
-    });
+    let is_uuid = candidate
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        });
     is_uuid.then(|| candidate.to_string())
 }
 

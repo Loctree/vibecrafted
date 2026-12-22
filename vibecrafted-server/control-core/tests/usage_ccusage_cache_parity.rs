@@ -259,7 +259,9 @@ fn codex_token_line(at: DateTime<Utc>, last: [u64; 3], total: [u64; 3]) -> Strin
 }
 
 fn grok_session_dir(store: &Path, session: &str) -> PathBuf {
-    store.join("grok/sessions/%2Ffixture%2Fproject").join(session)
+    store
+        .join("grok/sessions/%2Ffixture%2Fproject")
+        .join(session)
 }
 
 fn grok_turn_line(
@@ -622,7 +624,10 @@ fn cold_warm_and_restart_match_full_uncached_across_all_six_providers() {
 
     // 4. Kimi: wire.jsonl.
     let kimi_file = kimi_wire_path(&rig.store, "session_01a0de00-0000-4000-8000-000000000205");
-    append_line(&kimi_file, &kimi_turn_line(old.timestamp_millis(), 1200, 400, 80));
+    append_line(
+        &kimi_file,
+        &kimi_turn_line(old.timestamp_millis(), 1200, 400, 80),
+    );
     age_file(&kimi_file, 60);
 
     // 5. Copilot: session-state/<id>/events.jsonl.
@@ -680,7 +685,11 @@ fn cold_warm_and_restart_match_full_uncached_across_all_six_providers() {
             .join("telemetry")
             .join(provider.agent())
             .join(CACHE_DIR_NAME);
-        assert!(shard_dir.is_dir(), "expected shard dir {}", shard_dir.display());
+        assert!(
+            shard_dir.is_dir(),
+            "expected shard dir {}",
+            shard_dir.display()
+        );
         assert!(stat.shards_written > 0, "{stat:?}");
         assert!(stat.cache_bytes_written > 0, "{stat:?}");
         let shard_files: usize = fs::read_dir(&shard_dir)
@@ -707,7 +716,10 @@ fn cold_warm_and_restart_match_full_uncached_across_all_six_providers() {
         for provider in Provider::ALL {
             let stat = stat_for(&warm.stats, provider);
             assert_eq!(stat.files_parsed, 0, "{run}: {stat:?}");
-            assert_eq!(stat.files_cache_hit, stat.files_discovered, "{run}: {stat:?}");
+            assert_eq!(
+                stat.files_cache_hit, stat.files_discovered,
+                "{run}: {stat:?}"
+            );
             assert_eq!(stat.logical_bytes_read, 0, "{run}: {stat:?}");
             assert!(!stat.sessions_written, "{run}: {stat:?}");
             assert!(!stat.cache_written, "{run}: {stat:?}");
@@ -721,7 +733,10 @@ fn cold_warm_and_restart_match_full_uncached_across_all_six_providers() {
     for provider in Provider::ALL {
         let stat = stat_for(&restarted.stats, provider);
         assert_eq!(stat.files_parsed, 0, "restart: {stat:?}");
-        assert_eq!(stat.files_cache_hit, stat.files_discovered, "restart: {stat:?}");
+        assert_eq!(
+            stat.files_cache_hit, stat.files_discovered,
+            "restart: {stat:?}"
+        );
         assert_eq!(stat.logical_bytes_read, 0, "restart: {stat:?}");
         assert!(!stat.cache_written, "restart: {stat:?}");
         assert!(!stat.sessions_written, "restart: {stat:?}");
@@ -846,14 +861,20 @@ fn single_file_append_re_parses_only_one_file_per_provider() {
         }
         append_line(
             path,
-            &codex_token_line(at + chrono::Duration::seconds(5), [500, 100, 25], [500, 100, 25]),
+            &codex_token_line(
+                at + chrono::Duration::seconds(5),
+                [500, 100, 25],
+                [500, 100, 25],
+            ),
         );
         age_file(path, 60);
     }
 
     // Grok: 2 sessions (each with updates.jsonl).
-    let grok_1 = grok_session_dir(&rig.store, "01a0de00-0000-7000-8000-000000000303").join("updates.jsonl");
-    let grok_2 = grok_session_dir(&rig.store, "01a0de00-0000-7000-8000-000000000304").join("updates.jsonl");
+    let grok_1 =
+        grok_session_dir(&rig.store, "01a0de00-0000-7000-8000-000000000303").join("updates.jsonl");
+    let grok_2 =
+        grok_session_dir(&rig.store, "01a0de00-0000-7000-8000-000000000304").join("updates.jsonl");
     append_line(
         &grok_1,
         &grok_turn_line(
@@ -880,8 +901,14 @@ fn single_file_append_re_parses_only_one_file_per_provider() {
     // Kimi: 2 sessions.
     let kimi_1 = kimi_wire_path(&rig.store, "session_01a0de00-0000-4000-8000-000000000305");
     let kimi_2 = kimi_wire_path(&rig.store, "session_01a0de00-0000-4000-8000-000000000306");
-    append_line(&kimi_1, &kimi_turn_line(old.timestamp_millis(), 100, 20, 10));
-    append_line(&kimi_2, &kimi_turn_line(old.timestamp_millis(), 200, 40, 20));
+    append_line(
+        &kimi_1,
+        &kimi_turn_line(old.timestamp_millis(), 100, 20, 10),
+    );
+    append_line(
+        &kimi_2,
+        &kimi_turn_line(old.timestamp_millis(), 200, 40, 20),
+    );
     age_file(&kimi_1, 60);
     age_file(&kimi_2, 60);
 
@@ -945,7 +972,10 @@ fn single_file_append_re_parses_only_one_file_per_provider() {
     );
     age_file(&grok_1, 60);
 
-    append_line(&kimi_1, &kimi_turn_line(newer.timestamp_millis(), 500, 80, 40));
+    append_line(
+        &kimi_1,
+        &kimi_turn_line(newer.timestamp_millis(), 500, 80, 40),
+    );
     age_file(&kimi_1, 60);
 
     write_copilot_session(
@@ -1063,7 +1093,10 @@ fn deleting_old_session_file_prunes_cache_and_projection() {
     age_file(&claude_keep, 60);
 
     let _cold = collect_with_stats(&rig.home);
-    assert_eq!(read_projected_sessions(&rig.home, Provider::Claude).len(), 2);
+    assert_eq!(
+        read_projected_sessions(&rig.home, Provider::Claude).len(),
+        2
+    );
 
     fs::remove_file(&claude_old).expect("delete old session");
     let after = collect_with_stats(&rig.home);
@@ -1118,7 +1151,10 @@ fn rotation_same_length_overwrite_rename_and_codex_zst_swap_stay_in_sync() {
 
     // 2. Atomic rename replacement on Kimi.
     let kimi_file = kimi_wire_path(&rig.store, "session_01a0de00-0000-4000-8000-000000000602");
-    append_line(&kimi_file, &kimi_turn_line(old.timestamp_millis(), 100, 50, 20));
+    append_line(
+        &kimi_file,
+        &kimi_turn_line(old.timestamp_millis(), 100, 50, 20),
+    );
     age_file(&kimi_file, 600);
 
     // 3. Codex .jsonl -> .jsonl.zst -> .jsonl rotation.
@@ -1246,7 +1282,10 @@ fn sharded_cache_writes_only_mutated_shard_gc_removes_empty_shard_and_restart_hi
     assert_eq!(cold_stat.files_discovered, 24);
     assert_eq!(cold_stat.files_parsed, 24);
     assert_eq!(cold_stat.shards_written, bucket_counts.len());
-    assert!(!legacy_path.exists(), "legacy v1 cache file should be removed");
+    assert!(
+        !legacy_path.exists(),
+        "legacy v1 cache file should be removed"
+    );
     assert_exact_parity(&rig.home, Provider::Claude, "sharded cold");
 
     let shard_dir = claude_telemetry.join(CACHE_DIR_NAME);

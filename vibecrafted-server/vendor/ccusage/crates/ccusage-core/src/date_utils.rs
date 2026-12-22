@@ -7,7 +7,9 @@ pub const MILLIS_PER_MINUTE: i64 = 60 * MILLIS_PER_SECOND;
 pub const MILLIS_PER_HOUR: i64 = 60 * MILLIS_PER_MINUTE;
 pub const MILLIS_PER_DAY: i64 = 24 * MILLIS_PER_HOUR;
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct TimestampMs(i64);
 
 #[derive(Debug, Clone, Copy)]
