@@ -242,6 +242,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
 
   private var isNightly: Bool { nightlyRuntimeFloor(carrierGeneration()) != nil }
 
+  private func launchNightlyCommandDeck() {
+    showMainWindowIfNeeded()
+    connectCommandDeck()
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     if isNightly && AppInstanceOwnership.isSpecialLaunch(arguments: ProcessInfo.processInfo.arguments) {
       fputs("Nightly uses an installed runtime. Use the stable installer for runtime changes.\n", stderr)
@@ -289,8 +294,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     // Stable owns the notification heartbeat, update handoffs and external
     // terminal registration. Nightly only attaches to the installed runtime.
     if isNightly {
-      showMainWindowIfNeeded()
-      connectCommandDeck()
+      launchNightlyCommandDeck()
       return
     }
     startNativeNotifications()
