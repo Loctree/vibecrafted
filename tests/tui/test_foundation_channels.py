@@ -393,19 +393,32 @@ def test_a_working_foundation_is_left_exactly_as_the_user_installed_it(
     assert not capture.exists()
 
 
-def _prview_release(tmp_path: Path, *, checksum: str | None = None) -> str:
+def _prview_release(
+    tmp_path: Path,
+    *,
+    target: str | None = None,
+    checksum: str | None = None,
+    member: str = "prview",
+) -> str:
     """A file:// release directory shaped like vetcoders/prview-rs releases."""
-    target = {
-        ("Darwin", "arm64"): "aarch64-apple-darwin",
-        ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
-    }.get((platform.system(), platform.machine()), "unpublished-host")
+    if target is None:
+        target = {
+            ("Darwin", "arm64"): "aarch64-apple-darwin",
+            ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+            ("Linux", "aarch64"): "aarch64-unknown-linux-musl",
+            ("Linux", "arm64"): "aarch64-unknown-linux-musl",
+        }.get((platform.system(), platform.machine()), "unpublished-host")
     release = tmp_path / "release"
     staged = tmp_path / "staged"
-    _executable(staged / "prview", "#!/bin/sh\necho 'prview 0.0.0-test'\n")
+    _executable(
+        staged / "prview",
+        '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 1\n'
+        "echo 'prview 0.0.0-test'\n",
+    )
     release.mkdir()
     asset = release / f"prview-{target}.tar.gz"
     with tarfile.open(asset, "w:gz") as archive:
-        archive.add(staged / "prview", arcname="prview")
+        archive.add(staged / "prview", arcname=member)
     digest = checksum or hashlib.sha256(asset.read_bytes()).hexdigest()
     (release / "SHA256SUMS").write_text(f"{digest}  {asset.name}\n", encoding="utf-8")
     return target
@@ -471,7 +484,7 @@ def test_a_matching_prview_asset_still_needs_the_publishers_signature_on_macos(
     if target == "aarch64-apple-darwin":
         assert "is not signed by Developer ID team MW223P3NPX" in output
         assert not installed.exists()
-    elif target == "x86_64-unknown-linux-gnu":
+    elif target in {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-musl"}:
         assert installed.is_file(), output
         assert "Installed prview 0.0.0-test from GitHub releases" in output
     else:
@@ -496,6 +509,76 @@ def test_prview_never_overwrites_another_install_in_the_launcher_bin(
         assert (
             "exists but does not run; not overwriting" in result.stdout + result.stderr
         )
+
+
+@pytest.fixture(params=["aarch64", "arm64"])
+def linux_arm64_path(tmp_path: Path, request: pytest.FixtureRequest) -> list[Path]:
+    fake_bin = tmp_path / "bin"
+    _executable(
+        fake_bin / "uname",
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  -s) echo Linux ;;\n"
+        f"  -m) echo {request.param} ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    return [fake_bin]
+
+
+def test_prview_linux_arm64_installs_musl_release(
+    tmp_path: Path, linux_arm64_path: list[Path]
+) -> None:
+    # This release has only the musl archive, so a different target fails to download.
+    _prview_release(tmp_path, target="aarch64-unknown-linux-musl")
+
+    result = _run_installer(
+        tmp_path,
+        "prview",
+        path=linux_arm64_path,
+        PRVIEW_RELEASE_BASE=(tmp_path / "release").as_uri(),
+        REQUIRE_FOUNDATIONS="1",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    installed = tmp_path / "home/.local/bin/prview"
+    version = subprocess.run(
+        [str(installed), "--version"], capture_output=True, text=True, check=True
+    )
+    assert version.stdout == "prview 0.0.0-test\n"
+
+
+@pytest.mark.parametrize(
+    "checksum,member,diagnostic",
+    [
+        pytest.param(
+            "0" * 64, "prview", "does not match the release SHA256SUMS", id="checksum"
+        ),
+        pytest.param(None, "subdir/prview", "carries no prview binary", id="nested"),
+    ],
+)
+def test_prview_linux_arm64_refuses_invalid_musl_release(
+    tmp_path: Path,
+    linux_arm64_path: list[Path],
+    checksum: str | None,
+    member: str,
+    diagnostic: str,
+) -> None:
+    _prview_release(
+        tmp_path, target="aarch64-unknown-linux-musl", checksum=checksum, member=member
+    )
+
+    result = _run_installer(
+        tmp_path,
+        "prview",
+        path=linux_arm64_path,
+        PRVIEW_RELEASE_BASE=(tmp_path / "release").as_uri(),
+        REQUIRE_FOUNDATIONS="1",
+    )
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert f"prview-aarch64-unknown-linux-musl.tar.gz {diagnostic}" in result.stderr
+    assert not (tmp_path / "home/.local/bin/prview").exists()
 
 
 # --- vc-frame from its own GitHub release ---------------------------------------
