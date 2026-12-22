@@ -60,7 +60,12 @@ dgst -sha256 -verify` and the bundled `vibecrafted-signing-v1.pub` — the same
 The script is the only mutation implementation. There is no compiled Swift
 mutation twin. Two `mv` calls are **not** atomic: every phase is journaled
 before the destination changes, and resume/rollback never delete a foreign
-path. Destination exclusion is flock(2) on `.vc-update.lock/held` (exit 13).
+path. Destination exclusion is flock(2) on
+`vibecrafted/app-update-locks/dest-<hash>.lock/held` under `$XDG_STATE_HOME`
+(default `~/.local/state`). The hash is the first 16 hex digits of the
+canonical destination's SHA-256. `VIBECRAFTED_APP_UPDATE_LOCK_ROOT` overrides
+the lock root. With neither XDG state nor a home directory, the helper uses
+`${TMPDIR:-/tmp}/vc-update-locks-<uid>`. Contention exits 13.
 
 The script:
 
@@ -81,10 +86,10 @@ The script:
   candidate and prior content identities) and reconciles every write-ahead
   phase against the observed source/dest/prepared/displaced tuple. It does
   not hash whatever is currently on disk to fill missing journal fields.
-- destination exclusion is flock(2) on `.vc-update.lock/held`, inlined from
-  `scripts/install-runtime-pack.sh`. The lock inode is never unlinked. Release
-  closes this process's descriptor only. `--resume` does not remove another
-  owner's lock.
+- replace, recover and settle share the destination's lock inode. Release
+  closes this process's descriptor. Keep the same lock root across these
+  operations. Let older helpers finish before switching lock locations.
+  Existing sibling `.vc-update.lock` directories are left untouched.
 - captures the previous destination under
   `.vc-update-capture-<transaction>/prior.app` (sibling captures are left alone)
 - prepares `.vc-update-prepared-<transaction>.app`, verifies codesign
