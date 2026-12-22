@@ -5,6 +5,40 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [4.7.1] - 2026-12-22
+
+### Added
+
+- Added a fail-closed Windows Authenticode signing pipeline for MSI and EXE
+  installers using a Certum hardware smartcard. The signing receipt binds the
+  signed artifacts to the CI release manifest. See the [Windows signing
+  guide](docs/release/WINDOWS_CERTUM_SIGNING.md). (#169)
+- Added Loctree Guard hook parity checks across agent families in
+  `vibecrafted doctor` and a message bridge for coaching headless workers. (#170)
+- Added the Centrala Editable Canvas to `x9run`. The Product-Only Decision Gate
+  validates which decisions require human input. Engineering decisions are
+  recorded separately in `engineering_decisions[]`. (#171)
+- Fit the desktop console into one viewport (`100vh`), showed quota cards for
+  every agent family, and clarified web and macOS interface copy. (#173)
+
+### Fixed
+
+- Moved the macOS app update lock from `/Applications/.vc-update.lock` into
+  per-user state. Runtime generation retirement now uses lifecycle metadata,
+  so unrelated JSON files no longer block cleanup. The installer bounds
+  retention of `.installer-backups/drift/` and idle `vc-frame` binaries and
+  rotates config backups to prevent timestamped `.bak` files from accumulating
+  indefinitely. (#174)
+- Aligned the npm package version with the root `VERSION`. (#166)
+- Reduced background CPU usage in `vc-server` state polling and usage
+  collection by avoiding redundant parsing and collection work. (#165)
+- Updated monitor LaunchAgents to use host Python instead of embedding
+  runtime-generation Python paths. (#140)
+- Fixed the native Python invocation for the `vc-dou --floor` version check
+  and made the README install instructions version-agnostic. (#168)
+- Strengthened the npm launcher test to check the complete missing-runtime
+  diagnostic. (CodeQL #86)
+
 ## [4.6.0] - 2026-11-20
 
 ### Changed
