@@ -253,7 +253,7 @@ struct CommandDeckToolbar: ToolbarContent {
           .keyboardShortcut("r", modifiers: [.command, .shift])
           .help(upgrade ? "Review the runtime update (⇧⌘R)." : "Reinitialize (⇧⌘R). Sets the server up again from the installed copy.")
       }
-      if shows(.openTerminal) {
+      if shows(.openTerminal) && !NativeFrameRuntimeCapability.hasGhosttyKit {
         Button("Open Terminal", systemImage: "terminal") { actions?.handle(.openTerminal) }
           .keyboardShortcut("t", modifiers: [.command, .option])
           .help("Open Terminal (⌥⌘T). Opens the generation-owned terminal; closing it does not stop the runtime.")

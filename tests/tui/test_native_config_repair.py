@@ -522,12 +522,14 @@ final class ControllerFixture {
   var installCalls = 0
   var forceRefreshCalls = 0
   let carrier = "4.4.0+g9c03fa38"
+  func carrierGeneration() -> String { scenario.contains("nightly") ? "4.7.2-dev" : carrier }
   let scenario: String
 
   init(_ scenario: String) {
     self.scenario = scenario
     signedCarrierRevisions = ("9c03fa388bcbd5822a43bbcf9caf28536dbe5138", "terminal", "frame")
-    let generation = scenario.contains("matching") ? "4.4.0+g9c03fa38" : "4.4.0+g69a6b8e7"
+    let generation = scenario.contains("nightly") ? "4.7.1+g15dce95c"
+      : scenario.contains("matching") ? "4.4.0+g9c03fa38" : "4.4.0+g69a6b8e7"
     nextResolution = .ready(CanonicalRuntimeInstall(root: URL(fileURLWithPath: "/fixture/" + generation)))
     if scenario.contains("unusable") && !scenario.contains("became-unusable") {
       nextResolution = .unusable("fixture receipt refused")
@@ -672,6 +674,14 @@ def test_verified_same_version_mismatch_has_explicit_choice(
     assert alert["buttons"] == ["Cancel", "Use this App runtime"]
     assert "4.4.0+g69a6b8e7" in alert["detail"]
     assert "4.4.0+g9c03fa38" in alert["detail"]
+
+
+def test_nightly_startup_skips_the_carrier_even_with_a_signed_revision(
+    carrier_controller_binary,
+):
+    result = _controller(carrier_controller_binary, "startup-nightly-accept-repeat")
+    assert result["alerts"] == []
+    assert result["install_calls"] == result["force_refresh_calls"] == 0
 
 
 def test_startup_choice_waits_for_reconcile_and_cancel_is_once(

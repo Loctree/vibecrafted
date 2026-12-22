@@ -337,6 +337,7 @@ def test_native_window_geometry(tmp_path: Path) -> None:
     sources = sorted((APP / "CommandDeck").glob("*.swift"))
     sources += [
         APP / "ServerMenuPolicy.swift",
+        APP / "NativeInstallerProcess.swift",
         APP / "LifecycleLog.swift",
         APP / "Views/MainWindowController.swift",
         SHELL / "tests/CommandDeckIntegrationTests.swift",
@@ -356,6 +357,7 @@ def test_native_session_state_routes_and_reopen(tmp_path: Path) -> None:
     sources = sorted((APP / "CommandDeck").glob("*.swift"))
     sources += [
         APP / "ServerMenuPolicy.swift",
+        APP / "NativeInstallerProcess.swift",
         APP / "LifecycleLog.swift",
         APP / "Views/MainWindowController.swift",
         SHELL / "tests/CommandDeckIntegrationTests.swift",
@@ -523,6 +525,7 @@ def test_native_tray_activity_uses_owner_count_and_exact_template(
     sources = sorted((APP / "CommandDeck").glob("*.swift"))
     sources += [
         APP / "ServerMenuPolicy.swift",
+        APP / "NativeInstallerProcess.swift",
         APP / "LifecycleLog.swift",
         APP / "Views/MainWindowController.swift",
         SHELL / "tests/CommandDeckIntegrationTests.swift",

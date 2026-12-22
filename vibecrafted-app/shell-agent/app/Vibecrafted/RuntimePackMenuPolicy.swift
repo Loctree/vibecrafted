@@ -39,6 +39,11 @@ func deriveRuntimePackMenuState(
   carrierGeneration: String? = nil
 ) -> RuntimePackMenuState {
   if let outdated = outdatedGeneration, !outdated.isEmpty {
+    if let floor = nightlyRuntimeFloor(carrierGeneration) {
+      return RuntimePackMenuState(
+        header: "Runtime Pack: \(outdated)", detail: "Nightly requires runtime \(floor) or newer",
+        health: .neutral, actionsEnabled: false)
+    }
     let version = carrierGeneration.map(runtimeGenerationVersion) ?? "this App's runtime"
     return RuntimePackMenuState(
       header: "Runtime Pack: \(outdated)",
@@ -59,6 +64,11 @@ func deriveRuntimePackMenuState(
       detail: "The installed runtime did not report a generation",
       health: .neutral,
       actionsEnabled: true)
+  }
+  if let app = carrierGeneration, nightlyRuntimeFloor(app) != nil {
+    return RuntimePackMenuState(
+      header: "Vibecrafted Nightly \(runtimeGenerationVersion(app)) · Runtime \(generation)",
+      detail: "Using the verified installed runtime", health: .healthy, actionsEnabled: true)
   }
   guard let signed = signedSourceRevision, !signed.isEmpty else {
     return RuntimePackMenuState(
@@ -117,9 +127,9 @@ func runtimeIdentityBlob(
 /// Startup passes its presentation latch; an explicit repair can ask again.
 func shouldOfferRuntimeCarrier(
   resolution: RuntimeResolution<String>, signedSourceRevision: String?,
-  alreadyOffered: Bool = false
+  carrierGeneration: String? = nil, alreadyOffered: Bool = false
 ) -> Bool {
-  guard !alreadyOffered else { return false }
+  guard nightlyRuntimeFloor(carrierGeneration) == nil, !alreadyOffered else { return false }
   switch resolution {
   case .outdated:
     return true

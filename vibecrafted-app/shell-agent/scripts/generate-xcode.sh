@@ -44,16 +44,36 @@ if [[ "${VC_DISABLE_GHOSTTY_KIT:-0}" != "1" ]]; then
 fi
 
 if [[ -z "${GHOSTTY_KIT}" ]]; then
+  if [[ "${VC_REQUIRE_GHOSTTY_KIT:-0}" == "1" ]]; then
+    echo "ERROR: Nightly requires GhosttyKit.xcframework. Set VC_GHOSTTY_KIT_XCFRAMEWORK." >&2
+    exit 1
+  fi
   echo "XcodeGen: generating Vibecrafted.xcodeproj (web-fallback mode; GhosttyKit.xcframework not present)"
   (cd "${APP_DIR}" && xcodegen generate)
   exit 0
 fi
 
 echo "XcodeGen: linking native Metal GhosttyKit.xcframework from ${GHOSTTY_KIT}"
-TMP_SPEC="$(mktemp "${TMPDIR:-/tmp}/vibecrafted-project-ghostty.XXXXXX.yml")"
-trap 'rm -f "${TMP_SPEC}"' EXIT
+# The archive embeds Metal shaders. Its terminfo and shell integration
+# live alongside the donor build and must retain their relative layout.
+if [[ "${1:-}" == "--resources" ]]; then
+  share="$GHOSTTY_KIT/../../zig-out/share"
+  if [[ -f "$share/terminfo/78/xterm-ghostty" && -d "$share/ghostty/shell-integration" ]]; then
+    ditto "$share/terminfo" "$2/terminfo"
+    ditto "$share/ghostty/shell-integration" "$2/ghostty/shell-integration"
+    find "$2/terminfo" "$2/ghostty/shell-integration" -name .DS_Store -type f -delete
+  else
+    echo "Ghostty resources unavailable, using system xterm-256color"
+  fi
+  exit 0
+fi
+mkdir -p "${SHELL_AGENT_DIR}/build"
+SPEC_DIR="$(mktemp -d "${SHELL_AGENT_DIR}/build/xcodegen.XXXXXX")"
+TMP_SPEC="${SPEC_DIR}/project.yml"
+trap 'rm -f "${TMP_SPEC}"; rmdir "${SPEC_DIR}"' EXIT
 
 python3 - "${APP_DIR}/project.yml" "${GHOSTTY_KIT}" "${TMP_SPEC}" <<'PY'
+import json
 import sys
 from pathlib import Path
 
@@ -87,7 +107,7 @@ deps_anchor = (
 )
 deps_addition = (
     deps_anchor
-    + f"      - framework: {ghostty_kit}\n"
+    + f"      - framework: {json.dumps(ghostty_kit)}\n"
     + "        embed: false\n"
     + "        link: true\n"
 )

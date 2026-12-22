@@ -65,8 +65,8 @@ struct NativeFrameLaunchSpec: Equatable, Sendable {
     return merged
   }
 
-  /// Strict POSIX-quoted `exec` command line that attaches to `session`
-  /// (creating it if absent) without leaking an extra shell process.
+  /// GhosttyKit prefixes its shell command with exec. Supply only POSIX-quoted
+  /// arguments or its launcher attempts to run a second "exec" executable.
   ///
   /// When creating a new session in chromeless mode, `vc-frame` uses its
   /// built-in `no-plugins` layout and disables ASCII pane frames so macOS
@@ -92,7 +92,7 @@ struct NativeFrameLaunchSpec: Equatable, Sendable {
         "false",
       ])
     }
-    return "exec " + argv.map(Self.posixSingleQuote).joined(separator: " ")
+    return argv.map(Self.posixSingleQuote).joined(separator: " ")
   }
 
   static func isValidLocalFileURL(_ url: URL) -> Bool {
@@ -254,7 +254,8 @@ enum NativeFrameSessionCLI {
     }
     var args = ["--session", safeSession, "action", "new-tab"]
     if spec.chromeless {
-      args.append(contentsOf: ["--layout", "no-plugins"])
+      // new-tab resolves --layout as a file, unlike attach's built-in layout.
+      args.append(contentsOf: ["--layout-string", "layout { pane; }"])
     }
     let output = await runBounded(
       executable: spec.frameExecutable,
@@ -271,51 +272,54 @@ enum NativeFrameSessionCLI {
     environment: [String: String],
     timeoutSeconds: TimeInterval
   ) async -> String? {
-    await withCheckedContinuation { continuation in
-      DispatchQueue.global(qos: .userInitiated).async {
-        continuation.resume(
-          returning: runBoundedSync(
-            executable: executable,
-            arguments: arguments,
-            environment: environment,
-            timeoutSeconds: timeoutSeconds
-          )
-        )
+    guard !Task.isCancelled else { return nil }
+    return await withCheckedContinuation { continuation in
+      let process = Process()
+      process.executableURL = executable
+      process.arguments = arguments
+      process.environment = environment
+      process.standardInput = FileHandle.nullDevice
+      do {
+        try NativeInstallerProcess.run(process, timeout: timeoutSeconds, label: "vc-frame",
+          onTimeout: { _ in }) { [process] result in
+            defer { withExtendedLifetime(process) {} }
+            guard result.clean, result.terminationStatus == 0, !result.timedOut,
+              !result.outputTruncated, !result.pipeDrainTimedOut else {
+              continuation.resume(returning: nil)
+              return
+            }
+            continuation.resume(returning: String(data: result.stdout, encoding: .utf8))
+          }
+      } catch {
+        continuation.resume(returning: nil)
       }
     }
   }
+}
 
-  private static func runBoundedSync(
-    executable: URL,
-    arguments: [String],
-    environment: [String: String],
-    timeoutSeconds: TimeInterval
-  ) -> String? {
-    let process = Process()
-    process.executableURL = executable
-    process.arguments = arguments
-    process.environment = environment
-    let stdout = Pipe()
-    process.standardInput = FileHandle.nullDevice
-    process.standardOutput = stdout
-    process.standardError = FileHandle.nullDevice
+/// One immutable PTY launch. A local login shell inherits the host environment
+/// from Ghostty, never the active generation's Python, PATH or frame overrides.
+struct NativeTerminalLaunch: Equatable, Sendable {
+  let command: String
+  let workingDirectory: URL
+  let environment: [String: String]
 
-    let finished = DispatchSemaphore(value: 0)
-    process.terminationHandler = { _ in finished.signal() }
-    do {
-      try process.run()
-    } catch {
-      return nil
-    }
+  static func frame(_ spec: NativeFrameLaunchSpec, session: String) throws -> Self {
+    Self(command: try spec.attachShellCommand(session: session),
+      workingDirectory: spec.workingDirectory, environment: spec.resolvedEnvironment())
+  }
 
-    let waitResult = finished.wait(timeout: .now() + timeoutSeconds)
-    if waitResult == .timedOut {
-      if process.isRunning { process.terminate() }
-      return nil
-    }
-    guard process.terminationStatus == 0 else { return nil }
-    let data = stdout.fileHandleForReading.readDataToEndOfFile()
-    return String(data: data, encoding: .utf8)
+  static func loginShell(
+    host: [String: String] = ProcessInfo.processInfo.environment,
+    home: URL = FileManager.default.homeDirectoryForCurrentUser
+  ) -> Self {
+    let candidate = host["SHELL"] ?? ""
+    let shell = candidate.hasPrefix("/") && !candidate.utf8.contains(0)
+      && FileManager.default.isExecutableFile(atPath: candidate)
+      && (try? URL(fileURLWithPath: candidate).resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+      ? candidate : "/bin/zsh"
+    return Self(command: NativeFrameLaunchSpec.posixSingleQuote(shell) + " -il",
+      workingDirectory: home, environment: ["SHELL": shell, "LC_CTYPE": "UTF-8", "COLORTERM": "truecolor"])
   }
 }
 

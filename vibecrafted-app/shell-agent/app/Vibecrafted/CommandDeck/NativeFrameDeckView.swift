@@ -10,15 +10,34 @@ import SwiftUI
 /// - Top bar: Back to Dashboard, native Session Picker (`vc-frame list-sessions`),
 ///   native Tab Strip (`action query-tab-names` / `go-to-tab` / `new-tab`),
 ///   Composer toggle (`⌘E`), and Reattach control.
-/// - Center stage: 120 Hz Metal `NativeFrameGhosttyRepresentable` attached directly
+/// - Center stage: Metal `NativeFrameGhosttyRepresentable` attached directly
 ///   to durable out-of-process `vc-frame` sessions (survives `⌘Q` and updates).
 /// - Bottom drawer (optional): native macOS UTF-8 Composer for multi-line prompts.
 struct NativeFrameDeckView: View {
   let spec: NativeFrameLaunchSpec
+  let visible: Bool
+  let shellRequest: Int
   let onBack: () -> Void
 
   @Environment(\.commandDeckTheme) private var theme
 
+  private struct ShellTab: Identifiable {
+    let id = UUID()
+    let launch = NativeTerminalLaunch.loginShell()
+    let handle = NativeFrameSurfaceHandle()
+    var name: String
+    var exited = false
+  }
+
+  @State private var shells: [ShellTab] = []
+  @State private var selectedShell: UUID?
+  @State private var shellNumber = 0
+  @State private var lastShellRequest = 0
+  @State private var frameMounted: Bool
+  @State private var closingShell: UUID?
+  @State private var renamingShell: UUID?
+  @State private var proposedName = ""
+  @FocusState private var composerFocused: Bool
   @State private var activeSession: String
   @State private var surfaceGeneration = 0
   @State private var sessions: [NativeFrameSessionSummary] = []
@@ -31,9 +50,13 @@ struct NativeFrameDeckView: View {
   @State private var showingNewSessionPopover = false
   @State private var newSessionName = ""
   @State private var surfaceHandle = NativeFrameSurfaceHandle()
+  @State private var tabFailure: String?
 
-  init(spec: NativeFrameLaunchSpec, onBack: @escaping () -> Void) {
+  init(spec: NativeFrameLaunchSpec, visible: Bool, shellRequest: Int, onBack: @escaping () -> Void) {
     self.spec = spec
+    self.visible = visible
+    self.shellRequest = shellRequest
+    _frameMounted = State(initialValue: shellRequest == 0)
     self.onBack = onBack
     _activeSession = State(initialValue: spec.defaultSessionName)
   }
@@ -41,7 +64,8 @@ struct NativeFrameDeckView: View {
   var body: some View {
     VStack(spacing: 0) {
       topChromeBar
-      if !tabs.isEmpty {
+      if !shells.isEmpty { shellStrip }
+      if selectedShell == nil && frameMounted {
         tabStripBar
       }
       terminalStage
@@ -51,8 +75,100 @@ struct NativeFrameDeckView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(theme.palette.surface)
-    .task(id: "\(activeSession)#\(surfaceGeneration)") {
-      await refreshSessionsAndTabs()
+    .onChange(of: shellRequest, initial: true) { _, value in
+      lastShellRequest = value
+      if value > 0 { addShell() }
+    }
+    .onChange(of: visible) { _, shown in
+      if shown && shells.isEmpty && shellRequest == lastShellRequest { frameMounted = true }
+      if shown && composerVisible { composerFocused = true }
+      if !shown { composerFocused = false }
+    }
+    .task(id: "\(visible && selectedShell == nil && frameMounted)#\(activeSession)#\(surfaceGeneration)") {
+      guard visible, selectedShell == nil, frameMounted else { return }
+      while !Task.isCancelled {
+        await refreshSessionsAndTabs()
+        do { try await Task.sleep(for: .seconds(5)) } catch { return }
+      }
+    }
+    .alert("Close this local shell?", isPresented: isPresenting($closingShell)) {
+      Button("Cancel", role: .cancel) {}
+      Button("Close Shell", role: .destructive) {
+        if let closingShell { closeShell(closingShell) }
+      }
+    } message: { Text("Closing the tab ends its local processes.") }
+    .alert("Rename Shell", isPresented: isPresenting($renamingShell)) {
+      TextField("Tab name", text: $proposedName)
+      Button("Cancel", role: .cancel) {}
+      Button("Rename") {
+        let name = proposedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty, let index = shells.firstIndex(where: { $0.id == renamingShell }) {
+          shells[index].name = String(name.prefix(48))
+        }
+      }
+    }
+  }
+
+  private func isPresenting(_ id: Binding<UUID?>) -> Binding<Bool> {
+    Binding(get: { id.wrappedValue != nil }, set: { if !$0 { id.wrappedValue = nil } })
+  }
+
+  private var shellStrip: some View {
+    ScrollView(.horizontal, showsIndicators: false) {
+      HStack(spacing: 6) {
+        Button("Frame · \(activeSession)") {
+          frameMounted = true
+          selectShell(nil)
+        }
+        .buttonStyle(.bordered)
+        .tint(selectedShell == nil ? theme.palette.amber : theme.palette.muted)
+        ForEach(shells) { tab in
+          HStack(spacing: 6) {
+            Button(tab.name + (tab.exited ? " · exited" : "")) { selectShell(tab.id) }
+              .contextMenu {
+                Button("Rename…") {
+                  proposedName = tab.name
+                  renamingShell = tab.id
+                }
+              }
+            Button {
+              if tab.exited { closeShell(tab.id) } else { closingShell = tab.id }
+            } label: { Image(systemName: "xmark") }
+              .accessibilityLabel("Close \(tab.name)")
+          }
+          .buttonStyle(.plain)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 4)
+          .background(selectedShell == tab.id ? theme.palette.amber.opacity(0.25) : theme.palette.surface,
+            in: RoundedRectangle(cornerRadius: 4))
+        }
+      }
+      .font(.caption.monospaced())
+      .padding(.horizontal, 10)
+      .padding(.vertical, 4)
+    }
+    .background(theme.palette.surfaceRaised)
+  }
+
+  private func addShell() {
+    shellNumber += 1
+    let tab = ShellTab(name: "Shell \(shellNumber)")
+    shells.append(tab)
+    selectShell(tab.id)
+  }
+
+  private func selectShell(_ id: UUID?) {
+    composerVisible = false
+    selectedShell = id
+    if let id { shells.first(where: { $0.id == id })?.handle.focus() }
+    else { surfaceHandle.focus() }
+  }
+
+  private func closeShell(_ id: UUID) {
+    shells.removeAll { $0.id == id }
+    if selectedShell == id {
+      selectShell(shells.last?.id)
+      if shells.isEmpty && !frameMounted { onBack() }
     }
   }
 
@@ -66,6 +182,11 @@ struct NativeFrameDeckView: View {
         .help("Back. Returns to the dashboard in this window; your vc-frame session keeps running.")
 
       Divider().frame(height: 14)
+
+      Button("Shell", systemImage: "plus", action: addShell)
+        .buttonStyle(.borderless)
+        .keyboardShortcut("t", modifiers: .command)
+        .help("New local login shell (⌘T)")
 
       Menu {
         if !sessions.isEmpty {
@@ -96,6 +217,9 @@ struct NativeFrameDeckView: View {
           Image(systemName: "terminal")
             .font(.caption)
           Text(activeSession)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: 180)
             .font(.caption.monospaced().weight(.semibold))
           Image(systemName: "chevron.up.chevron.down")
             .font(.caption2)
@@ -115,7 +239,7 @@ struct NativeFrameDeckView: View {
         newSessionPopover
       }
 
-      if !surfaceTitle.isEmpty {
+      if selectedShell == nil && !surfaceTitle.isEmpty {
         Text(surfaceTitle)
           .font(.caption)
           .foregroundStyle(theme.palette.muted)
@@ -125,29 +249,27 @@ struct NativeFrameDeckView: View {
 
       Spacer(minLength: 0)
 
-      Button {
-        composerVisible.toggle()
-        if !composerVisible {
-          surfaceHandle.focus()
+      if selectedShell == nil {
+        Button {
+          composerVisible.toggle()
+          if !composerVisible { surfaceHandle.focus() }
+        } label: {
+          Label("Composer", systemImage: composerVisible ? "text.bubble.fill" : "text.bubble")
+            .font(.caption)
         }
-      } label: {
-        Label("Composer", systemImage: composerVisible ? "text.bubble.fill" : "text.bubble")
-          .font(.caption)
-      }
-      .buttonStyle(.borderless)
-      .keyboardShortcut("e", modifiers: .command)
-      .help("Toggle native UTF-8 Composer (⌘E)")
+        .buttonStyle(.borderless)
+        .keyboardShortcut("e", modifiers: .command)
+        .disabled(surfaceDetached)
+        .help("Toggle native UTF-8 Composer (⌘E)")
 
-      Button {
-        reattachCurrentSession()
-      } label: {
-        Image(systemName: "arrow.triangle.2.circlepath")
-          .font(.caption)
+        Button(action: reattachCurrentSession) {
+          Image(systemName: "arrow.triangle.2.circlepath")
+        }
+        .buttonStyle(.borderless)
+        .help("Reattach to \(activeSession)")
       }
-      .buttonStyle(.borderless)
-      .help("Reattach Metal surface to \(activeSession)")
 
-      Text("Metal · vc-frame")
+      Text(selectedShell == nil ? "Metal · vc-frame" : "Metal · Shell")
         .font(.caption2.monospaced())
         .foregroundStyle(theme.palette.muted)
         .padding(.horizontal, 6)
@@ -189,11 +311,10 @@ struct NativeFrameDeckView: View {
         ForEach(tabs) { tab in
           Button {
             Task {
-              _ = await NativeFrameSessionCLI.selectTab(
-                index: tab.id,
-                session: activeSession,
-                using: spec
-              )
+              let session = activeSession
+              let selected = await NativeFrameSessionCLI.selectTab(index: tab.id, session: session, using: spec)
+              guard session == activeSession else { return }
+              tabFailure = selected ? nil : "Could not select tab \(tab.id)"
               surfaceHandle.focus()
             }
           } label: {
@@ -213,9 +334,11 @@ struct NativeFrameDeckView: View {
 
         Button {
           Task {
-            if await NativeFrameSessionCLI.createTab(session: activeSession, using: spec) {
-              await refreshTabsOnly()
-            }
+            let session = activeSession
+            let created = await NativeFrameSessionCLI.createTab(session: session, using: spec)
+            guard session == activeSession else { return }
+            tabFailure = created ? nil : "Could not create tab"
+            if created { await refreshTabsOnly() }
             surfaceHandle.focus()
           }
         } label: {
@@ -226,6 +349,7 @@ struct NativeFrameDeckView: View {
         }
         .buttonStyle(.borderless)
         .help("New chromeless tab in \(activeSession)")
+        if let tabFailure { Text(tabFailure).font(.caption).foregroundStyle(theme.palette.destructive) }
       }
       .padding(.horizontal, 10)
       .padding(.vertical, 4)
@@ -241,20 +365,33 @@ struct NativeFrameDeckView: View {
   private var terminalStage: some View {
     ZStack(alignment: .bottom) {
       #if canImport(GhosttyKit)
-      NativeFrameGhosttyRepresentable(
-        spec: spec,
-        sessionName: activeSession,
-        handle: surfaceHandle,
-        onTitleChange: { title in
-          surfaceTitle = title
-        },
-        onProcessExited: { code in
-          detachedExitCode = code
-          surfaceDetached = true
-        }
-      )
-      .id("\(activeSession)#\(surfaceGeneration)")
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      if frameMounted, let launch = try? NativeTerminalLaunch.frame(spec, session: activeSession) {
+        let generation = surfaceGeneration
+        NativeFrameGhosttyRepresentable(
+          launch: launch, handle: surfaceHandle, active: visible && selectedShell == nil,
+          wantsFocus: !composerVisible && !showingNewSessionPopover,
+          onTitleChange: { if generation == surfaceGeneration { surfaceTitle = $0 } },
+          onProcessExited: { code in
+            guard generation == surfaceGeneration else { return }
+            detachedExitCode = code
+            surfaceDetached = true
+          })
+          .id(generation)
+          .opacity(selectedShell == nil ? 1 : 0)
+          .allowsHitTesting(selectedShell == nil)
+      }
+      ForEach(shells) { tab in
+        NativeFrameGhosttyRepresentable(
+          launch: tab.launch, handle: tab.handle, active: visible && selectedShell == tab.id,
+          wantsFocus: true, onTitleChange: { _ in },
+          onProcessExited: { _ in
+            if let index = shells.firstIndex(where: { $0.id == tab.id }) {
+              shells[index].exited = true
+            }
+          })
+          .opacity(selectedShell == tab.id ? 1 : 0)
+          .allowsHitTesting(selectedShell == tab.id)
+      }
       #else
       VStack(spacing: 8) {
         Text("GhosttyKit Metal renderer is not linked in this build.")
@@ -266,7 +403,7 @@ struct NativeFrameDeckView: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       #endif
 
-      if surfaceDetached {
+      if surfaceDetached && selectedShell == nil {
         HStack(spacing: 10) {
           Image(systemName: "bolt.slash")
           Text(
@@ -295,6 +432,8 @@ struct NativeFrameDeckView: View {
     VStack(spacing: 6) {
       HStack(alignment: .bottom, spacing: 8) {
         TextEditor(text: $composerDraft)
+          .focused($composerFocused)
+          .onAppear { composerFocused = true }
           .font(.system(.body, design: .monospaced))
           .frame(minHeight: 48, maxHeight: 120)
           .scrollContentBackground(.hidden)
@@ -338,6 +477,10 @@ struct NativeFrameDeckView: View {
 
   private func switchSession(to name: String) {
     guard let sanitized = NativeFrameLaunchSpec.sanitizeSessionName(name) else { return }
+    frameMounted = true
+    selectShell(nil)
+    tabs = []
+    tabFailure = nil
     activeSession = sanitized
     surfaceTitle = ""
     surfaceDetached = false
@@ -346,6 +489,7 @@ struct NativeFrameDeckView: View {
   }
 
   private func reattachCurrentSession() {
+    tabFailure = nil
     surfaceDetached = false
     detachedExitCode = nil
     surfaceGeneration += 1
@@ -359,14 +503,15 @@ struct NativeFrameDeckView: View {
 
   private func sendComposer(pressEnter: Bool) {
     let payload = composerDraft
-    guard !payload.isEmpty else { return }
-    surfaceHandle.sendText(payload, pressEnter: pressEnter)
+    guard !payload.isEmpty, !surfaceDetached else { return }
+    guard surfaceHandle.sendText(payload, pressEnter: pressEnter) else { return }
     composerDraft = ""
     surfaceHandle.focus()
   }
 
   private func refreshSessionsAndTabs() async {
     let discovered = await NativeFrameSessionCLI.listSessions(using: spec)
+    guard !Task.isCancelled else { return }
     sessions = discovered
     // If default session isn't running yet and live sessions exist (first attach),
     // keep the user's explicit selection intact; only refresh tabs for activeSession.
@@ -374,6 +519,9 @@ struct NativeFrameDeckView: View {
   }
 
   private func refreshTabsOnly() async {
-    tabs = await NativeFrameSessionCLI.queryTabs(session: activeSession, using: spec)
+    let session = activeSession
+    let queried = await NativeFrameSessionCLI.queryTabs(session: session, using: spec)
+    guard !Task.isCancelled, session == activeSession else { return }
+    tabs = queried
   }
 }

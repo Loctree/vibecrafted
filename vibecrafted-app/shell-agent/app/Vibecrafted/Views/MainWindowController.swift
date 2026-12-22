@@ -170,8 +170,8 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
   }
 
   private func configuredNativeFrameSpec() -> NativeFrameLaunchSpec? {
-    guard case .runtime = session.scope else { return nil }
-    return nativeFrameSpec?()
+    // Runtime adoption is independent of WKWebView loading and web configuration.
+    nativeFrameSpec?()
   }
 
   private static func dashboardRoute(from url: URL) -> String {

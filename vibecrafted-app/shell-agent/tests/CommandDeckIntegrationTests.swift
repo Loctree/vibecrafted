@@ -667,14 +667,28 @@ struct CommandDeckIntegrationTests {
       defaultSessionName: "vc-frame",
       chromeless: true
     )
+    let home = URL(fileURLWithPath: "/fixture/local user")
+    let shell = NativeTerminalLaunch.loginShell(host: ["SHELL": "/bin/bash", "VC_FRAME_SESSION_NAME": "stale"], home: home)
+    try require(shell.command == "'/bin/bash' -il" && shell.workingDirectory == home,
+      "Plain shell must launch directly at home")
+    try require(shell.environment["VC_FRAME_SESSION_NAME"] == nil && shell.environment["PATH"] == nil,
+      "Plain shell must not inherit generation overrides")
+    for bad in ["", "relative", "/bin/sh; exit", "/bin", "/bin/zsh\0"] {
+      try require(NativeTerminalLaunch.loginShell(host: ["SHELL": bad]).command == "'/bin/zsh' -il",
+        "Invalid shell must use zsh")
+    }
+    let attached = try NativeTerminalLaunch.frame(spec, session: "x9bus-2")
     let env = spec.resolvedEnvironment()
+    try require(attached.environment == env && attached.workingDirectory == spec.workingDirectory,
+      "Frame surface must preserve generation environment and working directory")
     try require(env["LANG"] == "en_US.UTF-8", "Native frame must default LANG to UTF-8")
     try require(env["LC_CTYPE"] == "UTF-8", "Native frame must default LC_CTYPE to UTF-8")
     try require(env["VC_FRAME_EMBEDDED_NATIVE"] == "1", "Embedded native marker missing")
 
     let cmd = try spec.attachShellCommand(session: "x9bus-2")
+    try require(attached.command == cmd, "Embedded frame must use the attach command")
     try require(
-      cmd == "exec '/opt/vc/bin/vc-frame' 'attach' '--create' 'x9bus-2' 'options' '--support-kitty-keyboard-protocol' 'true' '--default-layout' 'no-plugins' '--pane-frames' 'false'",
+      cmd == "'/opt/vc/bin/vc-frame' 'attach' '--create' 'x9bus-2' 'options' '--support-kitty-keyboard-protocol' 'true' '--default-layout' 'no-plugins' '--pane-frames' 'false'",
       "Unexpected chromeless attach command: \(cmd)"
     )
 

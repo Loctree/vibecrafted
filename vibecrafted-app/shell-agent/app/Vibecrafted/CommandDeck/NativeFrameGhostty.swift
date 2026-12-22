@@ -12,9 +12,11 @@ final class NativeFrameSurfaceHandle {
   fileprivate weak var view: NativeFrameGhosttyView?
   #endif
 
-  func sendText(_ text: String, pressEnter: Bool = false) {
+  func sendText(_ text: String, pressEnter: Bool = false) -> Bool {
     #if canImport(GhosttyKit)
-    view?.sendText(text, pressEnter: pressEnter)
+    return view?.sendText(text, pressEnter: pressEnter) ?? false
+    #else
+    return false
     #endif
   }
 
@@ -45,6 +47,7 @@ final class NativeFrameGhosttyRuntime {
   private var config: ghostty_config_t?
   private var initialized = false
   private var observers: [NSObjectProtocol] = []
+  private var nextToken: UInt = 0
   private var activeViews: [UInt: WeakViewBox] = [:]
 
   private final class WeakViewBox {
@@ -55,9 +58,11 @@ final class NativeFrameGhosttyRuntime {
   private init() {}
 
   func registerView(_ view: NativeFrameGhosttyView) -> UInt {
-    let address = UInt(bitPattern: Unmanaged.passUnretained(view).toOpaque())
-    activeViews[address] = WeakViewBox(view)
-    return address
+    // A delayed callback from a closed surface must never hit a new tab
+    // whose NSView happens to reuse the same allocation.
+    nextToken += 1
+    activeViews[nextToken] = WeakViewBox(view)
+    return nextToken
   }
 
   func unregisterView(address: UInt) {
@@ -66,6 +71,16 @@ final class NativeFrameGhosttyRuntime {
 
   func view(forAddress address: UInt) -> NativeFrameGhosttyView? {
     activeViews[address]?.view
+  }
+
+  func shutdown() {
+    for view in activeViews.values.compactMap(\.view) { view.teardown() }
+    for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    observers.removeAll()
+    if let app { ghostty_app_free(app) }
+    self.app = nil
+    if let config { ghostty_config_free(config) }
+    config = nil
   }
 
   func ensureReady() -> ghostty_app_t? {
@@ -83,58 +98,15 @@ final class NativeFrameGhosttyRuntime {
       lifecycleLog("native-frame.ghostty_config_new failed")
       return nil
     }
-    ghostty_config_load_default_files(cfg)
-    ghostty_config_load_recursive_files(cfg)
+    // Do not import an external Ghostty profile's command, key bindings
+    // or Option-as-Alt settings into the embedded login shell.
+    if let profile = Bundle.main.path(forResource: "NativeTerminal", ofType: "conf") {
+      profile.withCString { ghostty_config_load_file(cfg, $0) }
+    }
     ghostty_config_finalize(cfg)
     self.config = cfg
 
-    var runtimeCfg = ghostty_runtime_config_s(
-      userdata: Unmanaged.passUnretained(self).toOpaque(),
-      supports_selection_clipboard: false,
-      wakeup_cb: { _ in
-        DispatchQueue.main.async {
-          MainActor.assumeIsolated {
-            NativeFrameGhosttyRuntime.shared.tick()
-          }
-        }
-      },
-      action_cb: { app, target, action in
-        guard Thread.isMainThread, let app else { return false }
-        return MainActor.assumeIsolated {
-          NativeFrameGhosttyRuntime.shared.handleAction(app: app, target: target, action: action)
-        }
-      },
-      read_clipboard_cb: { userdata, _, state in
-        guard Thread.isMainThread, let userdata else { return false }
-        return MainActor.assumeIsolated {
-          let view = Unmanaged<NativeFrameGhosttyView>.fromOpaque(userdata).takeUnretainedValue()
-          return view.completeClipboardRead(state: state)
-        }
-      },
-      confirm_read_clipboard_cb: { userdata, str, state, _ in
-        guard Thread.isMainThread, let userdata else { return }
-        MainActor.assumeIsolated {
-          let view = Unmanaged<NativeFrameGhosttyView>.fromOpaque(userdata).takeUnretainedValue()
-          view.completeConfirmedClipboardRead(textPointer: str, state: state)
-        }
-      },
-      write_clipboard_cb: { _, _, content, len, _ in
-        guard Thread.isMainThread, let content, len > 0 else { return }
-        MainActor.assumeIsolated {
-          NativeFrameGhosttyRuntime.writeClipboard(content: content, count: len)
-        }
-      },
-      close_surface_cb: { userdata, _ in
-        guard let userdata else { return }
-        let address = UInt(bitPattern: userdata)
-        DispatchQueue.main.async {
-          MainActor.assumeIsolated {
-            NativeFrameGhosttyRuntime.shared.view(forAddress: address)?.handleSurfaceClosed()
-          }
-        }
-      }
-    )
-
+    var runtimeCfg = Self.callbacks()
     guard let createdApp = ghostty_app_new(&runtimeCfg, cfg) else {
       lifecycleLog("native-frame.ghostty_app_new failed")
       ghostty_config_free(cfg)
@@ -148,6 +120,67 @@ final class NativeFrameGhosttyRuntime {
     installObservers()
     lifecycleLog("native-frame.ghostty_app ready")
     return createdApp
+  }
+
+  // Swift 6 inserts an executor check *before* a C closure's first line
+  // when created on MainActor. Ghostty wakes us from the renderer thread.
+  // Build every trampoline outside the actor and hop only for AppKit work.
+  nonisolated private static func callbacks() -> ghostty_runtime_config_s {
+    ghostty_runtime_config_s(
+      userdata: nil,
+      supports_selection_clipboard: false,
+      wakeup_cb: { _ in
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated {
+            NativeFrameGhosttyRuntime.shared.tick()
+          }
+        }
+      },
+      // Borrowed pointers below are used synchronously on the checked main
+      // thread only. No pointer crosses an asynchronous dispatch.
+      action_cb: { app, target, action in
+        guard Thread.isMainThread, let app else { return false }
+        nonisolated(unsafe) let borrowedApp = app
+        return MainActor.assumeIsolated {
+          NativeFrameGhosttyRuntime.shared.handleAction(app: borrowedApp, target: target, action: action)
+        }
+      },
+      read_clipboard_cb: { userdata, _, state in
+        guard Thread.isMainThread, let userdata else { return false }
+        let token = UInt(bitPattern: userdata)
+        nonisolated(unsafe) let borrowedState = state
+        return MainActor.assumeIsolated {
+          let view = NativeFrameGhosttyRuntime.shared.view(forAddress: token)
+          return view?.completeClipboardRead(state: borrowedState) ?? false
+        }
+      },
+      confirm_read_clipboard_cb: { userdata, str, state, request in
+        guard Thread.isMainThread, let userdata else { return }
+        let token = UInt(bitPattern: userdata)
+        let text = str.map { String(cString: $0) } ?? ""
+        nonisolated(unsafe) let borrowedState = state
+        MainActor.assumeIsolated {
+          let view = NativeFrameGhosttyRuntime.shared.view(forAddress: token)
+          view?.confirmClipboardRead(text: text, state: borrowedState, request: request)
+        }
+      },
+      write_clipboard_cb: { _, _, content, len, confirm in
+        guard Thread.isMainThread, !confirm, let content, len > 0 else { return }
+        nonisolated(unsafe) let borrowedContent = content
+        MainActor.assumeIsolated {
+          NativeFrameGhosttyRuntime.writeClipboard(content: borrowedContent, count: len)
+        }
+      },
+      close_surface_cb: { userdata, _ in
+        guard let userdata else { return }
+        let address = UInt(bitPattern: userdata)
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated {
+            NativeFrameGhosttyRuntime.shared.view(forAddress: address)?.handleSurfaceClosed()
+          }
+        }
+      }
+    )
   }
 
   func tick() {
@@ -211,7 +244,7 @@ final class NativeFrameGhosttyRuntime {
         let surface = target.target.surface,
         let userdata = ghostty_surface_userdata(surface)
       else { return nil }
-      return Unmanaged<NativeFrameGhosttyView>.fromOpaque(userdata).takeUnretainedValue()
+      return NativeFrameGhosttyRuntime.shared.view(forAddress: UInt(bitPattern: userdata))
     }()
 
     switch action.tag {
@@ -301,20 +334,24 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
   private var cellSize = CGSize(width: 9, height: 18)
   private var currentCursor: NSCursor = .iBeam
   private var surfaceClosed = false
+  private var active = false
+  private var wantsFocus = false
+  private var lastPixelSize = CGSize.zero
+  private var lastScale = CGSize.zero
 
   var onTitleChange: ((String) -> Void)?
   var onProcessExited: ((UInt32?) -> Void)?
 
-  override var acceptsFirstResponder: Bool { true }
+  override var acceptsFirstResponder: Bool { active }
   override var isOpaque: Bool { true }
 
-  init(spec: NativeFrameLaunchSpec, sessionName: String) {
+  init(launch: NativeTerminalLaunch) {
     // Non-zero initial frame so Metal creates valid initial drawable bounds.
     super.init(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
     // IMPORTANT: Do NOT set `wantsLayer = true` before `ghostty_surface_new`.
     // Ghostty's Metal renderer installs its own IOSurfaceLayer as a layer-hosting
     // view by setting `view.layer` before `view.wantsLayer = true`.
-    attachSurface(spec: spec, sessionName: sessionName)
+    attachSurface(launch: launch)
   }
 
   @available(*, unavailable)
@@ -346,6 +383,9 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
   }
 
   func teardown() {
+    active = false
+    onTitleChange = nil
+    onProcessExited = nil
     for observer in windowObservers {
       NotificationCenter.default.removeObserver(observer)
     }
@@ -364,23 +404,24 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
     }
   }
 
-  private func attachSurface(spec: NativeFrameLaunchSpec, sessionName: String) {
-    guard let app = NativeFrameGhosttyRuntime.shared.ensureReady() else { return }
-    guard let command = try? spec.attachShellCommand(session: sessionName) else { return }
-    let envDict = spec.resolvedEnvironment()
-    let envPairs = envDict.sorted { $0.key < $1.key }
+  private func attachSurface(launch: NativeTerminalLaunch) {
+    let runtime = NativeFrameGhosttyRuntime.shared
+    guard let app = runtime.ensureReady() else { return }
+    let envPairs = launch.environment.sorted { $0.key < $1.key }
 
     var cfg = ghostty_surface_config_new()
     cfg.platform_tag = GHOSTTY_PLATFORM_MACOS
     cfg.platform = ghostty_platform_u(
       macos: ghostty_platform_macos_s(nsview: Unmanaged.passUnretained(self).toOpaque())
     )
-    cfg.userdata = Unmanaged.passUnretained(self).toOpaque()
+    let token = runtime.registerView(self)
+    registeredAddress = token
+    cfg.userdata = UnsafeMutableRawPointer(bitPattern: token)
     cfg.scale_factor = Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
     cfg.context = GHOSTTY_SURFACE_CONTEXT_TAB
 
-    let wdCString = strdup(spec.workingDirectory.path)
-    let cmdCString = strdup(command)
+    let wdCString = strdup(launch.workingDirectory.path)
+    let cmdCString = strdup(launch.command)
     var cKeys: [UnsafeMutablePointer<CChar>?] = []
     var cVals: [UnsafeMutablePointer<CChar>?] = []
     var cEnvVars: [ghostty_env_var_s] = []
@@ -413,11 +454,12 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
     }
 
     guard let createdSurface else {
-      lifecycleLog("native-frame.ghostty_surface_new failed session=\(sessionName)")
+      runtime.unregisterView(address: token)
+      registeredAddress = nil
+      lifecycleLog("native-frame.ghostty_surface_new failed")
       return
     }
     self.surface = createdSurface
-    self.registeredAddress = NativeFrameGhosttyRuntime.shared.registerView(self)
     syncAppearance()
     syncMetrics()
     updateTrackingAreas()
@@ -471,7 +513,7 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
       }
     )
     syncDisplayAndMetrics()
-    focusSurface()
+    scheduleFocus()
   }
 
   override func viewDidChangeEffectiveAppearance() {
@@ -529,12 +571,36 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
     return resigned
   }
 
-  func focusSurface() {
-    guard let window else { return }
-    window.makeFirstResponder(self)
-    if let surface {
-      ghostty_surface_set_focus(surface, true)
+  func updatePresentation(active: Bool, wantsFocus: Bool) {
+    guard let surface else {
+      DispatchQueue.main.async { [weak self] in self?.handleSurfaceClosed() }
+      return
     }
+    guard active != self.active || wantsFocus != self.wantsFocus else { return }
+    self.active = active
+    self.wantsFocus = wantsFocus
+    isHidden = !active
+    ghostty_surface_set_occlusion(surface, active)
+    if !active {
+      if window?.firstResponder === self { window?.makeFirstResponder(nil) }
+      ghostty_surface_set_focus(surface, false)
+    } else {
+      syncDisplayAndMetrics()
+      ghostty_surface_refresh(surface)
+      scheduleFocus()
+    }
+  }
+
+  private func scheduleFocus() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.active, self.wantsFocus else { return }
+      self.focusSurface()
+    }
+  }
+
+  func focusSurface() {
+    guard active, let window, window.makeFirstResponder(self), let surface else { return }
+    ghostty_surface_set_focus(surface, window.isKeyWindow && window.firstResponder === self)
   }
 
   private func syncDisplayAndMetrics() {
@@ -550,6 +616,11 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
     let backing = convertToBacking(bounds)
     let xScale = max(1.0, backing.width / bounds.width)
     let yScale = max(1.0, backing.height / bounds.height)
+    let scale = CGSize(width: xScale, height: yScale)
+    let size = CGSize(width: backing.width.rounded(), height: backing.height.rounded())
+    guard size != lastPixelSize || scale != lastScale else { return }
+    lastPixelSize = size
+    lastScale = scale
     ghostty_surface_set_content_scale(surface, xScale, yScale)
     let pxWidth = UInt32(max(1, Int(backing.width.rounded())))
     let pxHeight = UInt32(max(1, Int(backing.height.rounded())))
@@ -568,8 +639,8 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
 
   // MARK: - Imperative Actions (Composer & Zoom)
 
-  func sendText(_ text: String, pressEnter: Bool) {
-    guard let surface else { return }
+  func sendText(_ text: String, pressEnter: Bool) -> Bool {
+    guard active, !surfaceClosed, let surface else { return false }
     if !text.isEmpty {
       let bytes = Array(text.utf8)
       bytes.withUnsafeBytes { raw in
@@ -593,10 +664,11 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
       ret.text = nil
       _ = ghostty_surface_key(surface, ret)
     }
+    return true
   }
 
   func adjustFontSize(delta: Int) {
-    guard let surface else { return }
+    guard surface != nil else { return }
     let action: String
     if delta == 0 {
       action = "reset_font_size"
@@ -661,12 +733,20 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
     return true
   }
 
-  func completeConfirmedClipboardRead(
-    textPointer: UnsafePointer<CChar>?,
-    state: UnsafeMutableRawPointer?
+  func confirmClipboardRead(
+    text: String, state: UnsafeMutableRawPointer?,
+    request: ghostty_clipboard_request_e
   ) {
+    // Never auto-authorize OSC 52 reads or a potentially unsafe paste.
+    let alert = NSAlert()
+    alert.messageText = "Paste multiple lines into the terminal?"
+    alert.informativeText = "Pasting can run commands immediately."
+    alert.addButton(withTitle: "Cancel")
+    alert.addButton(withTitle: "Paste")
+    let allow = active && request == GHOSTTY_CLIPBOARD_REQUEST_PASTE
+      && alert.runModal() == .alertSecondButtonReturn
     guard let surface else { return }
-    ghostty_surface_complete_clipboard_request(surface, textPointer, state, true)
+    (allow ? text : "").withCString { ghostty_surface_complete_clipboard_request(surface, $0, state, true) }
   }
 
   // MARK: - Keyboard & IME Handling
@@ -675,10 +755,13 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
     guard event.type == .keyDown, window?.firstResponder === self else {
       return super.performKeyEquivalent(with: event)
     }
-    let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
     let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
     // Keep standard macOS app/window/deck shortcuts owned by AppKit & SwiftUI.
+    if mods == [.command, .shift], key == "=" || key == "+" {
+      return performBindingAction("increase_font_size:1")
+    }
     if mods == .command {
       switch key {
       case "c":
@@ -687,6 +770,7 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
           return true
         }
         return false
+      case "k": return performBindingAction("clear_screen")
       case "v":
         return performBindingAction("paste_from_clipboard")
       case "+", "=":
@@ -695,7 +779,7 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
         return performBindingAction("decrease_font_size:1")
       case "0":
         return performBindingAction("reset_font_size")
-      case "q", "w", "h", "m", ",", "e":
+      case "q", "w", "h", "m", ",", "e", "t":
         return false
       default:
         break
@@ -877,7 +961,7 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
       acc.append(text)
       keyTextAccumulator = acc
     } else if !text.isEmpty {
-      sendText(text, pressEnter: false)
+      _ = sendText(text, pressEnter: false)
     }
   }
 
@@ -1094,14 +1178,20 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
 // MARK: - SwiftUI Representable
 
 struct NativeFrameGhosttyRepresentable: NSViewRepresentable {
-  let spec: NativeFrameLaunchSpec
-  let sessionName: String
+  let launch: NativeTerminalLaunch
   let handle: NativeFrameSurfaceHandle
+  let active: Bool
+  let wantsFocus: Bool
   var onTitleChange: (String) -> Void
   var onProcessExited: (UInt32?) -> Void
 
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: NativeFrameGhosttyView,
+    context: Context) -> CGSize? {
+    proposal.replacingUnspecifiedDimensions(by: .zero)
+  }
+
   func makeNSView(context: Context) -> NativeFrameGhosttyView {
-    let view = NativeFrameGhosttyView(spec: spec, sessionName: sessionName)
+    let view = NativeFrameGhosttyView(launch: launch)
     view.onTitleChange = onTitleChange
     view.onProcessExited = onProcessExited
     handle.view = view
@@ -1112,6 +1202,7 @@ struct NativeFrameGhosttyRepresentable: NSViewRepresentable {
     nsView.onTitleChange = onTitleChange
     nsView.onProcessExited = onProcessExited
     handle.view = nsView
+    nsView.updatePresentation(active: active, wantsFocus: wantsFocus)
   }
 
   static func dismantleNSView(_ nsView: NativeFrameGhosttyView, coordinator: ()) {
