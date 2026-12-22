@@ -879,7 +879,7 @@ fn missing_body(run_id: String) -> impl IntoView {
             </div>
             <p>
                 {format!(
-                    "No run or lifecycle snapshot named `{run_id}` exists in this control plane."
+                    "No run named `{run_id}` was found on this machine."
                 )}
             </p>
         </section>

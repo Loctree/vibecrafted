@@ -130,7 +130,7 @@ class Element {
  addEventListener(name,fn) {this.events[name]=fn;}
  replaceWith(node){if(this.parentElement)this.parentElement.insertBefore(node,this);this.remove();}
 }
-const nodes = new Map(['quota-agents','quota-unmeasured','quota-status','quota-refresh'].map(id=>[id,Object.assign(new Element(),{id})]));
+const nodes = new Map(['quota-agents','quota-status','quota-refresh'].map(id=>[id,Object.assign(new Element(),{id})]));
 global.document={querySelector:()=>new Element(),getElementById:id=>nodes.get(id),createElement:()=>new Element(),addEventListener(){}};
 const ids=['agy','claude','codex','copilot','cursor','grok','junie','kimi'];
 const states=['stale','unknown','exhausted','malformed','absent','low','ok','unknown'];
@@ -143,9 +143,10 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
 (async()=>{
  await settle();
  const host=nodes.get('quota-agents');
-const cards=[...host.children,...nodes.get('quota-unmeasured').children];
-if(cards.length!==8)throw Error('peers lost');
-for(const card of cards){const name=card.children[0].children[0].textContent;const index=ids.indexOf(name);if(card.children[0].children[1].textContent!==states[index])throw Error('state collapsed for '+name);}
+const cards=[...host.children];
+if(cards.length!==8)throw Error('peers lost: every agent family must share one grid');
+if(cards.map(card=>card.children[0].children[0].textContent).join()!==ids.join())throw Error('family order changed');
+for(const card of cards){const name=card.children[0].children[0].textContent;const index=ids.indexOf(name);const pill=card.children[0].children[1];if(pill.dataset.state!==states[index])throw Error('state collapsed for '+name);if(!pill.textContent||/malformed|absent|unknown/.test(pill.textContent))throw Error('raw state shown to a person for '+name+': '+pill.textContent);}
 const measuredCard=cards.find(card=>card.children[0].children[0].textContent==='agy');
 const meta=measuredCard.children.at(-1).children[1].textContent;
  if(!meta.includes('6d 4h ago') || !meta.includes('model old-model'))throw Error('observation age/scope lost');
@@ -155,8 +156,8 @@ const meta=measuredCard.children.at(-1).children[1].textContent;
  if(fetched.some(url=>url.includes('refresh=')))throw Error('timer requested provider network');
  await nodes.get('quota-refresh').events.click();
  if(fetched.at(-1)!=='/api/usage/quota?refresh=network')throw Error('explicit refresh lost');
- const retainedCard=[...host.children,...nodes.get('quota-unmeasured').children].find(card=>card.children[0].children[0].textContent==='agy');
- if(retainedCard.children[0].children[1].textContent!=='stale' || !retainedCard.children.at(-1).children[1].textContent.includes('6d 4h ago'))throw Error('refresh laundered observation');
+ const retainedCard=[...host.children].find(card=>card.children[0].children[0].textContent==='agy');
+ if(retainedCard.children[0].children[1].dataset.state!=='stale' || !retainedCard.children.at(-1).children[1].textContent.includes('6d 4h ago'))throw Error('refresh laundered observation');
  console.log(JSON.stringify({ids,states,meta,fetched}));
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
