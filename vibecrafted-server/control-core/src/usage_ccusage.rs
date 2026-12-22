@@ -375,9 +375,7 @@ fn collect_provider_incremental(
             ctx,
             |state| &mut state.agy,
             ccusage_adapter_antigravity::discover_db_paths,
-            |path| {
-                ccusage_adapter_antigravity::parse_db_file(path).map(Option::unwrap_or_default)
-            },
+            |path| ccusage_adapter_antigravity::parse_db_file(path).map(Option::unwrap_or_default),
             |files| {
                 let total_events: usize = files.iter().map(|file_events| file_events.len()).sum();
                 let mut all_events = Vec::with_capacity(total_events);
@@ -424,11 +422,9 @@ where
 
     let (mut store, was_corrupt) = match slot_fn(&mut state).take() {
         Some(existing) => (existing, false),
-        None => FileCacheStore::load_from_disk(
-            &shard_dir,
-            CACHE_SCHEMA_VERSION,
-            CACHE_PARSER_VERSION,
-        ),
+        None => {
+            FileCacheStore::load_from_disk(&shard_dir, CACHE_SCHEMA_VERSION, CACHE_PARSER_VERSION)
+        }
     };
 
     let can_short_circuit = !was_corrupt
@@ -453,11 +449,16 @@ where
             let Some(proj) = state.projections.get_mut(ctx.agent) else {
                 return Err("ccusage projection cache inconsistent");
             };
-            if let Ok(current_stamp) = FileStamp::capture(&projection_path)
-                && current_stamp == proj.disk_stamp
-            {
-                ctx.stats.sessions_written = false;
-                return Ok(proj.session_count);
+            if let Ok(current_stamp) = FileStamp::capture(&projection_path) {
+                if current_stamp == proj.disk_stamp {
+                    ctx.stats.sessions_written = false;
+                    return Ok(proj.session_count);
+                }
+                if fs::read(&projection_path).is_ok_and(|existing| existing == proj.bytes) {
+                    proj.disk_stamp = current_stamp;
+                    ctx.stats.sessions_written = false;
+                    return Ok(proj.session_count);
+                }
             }
             if !write_atomic(&dir, PROJECTION_FILE, &proj.bytes) {
                 return Err("ccusage projection could not be recorded");
@@ -1069,4 +1070,199 @@ fn agy_store_present() -> bool {
     ];
     ccusage_core::home::home_dir()
         .is_some_and(|home| ROOTS.iter().any(|root| home.join(root).is_dir()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage_ccusage_cache::{shard_file_name, shard_index};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn unchanged_cache_shards_and_projection_files_are_skipped_without_reparse_or_rewrite() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::var_os("TMPDIR")
+            .or_else(|| std::env::var_os("TEMP"))
+            .or_else(|| std::env::var_os("TMP"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let root = base.join(format!(
+            "vc-ccusage-cache-{}-{nanos}-{nonce}",
+            std::process::id()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root).expect("private temp dir");
+        let dir = root.join("vc").join("telemetry").join("claude");
+        let source = root.join("session.jsonl");
+        fs::create_dir_all(&dir).expect("telemetry dir");
+        fs::write(&source, "turn-1\n").expect("write source");
+        let past = SystemTime::now() - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .expect("open source")
+            .set_modified(past)
+            .expect("age source");
+
+        // 1. Sharded cache writes once, preserves shard mtime when unchanged, and picks up edits.
+        let mut store: FileCacheStore<FileStamp, String> =
+            FileCacheStore::new(CACHE_SCHEMA_VERSION, CACHE_PARSER_VERSION);
+        let mut stats = ProviderCollectStats::default();
+        let mut parses = 0_usize;
+        let plan = store.refresh_in_place(
+            std::slice::from_ref(&source),
+            now_unix_sec(),
+            false,
+            |p| {
+                parses += 1;
+                fs::read_to_string(p)
+            },
+            &mut stats,
+        );
+        assert!(matches!(plan, RefreshPlan::Updated(_)));
+        assert_eq!(parses, 1);
+        let saved = store.save_dirty_shards(&dir).expect("save shard");
+        assert_eq!(saved.shards_written, 1);
+
+        let shard_key = crate::usage_ccusage_cache::path_cache_key(&source);
+        let shard_path = dir
+            .join(CACHE_DIR_NAME)
+            .join(shard_file_name(shard_index(&shard_key)));
+        assert!(shard_path.is_file());
+        fs::File::options()
+            .write(true)
+            .open(&shard_path)
+            .expect("open shard")
+            .set_modified(past)
+            .expect("age shard");
+        let shard_mtime_before = fs::metadata(&shard_path)
+            .expect("shard meta")
+            .modified()
+            .expect("shard mtime");
+
+        let mut stats2 = ProviderCollectStats::default();
+        let plan2 = store.refresh_in_place(
+            std::slice::from_ref(&source),
+            now_unix_sec(),
+            true,
+            |p| {
+                parses += 1;
+                fs::read_to_string(p)
+            },
+            &mut stats2,
+        );
+        assert!(matches!(plan2, RefreshPlan::Unchanged));
+        assert_eq!(parses, 1, "unchanged source must not be re-parsed");
+        assert!(!store.has_dirty_shards());
+        assert_eq!(
+            fs::metadata(&shard_path)
+                .expect("shard meta")
+                .modified()
+                .expect("shard mtime"),
+            shard_mtime_before,
+            "unchanged shard file must not be rewritten"
+        );
+
+        // Editing the source triggers re-parse and updates the shard once settled.
+        fs::write(&source, "turn-1\nturn-2\n").expect("edit source");
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .expect("open edited source")
+            .set_modified(past)
+            .expect("age edited source");
+        let mut stats3 = ProviderCollectStats::default();
+        let plan3 = store.refresh_in_place(
+            std::slice::from_ref(&source),
+            now_unix_sec(),
+            true,
+            |p| {
+                parses += 1;
+                fs::read_to_string(p)
+            },
+            &mut stats3,
+        );
+        match plan3 {
+            RefreshPlan::Updated(refreshed) => {
+                let refs = store.resolve_refs(&refreshed);
+                assert_eq!(refs, vec![&"turn-1\nturn-2\n".to_string()]);
+            }
+            RefreshPlan::Unchanged => panic!("edited source must invalidate cache"),
+        }
+        assert_eq!(parses, 2);
+        let saved2 = store.save_dirty_shards(&dir).expect("save updated shard");
+        assert_eq!(saved2.shards_written, 1);
+        assert!(
+            fs::metadata(&shard_path)
+                .expect("shard meta")
+                .modified()
+                .expect("shard mtime")
+                > shard_mtime_before,
+            "edited source must update its shard on disk"
+        );
+
+        // 2. Projection file skips rewrite on identical bytes (even after mtime change) and updates on edit.
+        let projection_path = dir.join(PROJECTION_FILE);
+        let initial_projection = serde_json::to_vec(&ProjectionFile {
+            schema: SCHEMA.to_string(),
+            sessions: Vec::new(),
+        })
+        .expect("encode projection");
+        let (written, stamp, sha256) =
+            write_atomic_if_changed(&dir, PROJECTION_FILE, &initial_projection, None)
+                .expect("write initial projection");
+        assert!(written);
+        let cached = CachedProjection {
+            generation: store.generation(),
+            disk_stamp: stamp,
+            sha256,
+            bytes: initial_projection.clone(),
+            session_count: 0,
+        };
+
+        fs::File::options()
+            .write(true)
+            .open(&projection_path)
+            .expect("open projection")
+            .set_modified(past)
+            .expect("age projection");
+        let before_mtime = fs::metadata(&projection_path)
+            .expect("proj meta")
+            .modified()
+            .expect("proj mtime");
+
+        let (rewritten, _, _) =
+            write_atomic_if_changed(&dir, PROJECTION_FILE, &initial_projection, Some(&cached))
+                .expect("check unchanged projection");
+        assert!(!rewritten);
+        let after_mtime = fs::metadata(&projection_path)
+            .expect("proj meta")
+            .modified()
+            .expect("proj mtime");
+        assert_eq!(before_mtime, after_mtime);
+
+        let mut updated_projection = initial_projection;
+        updated_projection.push(b'\n');
+        let (updated, _, _) =
+            write_atomic_if_changed(&dir, PROJECTION_FILE, &updated_projection, Some(&cached))
+                .expect("write updated projection");
+        assert!(updated);
+        assert_eq!(
+            fs::read(&projection_path).expect("read updated projection"),
+            updated_projection
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
 }

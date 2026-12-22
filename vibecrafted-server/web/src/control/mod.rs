@@ -202,7 +202,7 @@ pub mod api {
     }
 
     fn build_state_payload(plane: &ControlPlane, now: DateTime<Utc>) -> StateEnvelope {
-        let view = plane.read_state_view();
+        let view = plane.read_state_view_without_routing();
         StateEnvelope {
             control_plane: plane.control_plane_home().display().to_string(),
             generated_at: now.to_rfc3339(),

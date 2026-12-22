@@ -15,7 +15,7 @@ mod ccusage_env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Mutex, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Datelike, Days, SecondsFormat, Utc};
@@ -53,7 +53,19 @@ fn fresh_home(label: &str) -> PathBuf {
     private_dir(label)
 }
 
+fn store_quiesce() -> &'static RwLock<()> {
+    static QUIESCE: RwLock<()> = RwLock::new(());
+    &QUIESCE
+}
+
 fn collect(home: &Path) {
+    let _quiesce = store_quiesce()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    collect_unlocked(home);
+}
+
+fn collect_unlocked(home: &Path) {
     static COLLECTIONS: Mutex<()> = Mutex::new(());
     prepare_environment();
     let _flight = COLLECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -82,6 +94,13 @@ fn age_file(path: &Path, secs_ago: u64) {
 }
 
 fn append(path: &Path, line: &str) {
+    let _quiesce = store_quiesce()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    append_unlocked(path, line);
+}
+
+fn append_unlocked(path: &Path, line: &str) {
     fs::create_dir_all(path.parent().expect("parent")).expect("store dir");
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -390,7 +409,10 @@ fn a_damaged_cache_file_is_rebuilt_not_added_to() {
     age_file(&file, 60);
     collect(&home);
     let path = cache_shard_path(&home, "claude", &file);
-    assert!(path.is_file(), "cache shard should be written for aged file");
+    assert!(
+        path.is_file(),
+        "cache shard should be written for aged file"
+    );
 
     let wrong_schema = zstd::stream::encode_all(
         serde_json::to_vec(&json!({
@@ -469,5 +491,146 @@ fn the_dominant_model_and_last_activity_count_every_window() {
         recorded.timestamp_millis(),
         newest.timestamp_millis(),
         "{row}"
+    );
+}
+
+#[test]
+fn unchanged_store_skips_sealed_and_projection_rewrites_and_picks_up_edits() {
+    let _exclusive = store_quiesce()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let session = "c1a0de00-0000-4000-8000-000000000109";
+    let home = fresh_home("no-rewrite");
+    let file = claude_file(session);
+    append_unlocked(
+        &file,
+        &claude_entry(session, "old", days_ago(5), OPUS, [10, 20, 30, 40]),
+    );
+    append_unlocked(
+        &file,
+        &claude_entry(session, "open", Utc::now(), OPUS, [1, 2, 3, 4]),
+    );
+
+    // Age every Claude fixture file in the shared store past the 2-second
+    // volatile window so all shards settle deterministically on the first pass.
+    let project_dir = file.parent().expect("claude project dir");
+    for entry in fs::read_dir(project_dir).expect("read claude project dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+            age_file(&path, 60);
+        }
+    }
+
+    collect_unlocked(&home);
+    assert_tokens(&home, "claude", session, [11, 22, 33, 44], "initial");
+
+    let shards_dir = cache_dir(&home, "claude");
+    let target_shard = cache_shard_path(&home, "claude", &file);
+    assert!(
+        target_shard.is_file(),
+        "settled session must populate its shard under ccusage-file-cache.v2/"
+    );
+    let projection_file = home.join("telemetry").join("claude").join(PROJECTION);
+    let past = SystemTime::now() - Duration::from_secs(60);
+
+    let mut shard_files: Vec<PathBuf> = fs::read_dir(&shards_dir)
+        .expect("read shard dir")
+        .map(|entry| entry.expect("shard entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    shard_files.sort();
+    assert!(shard_files.contains(&target_shard));
+
+    for path in shard_files.iter().chain(std::iter::once(&projection_file)) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open output")
+            .set_modified(past)
+            .expect("set mtime");
+    }
+    let shard_mtimes_before: Vec<(PathBuf, SystemTime)> = shard_files
+        .iter()
+        .map(|path| {
+            (
+                path.clone(),
+                fs::metadata(path).unwrap().modified().unwrap(),
+            )
+        })
+        .collect();
+    let target_shard_mtime_before = fs::metadata(&target_shard).unwrap().modified().unwrap();
+    let projection_mtime_before = fs::metadata(&projection_file).unwrap().modified().unwrap();
+
+    // Second collection with no changes must leave all shards and the projection untouched on disk.
+    collect_unlocked(&home);
+    let mut shard_files_after: Vec<PathBuf> = fs::read_dir(&shards_dir)
+        .expect("read shard dir")
+        .map(|entry| entry.expect("shard entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    shard_files_after.sort();
+    assert_eq!(
+        shard_files_after, shard_files,
+        "unchanged store must not create or remove shards"
+    );
+    for (path, before) in &shard_mtimes_before {
+        assert_eq!(
+            fs::metadata(path).unwrap().modified().unwrap(),
+            *before,
+            "unchanged shard {} must not be rewritten",
+            path.display()
+        );
+    }
+    assert_eq!(
+        fs::metadata(&projection_file).unwrap().modified().unwrap(),
+        projection_mtime_before,
+        "unchanged projection file must not be rewritten"
+    );
+
+    // Appending a new turn updates projection immediately while leaving shards untouched
+    // during the volatile (<2s) window.
+    append_unlocked(
+        &file,
+        &claude_entry(session, "later", Utc::now(), OPUS, [5, 0, 0, 5]),
+    );
+    collect_unlocked(&home);
+    assert_tokens(&home, "claude", session, [16, 22, 33, 49], "updated");
+    let projection_mtime_after_edit = fs::metadata(&projection_file).unwrap().modified().unwrap();
+    assert!(
+        projection_mtime_after_edit > projection_mtime_before,
+        "modified session store must update projection immediately"
+    );
+    for (path, before) in &shard_mtimes_before {
+        assert_eq!(
+            fs::metadata(path).unwrap().modified().unwrap(),
+            *before,
+            "volatile edit must not rewrite shard {}",
+            path.display()
+        );
+    }
+
+    // Once the edited file settles past the volatile window, only its shard is rewritten
+    // and the already-current projection is left untouched on disk.
+    age_file(&file, 60);
+    collect_unlocked(&home);
+    assert_tokens(&home, "claude", session, [16, 22, 33, 49], "settled");
+    assert!(
+        fs::metadata(&target_shard).unwrap().modified().unwrap() > target_shard_mtime_before,
+        "settled edit must persist its shard on disk"
+    );
+    for (path, before) in &shard_mtimes_before {
+        if path != &target_shard {
+            assert_eq!(
+                fs::metadata(path).unwrap().modified().unwrap(),
+                *before,
+                "unrelated shard {} must stay untouched",
+                path.display()
+            );
+        }
+    }
+    assert_eq!(
+        fs::metadata(&projection_file).unwrap().modified().unwrap(),
+        projection_mtime_after_edit,
+        "settling without content changes must not rewrite projection"
     );
 }
