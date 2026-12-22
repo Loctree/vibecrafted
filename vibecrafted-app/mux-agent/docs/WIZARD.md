@@ -175,8 +175,7 @@ file with the per-kind startup commands STEP 5 prints.
 Rewrites the user's existing client configs in-place to route through
 `rmcp-mux-proxy`. Discipline:
 
-1. Every eligible source gets a timestamped backup
-   (`<file>.<unix_seconds>.bak`).
+1. Each rewrite replaces the adjacent `<file>.bak` with the previous contents.
 2. Before any disk write the wizard prints a full preview and prompts
    for `CONFIRM` (uppercase) on cooked stdin. Anything else cancels.
 3. Sources that fail to parse are recorded as `SkippedInvalid` and never

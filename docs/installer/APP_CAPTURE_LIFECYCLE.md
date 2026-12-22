@@ -2,7 +2,8 @@
 
 `vc-app-update` remains the sole App mutation owner. Replacement keeps the
 rollback App while the matching Runtime Pack is pending. Settlement uses the
-same `.vc-update.lock/held` inode and requires the installer's actual
+same per-destination `app-update-locks/dest-<hash>.lock/held` inode in user
+state and requires the installer's actual
 `active.json` and `install-receipt.json`, a matching generation/source/module
 tuple, no pending rescue/configuration/publication, strict codesign validity, and the exact replacement transaction. The signed carrier's existing read-only `runtime-resolve` validates destination hashes, selectors, native helpers, configuration and launcher lineage before disposal.
 When that resolver returns exactly the canonical `runtime installation is in
