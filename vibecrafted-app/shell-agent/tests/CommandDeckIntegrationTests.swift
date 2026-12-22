@@ -504,6 +504,14 @@ struct CommandDeckIntegrationTests {
       window.setContentSize(size)
       try await Task.sleep(for: .milliseconds(300))
       try requireChromeInsideWindow(window, "blocked at \(size)")
+      let content = window.contentView!
+      guard let repair = accessibilityNodes(content).first(where: {
+        !($0 is NSView) && $0.responds(to: NSSelectorFromString("accessibilityLabel"))
+          && $0.value(forKey: "accessibilityLabel") as? String == "Reinitialize"
+      }) else { throw Failure(message: "A failure offers no repair at \(size)") }
+      let rect = try windowRect(repair, in: window)
+      try require(rect.height > 20 && content.bounds.contains(rect),
+        "Long failure copy pushed the repair button out of the window at \(size): \(rect)")
     }
     model.availableActions = [.showDiagnostics]
     model.runtimeWork = .inspecting
