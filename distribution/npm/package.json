@@ -1,6 +1,6 @@
 {
   "name": "vibecrafted",
-  "version": "4.6.1",
+  "version": "4.7.1",
   "description": "npm launcher for an existing Vibecrafted installation on macOS and Linux.",
   "bin": {
     "vibecrafted-npm": "bin/vibecrafted-npm.cjs"

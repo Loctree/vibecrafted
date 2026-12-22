@@ -25,7 +25,8 @@ The helper writes a READY admission after preflight, a phase journal before
 any destination mutation, and the terminal replacement receipt before
 `/usr/bin/open -n`. Resume reconciles every write-ahead phase and requires
 the original candidate/prior identities. Destination locking is flock on
-`.vc-update.lock/held`, never mkdir+rm. Pack failure recovers the prior Runtime Pack/config/launchers through
+the per-destination `app-update-locks/dest-<hash>.lock/held` inode in user
+state. Pack failure recovers the prior Runtime Pack/config/launchers through
 the existing `install-runtime-pack.sh --allow-older-runtime` owner, then
 restores `prior.app` through the same transaction owner (`--mode recover`)
 and must not overwrite that capture.

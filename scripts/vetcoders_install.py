@@ -17885,6 +17885,12 @@ def _runtime_terminal_session_path(path: Path, product: Path) -> bool:
     )
 
 
+def _runtime_unowned_config_file(path: Path, product: Path) -> bool:
+    return _runtime_terminal_session_path(path, product) or (
+        path.is_relative_to(product) and ".bak" in path.name
+    )
+
+
 def _reconcile_runtime_receipt_ownership(
     paths: Mapping[str, Path], receipt: dict[str, Any]
 ) -> list[dict[str, str]]:
@@ -17892,12 +17898,12 @@ def _reconcile_runtime_receipt_ownership(
     actions: list[dict[str, str]] = []
     product = paths["product_config"]
     for raw in list(receipt.get("owned_files", {})):
-        if _runtime_terminal_session_path(Path(raw), product):
+        if _runtime_unowned_config_file(Path(raw), product):
             receipt["owned_files"].pop(raw)
             actions.append(
                 {
                     "path": raw,
-                    "reason": "zsh session lifecycle belongs to the Founder shell, not installer static payload",
+                    "reason": "shell session or local backup ownership released; bytes preserved",
                 }
             )
     for key in ("owned_dirs", "owned_empty_dirs"):
@@ -18601,14 +18607,27 @@ def _runtime_retirement_references(
         if not directory.exists():
             continue
         for path in directory.glob("**/*.json"):
-            # Isolated provider homes are not supervisor records. In particular
-            # never open or follow their credential file during retirement.
             relative = path.relative_to(directory)
-            if (
-                directory.name == "control_plane"
-                and relative.match("runtime_runs/*/mcp-isolation/codex-home/auth.json")
-                and len(relative.parts) == 5
-            ):
+            parts = relative.parts
+            # The control plane writes runs/<run-id>.json and the immediate
+            # lifecycle records under runtime_runs/<run-id>/. Never read run
+            # outputs or descend into private provider homes for owner evidence.
+            if parts[0] == "runtime_runs" and len(parts) != 3:
+                continue
+            snapshot = len(parts) == 2 and parts[0] == "runs"
+            lifecycle = path.name in {
+                "meta.json",
+                "status.json",
+                "state.json",
+                "owner.json",
+                "live-owner.json",
+                "admission.json",
+                "sanitation-resume-receipt.json",
+            } or re.fullmatch(
+                r"(?:supervisor|server|caretaker|session)(?:[._-][\w.-]+)?\.json",
+                path.name,
+            )
+            if not (snapshot or lifecycle):
                 continue
             if path.is_symlink():
                 raise RuntimeError(
@@ -18847,6 +18866,25 @@ def _runtime_retirement_plan(
             entry["action"] = "absent"
         plan["copies"].append(entry)
     backup_root = paths["runtime_home"] / ".installer-backups"
+    drift_copies = [
+        entry
+        for entry in plan["copies"]
+        if entry["action"] == "retire"
+        and Path(entry["path"]).parent == backup_root / "drift"
+    ]
+    if drift_copies:
+        expired = _runtime_drift_expired(paths["runtime_home"], receipt)
+        drift_uncertain = any(
+            label == "uncertain-runtime-metadata" or value == str(backup_root / "drift")
+            for label, value in references
+        )
+        for entry in drift_copies:
+            if drift_uncertain:
+                entry.update(
+                    action="pinned", reasons=["drift references are unresolved"]
+                )
+            elif entry["path"] not in expired:
+                entry.update(action="pinned", reasons=["retained drift backup"])
     for publication in sorted(backup_root.glob("publication-*")):
         if str(publication) in receipt.get("retirement_copies", {}):
             continue
@@ -19052,6 +19090,155 @@ def _runtime_retirement_forget_copy_history(
             receipt["drift_backup_history"][destination] = kept
         else:
             receipt["drift_backup_history"].pop(destination)
+
+
+_RUNTIME_DRIFT_HISTORY_LIMIT = 2
+
+
+def _runtime_drift_expired(runtime_home: Path, receipt: Mapping[str, Any]) -> set[str]:
+    """Choose only ordinary drift snapshots attributed to their original path."""
+    root = runtime_home / ".installer-backups/drift"
+    rollback = (receipt.get("retirement_rollback") or {}).get("receipt") or {}
+    keep = {
+        raw
+        for layer in (receipt, rollback)
+        for key in ("backups", "drift_backups")
+        for raw in layer.get(key, {}).values()
+    }
+    expired = set()
+    for destination, backups in receipt.get("drift_backup_history", {}).items():
+        token = hashlib.sha256(destination.encode("utf-8")).hexdigest()[:20]
+        recent = 0
+        for raw in dict.fromkeys(reversed(backups)):
+            path = Path(raw)
+            if path.parent != root or not re.fullmatch(
+                token + r"-[a-f0-9]{64}", path.name
+            ):
+                # Legacy evidence archives and publication preimages have a
+                # separate retirement owner. A path alone is not authority.
+                keep.add(raw)
+            elif raw not in keep:
+                if recent < _RUNTIME_DRIFT_HISTORY_LIMIT:
+                    keep.add(raw)
+                    recent += 1
+                else:
+                    expired.add(raw)
+    return expired - keep
+
+
+def _runtime_drift_forget(receipt: dict[str, Any], removed: set[str]) -> None:
+    history = receipt.get("drift_backup_history", {})
+    for destination, backups in list(history.items()):
+        kept = list(dict.fromkeys(raw for raw in backups if raw not in removed))
+        if kept:
+            history[destination] = kept
+        else:
+            del history[destination]
+
+
+def _runtime_drift_prune_one(
+    root: Path,
+    parent: int,
+    name: str,
+    admit_tree: Callable[[Path, dict[str, Any]], None],
+) -> int:
+    descriptor, kind, before = _runtime_payload_open_entry_at(parent, name)
+    try:
+        path = root / name
+        mode = stat.S_IMODE(before.st_mode)
+        if kind == "file":
+            digest = hashlib.sha256()
+            while chunk := os.read(descriptor, 1024 * 1024):
+                digest.update(chunk)
+            inventory = {".": ["file", mode, digest.hexdigest()]}
+        else:
+            proof = _runtime_retirement_tree(path)
+            if proof["identity"] != [before.st_dev, before.st_ino]:
+                raise RuntimeError("drift snapshot identity changed")
+            inventory = {".": ["directory", mode]}
+            for relative, record in proof["entries"].items():
+                item = [record[0], record[2]]
+                if record[0] == "file":
+                    item.append(record[1])
+                inventory[relative] = item
+        marker = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode())
+        if name.rsplit("-", 1)[1] != marker.hexdigest():
+            raise RuntimeError("drift snapshot content no longer matches its receipt")
+        if _runtime_payload_stat_signature(before) != _runtime_payload_stat_signature(
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+        ):
+            raise RuntimeError("drift snapshot changed before retirement")
+        if kind == "directory":
+            admit_tree(path, proof)
+            _runtime_retirement_delete(path, proof)
+            return proof["bytes"]
+        os.unlink(name, dir_fd=parent)
+        return before.st_size
+    finally:
+        os.close(descriptor)
+
+
+def _finish_runtime_drift_retirement(
+    paths: Mapping[str, Path], receipt: dict[str, Any], result: dict[str, Any]
+) -> None:
+    runtime_home = paths["runtime_home"]
+    expired = (
+        _runtime_drift_expired(runtime_home, receipt)
+        - receipt.get("retirement_copies", {}).keys()
+    )
+    if not expired:
+        receipt.pop("retirement_drift_pruning", None)
+        return
+    root = runtime_home / ".installer-backups/drift"
+    try:
+        references = _runtime_retirement_references(paths, receipt)
+        if any(label == "uncertain-runtime-metadata" for label, _ in references):
+            return
+        pins = {value for _, value in references}
+        if str(root) in pins or not (expired - pins):
+            return
+        descriptor = _runtime_payload_open_absolute_directory(root, create=False)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        result["residuals"].append(
+            {"path": str(root), "reason": str(exc), "retry": True}
+        )
+        return
+    removed: set[str] = set()
+
+    def admit_tree(path: Path, proof: dict[str, Any]) -> None:
+        # A tree can be partially removed. The existing copy retirement owner
+        # resumes it against this sealed inventory if this process stops.
+        receipt.setdefault("retirement_copies", {})[str(path)] = proof
+        receipt.setdefault("retirement_pending", {})[str(path)] = dict(
+            proof, deleting=True
+        )
+        _checkpoint_runtime_install_receipt(runtime_home, receipt)
+
+    try:
+        # A single checkpoint covers the batch. If interrupted after unlink,
+        # the reader can reconcile only missing snapshots outside the same cap.
+        receipt["retirement_drift_pruning"] = True
+        _checkpoint_runtime_install_receipt(runtime_home, receipt)
+        for raw in sorted(expired - pins):
+            try:
+                _runtime_payload_assert_directory_current(root, descriptor)
+                result["deleted_bytes"] += _runtime_drift_prune_one(
+                    root, descriptor, Path(raw).name, admit_tree
+                )
+                removed.add(raw)
+                receipt.get("retirement_copies", {}).pop(raw, None)
+                receipt.get("retirement_pending", {}).pop(raw, None)
+            except (OSError, RuntimeError) as exc:
+                result["residuals"].append(
+                    {"path": raw, "reason": str(exc), "retry": True}
+                )
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    _runtime_drift_forget(receipt, removed)
+    receipt.pop("retirement_drift_pruning")
+    if removed:
+        result["drift_backups_pruned"] = len(removed)
 
 
 def _runtime_launchservices_targets(
@@ -19374,9 +19561,11 @@ def _finish_runtime_retirement_locked(
             result["deleted_bytes"] += proof["bytes"]
         except (OSError, RuntimeError, ValueError, KeyError) as exc:
             result["residuals"].append({"path": raw, "reason": str(exc), "retry": True})
+    _finish_runtime_drift_retirement(paths, receipt, result)
     result["status"] = "residual" if result["residuals"] else "settled"
     if (
         result["deleted"]
+        or result.get("drift_backups_pruned")
         or result["residuals"]
         or (receipt.get("retirement_last_result") or {}).get("status") != "settled"
     ):
@@ -19694,6 +19883,21 @@ def _load_runtime_install_receipt(
             raise RuntimeInstallRefusal(
                 f"invalid runtime receipt field: {receipt_field}"
             )
+    if receipt.get("retirement_drift_pruning") is True:
+        expired = _runtime_drift_expired(path.parent, receipt)
+        if expired:
+            root = path.parent / ".installer-backups/drift"
+            descriptor = _runtime_payload_open_absolute_directory(root, create=False)
+            try:
+                missing = {
+                    raw
+                    for raw in expired
+                    if not _runtime_payload_name_exists_at(descriptor, Path(raw).name)
+                }
+            finally:
+                os.close(descriptor)
+            _runtime_drift_forget(receipt, missing)
+        receipt.pop("retirement_drift_pruning")
     return _compact_legacy_receipt_layers(receipt)
 
 
@@ -19703,9 +19907,8 @@ def _checkpoint_runtime_install_receipt(
     """Persist recoverable ownership after each completed install mutation.
 
     The reader refuses this document above ``_RUNTIME_LEGACY_DOCUMENT_MAX_BYTES``.
-    The same ceiling applies here. Drift and retirement history append without
-    a count cap, and a publish past the ceiling makes the next resolution fail
-    closed on a file it can no longer load.
+    The same ceiling applies here, including checkpoints before retirement has
+    compacted old drift history.
     """
     _atomic_json_file(
         _runtime_receipt_path(runtime_home),
@@ -19902,9 +20105,11 @@ def _backup_runtime_drift(
         str(destination), []
     )
     prior = receipt.get("drift_backups", {}).get(str(destination))
-    for value in (prior, str(backup)):
-        if value and value not in history:
-            history.append(value)
+    if prior and prior not in history:
+        history.append(prior)
+    if str(backup) in history:
+        history.remove(str(backup))
+    history.append(str(backup))
     receipt.setdefault("drift_backups", {})[str(destination)] = str(backup)
     _checkpoint_runtime_install_receipt(runtime_home, receipt)
     print(
@@ -25368,7 +25573,7 @@ def _stage_runtime_product_config(
             if (
                 entry.is_file()
                 and entry.name != ".DS_Store"
-                and not _runtime_terminal_session_path(
+                and not _runtime_unowned_config_file(
                     product / entry.relative_to(staged), product
                 )
             ):
@@ -25818,7 +26023,7 @@ def _publish_runtime_config_transaction(
                     not postimage.is_file()
                     or _sha256_path(postimage) != _sha256_path(leaf)
                 )
-                and not _runtime_terminal_session_path(leaf, paths["product_config"])
+                and not _runtime_unowned_config_file(leaf, paths["product_config"])
             ):
                 _backup_runtime_drift(
                     leaf, runtime_home=paths["runtime_home"], receipt=receipt
