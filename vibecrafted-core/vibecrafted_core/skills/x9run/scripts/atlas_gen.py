@@ -23,11 +23,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from html.parser import HTMLParser
 from typing import Any
 
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 EDITORIAL_BASE_TEMPLATE = SKILL_ROOT / "templates" / "atlas-editorial.base.html"
 CENTRALA_BASE_TEMPLATE = SKILL_ROOT / "templates" / "atlas-centrala.base.html"
+DECISION_CLASS_LABELS = {"product": "PRODUKT", "class1_boundary": "GRANICA KLASY 1"}
 
 RAW_LATEX_PATTERNS = (
     r"\\text\{",
@@ -316,7 +318,8 @@ def render_shell(
     topbar_title: str,
     topbar_sub: str,
     nav_links_html: str,
-    export_label: str,
+    export_label: str = "",
+    export_controls: str = "",
     main_html: str,
     footer_left: str,
     extra_css: str,
@@ -335,23 +338,78 @@ def render_shell(
         "{{TOPBAR_SUB}}": html.escape(topbar_sub),
         "{{NAV_LINKS}}": nav_links_html,
         "{{EXPORT_LABEL}}": html.escape(export_label),
+        "{{EXPORT_CONTROLS}}": export_controls,
         "{{MAIN_HTML}}": main_html,
         "{{FOOTER_LEFT}}": footer_left,
         "{{EXTRA_CSS}}": extra_css,
-        "{{SHADE_KEY_JSON}}": json.dumps(shade_key),
+        "{{SHADE_KEY_JSON}}": json.dumps(shade_key).replace("<", "\\u003c"),
         "{{SCRIPT_BODY}}": script_body,
     }
-    for key, val in tokens.items():
-        shell = shell.replace(key, val, 1)
-    return shell
+    placeholders = re.compile("|".join(map(re.escape, tokens)))
+    return placeholders.sub(lambda match: tokens[match[0]], shell)
 
 
-def _html_chrome_style(html_text: str) -> str:
-    """Identify the document shell from its opening HTML element."""
-    opening = re.search(r"<html\b[^>]*>", html_text, re.IGNORECASE)
-    if opening and 'data-style="centrala"' in opening.group(0):
-        return "centrala"
-    return "mineral"
+class _AtlasDecisionHTML(HTMLParser):
+    """Track decision markup and the ancestry of the engineering section."""
+
+    _VOID_TAGS = frozenset(
+        [
+            "area",
+            "base",
+            "br",
+            "col",
+            "embed",
+            "hr",
+            "img",
+            "input",
+            "link",
+            "meta",
+            "param",
+            "source",
+            "track",
+            "wbr",
+        ]
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.chrome: str | None = None
+        self.errors: list[str] = []
+        self.engineering_stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes: dict[str, str | None] = {}
+        for key, value in attrs:
+            attributes.setdefault(
+                key, value
+            )  # HTML uses the first duplicate attribute.
+        if tag == "html" and self.chrome is None:
+            self.chrome = attributes.get("data-style") or "mineral"
+        card = "dec-card" in (attributes.get("class") or "").split()
+        if card and attributes.get("data-decision-class") not in DECISION_CLASS_LABELS:
+            self.errors.append(
+                ".dec-card requires data-decision-class=product or class1_boundary."
+            )
+
+        if self.engineering_stack or attributes.get("id") == "engineering-decisions":
+            if card or (
+                tag == "input" and (attributes.get("type") or "").lower() == "radio"
+            ):
+                self.errors.append(
+                    "#engineering-decisions must contain no .dec-card or radio input."
+                )
+            if tag not in self._VOID_TAGS:
+                self.engineering_stack.append(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # A trailing slash does not close non-void HTML elements.
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self.engineering_stack) - 1, -1, -1):
+            if self.engineering_stack[index] == tag:
+                del self.engineering_stack[index:]
+                break
 
 
 def validate_html_content(html_text: str) -> dict[str, Any]:
@@ -369,8 +427,12 @@ def validate_html_content(html_text: str) -> dict[str, Any]:
     if leaked_latex:
         errors.append(f"Raw LaTeX leaked into rendered HTML: {leaked_latex}")
 
-    chrome = _html_chrome_style(html_text)
-    if chrome != "centrala":
+    structure = _AtlasDecisionHTML()
+    structure.feed(html_text)
+    structure.close()
+    if structure.chrome == "centrala":
+        errors.extend(structure.errors)
+    else:
         for shade in ("travertine", "limestone", "soft-graphite", "warm-charcoal"):
             if f'data-shade="{shade}"' not in html_text:
                 errors.append(f"Missing required mineral shade: {shade}")
@@ -452,6 +514,10 @@ ATLAS_EXTRA_CSS = """
     .dec-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 16px 18px; }
     .dec-head { display: flex; align-items: center; gap: 9px; margin-bottom: 6px; }
     .dec-badge { font-family: var(--font-mono); font-size: 12px; font-weight: 700; padding: 3px 8px; border-radius: 6px; background: var(--primary); color: var(--on-primary); }
+    .dec-class { border: 1px solid var(--accent-line); color: var(--accent-text); font: 700 11px var(--font-mono); padding: 3px 7px; }
+    .dec-impact { background: var(--surface-2); border-left: 2px solid var(--accent); color: var(--ink-2); font-size: 13px; margin: 8px 0; padding: 8px 11px; }
+    #decision-count { color: var(--ink-2); font: 12px var(--font-mono); white-space: nowrap; }
+    #engineering-decisions ul { margin: 0; padding-left: 1.2em; }
     .dec-head h3 { margin: 0; font-family: var(--font-display); font-size: 16.5px; }
     .dec-q { margin: 0 0 8px; font-size: 13.8px; font-weight: 500; }
     .dec-rec { font-size: 13px; color: var(--ink-2); background: var(--bg); border-left: 3px solid var(--accent); padding: 8px 11px; border-radius: 0 8px 8px 0; margin-bottom: 10px; }
@@ -492,7 +558,171 @@ ATLAS_EXTRA_CSS = """
     .forensics-fold summary { cursor: pointer; font-weight: 600; color: var(--terra); padding: 4px 0; }
     .forensics-fold ul { margin: 6px 0 0 18px; padding: 0; }
     .band-foot { padding: 0 18px 15px; }
+    #routing .verdict-strip ul { margin: 6px 0 0 18px; padding: 0; }
 """
+
+
+def _required_decision_text(item: dict[str, Any], key: str, location: str) -> str:
+    value = item.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{location}.{key} must be a non-empty string.")
+    return value.strip()
+
+
+def _validate_atlas_decisions(
+    data: dict[str, Any], meta: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    decisions = data.get("decisions", [])
+    if not isinstance(decisions, list):
+        raise TypeError("decisions must be an array.")
+    move_hint = (
+        "If this is an engineering decision, move it to engineering_decisions[]."
+    )
+    for index, item in enumerate(decisions):
+        if not isinstance(item, dict):
+            raise TypeError(f"decisions[{index}] must be an object.")
+        location = f"decisions[{index}] ({item.get('id', '?')})"
+        decision_class = item.get("decision_class")
+        if (
+            not isinstance(decision_class, str)
+            or decision_class not in DECISION_CLASS_LABELS
+        ):
+            raise ValueError(
+                f"{location} missing or invalid decision_class ('product' | 'class1_boundary'). "
+                f"{move_hint}"
+            )
+        impact = item.get("owner_impact")
+        if (
+            not isinstance(impact, str)
+            or not impact.strip()
+            or impact.splitlines() != [impact]
+        ):
+            raise ValueError(
+                f"{location} requires owner_impact as one plain sentence describing the "
+                f"product, UX, cost or Class-1 impact. {move_hint}"
+            )
+
+    engineering = data.get("engineering_decisions", [])
+    if not isinstance(engineering, list):
+        raise TypeError("engineering_decisions must be an array.")
+    author_family = (
+        _required_decision_text(meta, "author_family", "meta").lower()
+        if "author_family" in meta
+        else None
+    )
+    operator = (
+        _required_decision_text(meta, "operator", "meta").lower()
+        if "operator" in meta
+        else None
+    )
+    for index, item in enumerate(engineering):
+        location = f"engineering_decisions[{index}]"
+        if not isinstance(item, dict):
+            raise TypeError(f"{location} must be an object.")
+        for field in ("id", "title", "decision", "rationale"):
+            _required_decision_text(item, field, location)
+        scope = item.get("scope")
+        if scope not in ("minor", "significant"):
+            raise ValueError(f"{location}.scope must be 'minor' or 'significant'.")
+        peers = item.get("peer_confronted", [])
+        if not isinstance(peers, list):
+            raise TypeError(f"{location}.peer_confronted must be an array.")
+        eligible_peer = False
+        for peer_index, entry in enumerate(peers):
+            peer_location = f"{location}.peer_confronted[{peer_index}]"
+            if not isinstance(entry, dict):
+                raise TypeError(f"{peer_location} must be an object.")
+            verdict = entry.get("verdict")
+            if verdict == "STOP":
+                raise ValueError(
+                    f"{peer_location} has verdict STOP. Resolve it before rendering."
+                )
+            if verdict not in ("OK", "POPRAW"):
+                raise ValueError(
+                    f"{peer_location}.verdict must be 'OK', 'POPRAW' or 'STOP'."
+                )
+            peer = _required_decision_text(entry, "peer", peer_location).lower()
+            if (
+                peer in {"self", "me", "none", "n/a", "tbd", "todo", "ok"}
+                or peer == operator
+            ):
+                raise ValueError(
+                    f"{peer_location}.peer must identify an independent peer."
+                )
+            family = _required_decision_text(entry, "family", peer_location).lower()
+            message_id = _required_decision_text(entry, "bus_message_id", peer_location)
+            if len(message_id) < 6 or message_id.lower() in {
+                "none",
+                "n/a",
+                "tbd",
+                "todo",
+                "placeholder",
+                "manual",
+            }:
+                raise ValueError(
+                    f"{peer_location}.bus_message_id must be a bus receipt of at least 6 characters."
+                )
+            if "channel" in entry and type(entry["channel"]) not in (str, int):
+                raise ValueError(
+                    f"{peer_location}.channel must be a string or integer."
+                )
+            eligible_peer |= family != author_family
+        if scope == "significant" and not peers:
+            raise ValueError(
+                f"{location}.peer_confronted requires at least one OK or POPRAW review."
+            )
+        if scope == "significant" and not eligible_peer:
+            raise ValueError(
+                f"{location}.peer_confronted requires a cross-family OK or POPRAW review."
+            )
+    return decisions, engineering
+
+
+def _render_engineering_decisions(
+    decisions: list[dict[str, Any]], md: list[str]
+) -> str:
+    heading = "Decyzje inżynierskie Operatora — bez głosowania"
+    md += [f"## {heading}", ""]
+    rows = []
+    for item in decisions:
+        trail = []
+        for entry in item.get("peer_confronted", []):
+            review = (
+                f"{entry['peer']} ({entry['family']}): {entry['verdict']} "
+                f"[{entry['bus_message_id']}]"
+            )
+            if "channel" in entry:
+                review += f" · {entry['channel']}"
+            trail.append(review)
+        md += [
+            f"### {item['id']} — {item['title']}",
+            f"- **Zakres:** {item['scope']}",
+            f"- **Decyzja:** {item['decision']}",
+            f"- **Uzasadnienie:** {item['rationale']}",
+            *[f"- **Weryfikacja:** {review}" for review in trail],
+            "",
+        ]
+        cells = "".join(
+            f"<td>{html.escape(item[field])}</td>"
+            for field in ("title", "decision", "rationale", "scope")
+        )
+        trail_html = (
+            "<ul>"
+            + "".join(f"<li>{html.escape(review)}</li>" for review in trail)
+            + "</ul>"
+            if trail
+            else "—"
+        )
+        rows.append(
+            f"<tr><td>{html.escape(item['id'])}</td>{cells}<td>{trail_html}</td></tr>"
+        )
+    return (
+        '<section class="panel" id="engineering-decisions">'
+        f'<h2 class="sec-title">{heading}</h2><div class="table-wrap"><table>'
+        "<thead><tr><th>ID</th><th>Tytuł</th><th>Decyzja</th><th>Uzasadnienie</th>"
+        f"<th>Zakres</th><th>Weryfikacja</th></tr></thead><tbody>{''.join(rows)}</tbody>"
+        "</table></div></section>"
+    )
 
 
 def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
@@ -513,6 +743,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         if not meta.get(req):
             raise ValueError(f"atlas meta missing required field: {req}")
 
+    decisions, engineering_decisions = _validate_atlas_decisions(data, meta)
     nav_links: list[str] = []
     sections: list[str] = []
     md: list[str] = [
@@ -525,14 +756,43 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         "",
     ]
 
+    def editable(
+        block_id: str,
+        content: str,
+        start: int,
+        *,
+        css_class: str = "",
+        no_delete: bool = False,
+        prefix: str = "",
+        section_id: str = "",
+    ) -> str:
+        # JS slices UTF-16 strings, including when a line contains non-BMP characters.
+        def md_offset(lines: list[str]) -> int:
+            return len("\n".join([*lines, ""]).encode("utf-16-le")) // 2
+
+        tag = "section" if section_id else "div"
+        section_attr = f' id="{section_id}"' if section_id else ""
+        return (
+            f'<{tag}{section_attr} class="{css_class}" data-editable="{html.escape(block_id)}" '
+            f'data-md-start="{md_offset(md[:start])}" data-md-end="{md_offset(md)}"'
+            + (f' data-md-prefix="{html.escape(prefix)}"' if prefix else "")
+            + (" data-no-delete" if no_delete else "")
+            + f'><div class="edit-content">{content}</div></{tag}>'
+        )
+
     kpis_html = "".join(
         f'<div class="kpi"><div class="kpi-v">{html.escape(k["value"])}</div>'
         f'<div class="kpi-l">{html.escape(k["label"])}</div></div>'
         for k in (meta.get("kpis") or [])
     )
+    hero = editable(
+        "hero-prose",
+        f"<h1>{html.escape(meta['hero_heading'])}</h1><p>{html.escape(meta['hero_lead'])}</p>",
+        len(md) - 2,
+        no_delete=True,
+    )
     sections.append(
-        f'<section class="panel hero"><h1>{html.escape(meta["hero_heading"])}</h1>'
-        f"<p>{html.escape(meta['hero_lead'])}</p>"
+        f'<section class="panel hero">{hero}'
         + (f'<div class="kpi-strip">{kpis_html}</div>' if kpis_html else "")
         + "</section>"
     )
@@ -542,6 +802,11 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         nav_links.append('<a class="nav-a" href="#routing">Routing AI</a>')
         rows_html = []
         md += [f"## {routing.get('title', 'Routing AI')}", ""]
+        routing_prose = editable(
+            "routing-prose",
+            f'<p class="sec-lead">{html.escape(routing.get("lead", ""))}</p>',
+            len(md),
+        )
         md.append("| Zadanie | Alias | Target / Fallback | Lokalny | Zasada |")
         md.append("|---|---|---|---|---|")
         for r in routing["rows"]:
@@ -569,6 +834,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
                 + (f" (fallback `{r['fallback']}`)" if r.get("fallback") else "")
                 + f" | {r['local']} | {r['policy']} |"
             )
+        details_start = len(md)
         contract_html = ""
         if routing.get("contract_points"):
             pts = "".join(
@@ -576,7 +842,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             )
             contract_html = (
                 '<div class="verdict-strip"><strong>Kontrakt klienta:</strong>'
-                f'<ul style="margin:6px 0 0 18px;padding:0">{pts}</ul></div>'
+                f"<ul>{pts}</ul></div>"
             )
             md += ["", "**Kontrakt klienta:**"] + [
                 f"- {p}" for p in routing["contract_points"]
@@ -588,15 +854,20 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         )
         if routing.get("p0_alert"):
             md += ["", f"**Luka P0:** {routing['p0_alert']}"]
+        details = (
+            editable("routing-details", contract_html + p0_html, details_start)
+            if contract_html or p0_html
+            else ""
+        )
         md.append("")
         sections.append(
             f'<section class="panel" id="routing">'
             f'<h2 class="sec-title">{html.escape(routing.get("title", "Routing AI"))}</h2>'
-            f'<p class="sec-lead">{html.escape(routing.get("lead", ""))}</p>'
+            f"{routing_prose}"
             f'<div class="table-wrap"><table><thead><tr>'
             "<th>Zadanie</th><th>Alias</th><th>Target &amp; Fallback</th><th>Lokalny</th><th>Zasada</th>"
             f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table></div>"
-            f"{contract_html}{p0_html}</section>"
+            f"{details}</section>"
         )
 
     audit = data.get("engine_audit")
@@ -613,23 +884,27 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             if audit.get("verdict")
             else ""
         )
-        sections.append(
-            f'<section class="panel" id="engine-audit">'
-            f'<h2 class="sec-title">{html.escape(audit.get("title", "Ocena silnika"))}</h2>'
-            f'<p class="sec-lead">{html.escape(audit.get("lead", ""))}</p>'
-            f'<div class="audit-grid">'
-            f'<div class="audit-box good"><h3>{html.escape(audit.get("strengths_title", "Mocne strony"))}</h3><ul>{s_li}</ul></div>'
-            f'<div class="audit-box limit"><h3>{html.escape(audit.get("limits_title", "Limity"))}</h3><ul>{l_li}</ul></div>'
-            f"</div>{v_box}</section>"
-        )
+        audit_start = len(md)
         md += [f"## {audit.get('title', 'Ocena silnika')}", ""]
         md += [f"- **Mocne strony:** {'; '.join(audit.get('strengths') or [])}"]
         md += [f"- **Limity:** {'; '.join(audit.get('limits') or [])}"]
         if audit.get("verdict"):
             md += [f"- **Werdykt:** {audit['verdict']}"]
         md.append("")
+        audit_prose = editable(
+            "engine-audit",
+            f'<h2 class="sec-title">{html.escape(audit.get("title", "Ocena silnika"))}</h2>'
+            f'<p class="sec-lead">{html.escape(audit.get("lead", ""))}</p>'
+            f'<div class="audit-grid">'
+            f'<div class="audit-box good"><h3>{html.escape(audit.get("strengths_title", "Mocne strony"))}</h3><ul>{s_li}</ul></div>'
+            f'<div class="audit-box limit"><h3>{html.escape(audit.get("limits_title", "Limity"))}</h3><ul>{l_li}</ul></div>'
+            f"</div>{v_box}",
+            audit_start,
+            css_class="panel",
+            section_id="engine-audit",
+        )
+        sections.append(audit_prose)
 
-    decisions = data.get("decisions") or []
     if decisions:
         nav_links.append(
             f'<a class="nav-a" href="#decisions">Przejrzyj decyzje ({len(decisions)})</a>'
@@ -637,6 +912,23 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         dec_cards = []
         md += ["## Decyzje", ""]
         for d in decisions:
+            decision_class = d["decision_class"]
+            class_label = DECISION_CLASS_LABELS[decision_class]
+            prose_start = len(md)
+            identity = f"- **{d['id']} — {d['title']}:** "
+            md.append(
+                f"{identity}{d['question']} (*Rekomendacja:* {d['recommendation']})"
+            )
+            prose = editable(
+                f"dec-prose-{d['id']}",
+                f'<p class="dec-q">{html.escape(d["question"])}</p>'
+                f'<div class="dec-rec"><strong>Stanowisko inżynierskie:</strong> {html.escape(d["recommendation"])}</div>',
+                prose_start,
+                css_class="dec-prose",
+                no_delete=True,
+                prefix=identity,
+            )
+            md.append(f"  - **{class_label} · Wpływ:** {d['owner_impact']}")
             opts_html = "".join(
                 f'<label class="dec-opt"><input type="radio" name="dec-{html.escape(d["id"])}" '
                 f'value="{html.escape(opt)}" {"checked" if idx == 0 else ""} />'
@@ -644,34 +936,81 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
                 for idx, opt in enumerate(d["options"])
             )
             dec_cards.append(
-                f'<div class="dec-card" data-dec-id="{html.escape(d["id"])}">'
+                f'<div class="dec-card" data-dec-id="{html.escape(d["id"])}" '
+                f'data-decision-class="{decision_class}">'
                 f'<div class="dec-head"><span class="dec-badge">{html.escape(d["id"])}</span>'
-                f"<h3>{html.escape(d['title'])}</h3></div>"
-                f'<p class="dec-q">{html.escape(d["question"])}</p>'
-                f'<div class="dec-rec"><strong>Stanowisko inżynierskie:</strong> {html.escape(d["recommendation"])}</div>'
+                f'<h3>{html.escape(d["title"])}</h3><span class="dec-class">{class_label}</span></div>'
+                f'<p class="dec-impact"><strong>Wpływ:</strong> {html.escape(d["owner_impact"])}</p>'
+                f"{prose}"
                 f'<div class="dec-opts">{opts_html}</div>'
                 f'<input type="text" class="note-input" data-dec-note="{html.escape(d["id"])}" '
                 'placeholder="Opcjonalna uwaga..." /></div>'
-            )
-            md.append(
-                f"- **{d['id']} — {d['title']}:** {d['question']} (*Rekomendacja:* {d['recommendation']})"
             )
         md.append("")
         sections.append(
             f'<section id="decisions" aria-label="Formularz decyzji"><div class="panel" style="margin-bottom:14px">'
             f'<h2 class="sec-title">Decyzje ({len(decisions)})</h2>'
-            f'<p class="sec-lead" style="margin:0">Aby przekazać wybory, użyj „Kopiuj decyzje i uwagi”. „Copy as markdown” kopiuje sam plan bez zaznaczeń i uwag.</p>'
+            f'<p class="sec-lead" style="margin:0">Aby przekazać wybory, użyj „Kopiuj decyzje i uwagi”. „Kopiuj MD” kopiuje sam plan bez zaznaczeń i uwag.</p>'
             f'</div><form class="dec-grid" aria-label="Decyzje">{"".join(dec_cards)}</form></section>'
         )
+
+    if engineering_decisions:
+        nav_links.append(
+            '<a class="nav-a" href="#engineering-decisions">Decyzje inżynierskie</a>'
+        )
+        sections.append(_render_engineering_decisions(engineering_decisions, md))
 
     nav_links.append(f'<a class="nav-a" href="#bands">Bandy ({len(bands)})</a>')
     band_cards = []
     md += ["## Plan Bandów", ""]
     for b in bands:
         bid = html.escape(b["id"])
-        keeps = "".join(f"<li>{html.escape(x)}</li>" for x in b["keep_redesign"])
-        drops = "".join(f"<li>{html.escape(x)}</li>" for x in b["drop"])
-        cuts = "".join(f"<li>{html.escape(x)}</li>" for x in b["cuts"])
+        md += [
+            f"### {b['title']}",
+            f"- **Fala / Sloty:** {b['wave']} · `{b['slots_rec']}`",
+        ]
+        summary_start = len(md)
+        summary_prefix = "- **Cel:** "
+        md.append(summary_prefix + b["summary"])
+        summary = editable(
+            f"band-summary-{b['id']}",
+            f'<p class="band-summary">{html.escape(b["summary"])}</p>',
+            summary_start,
+            prefix=summary_prefix,
+        )
+        boxes = []
+        for kind, field, label, md_label, tag, css in (
+            (
+                "keep",
+                "keep_redesign",
+                "Bierzemy / Przebudowa",
+                "Bierzemy / Przebudowa",
+                "ul",
+                "col-box",
+            ),
+            ("drop", "drop", "Świadomie tniemy (OUT)", "Tniemy (OUT)", "ul", "sub-box"),
+            (
+                "cuts",
+                "cuts",
+                "Atomowe Cuty (Profesor → x9eval)",
+                "Atomowe Cuty",
+                "ol",
+                "sub-box",
+            ),
+        ):
+            start = len(md)
+            md += [f"- **{md_label}:**"] + [f"  - {x}" for x in b[field]]
+            items = "".join(f"<li>{html.escape(x)}</li>" for x in b[field])
+            boxes.append(
+                editable(
+                    f"band-{kind}-{b['id']}",
+                    f'<div class="col-title">{label}</div><{tag}>{items}</{tag}>',
+                    start,
+                    css_class=f"{css} {kind}-box",
+                )
+            )
+        keep_box, drop_box, cuts_box = boxes
+        md.append("")
         bugs_preview = b.get("bugs_preview") or []
         bugs_count = b.get("bugs_count", len(bugs_preview))
         bugs_html = ""
@@ -698,35 +1037,24 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
             f'<button type="button" class="v-btn" data-band="{bid}" data-v="adjust">Z poprawką</button>'
             f'<button type="button" class="v-btn" data-band="{bid}" data-v="defer">Na później</button>'
             f"</div></header>"
-            f'<p class="band-summary">{html.escape(b["summary"])}</p>'
-            f'<div class="band-cols">'
-            f'<div class="col-box keep-box"><div class="col-title">Bierzemy / Przebudowa</div><ul>{keeps}</ul></div>'
-            f'<div class="col-box right-stack">'
-            f'<div class="sub-box drop-box"><div class="col-title">Świadomie tniemy (OUT)</div><ul>{drops}</ul></div>'
-            f'<div class="sub-box cuts-box"><div class="col-title">Atomowe Cuty (Profesor → x9eval)</div><ol>{cuts}</ol></div>'
+            f'{summary}<div class="band-cols">{keep_box}'
+            f'<div class="col-box right-stack">{drop_box}{cuts_box}'
             f"</div></div>{bugs_html}"
             f'<div class="band-foot"><input type="text" class="note-input" data-band-note="{bid}" '
             f'placeholder="Uwaga do {bid.upper()}..." /></div></article>'
         )
-        md += [
-            f"### {b['title']}",
-            f"- **Fala / Sloty:** {b['wave']} · `{b['slots_rec']}`",
-            f"- **Cel:** {b['summary']}",
-        ]
-        md += ["- **Bierzemy / Przebudowa:**"] + [
-            f"  - {x}" for x in b["keep_redesign"]
-        ]
-        md += ["- **Tniemy (OUT):**"] + [f"  - {x}" for x in b["drop"]]
-        md += ["- **Atomowe Cuty:**"] + [f"  - {x}" for x in b["cuts"]] + [""]
 
     sections.append(f'<section id="bands">{"".join(band_cards)}</section>')
 
     storage_key = meta.get("storage_key") or "vc_extract_atlas_state_v1"
+    state_key_js = json.dumps(storage_key).replace("<", "\\u003c")
     script_body = f"""
-      const STATE_KEY = {json.dumps(storage_key)};
+      const STATE_KEY = {state_key_js};
       let state = {{ bands: {{}}, bandNotes: {{}}, decs: {{}}, decNotes: {{}} }};
       try {{ state = Object.assign(state, JSON.parse(localStorage.getItem(STATE_KEY) || "{{}}")); }} catch (e) {{}}
-      function save() {{ localStorage.setItem(STATE_KEY, JSON.stringify(state)); }}
+      function save() {{
+        try {{ localStorage.setItem(STATE_KEY, JSON.stringify(state)); }} catch {{}}
+      }}
 
       function applyBands() {{
         document.querySelectorAll(".band-card").forEach((card) => {{
@@ -745,31 +1073,49 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         if (state.bandNotes[id]) inp.value = state.bandNotes[id];
         inp.addEventListener("input", () => {{ state.bandNotes[id] = inp.value; save(); }});
       }});
-      document.querySelectorAll(".dec-card").forEach((card) => {{
+      applyBands();
+    """
+    export_controls = ""
+    if decisions:
+        export_controls = (
+            '<span id="decision-count" role="status" data-editor-chrome></span>'
+            '<button type="button" class="export-btn" id="copy-export">Kopiuj decyzje i uwagi</button>'
+        )
+        title_js = json.dumps(meta["title"]).replace("<", "\\u003c")
+        script_body += f"""
+      const decisionForm = document.querySelector("#decisions .dec-grid");
+      const decs = Array.from(decisionForm.querySelectorAll(".dec-card"));
+      function updateDecisionCount() {{
+        const selected = decs.filter((card) => card.querySelector('input[type="radio"]:checked')).length;
+        document.getElementById("decision-count").textContent = "Decyzje: " + selected + "/" + decs.length;
+      }}
+      decs.forEach((card) => {{
         const id = card.dataset.decId;
         const radios = card.querySelectorAll('input[type="radio"]');
         if (state.decs[id]) radios.forEach((r) => {{ if (r.value === state.decs[id]) r.checked = true; }});
-        radios.forEach((r) => r.addEventListener("change", () => {{ state.decs[id] = r.value; save(); }}));
+        radios.forEach((r) => r.addEventListener("change", () => {{
+          state.decs[id] = r.value;
+          save();
+          updateDecisionCount();
+        }}));
       }});
-      document.querySelectorAll("[data-dec-note]").forEach((inp) => {{
+      updateDecisionCount();
+      decisionForm.querySelectorAll("[data-dec-note]").forEach((inp) => {{
         const id = inp.dataset.decNote;
         if (state.decNotes[id]) inp.value = state.decNotes[id];
         inp.addEventListener("input", () => {{ state.decNotes[id] = inp.value; save(); }});
       }});
       document.getElementById("copy-export").addEventListener("click", async () => {{
         const labels = {{ approve: "ZATWIERDZAM", adjust: "Z POPRAWKĄ", defer: "NA PÓŹNIEJ" }};
-        const out = ["# Decyzje — " + {json.dumps(meta["title"])}, ""];
-        const decs = document.querySelectorAll(".dec-card");
-        if (decs.length) {{
-          out.push("## Decyzje kluczowe");
-          decs.forEach((card) => {{
-            const id = card.dataset.decId;
-            const checked = card.querySelector('input[type="radio"]:checked');
-            const note = (state.decNotes[id] || "").trim();
-            out.push("- " + id + ": " + (checked ? checked.value : "—") + (note ? " | Uwaga: " + note : ""));
-          }});
-          out.push("");
-        }}
+        const out = ["# Decyzje — " + {title_js}, ""];
+        out.push("## Decyzje kluczowe");
+        decs.forEach((card) => {{
+          const id = card.dataset.decId;
+          const checked = card.querySelector('input[type="radio"]:checked');
+          const note = (state.decNotes[id] || "").trim();
+          out.push("- " + id + ": " + (checked ? checked.value : "—") + (note ? " | Uwaga: " + note : ""));
+        }});
+        out.push("");
         out.push("## Bandy");
         document.querySelectorAll(".band-card").forEach((card) => {{
           const id = card.dataset.bandId;
@@ -781,8 +1127,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         try {{ await navigator.clipboard.writeText(text); toast("Skopiowano decyzje do schowka"); }}
         catch (err) {{ prompt("Skopiuj decyzje:", text); }}
       }});
-      applyBands();
-    """
+        """
 
     markdown = "\n".join(md) + "\n"
     html_doc = render_shell(
@@ -790,7 +1135,7 @@ def build_atlas(data: dict[str, Any]) -> tuple[str, str]:
         topbar_title=meta["title"],
         topbar_sub=meta["subtitle"],
         nav_links_html="".join(nav_links),
-        export_label="Kopiuj decyzje i uwagi",
+        export_controls=export_controls,
         main_html="\n".join(sections),
         footer_left=f"Baseline: <code>{html.escape(meta['baseline_ref'])}</code>"
         + (

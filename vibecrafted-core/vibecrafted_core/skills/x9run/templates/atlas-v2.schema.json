@@ -3,10 +3,20 @@
   "title": "Vibecrafted Extraction Atlas V2 Input Schema",
   "type": "object",
   "required": ["meta", "bands"],
+  "$defs": {
+    "non_blank_text": { "type": "string", "pattern": "\\S" }
+  },
   "properties": {
     "meta": {
       "type": "object",
-      "required": ["project", "title", "subtitle", "hero_heading", "hero_lead", "baseline_ref"],
+      "required": [
+        "project",
+        "title",
+        "subtitle",
+        "hero_heading",
+        "hero_lead",
+        "baseline_ref"
+      ],
       "properties": {
         "project": { "type": "string" },
         "title": { "type": "string" },
@@ -16,6 +26,8 @@
         "baseline_ref": { "type": "string" },
         "donor_ref": { "type": "string" },
         "storage_key": { "type": "string" },
+        "author_family": { "$ref": "#/$defs/non_blank_text" },
+        "operator": { "$ref": "#/$defs/non_blank_text" },
         "kpis": {
           "type": "array",
           "items": {
@@ -70,13 +82,83 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "title", "question", "recommendation", "options"],
+        "required": [
+          "id",
+          "title",
+          "question",
+          "recommendation",
+          "options",
+          "decision_class",
+          "owner_impact"
+        ],
         "properties": {
           "id": { "type": "string" },
           "title": { "type": "string" },
           "question": { "type": "string" },
           "recommendation": { "type": "string" },
-          "options": { "type": "array", "minItems": 2, "items": { "type": "string" } }
+          "decision_class": { "enum": ["product", "class1_boundary"] },
+          "owner_impact": {
+            "$ref": "#/$defs/non_blank_text",
+            "not": { "pattern": "[\\r\\n]" },
+            "description": "One plain sentence about product, UX, cost or Class-1 impact."
+          },
+          "options": {
+            "type": "array",
+            "minItems": 2,
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "engineering_decisions": {
+      "type": "array",
+      "description": "Read-only engineering log. Render rejects STOP and checks peer identity and model family against meta.",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "decision", "rationale", "scope"],
+        "properties": {
+          "id": { "$ref": "#/$defs/non_blank_text" },
+          "title": { "$ref": "#/$defs/non_blank_text" },
+          "decision": { "$ref": "#/$defs/non_blank_text" },
+          "rationale": { "$ref": "#/$defs/non_blank_text" },
+          "scope": { "enum": ["minor", "significant"] },
+          "peer_confronted": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["peer", "family", "verdict", "bus_message_id"],
+              "properties": {
+                "peer": {
+                  "$ref": "#/$defs/non_blank_text",
+                  "not": {
+                    "pattern": "^\\s*([sS][eE][lL][fF]|[mM][eE]|[nN][oO][nN][eE]|[nN]/[aA]|[tT][bB][dD]|[tT][oO][dD][oO]|[oO][kK])\\s*$"
+                  }
+                },
+                "family": { "$ref": "#/$defs/non_blank_text" },
+                "verdict": { "enum": ["OK", "POPRAW", "STOP"] },
+                "bus_message_id": {
+                  "type": "string",
+                  "minLength": 6,
+                  "pattern": "\\S[\\s\\S]{4,}\\S",
+                  "not": {
+                    "pattern": "^\\s*([pP][lL][aA][cC][eE][hH][oO][lL][dD][eE][rR]|[mM][aA][nN][uU][aA][lL])\\s*$"
+                  }
+                },
+                "channel": { "type": ["string", "integer"] }
+              }
+            }
+          }
+        },
+        "if": { "properties": { "scope": { "const": "significant" } } },
+        "then": {
+          "required": ["peer_confronted"],
+          "properties": {
+            "peer_confronted": {
+              "contains": {
+                "properties": { "verdict": { "enum": ["OK", "POPRAW"] } }
+              }
+            }
+          }
         }
       }
     },
@@ -85,7 +167,16 @@
       "minItems": 1,
       "items": {
         "type": "object",
-        "required": ["id", "title", "wave", "slots_rec", "summary", "keep_redesign", "drop", "cuts"],
+        "required": [
+          "id",
+          "title",
+          "wave",
+          "slots_rec",
+          "summary",
+          "keep_redesign",
+          "drop",
+          "cuts"
+        ],
         "properties": {
           "id": { "type": "string" },
           "title": { "type": "string" },
