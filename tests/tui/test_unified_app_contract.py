@@ -1363,7 +1363,9 @@ def test_native_app_bootstraps_and_launches_only_the_canonical_product_entry() -
     assert "#selector(requestQuit)" in delegate
     assert 'process.arguments = ["status", "--activity", "--json"]' in delegate
     assert "func applicationShouldTerminate(" in delegate
-    assert 'withTitle: "Stop Runtime Service"' in delegate
+    assert 'withTitle: "Stop Service"' in delegate
+    assert 'withTitle: "Repair Background Service"' in delegate
+    assert "Reconcile LaunchAgent" not in delegate
     # One caretaker/control_plane truth: the tray derives server health from the
     # caretaker verb, never from a second health JSON read in Swift.
     assert "process.arguments = serverCaretakerArguments()" in delegate
