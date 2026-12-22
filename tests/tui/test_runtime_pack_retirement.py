@@ -2093,6 +2093,62 @@ def test_retirement_skips_non_owner_artifacts_but_keeps_live_pin(
     assert empty.read_bytes() == b""
 
 
+def test_run_results_array_does_not_pin_unreferenced_generations(
+    tmp_path, roots, capsys, quiet_census
+):
+    oldest, _ = publish(tmp_path, roots, capsys, 0)
+    run = roots["crafted_home"] / "control_plane/runtime_runs/init-fixture"
+    run.mkdir(parents=True)
+    artifact = run / "frame-0c1-results.json"
+    artifact.write_text('[{"status":"passed"}]')
+    rollback, _ = publish(tmp_path, roots, capsys, 1)
+    current, result = publish(tmp_path, roots, capsys, 2)
+
+    assert not oldest.exists()
+    assert rollback.is_dir() and current.is_dir()
+    assert result["retirement"]["status"] == "settled"
+    assert artifact.read_text() == '[{"status":"passed"}]'
+
+
+def test_interrupted_drift_tree_resumes_from_its_closed_inventory(
+    tmp_path, roots, capsys, quiet_census, monkeypatch
+):
+    publish(tmp_path, roots, capsys, 0)
+    target = roots["product_config"] / "custom-settings"
+    target.mkdir()
+    (target / "second").write_text("settings")
+    current = receipt(roots)
+    backups = []
+    for number in range(4):
+        (target / "first").write_text(str(number))
+        backups.append(
+            installer._backup_runtime_drift(
+                target, runtime_home=roots["runtime_home"], receipt=current
+            )
+        )
+    capsys.readouterr()
+    delete = installer._runtime_retirement_delete
+
+    def interrupt(path, proof):
+        assert path == backups[0]
+        (path / "first").unlink()
+        raise OSError("interrupted drift tree retirement")
+
+    monkeypatch.setattr(installer, "_runtime_retirement_delete", interrupt)
+    code, _ = retire(capsys)
+    assert code == 2
+    assert (backups[0] / "second").is_file()
+    assert str(backups[0]) in receipt(roots)["retirement_pending"]
+
+    monkeypatch.setattr(installer, "_runtime_retirement_delete", delete)
+    code, result = retire(capsys)
+    assert code == 0, result
+    assert not backups[0].exists()
+    assert receipt(roots)["drift_backup_history"][str(target)] == list(
+        map(str, backups[1:])
+    )
+
+
 def test_retirement_rejects_unknown_owner_alias_and_preserves_invalid_json(
     tmp_path, roots, capsys, quiet_census
 ):

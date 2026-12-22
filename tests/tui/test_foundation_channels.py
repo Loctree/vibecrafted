@@ -807,16 +807,29 @@ def test_an_older_compatible_vc_frame_upgrades_to_pinned_release(
     target = _vcframe_release(tmp_path, version="4.7.0")
     if target == "unpublished-host":
         pytest.skip("unpublished host target")
-    old_store = _frame_store(tmp_path) / "4.6.2-000000000000"
-    old = _executable(
-        old_store / "vc-frame", "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
-    )
+    store = _frame_store(tmp_path)
+    old_contents = "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
+    old_digest = hashlib.sha256(old_contents.encode()).hexdigest()[:12]
+    old_store = store / f"4.6.2-{old_digest}"
+    old = _executable(old_store / "vc-frame", old_contents)
+    idle_contents = "#!/bin/sh\necho 'vc-frame 4.6.1'\n"
+    idle_digest = hashlib.sha256(idle_contents.encode()).hexdigest()[:12]
+    idle = _executable(store / f"4.6.1-{idle_digest}/vc-frame", idle_contents)
+    foreign = _executable(store / "4.6.0-000000000000/vc-frame")
+    alias = store / "4.5.0-111111111111"
+    alias.symlink_to(foreign.parent, target_is_directory=True)
     link = tmp_path / "home/.local/bin/vc-frame"
     link.parent.mkdir(parents=True)
     link.symlink_to(old)
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir(exist_ok=True)
+    _executable(
+        fake_bin / "lsof",
+        '#!/bin/sh\ncase "$4" in\n'
+        "  */4.6.2-*/vc-frame) echo 1234; exit 0 ;;\n"
+        "  *) exit 1 ;;\nesac\n",
+    )
     if platform.system() == "Darwin":
         _executable(
             fake_bin / "codesign",
@@ -851,10 +864,9 @@ def test_an_older_compatible_vc_frame_upgrades_to_pinned_release(
     assert link.is_symlink()
     assert link.resolve().parent.name.startswith("4.7.0-")
     assert "Installed vc-frame 4.7.0" in output
-    assert (
-        old.read_text(encoding="utf-8")
-        == "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
-    )
+    assert old.read_text(encoding="utf-8") == old_contents
+    assert not idle.parent.exists()
+    assert alias.is_symlink() and foreign.is_file()
 
     # Second run when already at 4.7.0 skips re-download completely.
     rerun = _run_installer(
