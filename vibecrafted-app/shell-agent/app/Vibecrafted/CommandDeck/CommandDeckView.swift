@@ -46,6 +46,13 @@ enum CommandDeckChromeAction: String, Hashable, Sendable {
   case showDiagnostics
 }
 
+/// Runtime maintenance the App is running. `inspecting` is read-only;
+/// `installing` means the bundled installer has actually been started.
+enum CommandDeckRuntimeWork: Equatable, Sendable {
+  case inspecting
+  case installing
+}
+
 @MainActor
 protocol CommandDeckActionHandling: AnyObject {
   func handle(_ action: CommandDeckChromeAction)
@@ -83,6 +90,7 @@ struct CommandDeckPresentation: Equatable, Sendable {
   var problem: CommandDeckProblem?
   var endpointCaption: String?
   var availableActions: Set<CommandDeckChromeAction>
+  var runtimeWork: CommandDeckRuntimeWork?
 
   var exposesCanvas: Bool { phase.exposesCanvas }
 
@@ -90,13 +98,19 @@ struct CommandDeckPresentation: Equatable, Sendable {
     phase: CommandDeckPhase,
     problem: CommandDeckProblem? = nil,
     endpointCaption: String? = nil,
-    availableActions: Set<CommandDeckChromeAction> = []
+    availableActions: Set<CommandDeckChromeAction> = [],
+    runtimeWork: CommandDeckRuntimeWork? = nil
   ) {
     self.phase = phase
     self.problem = problem
     self.endpointCaption = endpointCaption
     self.availableActions = availableActions
+    self.runtimeWork = runtimeWork
   }
+
+  /// The runtime this window needs does not exist yet. No route, document or
+  /// frame can answer, so the upgrade owns the whole window.
+  var pendingUpgrade: CommandDeckUpgrade? { phase == .blocked ? problem?.upgrade : nil }
 
   /// The recovery card carries one primary verb for its phase plus the
   /// destructive stop, which the toolbar never shows. Everything else lives
@@ -147,6 +161,24 @@ struct CommandDeckView<Canvas: View>: View {
   }
 
   var body: some View {
+    stage.commandDeckThemed()
+  }
+
+  @ViewBuilder
+  private var stage: some View {
+    if let upgrade = presentation.pendingUpgrade {
+      UpgradeWelcomeView(
+        upgrade: upgrade,
+        isInstalling: presentation.runtimeWork == .installing,
+        availableActions: presentation.availableActions,
+        actions: actions
+      )
+    } else {
+      shell
+    }
+  }
+
+  private var shell: some View {
     CommandDeckShell(
       phase: presentation.phase, navigation: navigation,
       openPath: openPath, frameOrigin: frameOrigin,
@@ -156,6 +188,7 @@ struct CommandDeckView<Canvas: View>: View {
       phase: presentation.phase,
       problem: presentation.problem,
       availableActions: presentation.recoveryCardActions,
+      runtimeWork: presentation.runtimeWork,
       actions: actions,
       canvas: canvas
     )
@@ -175,7 +208,6 @@ struct CommandDeckView<Canvas: View>: View {
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Command Deck")
     }
-    .commandDeckThemed()
   }
 }
 
@@ -183,24 +215,28 @@ private struct CommandDeckCanvasStage<Canvas: View>: View {
   let phase: CommandDeckPhase
   let problem: CommandDeckProblem?
   let availableActions: Set<CommandDeckChromeAction>
+  var runtimeWork: CommandDeckRuntimeWork?
   var actions: (any CommandDeckActionHandling)?
   let canvas: Canvas
 
   @Environment(\.commandDeckTheme) private var theme
 
   var body: some View {
-    ZStack {
-      canvas
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .opacity(phase.exposesCanvas ? 1 : 0)
-        .allowsHitTesting(phase.exposesCanvas)
-        .accessibilityHidden(!phase.exposesCanvas)
-      if !phase.exposesCanvas {
-        overlay
-          .transition(.opacity)
+    canvas
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .opacity(phase.exposesCanvas ? 1 : 0)
+      .allowsHitTesting(phase.exposesCanvas)
+      .accessibilityHidden(!phase.exposesCanvas)
+      // An overlay never sizes its parent. As a ZStack sibling, the wrapped
+      // copy answered the split view's narrow sizing probe with a minimum
+      // taller than the screen, which pushed the sidebar, the inspector and
+      // the corner mark outside the window.
+      .overlay {
+        if !phase.exposesCanvas {
+          overlay
+            .transition(.opacity)
+        }
       }
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(theme.palette.surface)
   }
 
@@ -214,6 +250,7 @@ private struct CommandDeckCanvasStage<Canvas: View>: View {
         phase: phase,
         problem: problem,
         availableActions: availableActions,
+        runtimeWork: runtimeWork,
         actions: actions
       )
     case .online:
@@ -244,10 +281,9 @@ struct CommandDeckToolbar: ToolbarContent {
           .help("Try Again (⌘R). Connects to the server again.")
       }
       if shows(.repairRuntime), presentation.phase != .online {
-        let upgrade = presentation.problem?.requiresUpgrade == true
-        Button(upgrade ? "Upgrade Runtime…" : "Reinitialize", systemImage: upgrade ? "arrow.down.circle" : "wrench.and.screwdriver") { actions?.handle(.repairRuntime) }
+        Button("Reinitialize", systemImage: "wrench.and.screwdriver") { actions?.handle(.repairRuntime) }
           .keyboardShortcut("r", modifiers: [.command, .shift])
-          .help(upgrade ? "Review the runtime update (⇧⌘R)." : "Reinitialize (⇧⌘R). Sets the server up again from the installed copy.")
+          .help("Reinitialize (⇧⌘R). Sets the server up again from the installed copy.")
       }
       if shows(.openTerminal) {
         Button("Open Terminal", systemImage: "terminal") { actions?.handle(.openTerminal) }
@@ -367,6 +403,21 @@ private struct CommandDeckProgressCover: View {
         receipt: "generation unknown"
       ),
       availableActions: [.retryConnection, .repairRuntime, .openTerminal]
+    )
+  ) {
+    Color.clear
+  }
+  .frame(width: 760, height: 480)
+}
+
+#Preview("Update available") {
+  CommandDeckView(
+    presentation: CommandDeckPresentation(
+      phase: .blocked,
+      problem: CommandDeckProblem(
+        title: "Update Available", summary: "",
+        upgrade: CommandDeckUpgrade(installed: "4.7.0+gf5da867e", target: "4.7.1")),
+      availableActions: [.repairRuntime, .showDiagnostics]
     )
   ) {
     Color.clear

@@ -132,6 +132,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   /// than racing separate carrier publications against the installer's lease.
   private var runtimeInstallProcess: Process?
   private var runtimeInstallWaiters: [(Result<CanonicalRuntimeInstall, Error>) -> Void] = []
+  /// True from installer launch until its callers are answered. The process
+  /// alone ends too early: PATH discovery still runs after it exits.
+  private var runtimeInstallInFlight = false
   private var confirmedStopRoot: URL?
   private var terminalWorkingDirectory = FileManager.default.homeDirectoryForCurrentUser
   private var signedCarrierRevisions: (source: String, terminal: String, frame: String)?
@@ -459,12 +462,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         return
       }
       self.finishConnectingCommandDeck(with: resolution)
-      // This App is newer than what is installed. The older generation is not
-      // asked anything; the Founder is offered the upgrade the carrier
-      // installer performs, once per launch.
-      if case .outdated = resolution {
-        self.offerRuntimePackReinstall(configuration: "", startup: true)
-      }
+      // An outdated installation ends here on purpose: the main window is now
+      // the upgrade offer. An alert would cover that offer and hold launch.
     }
   }
 
@@ -676,6 +675,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       case .available: item.toolTip = nil; return true
       case .unavailable(let reason): item.toolTip = reason; return false
       }
+    case #selector(upgradeRuntimeFromCarrier): return !repairInFlight
     default: return true
     }
   }
@@ -687,7 +687,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       case .openProject: openProject()
       case .retryConnection: try nativeBridge.perform(.retryConnection)
       case .requestStopRuntime: try nativeBridge.perform(.requestRuntimeStop)
-      case .repairRuntime: repairRuntime()
+      case .repairRuntime:
+        // The upgrade card names both versions, so its button is the consent.
+        // Every other entry still goes through the confirmation.
+        if let offered = model.presentation.pendingUpgrade {
+          offerRuntimePackReinstall(configuration: "", confirmedUpgrade: offered.installed)
+        } else {
+          repairRuntime()
+        }
       case .showDiagnostics: showServerDiagnostics()
       }
     } catch { showNativeMessage("Native action failed", error.localizedDescription) }
@@ -698,7 +705,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     case .showCommandDeck: showMainWindowIfNeeded()
     case .openTerminal: handle(.openTerminal)
     case .retryConnection: handle(.retryConnection)
-    case .repairRuntime: handle(.repairRuntime)
+    // The menu shows no versions, so an owed upgrade is confirmed first.
+    case .repairRuntime: repairRuntime()
     case .stopRuntime: handle(.requestStopRuntime)
     case .showDiagnostics: handle(.showDiagnostics)
     case .showServer: openServerFromStatusItem()
@@ -812,9 +820,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         self.terminalLaunchInFlight = false
         self.applyResolution(resolution)
         self.renderServerStatus()
-        // Share the startup offer with the dashboard. The existing installer
-        // rechecks the active generation and asks before changing anything.
-        self.offerRuntimePackReinstall(configuration: "", startup: true)
+        // The main window carries the offer, including for a launch that
+        // opened no window. Only its button starts the installer.
+        self.showMainWindowIfNeeded()
       }
     }
   }
@@ -1482,6 +1490,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       runtimeInstallWaiters.append(completion)
       return
     }
+    runtimeInstallInFlight = true
     do {
       try runRuntimePackInstaller(arguments: runtimePackInstallArguments(preferenceChoice: preferenceChoice)) { [weak self] result in
         guard let self else { return }
@@ -1496,6 +1505,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         self.runtimeInstallWaiters.removeAll()
         if case .success(let install) = outcome {
           self.prepareLaunchEnvironment(.ready(install)) { prepared in
+            self.runtimeInstallInFlight = false
             let ready: Result<CanonicalRuntimeInstall, Error>
             if case .ready(let current) = prepared {
               ready = .success(current)
@@ -1507,11 +1517,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
             waiters.forEach { $0(ready) }
           }
         } else {
+          self.runtimeInstallInFlight = false
           completion(outcome)
           waiters.forEach { $0(outcome) }
         }
       }
+      updateDeckPresentation()
     } catch {
+      runtimeInstallInFlight = false
       completion(.failure(error))
     }
   }
@@ -1896,7 +1909,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       // An owed upgrade is not a failed inspection and will not fix itself.
       model.block(reason: outdatedRuntimeGeneration != nil ? reason
         : "Runtime inspection unavailable: \(reason). VC Server availability is unknown; inspection will retry automatically.",
-        requiresUpgrade: outdatedRuntimeGeneration != nil)
+        upgrade: outdatedRuntimeGeneration.map {
+          CommandDeckUpgrade(installed: $0, target: runtimeGenerationVersion(carrierGeneration()))
+        })
     } else {
       model.refreshEndpoint(caretakerData: lastCaretakerData, runtimeReady: canonicalInstall != nil)
     }
@@ -1919,6 +1934,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     }
     if state.canStop && runtimeActionPreflight == nil { actions.insert(.requestStopRuntime) }
     model.availableActions = actions
+    model.runtimeWork = runtimeInstallInFlight ? .installing : (repairInFlight ? .inspecting : nil)
     let presentation = model.presentation
     let carrier = carrierGeneration()
     let runtimePack = deriveRuntimePackMenuState(
@@ -1929,8 +1945,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       carrierGeneration: carrier)
     upgradeMenuItem?.title = "Upgrade to Vibecrafted \(runtimeGenerationVersion(carrier))…"
     upgradeMenuItem?.isHidden = outdatedRuntimeGeneration == nil
+    let upgrading = presentation.pendingUpgrade != nil && presentation.runtimeWork == .installing
     let detail: String
     switch model.state {
+    case .blocked where upgrading: detail = "Installing the bundled runtime pack"
     case .blocked(let reason), .recovering(let reason): detail = runtimeResolutionFailure ?? reason
     default: detail = runtimeAdvisory ?? state.detail
     }
@@ -1942,7 +1960,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     case .recovering: statusLine = "Status: Recovering…"
     case .blocked:
       if outdatedRuntimeGeneration != nil {
-        statusLine = "Status: Upgrade available"
+        statusLine = upgrading ? "Status: Upgrading…" : "Status: Upgrade available"
       } else {
         statusLine = runtimeResolutionFailure == nil
           ? "Status: Unavailable" : "Status: Runtime inspection unavailable"
@@ -1961,6 +1979,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     case .online: health = state.health
     case .recovering, .blocked: health = runtimeResolutionFailure == nil ? .failed : .neutral
     }
+    let phaseLabel = presentation.pendingUpgrade == nil
+      ? presentation.phase.rawValue : (upgrading ? "upgrading" : "upgrade available")
     tray?.update(StatusItemPresentation(
       health: health,
       statusLine: statusLine, detailLine: detail,
@@ -1971,7 +1991,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         canRepairRuntime: actions.contains(.repairRuntime),
         canStopRuntime: actions.contains(.requestStopRuntime),
         canShowDiagnostics: true, canQuitApp: true, runtimeActions: utilities),
-      toolTip: "Vibecrafted — \(presentation.phase.rawValue). \(detail). \(runtimePack.header). \(runtimePack.detail)",
+      toolTip: "Vibecrafted — \(phaseLabel). \(detail). \(runtimePack.header). \(runtimePack.detail)",
       work: lastTrayWork))
     // The open server status window consumes the same derivation as the tray,
     // so a poll, a transition or a repair is reflected there immediately.
@@ -2226,6 +2246,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     installCanonicalRuntime(preferenceChoice: choice) { [weak self] result in
       guard let self else { return }
       self.repairInFlight = false
+      self.updateDeckPresentation()
       defer { self.updateDeckPresentation() }
       switch result {
       case .failure(let error):
@@ -2257,7 +2278,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   /// generation that would be written named before the fact.
   private func offerRuntimePackReinstall(
     configuration: String, serviceFailure: String? = nil, explicitRepublish: Bool = false,
-    startup: Bool = false
+    startup: Bool = false, confirmedUpgrade: String? = nil
   ) {
     guard !repairInFlight, runtimeActionPreflight == nil, serverActionInFlight == nil
     else { return }
@@ -2271,13 +2292,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       self.updateDeckPresentation()
       self.presentRuntimePackReinstall(
         resolution: resolution, configuration: configuration,
-        serviceFailure: serviceFailure, explicitRepublish: explicitRepublish, startup: startup)
+        serviceFailure: serviceFailure, explicitRepublish: explicitRepublish, startup: startup,
+        confirmedUpgrade: confirmedUpgrade)
     }
   }
 
   private func presentRuntimePackReinstall(
     resolution: RuntimeContract, configuration: String,
-    serviceFailure: String?, explicitRepublish: Bool, startup: Bool = false
+    serviceFailure: String?, explicitRepublish: Bool, startup: Bool = false,
+    confirmedUpgrade: String? = nil
   ) {
     guard !repairInFlight, runtimeActionPreflight == nil, serverActionInFlight == nil
     else { return }
@@ -2310,23 +2333,37 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       resolution: presentationResolution, carrierGeneration: identity.appGeneration,
       configuration: configuration, serviceFailure: serviceFailure,
       activeGeneration: activeGeneration, explicitRepublish: explicitRepublish)
-    let confirmation = NSAlert()
-    confirmation.alertStyle = .warning
-    confirmation.messageText = presentation.title
-    confirmation.informativeText = presentation.detail
-    guard let actionTitle = presentation.actionTitle else {
-      confirmation.addButton(withTitle: "OK")
-      confirmation.runModal()
-      return
+    // A person who pressed the versioned upgrade button has already answered,
+    // but only about the generation that card named. If the owner now reports
+    // anything else, ask again.
+    let alreadyConfirmed: Bool
+    if case .outdated(let installed) = presentationResolution {
+      alreadyConfirmed = confirmedUpgrade == installed
+    } else {
+      alreadyConfirmed = false
     }
-    confirmation.addButton(withTitle: "Cancel")
-    confirmation.addButton(withTitle: actionTitle)
-    guard confirmation.runModal() == .alertSecondButtonReturn else { return }
+    if !alreadyConfirmed {
+      let confirmation = NSAlert()
+      confirmation.alertStyle = .warning
+      confirmation.messageText = presentation.title
+      confirmation.informativeText = presentation.detail
+      guard let actionTitle = presentation.actionTitle else {
+        confirmation.addButton(withTitle: "OK")
+        confirmation.runModal()
+        return
+      }
+      confirmation.addButton(withTitle: "Cancel")
+      confirmation.addButton(withTitle: actionTitle)
+      guard confirmation.runModal() == .alertSecondButtonReturn else { return }
+    }
     repairInFlight = true
     updateDeckPresentation()
     installCanonicalRuntime { [weak self] result in
       guard let self else { return }
       self.repairInFlight = false
+      // Before any alert below: the window behind it must not still claim
+      // that the installer is running.
+      self.updateDeckPresentation()
       defer { self.updateDeckPresentation() }
       switch result {
       case .failure(let error):
