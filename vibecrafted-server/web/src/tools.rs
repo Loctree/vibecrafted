@@ -467,7 +467,7 @@ pub mod api {
     /// for the first active or recent run root that has one. `loct report
     /// --output .loctree/report.html` writes it there together with its assets.
     pub(crate) fn locate_report(plane: &ControlPlane) -> Option<PathBuf> {
-        let view = plane.read_state_view();
+        let view = plane.read_state_view_without_routing();
         view.active_runs
             .iter()
             .chain(view.recent_runs.iter())
@@ -688,7 +688,7 @@ pub mod api {
                 push(&workspace.canonical_root);
             }
         }
-        let view = plane.read_state_view();
+        let view = plane.read_state_view_without_routing();
         for run in view
             .active_runs
             .iter()
@@ -1049,8 +1049,10 @@ pub mod api {
             let html = adapt_report(
                 "<!DOCTYPE html><html><head><title>R</title></head><body></body></html>",
             );
-            let dir =
-                std::env::temp_dir().join(format!("vc-storage-shim-probe-{}", std::process::id()));
+            let base = std::env::var_os("TMPDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            let dir = base.join(format!("vc-storage-shim-probe-{}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("probe dir");
             let document = dir.join("report.html");
             std::fs::write(&document, html).expect("probe document");
