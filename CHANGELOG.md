@@ -23,6 +23,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Opening the macOS app over an older runtime now shows an update card with both
+  versions and one upgrade button instead of a red "Blocked" card and an alert
+  at launch. The card reports progress while the installer runs. The sidebar and
+  inspector no longer slide out of the window while the app connects or reports
+  a problem.
 - Moved the macOS app update lock from `/Applications/.vc-update.lock` into
   per-user state. Runtime generation retirement now uses lifecycle metadata,
   so unrelated JSON files no longer block cleanup. The installer bounds

@@ -7,13 +7,15 @@ struct CommandDeckProblem: Equatable, Sendable {
   var title: LocalizedStringResource
   var summary: LocalizedStringResource
   var receipt: String?
-  var requiresUpgrade = false
+  /// Set when the installed runtime is only older than this App.
+  var upgrade: CommandDeckUpgrade?
 }
 
 struct RecoveryView: View {
   let phase: CommandDeckPhase
   let problem: CommandDeckProblem?
   let availableActions: Set<CommandDeckChromeAction>
+  var runtimeWork: CommandDeckRuntimeWork?
   var actions: (any CommandDeckActionHandling)?
 
   @Environment(\.commandDeckTheme) private var theme
@@ -25,12 +27,17 @@ struct RecoveryView: View {
     VStack(alignment: .leading, spacing: 16) {
       RecoveryIdentity(phase: phase, differentiateWithoutColor: differentiateWithoutColor)
       RecoveryCopy(phase: phase, problem: problem, locale: locale)
-      RecoveryActionRow(
-        requiresUpgrade: problem?.requiresUpgrade == true,
-        availableActions: availableActions,
-        actions: actions,
-        focusedControl: $focusedControl
-      )
+      // A repair withdraws the verbs. Say what is running in their place, so
+      // the card is never a dead end.
+      if let runtimeWork {
+        RecoveryWorkRow(work: runtimeWork)
+      } else {
+        RecoveryActionRow(
+          availableActions: availableActions,
+          actions: actions,
+          focusedControl: $focusedControl
+        )
+      }
     }
     .padding(CommandDeckMetrics.overlayPadding)
     .frame(maxWidth: CommandDeckMetrics.overlayMaxWidth, alignment: .leading)
@@ -111,8 +118,26 @@ private struct RecoveryCopy: View {
   }
 }
 
+private struct RecoveryWorkRow: View {
+  let work: CommandDeckRuntimeWork
+
+  @Environment(\.commandDeckTheme) private var theme
+
+  var body: some View {
+    HStack(spacing: CommandDeckMetrics.chromeSpacing) {
+      ProgressView()
+        .controlSize(.small)
+        .tint(theme.palette.amber)
+        .accessibilityHidden(true)
+      Text(work == .installing ? "Setting the server up again…" : "Checking the installed runtime…")
+        .font(.body)
+        .foregroundStyle(theme.palette.ink)
+    }
+    .accessibilityElement(children: .combine)
+  }
+}
+
 private struct RecoveryActionRow: View {
-  let requiresUpgrade: Bool
   let availableActions: Set<CommandDeckChromeAction>
   var actions: (any CommandDeckActionHandling)?
   var focusedControl: FocusState<CommandDeckChromeAction?>.Binding
@@ -140,13 +165,13 @@ private struct RecoveryActionRow: View {
       .accessibilityInputLabels(["Try Again", "Retry"])
     }
     if shows(.repairRuntime) {
-      Button(requiresUpgrade ? "Upgrade Runtime…" : "Reinitialize", systemImage: requiresUpgrade ? "arrow.down.circle" : "wrench.and.screwdriver") {
+      Button("Reinitialize", systemImage: "wrench.and.screwdriver") {
         actions?.handle(.repairRuntime)
       }
       .buttonStyle(.commandDeckAccent)
       .focused(focusedControl, equals: .repairRuntime)
-      .accessibilityHint(requiresUpgrade ? "Review the runtime update bundled with this app." : "Sets the server up again from the installed copy.")
-      .accessibilityInputLabels(requiresUpgrade ? ["Upgrade Runtime"] : ["Reinitialize"])
+      .accessibilityHint("Sets the server up again from the installed copy.")
+      .accessibilityInputLabels(["Reinitialize"])
     }
     if shows(.openTerminal) {
       Button("Open Terminal", systemImage: "terminal") {
