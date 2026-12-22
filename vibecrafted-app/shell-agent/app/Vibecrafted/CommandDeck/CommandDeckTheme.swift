@@ -7,6 +7,7 @@ enum CommandDeckMetrics {
   static let chromeSpacing: CGFloat = 10
   static let overlayPadding: CGFloat = 28
   static let overlayMaxWidth: CGFloat = 420
+  static let upgradeMaxWidth: CGFloat = 460
   static let cornerRadius: CGFloat = 8
   static let strokeWidth: CGFloat = 1
   static let contrastStrokeWidth: CGFloat = 1.5
