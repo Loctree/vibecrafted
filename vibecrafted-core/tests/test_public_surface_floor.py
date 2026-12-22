@@ -8,7 +8,9 @@ is the reproducible network run.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -473,6 +475,50 @@ def test_launcher_floor_runs_without_dispatching_an_agent(tmp_path: Path) -> Non
     assert dou_main(args) == 0
     assert hydrate_main(args) == 0
     assert release_main(args) == 0
+
+
+def test_version_bump_enters_native_python_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "VERSION").write_text("4.7.0\n", encoding="utf-8")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(REPO_ROOT / "scripts/version_bump.py", scripts / "version_bump.py")
+    config = {
+        "product": "demo",
+        "expect": "file:VERSION",
+        "local_root_file": "VERSION",
+        "version_bump": True,
+    }
+    python = sys.executable
+    native_host = str(tmp_path / "bin" / "vc-dou")
+    run = subprocess.run
+
+    def run_as_native_host(
+        argv: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert argv[0] == native_host
+        if argv[1] != "-B":
+            return subprocess.CompletedProcess(
+                argv, 2, "", "vibecrafted: error: unrecognized arguments: --check\n"
+            )
+        return run([python, *argv[1:]], **kwargs)
+
+    monkeypatch.setattr(sys, "executable", native_host)
+    monkeypatch.setattr(subprocess, "run", run_as_native_host)
+    report = run_floor("hydrate", config, repo=tmp_path, fetch=MapFetch([]))
+
+    finding = next(item for item in report.findings if item.surface == "version_bump")
+    assert finding.level == "ok", render_report(report)
+
+
+def test_this_readme_install_prose_agrees_with_version() -> None:
+    config = load_product(catalog_dir(REPO_ROOT) / "vibecrafted.toml")
+    config["version_bump"] = False
+    report = run_floor("hydrate", config, repo=REPO_ROOT, fetch=MapFetch([]))
+
+    finding = next(item for item in report.findings if item.surface == "readme_prose")
+    assert finding.level == "ok", render_report(report)
 
 
 def test_hydrate_of_this_checkout_matches_version_and_brand() -> None:
