@@ -40,6 +40,7 @@
 //! ```
 
 pub mod events;
+mod fs_fingerprint;
 pub mod model;
 pub mod read;
 pub mod scaffold;
