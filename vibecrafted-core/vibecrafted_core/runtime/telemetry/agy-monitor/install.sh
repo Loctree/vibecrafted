@@ -12,11 +12,15 @@ RED="\033[31m"
 RESET="\033[0m"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Shared host-python selector: refuses the runtime python door for service defs.
+# shellcheck source=../select-host-python3.sh
+source "$SCRIPT_DIR/../select-host-python3.sh"
 AGY_HOME="${AGY_HOME:-$HOME/.gemini/agy-monitor}"
 LOCAL_BIN="${LOCAL_BIN:-$HOME/.local/bin}"
 LAUNCH_AGENTS_DIR="${LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
 FORCE=0
 ENABLE_DAEMON=1
+SKIP_LAUNCHCTL="${VIBECRAFTED_MONITOR_INSTALL_SKIP_LAUNCHCTL:-0}"
 
 for arg in "$@"; do
     case "$arg" in
@@ -35,31 +39,14 @@ echo -e "${BOLD}${BLUE}━━━━━━━━━━━━━━━━━━━
 echo -e "${BOLD}  Google Antigravity (AGY) Monitor & Statusline Installer${RESET}"
 echo -e "${BOLD}${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
 
-# 1. Check Python 3 (>= 3.11 for tomllib)
+# 1. Check host Python 3 (>= 3.11 for tomllib); never bake the runtime door.
 echo -e "\n${BOLD}[1/5] Sprawdzanie środowiska Python...${RESET}"
-PYTHON_BIN=""
-CANDIDATES=(
-    "$(command -v python3 2>/dev/null || true)"
-    "/opt/homebrew/bin/python3"
-    "/usr/local/bin/python3"
-    "/usr/bin/python3"
-)
-
-for cand in "${CANDIDATES[@]}"; do
-    if [[ -n "$cand" && -x "$cand" ]]; then
-        if "$cand" -c 'import sys, tomllib; assert sys.version_info >= (3, 11)' 2>/dev/null; then
-            PYTHON_BIN="$cand"
-            break
-        fi
-    fi
-done
-
-if [[ -z "$PYTHON_BIN" ]]; then
-    echo -e "${RED}Błąd: Nie znaleziono Python >= 3.11 (wymagany moduł tomllib).${RESET}"
+if ! PYTHON_BIN="$(vibecrafted_select_host_python3)"; then
+    echo -e "${RED}Błąd: Nie znaleziono hostowego Python >= 3.11 (wymagany moduł tomllib).${RESET}"
+    echo "Drzwi runtime (vibecrafted-runtime-python-door) nie nadają się do LaunchAgent."
     exit 1
 fi
-echo -e "  ${GREEN}✓${RESET} Wykryto Python: ${BOLD}$PYTHON_BIN${RESET} ($("$PYTHON_BIN" --version))"
-
+echo -e "  ${GREEN}✓${RESET} Wykryto host Python: ${BOLD}$PYTHON_BIN${RESET} ($("$PYTHON_BIN" --version))"
 # 2. Prepare directories
 echo -e "\n${BOLD}[2/5] Tworzenie katalogów docelowych...${RESET}"
 mkdir -p "$AGY_HOME/runtime"
@@ -113,7 +100,11 @@ if [[ "$ENABLE_DAEMON" -eq 1 && "$(uname -s)" == "Darwin" ]]; then
         TEMPLATE_SRC="$AGY_HOME/com.google.antigravity.monitor.plist.template"
     fi
 
-    launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    # Re-running this installer heals a plist that previously baked the runtime
+    # python door into ProgramArguments by rewriting the whole file.
+    if [[ "$SKIP_LAUNCHCTL" != "1" ]]; then
+        launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    fi
 
     sed -e "s|__PYTHON3_BIN__|$PYTHON_BIN|g" \
         -e "s|__AGY_HOME__|$AGY_HOME|g" \
@@ -121,8 +112,12 @@ if [[ "$ENABLE_DAEMON" -eq 1 && "$(uname -s)" == "Darwin" ]]; then
         "$TEMPLATE_SRC" > "$PLIST_PATH"
 
     chmod 644 "$PLIST_PATH"
-    launchctl load "$PLIST_PATH"
-    echo -e "  ${GREEN}✓${RESET} Załadowano LaunchAgent: $PLIST_PATH"
+    if [[ "$SKIP_LAUNCHCTL" == "1" ]]; then
+        echo -e "  ${GREEN}✓${RESET} Zapisano LaunchAgent (bez launchctl): $PLIST_PATH"
+    else
+        launchctl load "$PLIST_PATH"
+        echo -e "  ${GREEN}✓${RESET} Załadowano LaunchAgent: $PLIST_PATH"
+    fi
 fi
 
 # 6. Verification
