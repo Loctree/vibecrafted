@@ -4,6 +4,54 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{{TITLE}}</title>
+  <script data-theme-init>
+    (function () {
+      const SHARED_KEY = "centrala_theme_v1";
+      const SHADE_KEY = {{SHADE_KEY_JSON}};
+      const system = window.matchMedia("(prefers-color-scheme: dark)");
+      const valid = (value) => value === "light" || value === "dark";
+      function savedTheme() {
+        try {
+          const shared = localStorage.getItem(SHARED_KEY);
+          const legacy = localStorage.getItem(SHADE_KEY);
+          return valid(shared) ? shared : valid(legacy) ? legacy : null;
+        } catch { return null; }
+      }
+      let override = savedTheme();
+      function applyTheme() {
+        const theme = override || (system.matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+        document.querySelectorAll(".theme-btn").forEach((button) => {
+          const active = button.dataset.theme === theme;
+          button.classList.toggle("active", active);
+          button.setAttribute("aria-pressed", String(active));
+        });
+      }
+      applyTheme();
+      document.addEventListener("DOMContentLoaded", () => {
+        applyTheme();
+        document.querySelectorAll(".theme-btn").forEach((button) => {
+          button.addEventListener("click", (event) => {
+            override = event.altKey ? null : button.dataset.theme;
+            try {
+              for (const key of [SHARED_KEY, SHADE_KEY]) {
+                if (override) localStorage.setItem(key, override);
+                else localStorage.removeItem(key);
+              }
+            } catch {}
+            applyTheme();
+          });
+        });
+      });
+      system.addEventListener("change", applyTheme);
+      window.addEventListener("storage", (event) => {
+        if (event.key === SHARED_KEY || event.key === SHADE_KEY || event.key === null) {
+          override = savedTheme();
+          applyTheme();
+        }
+      });
+    })();
+  </script>
   <style>
     /* Centrala technical report chrome — tokens from live app.css, system font
        fallbacks only. Zero CDN. Zero copied private font files.
@@ -162,6 +210,39 @@
       cursor: pointer;
     }
     .export-btn:hover { border-color: var(--accent); }
+    .secondary-btn, #copy-markdown {
+      background: var(--raised);
+      color: var(--ink);
+      border-color: var(--line);
+    }
+    [data-editable] {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 6px;
+      align-items: start;
+    }
+    .edit-content { min-width: 0; }
+    .edit-tools { display: flex; gap: 4px; padding: 2px; }
+    .edit-btn {
+      min-width: 27px;
+      min-height: 27px;
+      border: 1px solid var(--line);
+      background: var(--raised);
+      color: var(--ink);
+      border-radius: 0;
+      cursor: pointer;
+    }
+    .edit-btn:hover, .edit-btn:focus-visible { border-color: var(--accent); }
+    .is-editing .edit-content { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .edited-badge, .snapshot-badge {
+      border: 1px solid var(--accent-line);
+      background: var(--accent-wash);
+      color: var(--accent-text);
+      padding: 3px 6px;
+      font: 11px var(--font-mono);
+    }
+    .snapshot-badge { display: inline-block; margin-bottom: 6px; }
+    .snapshot-note { margin: 0; white-space: pre-wrap; }
 
     .wrap {
       width: min(var(--page-max), calc(100% - 2rem));
@@ -248,7 +329,6 @@
     .toast.show { opacity: 1; transform: translateY(0); }
 
     .topbar-inner > * { min-width: 0; overflow-wrap: anywhere; }
-    #copy-markdown { background: var(--raised); color: var(--ink); border-color: var(--line); }
     #copy-export { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
     #markdown-dialog { width: min(90vw, 50rem); max-width: calc(100vw - 1.5rem); background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 0; }
     #markdown-dialog textarea { width: 100%; max-width: 100%; height: 50vh; font: 13px var(--font-mono); background: var(--raised); color: var(--ink); border: 1px solid var(--line); }
@@ -378,12 +458,15 @@
       </div>
       <nav class="nav-links" aria-label="Sekcje">{{NAV_LINKS}}</nav>
       <div class="topbar-right">
-        <div class="theme-group" role="group" aria-label="Motyw">
+        <div class="theme-group" role="group" aria-label="Motyw" title="Alt+klik przywraca motyw systemowy">
           <button type="button" class="theme-btn active" data-theme="light">Jasny</button>
           <button type="button" class="theme-btn" data-theme="dark">Ciemny</button>
         </div>
-        <button type="button" class="export-btn" id="copy-markdown">Copy as markdown · sam plan</button>
-        <button type="button" class="export-btn" id="copy-export">{{EXPORT_LABEL}}</button>
+        <button type="button" class="export-btn" id="copy-markdown" title="Copy as markdown · sam plan">Kopiuj MD</button>
+        <span class="edited-badge" id="edited-badge" data-editor-chrome hidden>Edytowano</span>
+        <button type="button" class="export-btn secondary-btn" id="export-clean-html" data-editor-chrome>Pobierz czysty HTML</button>
+        <button type="button" class="export-btn secondary-btn" id="reset-canvas" data-editor-chrome>Reset</button>
+        {{EXPORT_CONTROLS}}
       </div>
     </div>
   </header>
@@ -403,33 +486,23 @@
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script>
+  <script data-editor-script>
     (function () {
       const markdown = new TextDecoder().decode(Uint8Array.from(atob({{MARKDOWN_JSON}}), c => c.charCodeAt(0)));
       document.getElementById("copy-markdown").addEventListener("click", async () => {
+        const plan = canvasMarkdown();
         try {
-          await navigator.clipboard.writeText(markdown);
+          await navigator.clipboard.writeText(plan);
           toast("Skopiowano sam plan bez zaznaczeń i uwag");
         } catch {
           const dialog = document.getElementById("markdown-dialog");
           const field = dialog.querySelector("textarea");
-          field.value = markdown;
+          field.value = plan;
           dialog.showModal();
           field.focus();
           field.select();
         }
       });
-      const SHADE_KEY = {{SHADE_KEY_JSON}};
-      function setTheme(theme) {
-        document.documentElement.setAttribute("data-theme", theme);
-        try { localStorage.setItem(SHADE_KEY, theme); } catch {}
-        document.querySelectorAll(".theme-btn").forEach((b) => b.classList.toggle("active", b.dataset.theme === theme));
-      }
-      let savedTheme;
-      try { savedTheme = localStorage.getItem(SHADE_KEY); } catch {}
-      if (savedTheme === "light" || savedTheme === "dark") setTheme(savedTheme);
-      document.querySelectorAll(".theme-btn").forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.theme)));
-
       function toast(msg) {
         const el = document.getElementById("toast");
         el.textContent = msg;
@@ -438,6 +511,256 @@
       }
 
       {{SCRIPT_BODY}}
+
+      const CANVAS_KEY = STATE_KEY + "_canvas";
+      const editedBadge = document.getElementById("edited-badge");
+      const edits = new Map();
+      const deleted = new Set();
+      const blocks = Array.from(document.querySelectorAll("[data-editable]"));
+      let savedCanvas;
+      try { savedCanvas = JSON.parse(localStorage.getItem(CANVAS_KEY)); } catch {}
+      let commitEditor;
+
+      function updateBadge() {
+        editedBadge.hidden = !edits.size && !deleted.size;
+      }
+      function saveCanvas() {
+        updateBadge();
+        try {
+          if (editedBadge.hidden) localStorage.removeItem(CANVAS_KEY);
+          else localStorage.setItem(CANVAS_KEY, JSON.stringify({
+            edits: Object.fromEntries(edits),
+            deleted: Object.fromEntries(Array.from(deleted, (id) => [id, true])),
+          }));
+        } catch {}
+      }
+
+      // Rebuild editable HTML with prose elements only, including when restoring storage.
+      const proseTags = new Set(["B", "BR", "DIV", "EM", "H1", "H2", "H3", "I",
+        "LI", "OL", "P", "SPAN", "STRONG", "UL"]);
+      function restoreProse(content, markup, classes) {
+        const template = document.createElement("template");
+        template.innerHTML = markup;
+        for (const element of template.content.querySelectorAll("*")) {
+          if (!proseTags.has(element.tagName)) {
+            element.remove();
+            continue;
+          }
+          const keepClasses = Array.from(element.classList).filter((name) => classes.has(name));
+          for (const name of element.getAttributeNames()) element.removeAttribute(name);
+          if (keepClasses.length) element.className = keepClasses.join(" ");
+        }
+        content.replaceChildren(template.content);
+      }
+
+      function editorButton(label, title, action) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "edit-btn";
+        button.textContent = label;
+        button.title = title;
+        button.setAttribute("aria-label", title);
+        button.addEventListener("click", action);
+        return button;
+      }
+
+      for (const block of blocks) {
+        const id = block.dataset.editable;
+        const content = block.querySelector(".edit-content");
+        const original = content.innerHTML;
+        const classes = new Set(Array.from(content.querySelectorAll("[class]"))
+          .flatMap((element) => Array.from(element.classList)));
+        const canDelete = !block.hasAttribute("data-no-delete");
+        function removeBlock() {
+          deleted.add(id);
+          edits.delete(id);
+          if (block.id) {
+            document.querySelectorAll(".nav-a").forEach((link) => {
+              if (link.hash === "#" + block.id) link.remove();
+            });
+          }
+          block.remove();
+        }
+        if (canDelete && savedCanvas?.deleted?.[id] === true) {
+          removeBlock();
+          continue;
+        }
+        const saved = savedCanvas?.edits?.[id];
+        if (typeof saved === "string") {
+          restoreProse(content, saved, classes);
+          if (content.innerHTML !== original) edits.set(id, content.innerHTML);
+        }
+
+        const tools = document.createElement("div");
+        tools.className = "edit-tools";
+        tools.setAttribute("data-editor-chrome", "");
+        const edit = editorButton("✎", "Edytuj tekst", () => {
+          if (block.classList.contains("is-editing")) commit(true);
+          else begin();
+        });
+        function commit(focusButton) {
+          block.classList.remove("is-editing");
+          content.removeAttribute("contenteditable");
+          edit.textContent = "✎";
+          edit.title = "Edytuj tekst";
+          edit.setAttribute("aria-label", edit.title);
+          commitEditor = undefined;
+          if (content.innerHTML !== original) {
+            restoreProse(content, content.innerHTML, classes);
+          }
+          if (content.innerHTML === original) edits.delete(id);
+          else edits.set(id, content.innerHTML);
+          saveCanvas();
+          if (focusButton) edit.focus();
+        }
+        function begin() {
+          if (block.classList.contains("is-editing")) return;
+          commitEditor?.();
+          commitEditor = commit;
+          block.classList.add("is-editing");
+          content.setAttribute("contenteditable", "plaintext-only");
+          edit.textContent = "✓";
+          edit.title = "Zapisz tekst";
+          edit.setAttribute("aria-label", edit.title);
+          content.focus();
+        }
+        content.addEventListener("dblclick", begin);
+        content.addEventListener("dragover", (event) => event.preventDefault());
+        content.addEventListener("drop", (event) => event.preventDefault());
+        content.addEventListener("keydown", (event) => {
+          if (event.isComposing || !block.classList.contains("is-editing")) return;
+          if (event.key === "Escape" || (event.key === "Enter" && (event.metaKey || event.ctrlKey))) {
+            event.preventDefault();
+            commit(true);
+          }
+        });
+        tools.append(edit);
+        if (canDelete) tools.append(editorButton("×", "Usuń blok", () => {
+          commitEditor?.();
+          removeBlock();
+          saveCanvas();
+        }));
+        block.append(tools);
+      }
+      updateBadge();
+
+      function proseMarkdown(node) {
+        if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+        const text = Array.from(node.childNodes, proseMarkdown).join("");
+        if (node.classList?.contains("col-title")) return "- **" + text.trim() + ":**\n";
+        switch (node.tagName) {
+          case "H1":
+          case "H2": return "## " + text.trim() + "\n\n";
+          case "H3": return "### " + text.trim() + "\n\n";
+          case "B":
+          case "STRONG": return text ? "**" + text + "**" : "";
+          case "I":
+          case "EM": return text ? "*" + text + "*" : "";
+          case "LI": return "- " + text.trim() + "\n";
+          case "OL":
+          case "UL":
+            return node.previousElementSibling?.classList.contains("col-title")
+              ? text.trimEnd().replace(/^/gm, "  ") + "\n"
+              : text + "\n";
+          case "BR": return "\n";
+          case "DIV":
+          case "P": return text.trimEnd() + "\n\n";
+          default: return text;
+        }
+      }
+
+      function canvasMarkdown() {
+        commitEditor?.();
+        let plan = markdown;
+        // Walk backwards so each replacement still addresses the original plan offsets.
+        for (const block of blocks.slice().reverse()) {
+          const id = block.dataset.editable;
+          const start = Number(block.dataset.mdStart);
+          const end = Number(block.dataset.mdEnd);
+          let replacement = "";
+          if (!deleted.has(id)) {
+            if (!edits.has(id)) continue;
+            const content = block.querySelector(".edit-content");
+            const prefix = block.dataset.mdPrefix || "";
+            const prose = proseMarkdown(content).trim();
+            const original = markdown.slice(start, end);
+            const leading = original.startsWith("\n") ? "\n" : "";
+            const trailing = start === end || original.endsWith("\n\n") ? "\n\n" : "\n";
+            replacement = leading + prefix + prose + trailing;
+          }
+          plan = plan.slice(0, start) + replacement + plan.slice(end);
+        }
+        return plan;
+      }
+
+      document.getElementById("export-clean-html").addEventListener("click", () => {
+        commitEditor?.();
+        const root = document.documentElement.cloneNode(true);
+        const radios = '.dec-opts input[type="radio"]';
+        const inputs = document.querySelectorAll(radios);
+        root.querySelectorAll(radios).forEach((snapshot, index) => {
+          const input = inputs[index];
+          snapshot.toggleAttribute("checked", input.checked);
+          snapshot.disabled = true;
+          if (input.checked) {
+            const badge = document.createElement("span");
+            badge.className = "snapshot-badge";
+            badge.textContent = "Wybrano: " + input.value;
+            snapshot.closest(".dec-opts").before(badge);
+          }
+        });
+        root.querySelectorAll(".v-btn").forEach((button) => {
+          button.disabled = true;
+          button.setAttribute("aria-pressed", String(button.classList.contains("active")));
+        });
+        const notes = "[data-dec-note], [data-band-note]";
+        const originals = document.querySelectorAll(notes);
+        root.querySelectorAll(notes).forEach((field, index) => {
+          const value = originals[index].value.trim();
+          if (value) {
+            const note = document.createElement("p");
+            note.className = "snapshot-note";
+            note.textContent = "Uwaga: " + value;
+            field.replaceWith(note);
+          } else {
+            field.remove();
+          }
+        });
+        root.querySelectorAll("[data-editor-chrome], [data-editor-script], #copy-markdown, #copy-export, #markdown-dialog, #toast")
+          .forEach((node) => node.remove());
+        root.querySelectorAll("[data-editable], [contenteditable], .is-editing").forEach((node) => {
+          for (const attr of ["data-editable", "data-no-delete", "contenteditable", "data-md-start", "data-md-end", "data-md-prefix"]) {
+            node.removeAttribute(attr);
+          }
+          node.classList.remove("is-editing");
+        });
+
+        const blob = new Blob(["<!DOCTYPE html>\n", root.outerHTML], { type: "text/html;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        const filename = location.pathname.split("/").pop();
+        link.download = (filename?.replace(/\.html?$/i, "") || "atlas") + "-clean.html";
+        link.href = url;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+
+      document.getElementById("reset-canvas").addEventListener("click", () => {
+        if (!window.confirm("Przywrócić oryginalny plan oraz usunąć zapisane decyzje i uwagi?")) return;
+        try {
+          localStorage.removeItem(CANVAS_KEY);
+          localStorage.removeItem(STATE_KEY);
+        } catch {}
+        document.querySelectorAll("[data-dec-note], [data-band-note]").forEach((field) => {
+          field.value = field.defaultValue;
+        });
+        document.querySelectorAll('.dec-opts input[type="radio"]').forEach((radio) => {
+          radio.checked = radio.defaultChecked;
+        });
+        location.reload();
+      });
     })();
   </script>
 </body>

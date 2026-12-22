@@ -1327,6 +1327,52 @@ if [[ "$4" == complete ]]; then complete_replacement; else restore_prior_runtime
         assert published.read_text() == "prior-generation"
 
 
+@pytest.fixture(autouse=True)
+def isolate_update_locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VIBECRAFTED_APP_UPDATE_LOCK_ROOT", str(tmp_path / "locks"))
+
+
+def _update_held(destination: Path) -> Path:
+    digest = hashlib.sha256(os.fsencode(destination.resolve())).hexdigest()[:16]
+    return (
+        Path(os.environ["VIBECRAFTED_APP_UPDATE_LOCK_ROOT"])
+        / f"dest-{digest}.lock/held"
+    )
+
+
+def test_update_helper_keeps_destination_lock_out_of_applications(
+    tmp_path: Path,
+) -> None:
+    applications = tmp_path / "Applications"
+    applications.mkdir()
+    dest = applications / "Installed.app"
+    dest.mkdir()
+    source = tmp_path / "Unsigned.app"
+    source.mkdir()
+    state = tmp_path / "state"
+    env = _helper_env(XDG_STATE_HOME=str(state))
+    env.pop("VIBECRAFTED_APP_UPDATE_LOCK_ROOT")
+    result = _run_helper(
+        [
+            "--source",
+            str(source),
+            "--destination",
+            str(dest),
+            "--receipt",
+            str(tmp_path / "receipt.json"),
+            "--transaction",
+            "unsigned-candidate",
+        ],
+        env,
+    )
+    assert result.returncode != 0
+    lock_root = state / "vibecrafted/app-update-locks"
+    digest = hashlib.sha256(os.fsencode(dest.resolve())).hexdigest()[:16]
+    assert (lock_root / f"dest-{digest}.lock/held").is_file(), result.stderr
+    assert not (applications / ".vc-update.lock").exists()
+    assert sorted(applications.iterdir()) == [dest]
+
+
 def _helper_env(**extra: str) -> dict[str, str]:
     env = os.environ.copy()
     for key in _FRAME_IDENTITY_ENV:
@@ -2328,7 +2374,7 @@ def test_product_update_helper_rejects_overlapping_lock(tmp_path: Path) -> None:
                     break
                 time.sleep(0.05)
             assert admission.is_file()
-            held = dest.parent / ".vc-update.lock" / "held"
+            held = _update_held(dest)
             assert held.is_file()
             invalid = _run_helper(
                 [
@@ -3353,7 +3399,7 @@ def test_product_update_whole_tuple_recovery_interrupted_then_resumed(
                     time.sleep(0.2)
                 assert mid is not None and mid["version"] == prior_pub["version"]
                 assert _identity_token(dest) == apps.current_identity
-                held = dest.parent / ".vc-update.lock" / "held"
+                held = _update_held(dest)
                 assert held.is_file()
                 held_inode = held.stat()
                 held_key = (held_inode.st_dev, held_inode.st_ino)

@@ -23,8 +23,9 @@ The publisher's closed allowlist contains **16 assets**:
 | `release-output.json`                                                 | `.sig`            | source tuple and bound macOS carriers |
 
 Sidecars append their suffix to the complete carrier filename.
-Windows MSI/EXE are Authenticode-unsigned; their documented trust path is
-checksum verification, plus the embedded Runtime Pack's product signature.
+The default Windows MSI/EXE release uses checksum verification and the embedded
+Runtime Pack's product signature. Authenticode-signed releases also include
+`windows-release.json` with verified installer provenance.
 
 `portable-output.json` is local publisher input. Native Linux packs are built
 and installed by the Linux matrix; they are outside this publisher's closed
@@ -202,6 +203,14 @@ Branch/PR artifacts use rehearsal signatures. Tag artifacts must use
 `VC_SIGNING_KEY` and verify against the committed product public key.
 Download the **tag's** Windows pack, MSI/EXE and sidecars into `dist/`; verify
 their exact SHA/date/version stem agrees with the macOS receipt.
+
+CI MSI/EXE are unsigned drafts. Authenticode signing with the Certum hardware
+certificate is an operator step on the card host:
+[release/WINDOWS_CERTUM_SIGNING.md](release/WINDOWS_CERTUM_SIGNING.md)
+(`scripts/windows_signing.py` writes `windows-signing-receipt.json` bound to
+the CI `windows-release.json`). For a signed release, use that receipt to
+generate the signed-carrier publication manifest and run
+`VIBECRAFTED_REQUIRE_WINDOWS_AUTHENTICODE=1 make publish-release`.
 
 Before publication, inspect the latest source-gate run and require zero open
 CodeQL alerts on `main`. A historical green run is not candidate evidence.
