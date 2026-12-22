@@ -14,8 +14,8 @@ use crate::{
 };
 
 pub use loader::{finalize_kimi_files, load_entries, parse_kimi_file};
-pub use parser::{KimiCachedFile, KimiUsageEntry};
-pub use paths::discover_wire_files as discover_kimi_files;
+pub use parser::{KimiCachedConfig, KimiCachedFile, KimiCachedWire, KimiUsageEntry};
+pub use paths::discover_kimi_files;
 pub(crate) use report::report_from_rows;
 pub use report::summarize_entries;
 

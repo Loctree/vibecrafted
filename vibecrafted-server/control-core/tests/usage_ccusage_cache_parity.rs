@@ -33,6 +33,10 @@ struct TestRig {
 
 impl TestRig {
     fn new(label: &str) -> Self {
+        Self::new_with_kimi_roots(label, &[])
+    }
+
+    fn new_with_kimi_roots(label: &str, kimi_subdirs: &[&str]) -> Self {
         let root = private_dir(label);
         let store = root.join("store");
         let host = root.join("host");
@@ -40,12 +44,26 @@ impl TestRig {
         fs::create_dir_all(&store).expect("store");
         fs::create_dir_all(&host).expect("host");
         fs::create_dir_all(&home).expect("home");
+        let joined_kimi = if kimi_subdirs.is_empty() {
+            None
+        } else {
+            let mut dirs = Vec::with_capacity(kimi_subdirs.len());
+            for sub in kimi_subdirs {
+                let dir = store.join(sub);
+                fs::create_dir_all(&dir).expect("kimi subdir");
+                dirs.push(dir.display().to_string());
+            }
+            Some(dirs.join(","))
+        };
 
         // SAFETY: every test in this binary holds `ENV_LOCK` for its entire
         // duration and runs single-threaded adapters with no background threads.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- serialized under ENV_LOCK in single-threaded integration tests
         unsafe {
             point_provider_stores_at(&store, &host);
+            if let Some(ref kimi_dirs) = joined_kimi {
+                std::env::set_var("KIMI_DATA_DIR", kimi_dirs);
+            }
             std::env::set_var("ANTIGRAVITY_DATA_DIR", store.join("agy"));
             std::env::remove_var("COPILOT_OTEL_FILE_EXPORTER_PATH");
         }
@@ -317,6 +335,38 @@ fn kimi_wire_path(store: &Path, session: &str) -> PathBuf {
         .join("kimi/sessions/wd_fixture")
         .join(session)
         .join("agents/main/wire.jsonl")
+}
+
+fn kimi_old_wire_path(store: &Path, session: &str) -> PathBuf {
+    store
+        .join("kimi/sessions/group_fixture")
+        .join(session)
+        .join("wire.jsonl")
+}
+
+fn kimi_old_status_line(
+    at_secs: f64,
+    message_id: &str,
+    input: u64,
+    cache_read: u64,
+    output: u64,
+) -> String {
+    json!({
+        "timestamp": at_secs,
+        "message": {
+            "type": "StatusUpdate",
+            "payload": {
+                "token_usage": {
+                    "input_other": input,
+                    "output": output,
+                    "input_cache_read": cache_read,
+                    "input_cache_creation": 0,
+                },
+                "message_id": message_id,
+            }
+        }
+    })
+    .to_string()
 }
 
 fn kimi_turn_line(at_millis: i64, input: u64, cache_read: u64, output: u64) -> String {
@@ -1495,4 +1545,399 @@ fn volatile_transition_on_previously_cached_file_skips_shard_write_until_settled
     assert!(!idle_stat.cache_written, "{idle_stat:?}");
     assert!(!idle_stat.sessions_written, "{idle_stat:?}");
     assert_exact_parity(&rig.home, Provider::Claude, "post-settled idle");
+}
+
+#[test]
+fn kimi_config_changes_invalidate_cached_old_format_model_and_pricing() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("kimi-config-invalidation");
+    let old = days_ago(5);
+
+    let config_file = rig.store.join("kimi/config.json");
+    let old_session_id = "session_old_config_001";
+    let new_session_id = "session_new_explicit_002";
+    let old_wire = kimi_old_wire_path(&rig.store, old_session_id);
+    let new_wire = kimi_wire_path(&rig.store, new_session_id);
+
+    fs::create_dir_all(config_file.parent().expect("kimi root")).expect("kimi root");
+    fs::write(&config_file, r#"{"model":"kimi-k2.5"}"#).expect("write config A");
+    append_line(
+        &old_wire,
+        &kimi_old_status_line(old.timestamp() as f64, "msg-old-1", 10_000, 2_000, 1_000),
+    );
+    append_line(
+        &new_wire,
+        &json!({
+            "model": "kimi-code/kimi-k2.5",
+            "time": old.timestamp_millis(),
+            "type": "usage.record",
+            "usage": {
+                "inputCacheCreation": 0,
+                "inputCacheRead": 500,
+                "inputOther": 2_000,
+                "output": 400,
+            },
+            "usageScope": "turn",
+        })
+        .to_string(),
+    );
+    age_file(&config_file, 60);
+    age_file(&old_wire, 60);
+    age_file(&new_wire, 60);
+
+    let old_wire_stamp = FileStamp::capture(&old_wire).expect("old wire stamp");
+    let new_wire_stamp = FileStamp::capture(&new_wire).expect("new wire stamp");
+
+    let find_session = |sessions: &[ProjectedSession], suffix: &str| -> ProjectedSession {
+        sessions
+            .iter()
+            .find(|session| session.id.ends_with(suffix))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing kimi session ending with {suffix}: {sessions:?}"))
+    };
+
+    // 1. Cold collection caches both wire.jsonl files and config.json (model A = kimi-k2.5).
+    let cold = collect_with_stats(&rig.home);
+    let cold_stat = stat_for(&cold.stats, Provider::Kimi);
+    assert_eq!(cold_stat.files_discovered, 3, "{cold_stat:?}");
+    assert_eq!(cold_stat.files_parsed, 3, "{cold_stat:?}");
+    assert!(cold_stat.cache_written, "{cold_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Kimi, "kimi cold model A");
+
+    let sessions_a = read_projected_sessions(&rig.home, Provider::Kimi);
+    let old_a = find_session(&sessions_a, old_session_id);
+    let new_a = find_session(&sessions_a, new_session_id);
+    assert_eq!(old_a.model, "kimi-k2.5");
+    assert_eq!(new_a.model, "kimi-k2.5");
+    let cost_a = old_a.cost_amount.expect("kimi-k2.5 cost");
+    let new_cost_a = new_a.cost_amount.expect("new format cost");
+
+    // 2. Edit config.json to model B (kimi-k3) in the same process while wire.jsonl is untouched.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&config_file, r#"{"model":"kimi-k3"}"#).expect("write config B");
+    age_file(&config_file, 60);
+    assert_eq!(
+        FileStamp::capture(&old_wire).expect("old wire stamp unchanged"),
+        old_wire_stamp
+    );
+    assert_eq!(
+        FileStamp::capture(&new_wire).expect("new wire stamp unchanged"),
+        new_wire_stamp
+    );
+
+    let warm_b = collect_with_stats(&rig.home);
+    let warm_b_stat = stat_for(&warm_b.stats, Provider::Kimi);
+    assert_eq!(warm_b_stat.files_discovered, 3, "{warm_b_stat:?}");
+    assert_eq!(
+        warm_b_stat.files_cache_hit, 2,
+        "unchanged wire.jsonl files must stay cache hits: {warm_b_stat:?}"
+    );
+    assert_eq!(
+        warm_b_stat.files_parsed, 1,
+        "only config.json should be re-parsed: {warm_b_stat:?}"
+    );
+    assert_exact_parity(&rig.home, Provider::Kimi, "kimi warm config A -> B");
+
+    let sessions_b = read_projected_sessions(&rig.home, Provider::Kimi);
+    let old_b = find_session(&sessions_b, old_session_id);
+    let new_b = find_session(&sessions_b, new_session_id);
+    assert_eq!(old_b.model, "kimi-k3");
+    let cost_b = old_b.cost_amount.expect("kimi-k3 cost");
+    assert!(
+        cost_b > cost_a,
+        "kimi-k3 cost ({cost_b}) must exceed kimi-k2.5 cost ({cost_a})"
+    );
+    assert_eq!(
+        new_b.model, "kimi-k2.5",
+        "new-format session must retain its explicit model"
+    );
+    assert_eq!(new_b.cost_amount, Some(new_cost_a));
+
+    // 3. Edit config.json to model C (kimi-k2.6) and reload persisted shards after a restart.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&config_file, r#"{"model":"kimi-k2.6"}"#).expect("write config C");
+    age_file(&config_file, 60);
+    clear_in_memory_cache(&rig.home);
+    assert_eq!(
+        FileStamp::capture(&old_wire).expect("old wire stamp after restart"),
+        old_wire_stamp
+    );
+
+    let restart_c = collect_with_stats(&rig.home);
+    let restart_c_stat = stat_for(&restart_c.stats, Provider::Kimi);
+    assert_eq!(restart_c_stat.files_discovered, 3, "{restart_c_stat:?}");
+    assert_eq!(restart_c_stat.files_cache_hit, 2, "{restart_c_stat:?}");
+    assert_eq!(restart_c_stat.files_parsed, 1, "{restart_c_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Kimi, "kimi restart config B -> C");
+
+    let sessions_c = read_projected_sessions(&rig.home, Provider::Kimi);
+    let old_c = find_session(&sessions_c, old_session_id);
+    assert_eq!(old_c.model, "kimi-k2.6");
+    let cost_c = old_c.cost_amount.expect("kimi-k2.6 cost");
+    assert!(
+        cost_c > cost_a && cost_c < cost_b,
+        "kimi-k2.6 cost ({cost_c}) must sit between kimi-k2.5 ({cost_a}) and kimi-k3 ({cost_b})"
+    );
+
+    // 4. Remove config.json (fallback to default kimi-for-coding) with untouched wire.jsonl.
+    fs::remove_file(&config_file).expect("remove config");
+    assert_eq!(
+        FileStamp::capture(&old_wire).expect("old wire stamp after removal"),
+        old_wire_stamp
+    );
+
+    let removed = collect_with_stats(&rig.home);
+    let removed_stat = stat_for(&removed.stats, Provider::Kimi);
+    assert_eq!(removed_stat.files_discovered, 2, "{removed_stat:?}");
+    assert_eq!(removed_stat.files_cache_hit, 2, "{removed_stat:?}");
+    assert_eq!(removed_stat.files_parsed, 0, "{removed_stat:?}");
+    assert_eq!(removed_stat.files_removed, 1, "{removed_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Kimi, "kimi config removed -> default");
+
+    let sessions_default = read_projected_sessions(&rig.home, Provider::Kimi);
+    let old_default = find_session(&sessions_default, old_session_id);
+    assert_eq!(old_default.model, "kimi-for-coding");
+
+    // Verify the removal persists across a restart.
+    clear_in_memory_cache(&rig.home);
+    let removed_restart = collect_with_stats(&rig.home);
+    let removed_restart_stat = stat_for(&removed_restart.stats, Provider::Kimi);
+    assert_eq!(
+        removed_restart_stat.files_cache_hit, 2,
+        "{removed_restart_stat:?}"
+    );
+    assert_eq!(
+        removed_restart_stat.files_parsed, 0,
+        "{removed_restart_stat:?}"
+    );
+    assert_exact_parity(
+        &rig.home,
+        Provider::Kimi,
+        "kimi config removed after restart",
+    );
+
+    // 5. Re-add config.json as a fresh volatile file (< 2s window): projection updates
+    //    immediately without writing shards, then persists once settled.
+    fs::write(&config_file, r#"{"model":"kimi-k3"}"#).expect("re-add config volatile");
+    let added_vol = collect_with_stats(&rig.home);
+    let added_vol_stat = stat_for(&added_vol.stats, Provider::Kimi);
+    assert_eq!(added_vol_stat.files_discovered, 3, "{added_vol_stat:?}");
+    assert_eq!(added_vol_stat.files_cache_hit, 2, "{added_vol_stat:?}");
+    assert_eq!(added_vol_stat.files_parsed, 1, "{added_vol_stat:?}");
+    assert_eq!(added_vol_stat.files_volatile, 1, "{added_vol_stat:?}");
+    assert!(!added_vol_stat.cache_written, "{added_vol_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Kimi, "kimi config re-added volatile");
+
+    let sessions_vol = read_projected_sessions(&rig.home, Provider::Kimi);
+    assert_eq!(find_session(&sessions_vol, old_session_id).model, "kimi-k3");
+
+    age_file(&config_file, 60);
+    let settled = collect_with_stats(&rig.home);
+    let settled_stat = stat_for(&settled.stats, Provider::Kimi);
+    assert_eq!(settled_stat.files_cache_hit, 2, "{settled_stat:?}");
+    assert_eq!(settled_stat.files_parsed, 1, "{settled_stat:?}");
+    assert_eq!(settled_stat.files_volatile, 0, "{settled_stat:?}");
+    assert!(settled_stat.cache_written, "{settled_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Kimi, "kimi config re-added settled");
+
+    clear_in_memory_cache(&rig.home);
+    let final_restart = collect_with_stats(&rig.home);
+    let final_restart_stat = stat_for(&final_restart.stats, Provider::Kimi);
+    assert_eq!(
+        final_restart_stat.files_cache_hit, 3,
+        "{final_restart_stat:?}"
+    );
+    assert_eq!(final_restart_stat.files_parsed, 0, "{final_restart_stat:?}");
+    assert_exact_parity(
+        &rig.home,
+        Provider::Kimi,
+        "kimi config settled after restart",
+    );
+    assert_eq!(
+        find_session(
+            &read_projected_sessions(&rig.home, Provider::Kimi),
+            old_session_id
+        )
+        .model,
+        "kimi-k3"
+    );
+}
+
+#[test]
+fn kimi_config_isolated_per_data_dir_and_malformed_config_falls_back_to_default() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new_with_kimi_roots(
+        "kimi-multi-root-config",
+        &["kimi-a", "kimi-b", "kimi-empty"],
+    );
+    let old = days_ago(6);
+
+    let root_a = rig.store.join("kimi-a");
+    let root_b = rig.store.join("kimi-b");
+    let root_empty = rig.store.join("kimi-empty");
+
+    let cfg_a = root_a.join("config.json");
+    let cfg_b = root_b.join("config.json");
+    let cfg_empty = root_empty.join("config.json");
+    fs::write(&cfg_a, r#"{"model":"kimi-k2.5"}"#).expect("cfg_a");
+    fs::write(&cfg_b, r#"{"model":"kimi-k3"}"#).expect("cfg_b");
+    fs::write(&cfg_empty, r#"{"model":"kimi-k2.6"}"#).expect("cfg_empty");
+
+    let wire_a = root_a.join("sessions/g/session_root_a/wire.jsonl");
+    let wire_b = root_b.join("sessions/g/session_root_b/wire.jsonl");
+    append_line(
+        &wire_a,
+        &kimi_old_status_line(old.timestamp() as f64, "msg-a", 1_000, 0, 200),
+    );
+    append_line(
+        &wire_b,
+        &kimi_old_status_line(old.timestamp() as f64 + 1.0, "msg-b", 1_000, 0, 200),
+    );
+    for file in [&cfg_a, &cfg_b, &cfg_empty, &wire_a, &wire_b] {
+        age_file(file, 60);
+    }
+
+    let cold = collect_with_stats(&rig.home);
+    let cold_stat = stat_for(&cold.stats, Provider::Kimi);
+    // root_empty has no wire.jsonl so its config.json is not discovered or cached.
+    assert_eq!(cold_stat.files_discovered, 4, "{cold_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Kimi, "kimi multi-root cold");
+
+    let sessions = read_projected_sessions(&rig.home, Provider::Kimi);
+    let sess_a = sessions
+        .iter()
+        .find(|s| s.id.ends_with("session_root_a"))
+        .expect("session_root_a");
+    let sess_b = sessions
+        .iter()
+        .find(|s| s.id.ends_with("session_root_b"))
+        .expect("session_root_b");
+    assert_eq!(sess_a.model, "kimi-k2.5");
+    assert_eq!(sess_b.model, "kimi-k3");
+
+    // Corrupt root_b/config.json: only root_b falls back to default, root_a stays kimi-k2.5.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&cfg_b, "{not valid json").expect("corrupt cfg_b");
+    age_file(&cfg_b, 60);
+
+    let after_corrupt = collect_with_stats(&rig.home);
+    let corrupt_stat = stat_for(&after_corrupt.stats, Provider::Kimi);
+    assert_eq!(corrupt_stat.files_cache_hit, 3, "{corrupt_stat:?}");
+    assert_eq!(corrupt_stat.files_parsed, 1, "{corrupt_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Kimi, "kimi malformed config fallback");
+
+    let sessions_after = read_projected_sessions(&rig.home, Provider::Kimi);
+    assert_eq!(
+        sessions_after
+            .iter()
+            .find(|s| s.id.ends_with("session_root_a"))
+            .expect("session_root_a")
+            .model,
+        "kimi-k2.5"
+    );
+    assert_eq!(
+        sessions_after
+            .iter()
+            .find(|s| s.id.ends_with("session_root_b"))
+            .expect("session_root_b")
+            .model,
+        "kimi-for-coding"
+    );
+}
+
+#[test]
+fn kimi_legacy_parser_v1_shard_rebuilds_cleanly_without_invalidating_other_providers() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("kimi-parser-v1-upgrade");
+    let old = days_ago(5);
+
+    // Seed Claude (parser_version = 1) and Kimi (old format + config.json).
+    let claude_session = "c1a0de00-0000-4000-8000-000000009001";
+    let claude_file = claude_path(&rig.store, claude_session);
+    append_line(
+        &claude_file,
+        &claude_line(
+            claude_session,
+            "m-9001",
+            "r-9001",
+            old,
+            "claude-opus-5-5",
+            [200, 40, 0, 10],
+        ),
+    );
+    age_file(&claude_file, 60);
+
+    let kimi_cfg = rig.store.join("kimi/config.json");
+    let kimi_wire = kimi_old_wire_path(&rig.store, "session_v1_upgrade");
+    fs::create_dir_all(kimi_cfg.parent().expect("kimi dir")).expect("kimi dir");
+    fs::write(&kimi_cfg, r#"{"model":"kimi-k3"}"#).expect("write kimi config");
+    append_line(
+        &kimi_wire,
+        &kimi_old_status_line(old.timestamp() as f64, "msg-v1", 5_000, 0, 500),
+    );
+    age_file(&kimi_cfg, 60);
+    age_file(&kimi_wire, 60);
+
+    let _cold = collect_with_stats(&rig.home);
+
+    // Overwrite Kimi shard directory with a legacy parser_version=1 envelope carrying stale model.
+    let kimi_shard_dir = rig.home.join("telemetry/kimi").join(CACHE_DIR_NAME);
+    fs::remove_dir_all(&kimi_shard_dir).expect("clear kimi shards");
+    fs::create_dir_all(&kimi_shard_dir).expect("recreate kimi shard dir");
+    let wire_key = path_cache_key(&kimi_wire);
+    let wire_stamp = FileStamp::capture(&kimi_wire).expect("wire stamp");
+    let legacy_envelope = json!({
+        "schema_version": 2,
+        "parser_version": 1,
+        "entries": {
+            wire_key.clone(): {
+                "stamp": wire_stamp,
+                "value": {
+                    "entries": [{
+                        "timestamp": old.timestamp_millis(),
+                        "timestamp_text": rfc3339(old),
+                        "session_id": "session_v1_upgrade",
+                        "model": "kimi-k2.5",
+                        "message_id": "msg-v1",
+                        "input_tokens": 5_000,
+                        "output_tokens": 500,
+                        "cache_creation_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "extra_total_tokens": 0
+                    }]
+                }
+            }
+        }
+    });
+    let encoded = zstd::stream::encode_all(
+        serde_json::to_vec(&legacy_envelope)
+            .expect("serialize legacy")
+            .as_slice(),
+        3,
+    )
+    .expect("compress legacy");
+    fs::write(
+        kimi_shard_dir.join(shard_file_name(shard_index(&wire_key))),
+        encoded,
+    )
+    .expect("write legacy kimi shard");
+
+    clear_in_memory_cache(&rig.home);
+    let upgraded = collect_with_stats(&rig.home);
+
+    // Claude stays a warm disk-cache hit (parser_version = 1 unaffected).
+    let claude_stat = stat_for(&upgraded.stats, Provider::Claude);
+    assert_eq!(claude_stat.files_cache_hit, 1, "{claude_stat:?}");
+    assert_eq!(claude_stat.files_parsed, 0, "{claude_stat:?}");
+
+    // Kimi rejects the parser_version=1 shard, re-parses wire + config, and resolves kimi-k3.
+    let kimi_stat = stat_for(&upgraded.stats, Provider::Kimi);
+    assert_eq!(kimi_stat.files_discovered, 2, "{kimi_stat:?}");
+    assert_eq!(kimi_stat.files_parsed, 2, "{kimi_stat:?}");
+    assert!(kimi_stat.cache_written, "{kimi_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Kimi, "kimi legacy v1 shard upgrade");
+    assert_eq!(
+        read_projected_sessions(&rig.home, Provider::Kimi)[0].model,
+        "kimi-k3"
+    );
 }

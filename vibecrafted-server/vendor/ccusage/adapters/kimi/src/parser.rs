@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -7,6 +7,7 @@ use std::{
 use jiff::tz::TimeZone as JiffTimeZone;
 use serde::{Deserialize, Serialize};
 
+use super::paths::KIMI_CONFIG_FILE_NAME;
 use crate::{
     LoadedEntry, PricingMap, Result, TimestampMs, TokenUsageRaw, UsageEntry, UsageMessage,
     apply_total_token_fallback, calculate_cost_for_usage_at, cli::CostMode, fast::LinePrefilter,
@@ -14,7 +15,7 @@ use crate::{
 };
 use ccusage_adapter_common::jsonl;
 
-const DEFAULT_MODEL: &str = "kimi-for-coding";
+pub(super) const DEFAULT_MODEL: &str = "kimi-for-coding";
 const DEFAULT_PROVIDER: &str = "moonshot";
 const KIMI_FOR_CODING_K2_6_CUTOFF_MS: i64 = 1_776_698_890_072;
 
@@ -104,9 +105,22 @@ struct KimiCodeUsage {
     input_cache_read: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum KimiCachedFile {
+    Wire(KimiCachedWire),
+    Config(KimiCachedConfig),
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct KimiCachedFile {
+pub struct KimiCachedWire {
+    pub root_dir: Option<PathBuf>,
     pub entries: Vec<KimiUsageEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KimiCachedConfig {
+    pub root_dir: PathBuf,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,7 +128,9 @@ pub struct KimiUsageEntry {
     timestamp: TimestampMs,
     timestamp_text: String,
     session_id: String,
-    model: String,
+    /// Explicit model from new-format `usage.record` lines; `None` for
+    /// old-format `StatusUpdate` lines whose model resolves from `config.json`.
+    model: Option<String>,
     message_id: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
@@ -123,29 +139,58 @@ pub struct KimiUsageEntry {
     extra_total_tokens: u64,
 }
 
-pub(super) fn read_wire_file(path: &Path) -> Result<Vec<KimiUsageEntry>> {
-    let model = read_model_from_config(path);
+/// Parses one Kimi file (`wire.jsonl` or `config.json`) without reading sidecars.
+pub fn parse_kimi_file(path: &Path) -> Result<KimiCachedFile> {
+    if path.file_name().and_then(|name| name.to_str()) == Some(KIMI_CONFIG_FILE_NAME) {
+        let content = read_local_bytes(path)?;
+        let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        return Ok(KimiCachedFile::Config(KimiCachedConfig {
+            root_dir,
+            model: parse_config_model(&content),
+        }));
+    }
+
+    Ok(KimiCachedFile::Wire(KimiCachedWire {
+        root_dir: kimi_root_from_wire_path(path),
+        entries: read_wire_file_entries(path)?,
+    }))
+}
+
+pub(super) fn read_wire_file(path: &Path) -> Result<(String, Vec<KimiUsageEntry>)> {
+    let configured_model = read_model_from_config(path);
+    let entries = read_wire_file_entries(path)?;
+    Ok((configured_model, entries))
+}
+
+fn read_local_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local session or config file from provider store discovery, not an HTTP path
+    fs::read(path)
+}
+
+fn read_wire_file_entries(path: &Path) -> Result<Vec<KimiUsageEntry>> {
     let fallback_timestamp = file_modified_timestamp(path);
-    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local session file from provider store discovery, not an HTTP path
-    let content = fs::read(path)?;
+    let content = read_local_bytes(path)?;
     // Usable Kimi wire lines carry either `token_usage` (old format) or `usage.record` (new).
     let prefilter = LinePrefilter::any(&[br#""token_usage""#, br#""usage.record""#]);
     Ok(jsonl::records::<KimiWireLine>(&content, Some(&prefilter))
-        .filter_map(|line| wire_line_to_entry(&line, path, &model, fallback_timestamp))
+        .filter_map(|line| wire_line_to_entry(&line, path, fallback_timestamp))
         .collect::<Vec<_>>())
+}
+
+fn parse_config_model(content: &[u8]) -> Option<String> {
+    serde_json::from_slice::<KimiConfig>(content)
+        .ok()
+        .and_then(|config| config.model)
 }
 
 fn read_model_from_config(file_path: &Path) -> String {
     let Some(root) = kimi_root_from_wire_path(file_path) else {
         return DEFAULT_MODEL.to_string();
     };
-    let Ok(content) = fs::read_to_string(root.join("config.json")) else {
+    let Ok(content) = read_local_bytes(&root.join(KIMI_CONFIG_FILE_NAME)) else {
         return DEFAULT_MODEL.to_string();
     };
-    let Ok(config) = serde_json::from_str::<KimiConfig>(&content) else {
-        return DEFAULT_MODEL.to_string();
-    };
-    config.model.unwrap_or_else(|| DEFAULT_MODEL.to_string())
+    parse_config_model(&content).unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
 fn kimi_root_from_wire_path(file_path: &Path) -> Option<PathBuf> {
@@ -183,13 +228,12 @@ fn file_modified_timestamp(path: &Path) -> TimestampMs {
 fn wire_line_to_entry(
     line: &KimiWireLine,
     file_path: &Path,
-    model: &str,
     fallback_timestamp: TimestampMs,
 ) -> Option<KimiUsageEntry> {
     match line.r#type.as_deref() {
         Some("usage.record") => wire_line_to_entry_new(line, file_path, fallback_timestamp),
         Some("metadata") => None,
-        _ => wire_line_to_entry_old(line, file_path, model, fallback_timestamp),
+        _ => wire_line_to_entry_old(line, file_path, fallback_timestamp),
     }
 }
 
@@ -228,7 +272,7 @@ fn wire_line_to_entry_new(
         timestamp,
         timestamp_text: crate::format_rfc3339_millis(timestamp),
         session_id: extract_session_id(file_path),
-        model,
+        model: Some(model),
         message_id: None,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -241,7 +285,6 @@ fn wire_line_to_entry_new(
 fn wire_line_to_entry_old(
     line: &KimiWireLine,
     file_path: &Path,
-    model: &str,
     fallback_timestamp: TimestampMs,
 ) -> Option<KimiUsageEntry> {
     let message = line.message.as_ref()?;
@@ -270,7 +313,7 @@ fn wire_line_to_entry_old(
         timestamp,
         timestamp_text: crate::format_rfc3339_millis(timestamp),
         session_id: extract_session_id(file_path),
-        model: model.to_string(),
+        model: None,
         message_id: payload.message_id.clone(),
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -313,13 +356,20 @@ fn extract_session_id(file_path: &Path) -> String {
         .to_string()
 }
 
-pub(super) fn kimi_entry_key(entry: &KimiUsageEntry) -> String {
+pub(super) fn resolve_entry_model<'a>(
+    entry: &'a KimiUsageEntry,
+    configured_model: &'a str,
+) -> &'a str {
+    entry.model.as_deref().unwrap_or(configured_model)
+}
+
+pub(super) fn kimi_entry_key(entry: &KimiUsageEntry, model: &str) -> String {
     format!(
         "{}:{}:{}:{}:{}:{}:{}:{}:{}",
         entry.session_id,
         entry.message_id.as_deref().unwrap_or_default(),
         entry.timestamp_text,
-        entry.model,
+        model,
         entry.input_tokens,
         entry.output_tokens,
         entry.cache_creation_tokens,
@@ -330,6 +380,7 @@ pub(super) fn kimi_entry_key(entry: &KimiUsageEntry) -> String {
 
 pub(super) fn kimi_entry_to_loaded(
     entry: KimiUsageEntry,
+    model: &str,
     tz: Option<&JiffTimeZone>,
     mode: CostMode,
     pricing: &PricingMap,
@@ -342,15 +393,16 @@ pub(super) fn kimi_entry_to_loaded(
         speed: None,
         cache_creation: None,
     };
-    let cost = calculate_kimi_cost(&entry, mode, pricing, usage);
-    let missing_pricing_model = missing_kimi_pricing(&entry, mode, pricing, usage);
+    let cost = calculate_kimi_cost(&entry, model, mode, pricing, usage);
+    let missing_pricing_model = missing_kimi_pricing(&entry, model, mode, pricing, usage);
+    let resolved_model = model.to_string();
     let data = UsageEntry {
         session_id: Some(entry.session_id.clone()),
         timestamp: entry.timestamp_text,
         version: None,
         message: UsageMessage {
             usage,
-            model: Some(entry.model.clone()),
+            model: Some(resolved_model.clone()),
             id: entry.message_id.clone(),
         },
         cost_usd: None,
@@ -368,7 +420,7 @@ pub(super) fn kimi_entry_to_loaded(
         extra_total_tokens: entry.extra_total_tokens,
         credits: None,
         message_count: None,
-        model: Some(entry.model),
+        model: Some(resolved_model),
         usage_limit_reset_time: None,
         missing_pricing_model,
         data,
@@ -378,6 +430,7 @@ pub(super) fn kimi_entry_to_loaded(
 
 fn calculate_kimi_cost(
     entry: &KimiUsageEntry,
+    model: &str,
     mode: CostMode,
     pricing: &PricingMap,
     usage: TokenUsageRaw,
@@ -385,7 +438,7 @@ fn calculate_kimi_cost(
     match mode {
         CostMode::Display => 0.0,
         CostMode::Auto | CostMode::Calculate => {
-            for candidate in model_candidates(entry) {
+            for candidate in model_candidates(model, entry.timestamp) {
                 if pricing.find(&candidate).is_some() {
                     return calculate_cost_for_usage_at(
                         Some(&candidate),
@@ -404,6 +457,7 @@ fn calculate_kimi_cost(
 
 fn missing_kimi_pricing(
     entry: &KimiUsageEntry,
+    model: &str,
     mode: CostMode,
     pricing: &PricingMap,
     usage: TokenUsageRaw,
@@ -412,22 +466,22 @@ fn missing_kimi_pricing(
         return None;
     }
     missing_pricing_model_for_candidates(
-        &entry.model,
-        model_candidates(entry),
+        model,
+        model_candidates(model, entry.timestamp),
         crate::total_usage_tokens(usage).saturating_add(entry.extra_total_tokens),
         Some(pricing),
     )
 }
 
-fn model_candidates(entry: &KimiUsageEntry) -> Vec<String> {
+fn model_candidates(model: &str, timestamp: TimestampMs) -> Vec<String> {
     let mut candidates = Vec::new();
-    if entry.model == DEFAULT_MODEL {
-        candidates.push(kimi_for_coding_pricing_model(entry.timestamp).to_string());
+    if model == DEFAULT_MODEL {
+        candidates.push(kimi_for_coding_pricing_model(timestamp).to_string());
     }
     candidates.extend([
-        format!("{DEFAULT_PROVIDER}/{}", entry.model),
-        format!("kimi/{}", entry.model),
-        entry.model.clone(),
+        format!("{DEFAULT_PROVIDER}/{model}"),
+        format!("kimi/{model}"),
+        model.to_string(),
     ]);
     let mut seen = std::collections::HashSet::new();
     candidates.retain(|candidate| seen.insert(candidate.clone()));
@@ -482,10 +536,11 @@ mod tests {
         }))
         .unwrap();
 
-        let entry = wire_line_to_entry(&line, &file, "kimi-k2", TimestampMs::UNIX_EPOCH).unwrap();
+        let entry = wire_line_to_entry(&line, &file, TimestampMs::UNIX_EPOCH).unwrap();
 
         assert_eq!(entry.output_tokens, 432);
         assert_eq!(entry.extra_total_tokens, 0);
+        assert!(entry.model.is_none());
     }
 
     #[test]
@@ -503,7 +558,7 @@ mod tests {
             timestamp: TimestampMs::from_millis(1_776_698_890_071),
             timestamp_text: "2026-04-20T15:28:10.071Z".to_string(),
             session_id: "session-a".to_string(),
-            model: DEFAULT_MODEL.to_string(),
+            model: Some(DEFAULT_MODEL.to_string()),
             message_id: Some("msg-before".to_string()),
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
@@ -518,9 +573,27 @@ mod tests {
             ..before_cutoff.clone()
         };
 
-        let before_cost = calculate_kimi_cost(&before_cutoff, CostMode::Calculate, &pricing, usage);
-        let at_cost = calculate_kimi_cost(&at_cutoff, CostMode::Calculate, &pricing, usage);
-        let loaded = kimi_entry_to_loaded(at_cutoff, None, CostMode::Calculate, &pricing);
+        let before_cost = calculate_kimi_cost(
+            &before_cutoff,
+            DEFAULT_MODEL,
+            CostMode::Calculate,
+            &pricing,
+            usage,
+        );
+        let at_cost = calculate_kimi_cost(
+            &at_cutoff,
+            DEFAULT_MODEL,
+            CostMode::Calculate,
+            &pricing,
+            usage,
+        );
+        let loaded = kimi_entry_to_loaded(
+            at_cutoff,
+            DEFAULT_MODEL,
+            None,
+            CostMode::Calculate,
+            &pricing,
+        );
 
         assert!((before_cost - 0.000226).abs() < f64::EPSILON);
         assert!((at_cost - 0.00032035).abs() < f64::EPSILON);

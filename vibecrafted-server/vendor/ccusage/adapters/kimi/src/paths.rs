@@ -9,6 +9,7 @@ use crate::{Result, collect_files_with_extension};
 pub(super) const KIMI_DATA_DIR_ENV: &str = "KIMI_DATA_DIR";
 const KIMI_SESSIONS_DIR_NAME: &str = "sessions";
 const KIMI_WIRE_FILE_NAME: &str = "wire.jsonl";
+pub(super) const KIMI_CONFIG_FILE_NAME: &str = "config.json";
 
 fn paths() -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
@@ -49,6 +50,32 @@ pub fn discover_wire_files() -> Result<Vec<PathBuf>> {
                 .into_iter()
                 .filter(|file| is_kimi_wire_file(&sessions_path, file)),
         );
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// Discovers all Kimi `wire.jsonl` files together with any existing root
+/// `config.json` files for roots that contain sessions, so per-file caches
+/// track configuration changes without re-parsing unchanged wire transcripts.
+pub fn discover_kimi_files() -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for kimi_path in paths()? {
+        let sessions_path = kimi_path.join(KIMI_SESSIONS_DIR_NAME);
+        let mut candidates = Vec::new();
+        collect_files_with_extension(&sessions_path, "jsonl", &mut candidates);
+        let mut root_wires = candidates
+            .into_iter()
+            .filter(|file| is_kimi_wire_file(&sessions_path, file))
+            .peekable();
+        if root_wires.peek().is_some() {
+            files.extend(root_wires);
+            let config_path = kimi_path.join(KIMI_CONFIG_FILE_NAME);
+            if config_path.is_file() {
+                files.push(config_path);
+            }
+        }
     }
     files.sort();
     files.dedup();
@@ -111,5 +138,30 @@ mod tests {
                 fixture.path("sessions/ws/session-c/agents/agent-1/wire.jsonl"),
             ]
         );
+    }
+
+    #[test]
+    fn discover_kimi_files_includes_config_only_for_roots_with_wire_files() {
+        let with_sessions = fs_fixture!({
+            "config.json": r#"{"model":"kimi-k2.5"}"#,
+            "sessions/group/session-a/wire.jsonl": "{}\n",
+        });
+        let without_sessions = fs_fixture!({
+            "config.json": r#"{"model":"kimi-k3"}"#,
+        });
+        let joined = format!(
+            "{},{}",
+            with_sessions.root().display(),
+            without_sessions.root().display()
+        );
+        let _cleanup = EnvVarGuard::set(KIMI_DATA_DIR_ENV, &joined);
+        let files = discover_kimi_files().unwrap();
+
+        let mut expected = vec![
+            with_sessions.path("config.json"),
+            with_sessions.path("sessions/group/session-a/wire.jsonl"),
+        ];
+        expected.sort();
+        assert_eq!(files, expected);
     }
 }

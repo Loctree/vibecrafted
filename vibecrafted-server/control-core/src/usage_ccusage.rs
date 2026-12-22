@@ -31,6 +31,9 @@ const SCHEMA: &str = "vibecrafted.ccusage-sessions.v1";
 // CodexGroup has no event count. Readers only check that it is greater
 // than zero, so keep one across merges.
 const CODEX_EVENTS: u64 = 1;
+// Bump Kimi parser version independently so existing Kimi shards written before
+// `KimiCachedFile::{Wire, Config}` rebuild cleanly without invalidating other providers.
+const KIMI_CACHE_PARSER_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Provider {
@@ -61,6 +64,16 @@ impl Provider {
             Self::Kimi => "kimi",
             Self::Copilot => "copilot",
             Self::Agy => "agy",
+        }
+    }
+
+    #[must_use]
+    fn cache_parser_version(self) -> u32 {
+        match self {
+            Self::Kimi => KIMI_CACHE_PARSER_VERSION,
+            Self::Claude | Self::Codex | Self::Grok | Self::Copilot | Self::Agy => {
+                CACHE_PARSER_VERSION
+            }
         }
     }
 
@@ -312,6 +325,7 @@ fn collect_provider_incremental(
     let ctx = ProviderContext {
         home,
         agent: provider.agent(),
+        parser_version: provider.cache_parser_version(),
         stats,
     };
     match provider {
@@ -393,6 +407,7 @@ fn collect_provider_incremental(
 struct ProviderContext<'a> {
     home: &'a Path,
     agent: &'static str,
+    parser_version: u32,
     stats: &'a mut ProviderCollectStats,
 }
 
@@ -423,7 +438,7 @@ where
     let (mut store, was_corrupt) = match slot_fn(&mut state).take() {
         Some(existing) => (existing, false),
         None => {
-            FileCacheStore::load_from_disk(&shard_dir, CACHE_SCHEMA_VERSION, CACHE_PARSER_VERSION)
+            FileCacheStore::load_from_disk(&shard_dir, CACHE_SCHEMA_VERSION, ctx.parser_version)
         }
     };
 
