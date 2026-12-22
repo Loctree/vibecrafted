@@ -15,7 +15,7 @@ mod ccusage_env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Mutex, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Datelike, Days, SecondsFormat, Utc};
@@ -51,7 +51,19 @@ fn fresh_home(label: &str) -> PathBuf {
     private_dir(label)
 }
 
+fn store_quiesce() -> &'static RwLock<()> {
+    static QUIESCE: RwLock<()> = RwLock::new(());
+    &QUIESCE
+}
+
 fn collect(home: &Path) {
+    let _quiesce = store_quiesce()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    collect_unlocked(home);
+}
+
+fn collect_unlocked(home: &Path) {
     static COLLECTIONS: Mutex<()> = Mutex::new(());
     prepare_environment();
     let _flight = COLLECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -74,6 +86,13 @@ fn compact_date(at: DateTime<Utc>) -> String {
 }
 
 fn append(path: &Path, line: &str) {
+    let _quiesce = store_quiesce()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    append_unlocked(path, line);
+}
+
+fn append_unlocked(path: &Path, line: &str) {
     fs::create_dir_all(path.parent().expect("parent")).expect("store dir");
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -472,5 +491,70 @@ fn the_dominant_model_and_last_activity_count_every_window() {
         recorded.timestamp_millis(),
         newest.timestamp_millis(),
         "{row}"
+    );
+}
+
+#[test]
+fn unchanged_store_skips_sealed_and_projection_rewrites_and_picks_up_edits() {
+    let _exclusive = store_quiesce()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let session = "c1a0de00-0000-4000-8000-000000000109";
+    let home = fresh_home("no-rewrite");
+    let file = claude_file(session);
+    append_unlocked(
+        &file,
+        &claude_entry(session, "old", days_ago(5), OPUS, [10, 20, 30, 40]),
+    );
+    append_unlocked(
+        &file,
+        &claude_entry(session, "open", Utc::now(), OPUS, [1, 2, 3, 4]),
+    );
+
+    collect_unlocked(&home);
+    assert_tokens(&home, "claude", session, [11, 22, 33, 44], "initial");
+
+    let sealed_file = sealed_path(&home, "claude");
+    let projection_file = home.join("telemetry/claude").join(PROJECTION);
+    let past = SystemTime::now() - Duration::from_secs(60);
+    for path in [&sealed_file, &projection_file] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open output")
+            .set_modified(past)
+            .expect("set mtime");
+    }
+    let sealed_mtime_before = fs::metadata(&sealed_file).unwrap().modified().unwrap();
+    let projection_mtime_before = fs::metadata(&projection_file).unwrap().modified().unwrap();
+
+    // Second collection with no changes must leave both files untouched on disk.
+    collect_unlocked(&home);
+    assert_eq!(
+        fs::metadata(&sealed_file).unwrap().modified().unwrap(),
+        sealed_mtime_before,
+        "unchanged sealed file must not be rewritten"
+    );
+    assert_eq!(
+        fs::metadata(&projection_file).unwrap().modified().unwrap(),
+        projection_mtime_before,
+        "unchanged projection file must not be rewritten"
+    );
+
+    // Appending a new turn updates projection immediately while leaving sealed untouched.
+    append_unlocked(
+        &file,
+        &claude_entry(session, "later", Utc::now(), OPUS, [5, 0, 0, 5]),
+    );
+    collect_unlocked(&home);
+    assert_tokens(&home, "claude", session, [16, 22, 33, 49], "updated");
+    assert_eq!(
+        fs::metadata(&sealed_file).unwrap().modified().unwrap(),
+        sealed_mtime_before,
+        "sealed window did not roll over, so sealed file stays untouched"
+    );
+    assert!(
+        fs::metadata(&projection_file).unwrap().modified().unwrap() > projection_mtime_before,
+        "modified session store must update projection immediately"
     );
 }
