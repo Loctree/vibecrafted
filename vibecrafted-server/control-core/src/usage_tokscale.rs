@@ -10,19 +10,21 @@
 //!   missing, malformed, or unpriced-flagged costs stay `pricing: "unknown"`
 //!   with `cost: None`. Rates are never fabricated.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::fs_fingerprint::{FileStamp, TRUST_AFTER, digest_matching_tree};
 use crate::usage::{UsageFilter, provider_pool, regular_file};
 
 pub const TOKSCALE_SCHEMA: &str = "vibecrafted.tokscale-usage.v1";
@@ -298,6 +300,39 @@ pub fn read_report(home: &Path, filter: &UsageFilter) -> TokscaleTelemetry {
     apply_filter(parsed, filter)
 }
 
+const TIMEOUT_RETRY_COOLDOWN: Duration = Duration::from_secs(1800);
+
+#[derive(Clone, PartialEq, Eq)]
+struct TokscaleCacheKey {
+    source_home: PathBuf,
+    binary: PathBuf,
+    binary_stamp: FileStamp,
+    timeout: Duration,
+    store_digest: [u8; 32],
+    dest_stamp: Option<FileStamp>,
+}
+
+#[derive(Clone)]
+struct CachedTokscaleCollect {
+    key: TokscaleCacheKey,
+    outcome: TokscaleCollectOutcome,
+    timed_out: bool,
+    recorded_at: Instant,
+}
+
+static TOKSCALE_COLLECT_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedTokscaleCollect>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+std::thread_local! {
+    static TOKSCALE_SPAWN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_tokscale_spawn() {
+    TOKSCALE_SPAWN_COUNT.with(|count| count.set(count.get() + 1));
+}
+
 /// Bounded one-shot collection of `tokscale models --json` into
 /// `<home>/telemetry/tokscale/models.json`.
 pub(crate) fn collect(home: &Path) -> TokscaleCollectOutcome {
@@ -305,6 +340,19 @@ pub(crate) fn collect(home: &Path) -> TokscaleCollectOutcome {
 }
 
 fn collect_with_lookup<I, K, V>(home: &Path, vars: I) -> TokscaleCollectOutcome
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    collect_with_lookup_trust(home, vars, TRUST_AFTER)
+}
+
+fn collect_with_lookup_trust<I, K, V>(
+    home: &Path,
+    vars: I,
+    trust_after: Duration,
+) -> TokscaleCollectOutcome
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<OsStr>,
@@ -346,16 +394,21 @@ where
 
     let Some(binary) = resolve_binary(&env_map) else {
         if let Some(mut kept) = existing {
-            kept.diagnostics
-                .push("refresh_cli_absent_kept_cache".to_string());
-            let _ = write_cached_reading(&dest, &kept);
+            let tag = "refresh_cli_absent_kept_cache";
+            if kept.diagnostics.last().map(String::as_str) != Some(tag) {
+                kept.diagnostics.push(tag.to_string());
+                let _ = write_cached_reading(&dest, &kept);
+            }
             return TokscaleCollectOutcome {
                 status: kept.status,
                 reason: kept.reason,
             };
         }
-        let absent = empty_cached_reading("absent", "cli_absent", &now, SOURCE_CLI, None, vec![]);
-        let _ = write_cached_reading(&dest, &absent);
+        if !cache_already_has_status(&dest, "absent", "cli_absent") {
+            let absent =
+                empty_cached_reading("absent", "cli_absent", &now, SOURCE_CLI, None, vec![]);
+            let _ = write_cached_reading(&dest, &absent);
+        }
         return TokscaleCollectOutcome {
             status: "absent".to_string(),
             reason: "cli_absent".to_string(),
@@ -364,23 +417,27 @@ where
 
     let Some(source_home) = resolve_source_home(&env_map) else {
         if let Some(mut kept) = existing {
-            kept.diagnostics
-                .push("refresh_home_unresolvable_kept_cache".to_string());
-            let _ = write_cached_reading(&dest, &kept);
+            let tag = "refresh_home_unresolvable_kept_cache";
+            if kept.diagnostics.last().map(String::as_str) != Some(tag) {
+                kept.diagnostics.push(tag.to_string());
+                let _ = write_cached_reading(&dest, &kept);
+            }
             return TokscaleCollectOutcome {
                 status: kept.status,
                 reason: kept.reason,
             };
         }
-        let reading = empty_cached_reading(
-            "unavailable",
-            "home_unresolvable",
-            &now,
-            SOURCE_CLI,
-            Some(&binary),
-            vec!["home_unresolvable".to_string()],
-        );
-        let _ = write_cached_reading(&dest, &reading);
+        if !cache_already_has_status(&dest, "unavailable", "home_unresolvable") {
+            let reading = empty_cached_reading(
+                "unavailable",
+                "home_unresolvable",
+                &now,
+                SOURCE_CLI,
+                Some(&binary),
+                vec!["home_unresolvable".to_string()],
+            );
+            let _ = write_cached_reading(&dest, &reading);
+        }
         return TokscaleCollectOutcome {
             status: "unavailable".to_string(),
             reason: "home_unresolvable".to_string(),
@@ -388,6 +445,45 @@ where
     };
 
     let timeout = resolve_timeout(&env_map);
+    let now_sys = SystemTime::now();
+    let binary_stamp = FileStamp::for_path(&binary);
+    let dest_stamp = FileStamp::for_path(&dest);
+    let (store_digest, store_trusted) = tokscale_store_digest(&source_home, &env_map, trust_after);
+    let cache_key = binary_stamp.map(|binary_stamp| TokscaleCacheKey {
+        source_home: source_home.clone(),
+        binary: binary.clone(),
+        binary_stamp,
+        timeout,
+        store_digest,
+        dest_stamp,
+    });
+    if let Some(key) = &cache_key {
+        let binary_trusted = key.binary_stamp.is_trusted(now_sys, trust_after);
+        let dest_trusted = key
+            .dest_stamp
+            .as_ref()
+            .is_some_and(|stamp| stamp.is_trusted(now_sys, trust_after));
+        let cache = TOKSCALE_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(&dest) {
+            let steady_timeout_backoff = cached.timed_out
+                && cached.recorded_at.elapsed() < TIMEOUT_RETRY_COOLDOWN
+                && cached.key.source_home == key.source_home
+                && cached.key.binary == key.binary
+                && cached.key.binary_stamp == key.binary_stamp
+                && cached.key.timeout == key.timeout
+                && cached.key.dest_stamp == key.dest_stamp
+                && binary_trusted
+                && dest_trusted;
+            if steady_timeout_backoff
+                || (store_trusted && binary_trusted && dest_trusted && cached.key == *key)
+            {
+                return cached.outcome.clone();
+            }
+        }
+    }
+
     let source_home_text = source_home.to_string_lossy();
     let args = [
         "--offline",
@@ -414,12 +510,14 @@ where
         .stderr(Stdio::piped());
     apply_child_env(&mut command, &env_map, &source_home);
 
+    #[cfg(test)]
+    record_tokscale_spawn();
     let (code, stdout, stderr, timed_out) = run_bounded(command, timeout);
     let unpriced = has_unpriced_marker(&stderr);
     let payload = extract_json(&stdout);
 
     if timed_out && payload.is_none() {
-        return handle_refresh_failure(
+        let outcome = handle_refresh_failure(
             &dest,
             existing,
             "timeout",
@@ -428,9 +526,11 @@ where
             &binary,
             vec!["models_timeout".to_string()],
         );
+        record_tokscale_cache(&dest, cache_key, &outcome, true);
+        return outcome;
     }
     if code != 0 && payload.is_none() {
-        return handle_refresh_failure(
+        let outcome = handle_refresh_failure(
             &dest,
             existing,
             "error",
@@ -439,9 +539,11 @@ where
             &binary,
             vec![format!("models_exit:{code}")],
         );
+        record_tokscale_cache(&dest, cache_key, &outcome, false);
+        return outcome;
     }
     let Some(payload) = payload else {
-        return handle_refresh_failure(
+        let outcome = handle_refresh_failure(
             &dest,
             existing,
             "error",
@@ -450,10 +552,12 @@ where
             &binary,
             vec!["models_malformed_json".to_string()],
         );
+        record_tokscale_cache(&dest, cache_key, &outcome, false);
+        return outcome;
     };
 
     let Some((models, totals, mut diagnostics)) = parse_models_payload(&payload, unpriced) else {
-        return handle_refresh_failure(
+        let outcome = handle_refresh_failure(
             &dest,
             existing,
             "error",
@@ -462,6 +566,8 @@ where
             &binary,
             vec!["models_unrecognized".to_string()],
         );
+        record_tokscale_cache(&dest, cache_key, &outcome, false);
+        return outcome;
     };
 
     let (status, reason) = if timed_out {
@@ -512,10 +618,104 @@ where
         diagnostics,
     };
     let _ = write_cached_reading(&dest, &reading);
-    TokscaleCollectOutcome {
+    let outcome = TokscaleCollectOutcome {
         status: reading.status,
         reason: reading.reason,
+    };
+    record_tokscale_cache(&dest, cache_key, &outcome, false);
+    outcome
+}
+
+fn record_tokscale_cache(
+    dest: &Path,
+    cache_key: Option<TokscaleCacheKey>,
+    outcome: &TokscaleCollectOutcome,
+    timed_out: bool,
+) {
+    let Some(mut key) = cache_key else {
+        return;
+    };
+    key.dest_stamp = FileStamp::for_path(dest);
+    TOKSCALE_COLLECT_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            dest.to_path_buf(),
+            CachedTokscaleCollect {
+                key,
+                outcome: outcome.clone(),
+                timed_out,
+                recorded_at: Instant::now(),
+            },
+        );
+}
+
+fn cache_already_has_status(path: &Path, status: &str, reason: &str) -> bool {
+    if !regular_file(path) {
+        return false;
     }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    raw.get("schema").and_then(Value::as_str) == Some(TOKSCALE_SCHEMA)
+        && raw.get("status").and_then(Value::as_str) == Some(status)
+        && raw.get("reason").and_then(Value::as_str) == Some(reason)
+}
+
+fn tokscale_store_digest(
+    source_home: &Path,
+    env_map: &BTreeMap<String, String>,
+    trust_after: Duration,
+) -> ([u8; 32], bool) {
+    let mut roots = vec![
+        source_home.join(".claude/projects"),
+        source_home.join(".config/claude/projects"),
+        source_home.join(".codex/sessions"),
+        source_home.join(".codex/archived_sessions"),
+        source_home.join(".grok/sessions"),
+        source_home.join(".kimi/sessions"),
+        source_home.join(".kimi-code/sessions"),
+        source_home.join(".copilot"),
+        source_home.join(".gemini"),
+        source_home.join(".config/antigravity"),
+        source_home.join(".config/opencode"),
+        source_home.join(".local/share/opencode"),
+        source_home.join(".omp/agent/sessions"),
+    ];
+    for var in [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "KIMI_DATA_DIR",
+        "COPILOT_HOME",
+        "ANTIGRAVITY_DATA_DIR",
+        "PI_CODING_AGENT_DIR",
+    ] {
+        if let Some(raw) = env_map.get(var).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                roots.push(expand_tilde(part, env_map.get("HOME").map(String::as_str)));
+            }
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    digest_matching_tree(
+        &roots,
+        &[],
+        &|path| {
+            matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("jsonl" | "json" | "zst" | "db" | "pb")
+            ) || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".db-wal") || n.ends_with(".db-shm"))
+        },
+        trust_after,
+    )
 }
 
 fn import_from_path(import_path: &Path, dest: &Path, now: &str) -> TokscaleCollectOutcome {
@@ -582,9 +782,11 @@ fn handle_refresh_failure(
     diagnostics: Vec<String>,
 ) -> TokscaleCollectOutcome {
     if let Some(mut kept) = existing {
-        kept.diagnostics
-            .push(format!("refresh_failed_kept_cache:{reason}"));
-        let _ = write_cached_reading(dest, &kept);
+        let tag = format!("refresh_failed_kept_cache:{reason}");
+        if kept.diagnostics.last().map(String::as_str) != Some(tag.as_str()) {
+            kept.diagnostics.push(tag);
+            let _ = write_cached_reading(dest, &kept);
+        }
         return TokscaleCollectOutcome {
             status: kept.status,
             reason: kept.reason,
@@ -1895,6 +2097,59 @@ mod tests {
         assert_eq!(filtered.totals.pricing, "known");
         assert_eq!(filtered.totals.cost, Some(0.0));
         assert_eq!(filtered.totals.tokens_total, 2150);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unchanged_store_skips_tokscale_respawn_and_picks_up_new_session_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("cache-hit");
+        let home = root.join("vc");
+        let host = root.join("host");
+        let bin = root.join("tokscale");
+        let projects = host.join(".claude/projects/p");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+        let payload = serde_json::to_string(&healthy_models_json()).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+            payload.replace('\'', "'\\''")
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+        ];
+
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        let first = collect_with_lookup_trust(&home, env.clone(), Duration::ZERO);
+        assert_eq!(first.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Repeat with unchanged stores, binary, and destination -> cache hit, no spawn.
+        let second = collect_with_lookup_trust(&home, env.clone(), Duration::ZERO);
+        assert_eq!(second.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Add a new session file -> store digest changes -> respawns immediately.
+        fs::write(projects.join("s2.jsonl"), "{}\n").unwrap();
+        let third = collect_with_lookup_trust(&home, env, Duration::ZERO);
+        assert_eq!(third.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 2);
+
         fs::remove_dir_all(root).ok();
     }
 }
