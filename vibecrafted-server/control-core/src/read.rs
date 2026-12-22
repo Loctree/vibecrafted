@@ -24,6 +24,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 
 use crate::events::EventStream;
+use crate::fs_fingerprint::{FileStamp, TRUST_AFTER};
 use crate::model::{
     AgentMeta, ContinuityPolicyProjection, DeliverySealRef, Event, FINAL_STATES, Health,
     LifecycleRun, LifecycleRunSummary, OperatorAgentPolicyProjection, OperatorAgentProjection,
@@ -387,7 +388,7 @@ impl ControlPlane {
         if probe_worker_alive {
             refresh_worker_liveness(&mut run);
         }
-        self.overlay_runtime_meta_terminal(&mut run);
+        overlay_runtime_meta_terminal_from_payload(&mut run, &payload);
         run
     }
 
@@ -405,50 +406,7 @@ impl ControlPlane {
         let Some(payload) = read_json::<serde_json::Value>(&path) else {
             return;
         };
-        let string = |key: &str| {
-            payload
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-        };
-        let status = string("status");
-        let state = string("state");
-        let meta_state = if !status.is_empty() { status } else { state };
-        let meta_run_id = string("run_id");
-        if !meta_run_id.is_empty() && meta_run_id != run.run_id {
-            return;
-        }
-        let exit_code = payload.get("exit_code").and_then(coerce_int_value);
-        let completed_at = string("completed_at");
-        if !runtime_meta_is_consistently_terminal(meta_state, exit_code, completed_at) {
-            return;
-        }
-        let worker_pid = payload
-            .get("worker_pid")
-            .and_then(coerce_int_value)
-            .or(run.worker_pid);
-        let owner_pid = payload
-            .get("owner_pid")
-            .and_then(coerce_int_value)
-            .or(run.owner_pid);
-        if worker_pid.is_some_and(pid_is_alive) || owner_pid.is_some_and(pid_is_alive) {
-            return;
-        }
-        if run.process_truth == "live" {
-            return;
-        }
-        if !meta_state.is_empty() {
-            run.state = meta_state.to_string();
-        }
-        run.health = "final".to_string();
-        run.liveness = "terminal".to_string();
-        if run.exit_code.is_none() {
-            run.exit_code = exit_code;
-        }
-        if run.completed_at.is_empty() && !completed_at.is_empty() {
-            run.completed_at = completed_at.to_string();
-        }
-        run.worker_alive = Some(false);
+        overlay_runtime_meta_terminal_from_payload(run, &payload);
     }
 
     /// Read `delivery-seal.json` under the runtime run directory, if present
@@ -616,23 +574,33 @@ impl ControlPlane {
         Some(status)
     }
 
-    /// Every run currently materialised under `runtime_runs/` as a read-only
-    /// [`RunStatus`]. The aggregate counterpart to
-    /// [`Self::resolve_runtime_run`]; used by [`Self::compute_view`] so a fresh
-    /// run shows on the dashboard before the snapshot sync merges it.
-    fn iter_runtime_run_status(&self) -> Vec<RunStatus> {
+    /// Fresh runs currently materialised under `runtime_runs/` that are not yet
+    /// present in `existing_ids`, as read-only [`RunStatus`] values.
+    ///
+    /// Filtering by `existing_ids` and filesystem freshness (`mtime`) before
+    /// reading `meta.json` avoids parsing thousands of historical runtime
+    /// directories on every poll.
+    fn iter_fresh_unmerged_runtime_run_status(
+        &self,
+        existing_ids: &HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> Vec<RunStatus> {
         let root = self.control_plane_home().join("runtime_runs");
         let Ok(entries) = fs::read_dir(&root) else {
             return Vec::new();
         };
         let mut runs = Vec::new();
         for entry in entries.flatten() {
-            if !entry.path().is_dir() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !is_safe_run_id(&name) || existing_ids.contains(&name) {
                 continue;
             }
-            if let Some(name) = entry.file_name().to_str()
-                && let Some(run) = self.resolve_runtime_run(name)
-            {
+            if !entry.path().is_dir() || !self.runtime_run_is_fresh(&name, now) {
+                continue;
+            }
+            if let Some(run) = self.resolve_runtime_run(&name) {
                 runs.push(run);
             }
         }
@@ -651,7 +619,9 @@ impl ControlPlane {
         let Ok(entries) = fs::read_dir(&root) else {
             return BTreeMap::new();
         };
-        let mut routes = BTreeMap::new();
+        let now = SystemTime::now();
+        let mut candidates = Vec::new();
+        let mut active_paths = HashSet::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(directory_meta) = fs::symlink_metadata(&path) else {
@@ -673,13 +643,57 @@ impl ControlPlane {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
-            let Some(wire) = read_json::<RunRoutingWire>(&meta_path) else {
+            let Some(stamp) = FileStamp::from_metadata(&meta) else {
                 continue;
             };
-            if wire.run_id.trim() != directory_run_id {
-                continue;
+            active_paths.insert(meta_path.clone());
+            candidates.push((directory_run_id, meta_path, stamp));
+        }
+
+        let mut routes = BTreeMap::new();
+        let mut misses = Vec::new();
+        {
+            let mut cache = RUN_ROUTING_CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.retain(|path, _| active_paths.contains(path) || !path.starts_with(&root));
+            for (directory_run_id, meta_path, stamp) in candidates {
+                let trusted = stamp.is_trusted(now, TRUST_AFTER);
+                if trusted
+                    && let Some(cached) = cache.get(&meta_path)
+                    && cached.stamp == stamp
+                {
+                    if let Some(route) = &cached.route {
+                        routes.insert(directory_run_id, route.clone());
+                    }
+                    continue;
+                }
+                misses.push((directory_run_id, meta_path, stamp));
             }
-            routes.insert(directory_run_id, wire.normalized());
+        }
+
+        if misses.is_empty() {
+            return routes;
+        }
+
+        let mut parsed = Vec::with_capacity(misses.len());
+        for (directory_run_id, meta_path, stamp) in misses {
+            #[cfg(test)]
+            record_run_routing_parse();
+            let route = read_json::<RunRoutingWire>(&meta_path)
+                .filter(|wire| wire.run_id.trim() == directory_run_id)
+                .map(RunRoutingWire::normalized);
+            if let Some(route_val) = &route {
+                routes.insert(directory_run_id, route_val.clone());
+            }
+            parsed.push((meta_path, CachedRunRouting { stamp, route }));
+        }
+
+        let mut cache = RUN_ROUTING_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (meta_path, entry) in parsed {
+            cache.insert(meta_path, entry);
         }
         routes
     }
@@ -696,7 +710,7 @@ impl ControlPlane {
             return None;
         }
         let state_path = self.lifecycle_run_dir(target).join("state.json");
-        let run = read_json::<LifecycleRun>(&state_path)?;
+        let run = cached_read_lifecycle_run(&state_path)?;
         if run.run_id == target {
             Some(self.project_lifecycle_read(run, &state_path, Utc::now()))
         } else {
@@ -709,23 +723,77 @@ impl ControlPlane {
     /// [`LifecycleRun::project_delivery_axes`]).
     #[must_use]
     pub fn load_lifecycle_runs(&self) -> Vec<LifecycleRun> {
-        let Ok(entries) = fs::read_dir(self.lifecycle_runs_dir()) else {
+        let root = self.lifecycle_runs_dir();
+        let Ok(entries) = fs::read_dir(&root) else {
             return Vec::new();
         };
-        let mut runs = Vec::new();
+        let now = SystemTime::now();
+        let mut candidates = Vec::new();
+        let mut active_paths = HashSet::new();
         for entry in entries.flatten() {
             if !entry.path().is_dir() {
                 continue;
             }
             let state_path = entry.path().join("state.json");
-            let Some(run) = read_json::<LifecycleRun>(&state_path) else {
+            let Ok(meta) = fs::metadata(&state_path) else {
                 continue;
             };
+            let Some(stamp) = FileStamp::from_metadata(&meta) else {
+                continue;
+            };
+            active_paths.insert(state_path.clone());
+            candidates.push((state_path, stamp));
+        }
+
+        let mut raw_runs = Vec::new();
+        let mut misses = Vec::new();
+        {
+            let mut cache = LIFECYCLE_STATE_CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.retain(|path, _| active_paths.contains(path) || !path.starts_with(&root));
+            for (state_path, stamp) in candidates {
+                let trusted = stamp.is_trusted(now, TRUST_AFTER);
+                if trusted
+                    && let Some(cached) = cache.get(&state_path)
+                    && cached.stamp == stamp
+                {
+                    if let Some(run) = &cached.run {
+                        raw_runs.push((state_path, stamp.modified, run.clone()));
+                    }
+                    continue;
+                }
+                misses.push((state_path, stamp));
+            }
+        }
+
+        if !misses.is_empty() {
+            let mut parsed = Vec::with_capacity(misses.len());
+            for (state_path, stamp) in misses {
+                #[cfg(test)]
+                record_lifecycle_state_parse();
+                let run = read_json::<LifecycleRun>(&state_path);
+                if let Some(run_val) = &run {
+                    raw_runs.push((state_path.clone(), stamp.modified, run_val.clone()));
+                }
+                parsed.push((state_path, CachedLifecycleState { stamp, run }));
+            }
+            let mut cache = LIFECYCLE_STATE_CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (state_path, entry) in parsed {
+                cache.insert(state_path, entry);
+            }
+        }
+
+        let now_utc = Utc::now();
+        let mut runs = Vec::new();
+        for (state_path, modified, run) in raw_runs {
             if !is_safe_run_id(&run.run_id) {
                 continue;
             }
-            let run = self.project_lifecycle_read(run, &state_path, Utc::now());
-            runs.push((modified_at(&state_path), run));
+            let run = self.project_lifecycle_read(run, &state_path, now_utc);
+            runs.push((Some(modified), run));
         }
         runs.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
         runs.into_iter().map(|(_, run)| run).collect()
@@ -921,6 +989,20 @@ impl ControlPlane {
     /// `abandoned` (health `stalled`, `no live owner`), never `launching`.
     #[must_use]
     pub fn read_state_view(&self) -> StateView {
+        self.read_state_view_inner(true)
+    }
+
+    /// Build a [`StateView`] from on-disk snapshots plus the event tail without
+    /// loading `run_routing` from `runtime_runs/*/meta.json`.
+    ///
+    /// Intended for HTTP state/dashboard/report callers that never consume
+    /// `StateView.run_routing`.
+    #[must_use]
+    pub fn read_state_view_without_routing(&self) -> StateView {
+        self.read_state_view_inner(false)
+    }
+
+    fn read_state_view_inner(&self, include_routing: bool) -> StateView {
         let mut runs = self.load_snapshots();
         quarantine_test_runs(&mut runs);
         let settlement_counts = SettlementBoard::from_snapshots(&runs);
@@ -929,15 +1011,20 @@ impl ControlPlane {
         // runtime dir is live before Python writes runs/<id>.json. Fresh only;
         // the directory itself is not liveness evidence.
         let now = chrono::Utc::now();
-        for run in self.iter_runtime_run_status() {
-            if !runs.iter().any(|existing| existing.run_id == run.run_id)
-                && self.runtime_run_is_fresh(&run.run_id, now)
-            {
-                runs.push(run);
-            }
-        }
+        let existing_ids: HashSet<String> = runs.iter().map(|run| run.run_id.clone()).collect();
+        runs.extend(self.iter_fresh_unmerged_runtime_run_status(&existing_ids, now));
         sort_recent_first(&mut runs);
-        self.project_view(runs, settlement_counts)
+        let run_routing = if include_routing {
+            self.load_run_routing()
+        } else {
+            BTreeMap::new()
+        };
+        Self::project_view_with_events(
+            runs,
+            settlement_counts,
+            self.read_event_tail(crate::model::EVENT_TAIL_LIMIT),
+            run_routing,
+        )
     }
 
     fn append_discoverable_lifecycle_runs(&self, merged: &mut Vec<RunStatus>) {
@@ -1179,27 +1266,13 @@ impl ControlPlane {
         // Read-follows-write — keeps the dashboard from a silent gap before the
         // sync merges the run (Niezmiennik 3). Only a recently touched fallback
         // can be live; the durable directory itself is not liveness evidence.
-        for run in self.iter_runtime_run_status() {
-            if !merged.iter().any(|r| r.run_id == run.run_id)
-                && self.runtime_run_is_fresh(&run.run_id, now)
-            {
-                merged.push(run);
-            }
-        }
+        let existing_ids: HashSet<String> = merged.iter().map(|run| run.run_id.clone()).collect();
+        merged.extend(self.iter_fresh_unmerged_runtime_run_status(&existing_ids, now));
         self.append_discoverable_lifecycle_runs(&mut merged);
         quarantine_test_runs(&mut merged);
 
         sort_recent_first(&mut merged);
         (merged, settlement_counts, events)
-    }
-
-    fn project_view(&self, runs: Vec<RunStatus>, settlement_counts: SettlementBoard) -> StateView {
-        Self::project_view_with_events(
-            runs,
-            settlement_counts,
-            self.read_event_tail(crate::model::EVENT_TAIL_LIMIT),
-            self.load_run_routing(),
-        )
     }
 
     fn project_view_with_events(
@@ -1281,6 +1354,130 @@ impl ControlPlane {
             })
             .collect()
     }
+}
+
+fn overlay_runtime_meta_terminal_from_payload(run: &mut RunStatus, payload: &serde_json::Value) {
+    let string = |key: &str| {
+        payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let status = string("status");
+    let state = string("state");
+    let meta_state = if !status.is_empty() { status } else { state };
+    let meta_run_id = string("run_id");
+    if !meta_run_id.is_empty() && meta_run_id != run.run_id {
+        return;
+    }
+    let exit_code = payload.get("exit_code").and_then(coerce_int_value);
+    let completed_at = string("completed_at");
+    if !runtime_meta_is_consistently_terminal(meta_state, exit_code, completed_at) {
+        return;
+    }
+    let worker_pid = payload
+        .get("worker_pid")
+        .and_then(coerce_int_value)
+        .or(run.worker_pid);
+    let owner_pid = payload
+        .get("owner_pid")
+        .and_then(coerce_int_value)
+        .or(run.owner_pid);
+    if worker_pid.is_some_and(pid_is_alive) || owner_pid.is_some_and(pid_is_alive) {
+        return;
+    }
+    if run.process_truth == "live" {
+        return;
+    }
+    if !meta_state.is_empty() {
+        run.state = meta_state.to_string();
+    }
+    run.health = "final".to_string();
+    run.liveness = "terminal".to_string();
+    if run.exit_code.is_none() {
+        run.exit_code = exit_code;
+    }
+    if run.completed_at.is_empty() && !completed_at.is_empty() {
+        run.completed_at = completed_at.to_string();
+    }
+    run.worker_alive = Some(false);
+}
+
+#[derive(Clone)]
+struct CachedRunRouting {
+    stamp: FileStamp,
+    route: Option<RunRouting>,
+}
+
+static RUN_ROUTING_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedRunRouting>>> =
+    LazyLock::new(Mutex::default);
+
+#[derive(Clone)]
+struct CachedLifecycleState {
+    stamp: FileStamp,
+    run: Option<LifecycleRun>,
+}
+
+static LIFECYCLE_STATE_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedLifecycleState>>> =
+    LazyLock::new(Mutex::default);
+
+#[derive(Clone, Copy)]
+struct CachedReportDouIndex {
+    stamp: FileStamp,
+    dou_index: Option<i64>,
+}
+
+static REPORT_DOU_INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedReportDouIndex>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+std::thread_local! {
+    static RUN_ROUTING_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIFECYCLE_STATE_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RUNTIME_META_READ_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_run_routing_parse() {
+    RUN_ROUTING_PARSE_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn record_lifecycle_state_parse() {
+    LIFECYCLE_STATE_PARSE_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn record_runtime_meta_read() {
+    RUNTIME_META_READ_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+fn cached_read_lifecycle_run(state_path: &Path) -> Option<LifecycleRun> {
+    let stamp = FileStamp::for_path(state_path)?;
+    if stamp.is_trusted(SystemTime::now(), TRUST_AFTER) {
+        let cache = LIFECYCLE_STATE_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(state_path)
+            && cached.stamp == stamp
+        {
+            return cached.run.clone();
+        }
+    }
+    #[cfg(test)]
+    record_lifecycle_state_parse();
+    let run = read_json::<LifecycleRun>(state_path);
+    LIFECYCLE_STATE_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            state_path.to_path_buf(),
+            CachedLifecycleState {
+                stamp,
+                run: run.clone(),
+            },
+        );
+    run
 }
 
 /// Per-projection bookkeeping for raw launcher evidence (`*.meta.json`,
@@ -1887,6 +2084,17 @@ fn warnings_for_runs(runs: &[RunStatus]) -> Vec<String> {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    #[cfg(test)]
+    if path.file_name().and_then(|name| name.to_str()) == Some("meta.json")
+        && path
+            .parent()
+            .and_then(|parent| parent.parent())
+            .and_then(|grandparent| grandparent.file_name())
+            .and_then(|name| name.to_str())
+            == Some("runtime_runs")
+    {
+        record_runtime_meta_read();
+    }
     let text = fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -2168,6 +2376,32 @@ fn existing_or_canonical(declared: &str, canonical: PathBuf) -> PathBuf {
 }
 
 fn report_dou_index(path: &Path) -> Option<i64> {
+    let stamp = FileStamp::for_path(path)?;
+    if stamp.is_trusted(SystemTime::now(), TRUST_AFTER) {
+        let cache = REPORT_DOU_INDEX_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(path)
+            && cached.stamp == stamp
+        {
+            return cached.dou_index;
+        }
+    }
+    let parsed = parse_report_dou_index(path);
+    REPORT_DOU_INDEX_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            path.to_path_buf(),
+            CachedReportDouIndex {
+                stamp,
+                dou_index: parsed,
+            },
+        );
+    parsed
+}
+
+fn parse_report_dou_index(path: &Path) -> Option<i64> {
     let text = fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
     if lines.next()?.trim() != "---" {
@@ -3587,6 +3821,207 @@ mod tests {
         assert_eq!(projected.receipt_id, "a".repeat(64));
         assert_eq!(projected.commit_sha, "b".repeat(40));
         assert_eq!(projected.settlement_revision, 9);
+
+        fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn state_view_skips_stale_runtime_runs_avoids_double_meta_reads_and_caches_routing_and_lifecycle()
+     {
+        use std::path::Path;
+        use std::time::SystemTime;
+
+        let home = temp_home("poll-cache");
+        let plane = ControlPlane::new(&home);
+        let runs_dir = home.join("control_plane/runs");
+        let runtime_dir = home.join("control_plane/runtime_runs");
+        let lifecycle_dir = home.join("control_plane/lifecycle_runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        fs::create_dir_all(runtime_dir.join("snap-1")).unwrap();
+        fs::create_dir_all(runtime_dir.join("stale-1")).unwrap();
+        fs::create_dir_all(runtime_dir.join("stale-2")).unwrap();
+        fs::create_dir_all(runtime_dir.join("fresh-1")).unwrap();
+        fs::create_dir_all(lifecycle_dir.join("life-1")).unwrap();
+
+        let now = Utc::now();
+        let old_sys = SystemTime::now() - std::time::Duration::from_secs(3600);
+        let age_path = |path: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old_sys)
+                .unwrap();
+        };
+        let age_dir = |path: &Path| {
+            fs::File::open(path).unwrap().set_modified(old_sys).unwrap();
+        };
+
+        fs::write(
+            runs_dir.join("snap-1.json"),
+            serde_json::to_vec(&json!({
+                "run_id": "snap-1",
+                "state": "completed",
+                "agent": "codex",
+                "skill": "implement",
+                "mode": "workflow",
+                "root": "/repo/a",
+                "updated_at": now.to_rfc3339(),
+                "started_at": now.to_rfc3339(),
+                "health": "final",
+                "source": "snapshot",
+                "exit_code": 0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            runtime_dir.join("snap-1/meta.json"),
+            serde_json::to_vec(&json!({
+                "run_id": "snap-1",
+                "status": "completed",
+                "exit_code": 0,
+                "completed_at": now.to_rfc3339(),
+                "agent": "codex",
+                "root": "/repo/a",
+                "provider_session_id": "sess-snap-1"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        age_path(&runtime_dir.join("snap-1/meta.json"));
+
+        for stale in ["stale-1", "stale-2"] {
+            let meta = runtime_dir.join(stale).join("meta.json");
+            fs::write(
+                &meta,
+                serde_json::to_vec(&json!({
+                    "run_id": stale,
+                    "status": "completed",
+                    "exit_code": 0,
+                    "completed_at": "2026-07-01T00:00:00Z",
+                    "agent": "claude",
+                    "root": "/repo/old",
+                    "provider_session_id": format!("sess-{stale}")
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            age_path(&meta);
+            age_dir(&runtime_dir.join(stale));
+        }
+
+        fs::write(
+            runtime_dir.join("fresh-1/meta.json"),
+            serde_json::to_vec(&json!({
+                "run_id": "fresh-1",
+                "status": "running",
+                "agent": "gemini",
+                "root": "/repo/fresh",
+                "updated_at": now.to_rfc3339(),
+                "provider_session_id": "sess-fresh-1"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        age_path(&runtime_dir.join("fresh-1/meta.json"));
+
+        let life_state = lifecycle_dir.join("life-1/state.json");
+        fs::write(
+            &life_state,
+            serde_json::to_vec(&json!({
+                "run_id": "life-1",
+                "workflow": "ship",
+                "status": "completed",
+                "updated_at": now.to_rfc3339(),
+                "stages": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        age_path(&life_state);
+
+        // 1. `read_state_view_without_routing` skips stale runtime dirs,
+        //    reads `snap-1/meta.json` once (not twice), and skips `load_run_routing`.
+        super::RUNTIME_META_READ_COUNT.with(|c| c.set(0));
+        super::RUN_ROUTING_PARSE_COUNT.with(|c| c.set(0));
+        super::LIFECYCLE_STATE_PARSE_COUNT.with(|c| c.set(0));
+        let view = plane.read_state_view_without_routing();
+        assert!(view.run_routing.is_empty());
+        assert!(view.recent_runs.iter().any(|r| r.run_id == "snap-1"));
+        assert!(view.recent_runs.iter().any(|r| r.run_id == "fresh-1"));
+        assert!(view.recent_runs.iter().any(|r| r.run_id == "life-1"));
+        assert!(!view.recent_runs.iter().any(|r| r.run_id == "stale-1"));
+        assert_eq!(
+            super::RUNTIME_META_READ_COUNT.with(std::cell::Cell::get),
+            2,
+            "only snap-1 (1x, no double read) and fresh-1 should read meta.json"
+        );
+        assert_eq!(super::RUN_ROUTING_PARSE_COUNT.with(std::cell::Cell::get), 0);
+        assert_eq!(
+            super::LIFECYCLE_STATE_PARSE_COUNT.with(std::cell::Cell::get),
+            1
+        );
+
+        // 2. Second `read_state_view_without_routing` reuses cached `life-1/state.json`.
+        super::LIFECYCLE_STATE_PARSE_COUNT.with(|c| c.set(0));
+        let _ = plane.read_state_view_without_routing();
+        assert_eq!(
+            super::LIFECYCLE_STATE_PARSE_COUNT.with(std::cell::Cell::get),
+            0,
+            "unchanged aged lifecycle state.json must come from cache"
+        );
+
+        // 3. `load_run_routing` parses aged meta.json files once, then hits cache on repeat.
+        super::RUN_ROUTING_PARSE_COUNT.with(|c| c.set(0));
+        let routes1 = plane.load_run_routing();
+        assert_eq!(routes1.len(), 4);
+        assert_eq!(super::RUN_ROUTING_PARSE_COUNT.with(std::cell::Cell::get), 4);
+
+        super::RUN_ROUTING_PARSE_COUNT.with(|c| c.set(0));
+        let routes2 = plane.load_run_routing();
+        assert_eq!(routes2.len(), 4);
+        assert_eq!(
+            super::RUN_ROUTING_PARSE_COUNT.with(std::cell::Cell::get),
+            0,
+            "unchanged aged meta.json routing must not re-parse"
+        );
+
+        // 4. Modifying `stale-1/meta.json` and `life-1/state.json` invalidates immediately.
+        fs::write(
+            runtime_dir.join("stale-1/meta.json"),
+            serde_json::to_vec(&json!({
+                "run_id": "stale-1",
+                "status": "completed",
+                "agent": "claude",
+                "root": "/repo/updated",
+                "provider_session_id": "sess-stale-updated"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let routes3 = plane.load_run_routing();
+        assert_eq!(
+            routes3
+                .get("stale-1")
+                .map(|r| r.provider_session_id.as_str()),
+            Some("sess-stale-updated")
+        );
+
+        fs::write(
+            &life_state,
+            serde_json::to_vec(&json!({
+                "run_id": "life-1",
+                "workflow": "polarize",
+                "status": "completed",
+                "updated_at": now.to_rfc3339(),
+                "stages": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let life = plane.load_lifecycle_runs();
+        assert_eq!(life[0].workflow, "polarize");
 
         fs::remove_dir_all(home).ok();
     }
