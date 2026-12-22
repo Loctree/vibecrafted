@@ -11,12 +11,17 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import doctor as doctor_module
-from .agent_stream import ANSI_PATTERN, AgentStreamParser, resolve_default_model
+from .agent_stream import (
+    ANSI_PATTERN,
+    AgentStreamParser,
+    _clean_model,
+    resolve_default_model,
+)
 from .control_plane import (
     RunNotResolved,
     _report_denies_success,
@@ -553,6 +558,26 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="request fresh provider quota refresh before ranking",
     )
+    route_p.add_argument(
+        "--models",
+        action="store_true",
+        help="evaluate concrete agent:model[:effort] slots from telemetry instead of agent-only pools",
+    )
+    route_p.add_argument(
+        "--tier",
+        default="",
+        help="named fleet tier or selection to rank from telemetry (e.g. student, magister, doktor, profesor, x9, x12)",
+    )
+    route_p.add_argument(
+        "--config",
+        default="",
+        help="optional x9run TOML config path when --models or --tier is used",
+    )
+    route_p.add_argument(
+        "--repo",
+        default="",
+        help="optional repository root for historical W2 cherry-pick survival scoring",
+    )
     route_p.add_argument("--json", action="store_true")
     drain_p = sub.add_parser(
         "drain",
@@ -568,6 +593,32 @@ def _build_parser() -> argparse.ArgumentParser:
     config_sub.add_parser(
         "install",
         help="retired: repair the verified Runtime Pack with make install",
+    )
+    config_onboard = config_sub.add_parser(
+        "onboard",
+        help="first-run user preferences wizard (TUI or local HTTP)",
+    )
+    config_onboard.add_argument(
+        "--http",
+        action="store_true",
+        help="open a loopback HTTP wizard instead of the TTY flow",
+    )
+    config_onboard.add_argument(
+        "--force",
+        action="store_true",
+        help="accepted for compatibility; explicit onboarding always opens the editor",
+    )
+    config_onboard.add_argument(
+        "--no-open",
+        action="store_true",
+        help="with --http, start the server without opening a browser",
+    )
+    config_onboard.add_argument("--host", default="127.0.0.1")
+    config_onboard.add_argument("--port", type=int, default=0)
+    config_onboard.add_argument(
+        "--json",
+        action="store_true",
+        help="print read-only onboarding discovery/preferences JSON",
     )
     config_zshrc = config_sub.add_parser(
         "ensure-zshrc",
@@ -768,6 +819,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     message.add_argument("--file", default="", help="UTF-8 message body file")
     message.add_argument(
+        "--text", default="", help="UTF-8 inline message body (alternative to --file)"
+    )
+    message.add_argument(
+        "--resolve-run",
+        action="store_true",
+        help="resolve the selected run and show its coaching commands (JSON)",
+    )
+    message.add_argument(
         "--receive",
         action="store_true",
         help="recipient checkpoint: read unacknowledged inbox and queue messages; inspect attached receipts by id",
@@ -921,7 +980,9 @@ def _read_transcript_lines(path: str) -> tuple[list[str] | None, str]:
     return lines, ""
 
 
-def _render_agent_lines(lines: list[str], agent: str) -> tuple[list[str], bool]:
+def _render_agent_lines(
+    lines: list[str], agent: str, *, default_model: str = ""
+) -> tuple[list[str], bool]:
     """Render raw transcript lines through the agent's stream parser.
 
     Returns the rendered lines (coalesced, ANSI-stripped, clipped, blanks
@@ -929,7 +990,8 @@ def _render_agent_lines(lines: list[str], agent: str) -> tuple[list[str], bool]:
     "plain text, pass it through raw" apart from "JSON with no renderable
     events".
     """
-    parser = AgentStreamParser(agent, default_model=resolve_default_model(agent))
+    resolved_model = _clean_model(default_model) or resolve_default_model(agent)
+    parser = AgentStreamParser(agent, default_model=resolved_model)
     chunks: list[str] = []
     saw_json = False
     for line in lines:
@@ -954,7 +1016,7 @@ def _render_agent_lines(lines: list[str], agent: str) -> tuple[list[str], bool]:
 
 
 def _tail_lines(
-    path: str, *, agent: str = "", max_lines: int = 40
+    path: str, *, agent: str = "", max_lines: int = 40, default_model: str = ""
 ) -> tuple[list[str], str]:
     """Return the last ``max_lines`` of a transcript, rendered through the agent's
     stream parser when ``agent`` is given. Second element is an error code
@@ -964,7 +1026,9 @@ def _tail_lines(
         return [], error
     if not agent:
         return [_clip_line(line) for line in lines[-max_lines:]], ""
-    rendered, saw_json = _render_agent_lines(lines[-RAW_TAIL_LINES:], agent)
+    rendered, saw_json = _render_agent_lines(
+        lines[-RAW_TAIL_LINES:], agent, default_model=default_model
+    )
     if rendered:
         return rendered[-max_lines:], ""
     if saw_json:
@@ -973,7 +1037,7 @@ def _tail_lines(
 
 
 def _head_lines(
-    path: str, *, agent: str = "", max_lines: int = 40
+    path: str, *, agent: str = "", max_lines: int = 40, default_model: str = ""
 ) -> tuple[list[str], str]:
     """Return the first ``max_lines`` of a transcript — the ``_tail_lines``
     mirror. The agent-aware path renders a bounded raw head window (first
@@ -985,7 +1049,9 @@ def _head_lines(
         return [], error
     if not agent:
         return [_clip_line(line) for line in lines[:max_lines]], ""
-    rendered, saw_json = _render_agent_lines(lines[:RAW_TAIL_LINES], agent)
+    rendered, saw_json = _render_agent_lines(
+        lines[:RAW_TAIL_LINES], agent, default_model=default_model
+    )
     if rendered:
         return rendered[:max_lines], ""
     if saw_json:
@@ -1569,6 +1635,39 @@ def _print_run_telemetry(telemetry: dict[str, Any]) -> None:
     print(f"provider_session_id: {session_text}")
 
 
+def _run_model_effective(run: Mapping[str, Any]) -> str:
+    """Return the run's recorded non-empty ``model_effective``, if any.
+
+    Prefer the run record (direct or under ``extra``), then its on-disk
+    ``meta.json`` via ``resolve_run`` so routed/overridden runs never report
+    the ambient ``provider_config_model`` instead.
+    """
+    direct = _clean_model(run.get("model_effective"))
+    if direct:
+        return direct
+    extra = run.get("extra")
+    if isinstance(extra, Mapping):
+        nested = _clean_model(extra.get("model_effective"))
+        if nested:
+            return nested
+    run_id = str(run.get("run_id") or "").strip()
+    if run_id:
+        try:
+            resolved = resolve_run(run_id)
+        except (RunNotResolved, OSError, ValueError):
+            resolved = None
+        if resolved is not None and resolved.meta is not None:
+            try:
+                loaded = json.loads(resolved.meta.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = {}
+            if isinstance(loaded, Mapping):
+                from_meta = _clean_model(loaded.get("model_effective"))
+                if from_meta:
+                    return from_meta
+    return ""
+
+
 def _print_run_status(
     run: dict[str, Any],
     *,
@@ -1577,9 +1676,12 @@ def _print_run_status(
 ) -> None:
     """Print the standard multi-line run status block, optionally with transcript tail."""
     state = str(run.get("state") or "")
+    model_effective = _run_model_effective(run)
     print(f"run_id:     {run.get('run_id') or ''}")
     print(f"state:      {state}")
     print(f"agent:      {run.get('agent') or ''}")
+    if model_effective:
+        print(f"model:      {model_effective}")
     print(f"skill:      {run.get('skill') or ''}")
     print(f"root:       {run.get('root') or ''}")
     print(f"liveness:   {run.get('liveness') or ''}")
@@ -1594,7 +1696,11 @@ def _print_run_status(
         _print_run_telemetry(telemetry)
     if not include_tail:
         return
-    tail, tail_error = _tail_lines(transcript, agent=str(run.get("agent") or ""))
+    tail, tail_error = _tail_lines(
+        transcript,
+        agent=str(run.get("agent") or ""),
+        default_model=model_effective,
+    )
     if tail:
         print("transcript_tail:")
         for line in tail:
@@ -1651,9 +1757,12 @@ def _observe_watch(
     run = dict(observation.get("run") or {})
     transcript = str(run.get("latest_transcript") or run.get("transcript") or "")
     terminal = bool(observation.get("terminal")) or _run_terminal(run)
+    model_effective = _run_model_effective(run)
     parser: AgentStreamParser | None = None
     if agent:
-        parser = AgentStreamParser(agent, default_model=resolve_default_model(agent))
+        parser = AgentStreamParser(
+            agent, default_model=model_effective or resolve_default_model(agent)
+        )
     position = 0
     carry = ""
     saw_json = False
@@ -1707,7 +1816,10 @@ def _observe_watch(
             # fresh _tail_lines render, so no partial parser state is needed.
             backlog_done = True
             backlog, _error = _tail_lines(
-                transcript, agent=agent, max_lines=OBSERVE_WATCH_BACKLOG_LINES
+                transcript,
+                agent=agent,
+                max_lines=OBSERVE_WATCH_BACKLOG_LINES,
+                default_model=model_effective,
             )
             for line in backlog:
                 emit(line)
@@ -1783,6 +1895,7 @@ def _observe_watch(
                 continue
             fresh = _apply_live_liveness(fresh)
             run = dict(fresh or run)
+            model_effective = _run_model_effective(run) or model_effective
             terminal = _run_terminal(run)
             latest = str(run.get("latest_transcript") or run.get("transcript") or "")
             if latest and latest != transcript:
@@ -1794,7 +1907,10 @@ def _observe_watch(
                 saw_json = False
                 backlog_done = False
                 parser = (
-                    AgentStreamParser(agent, default_model=resolve_default_model(agent))
+                    AgentStreamParser(
+                        agent,
+                        default_model=model_effective or resolve_default_model(agent),
+                    )
                     if agent
                     else None
                 )
@@ -2057,27 +2173,19 @@ def _agent_resume(agent: str, argv: Sequence[str]) -> int:
                 except OSError as exc:
                     print(f"error: cannot read --file: {exc}", file=sys.stderr)
                     return 2
-            prev_ticket = os.environ.get("X9BUS_LAUNCH_TICKET")
-            if bus_ticket:
-                os.environ["X9BUS_LAUNCH_TICKET"] = bus_ticket
-            try:
-                resume_result = manual_resume_session(
-                    agent,
-                    session,
-                    args.source_dir or package_root(),
-                    prompt=prompt,
-                    root=resume_root or str(Path.cwd()),
-                    model=args.model,
-                    source_text=prompt,
-                    permissions=args.permissions,
-                    sandbox=args.sandbox or None,
-                )
-            finally:
-                if bus_ticket:
-                    if prev_ticket is None:
-                        os.environ.pop("X9BUS_LAUNCH_TICKET", None)
-                    else:
-                        os.environ["X9BUS_LAUNCH_TICKET"] = prev_ticket
+            extra_env = {"X9BUS_LAUNCH_TICKET": bus_ticket} if bus_ticket else None
+            resume_result = manual_resume_session(
+                agent,
+                session,
+                args.source_dir or package_root(),
+                prompt=prompt,
+                root=resume_root or str(Path.cwd()),
+                model=args.model,
+                source_text=prompt,
+                env=extra_env,
+                permissions=args.permissions,
+                sandbox=args.sandbox or None,
+            )
             if args.json:
                 print(json.dumps(resume_result, ensure_ascii=False, indent=2))
             else:
@@ -2138,29 +2246,21 @@ def _agent_resume(agent: str, argv: Sequence[str]) -> int:
             print(f"error: cannot read --file: {exc}", file=sys.stderr)
             return 2
 
-    prev_ticket = os.environ.get("X9BUS_LAUNCH_TICKET")
-    if bus_ticket:
-        os.environ["X9BUS_LAUNCH_TICKET"] = bus_ticket
-    try:
-        result = operator_continue_run(
-            run_id,
-            source_dir=args.source_dir or package_root(),
-            prompt=prompt,
-            expected_agent=agent,
-            root=resume_root,
-            model=args.model,
-            plan_text=prompt if args.prompt_file else "",
-            source_path=str(Path(args.prompt_file).expanduser().resolve())
-            if args.prompt_file
-            else "",
-            base=args.base,
-        )
-    finally:
-        if bus_ticket:
-            if prev_ticket is None:
-                os.environ.pop("X9BUS_LAUNCH_TICKET", None)
-            else:
-                os.environ["X9BUS_LAUNCH_TICKET"] = prev_ticket
+    extra_env = {"X9BUS_LAUNCH_TICKET": bus_ticket} if bus_ticket else None
+    result = operator_continue_run(
+        run_id,
+        source_dir=args.source_dir or package_root(),
+        prompt=prompt,
+        expected_agent=agent,
+        root=resume_root,
+        model=args.model,
+        plan_text=prompt if args.prompt_file else "",
+        source_path=str(Path(args.prompt_file).expanduser().resolve())
+        if args.prompt_file
+        else "",
+        base=args.base,
+        env=extra_env,
+    )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     elif result.get("accepted"):
@@ -2255,10 +2355,21 @@ def _agent_observe(agent: str, argv: Sequence[str]) -> int:
         which = "tail" if args.tail is not None else "head"
         count = args.tail if args.tail is not None else args.head
         transcript = str(run.get("latest_transcript") or run.get("transcript") or "")
+        model_effective = _run_model_effective(run)
         if which == "tail":
-            lines, window_error = _tail_lines(transcript, agent=agent, max_lines=count)
+            lines, window_error = _tail_lines(
+                transcript,
+                agent=agent,
+                max_lines=count,
+                default_model=model_effective,
+            )
         else:
-            lines, window_error = _head_lines(transcript, agent=agent, max_lines=count)
+            lines, window_error = _head_lines(
+                transcript,
+                agent=agent,
+                max_lines=count,
+                default_model=model_effective,
+            )
         if args.json:
             payload = dict(observation)
             payload["telemetry"] = telemetry
@@ -2584,7 +2695,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         render_workflow_help,
     )
 
-    if not raw_args or raw_args[0] in {"-h", "--help"}:
+    if not raw_args:
+        from .user_onboarding import maybe_first_interactive_config
+
+        auto = maybe_first_interactive_config()
+        if auto is not None:
+            return auto
+        print(render_root_help(help_version), end="")
+        return 0
+    if raw_args[0] in {"-h", "--help"}:
         print(render_root_help(help_version), end="")
         return 0
     if raw_args[0] == "help":
@@ -2783,9 +2902,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     if args.command == "config":
+        from .user_onboarding import (
+            config_onboard_usage,
+            dispatch_config_onboard,
+            maybe_first_interactive_config,
+        )
         from .vc_frame_delivery import ensure_zshrc
 
         action = getattr(args, "config_action", None)
+        if action == "onboard":
+            return dispatch_config_onboard(args)
         if action == "ensure-zshrc":
             result = ensure_zshrc(dry_run=bool(getattr(args, "dry_run", False)))
             print(f"ensure-zshrc: {result['action']} -> {result['path']}")
@@ -2799,7 +2925,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        print("usage: vibecrafted config ensure-zshrc [--dry-run]", file=sys.stderr)
+        auto = maybe_first_interactive_config()
+        if auto is not None:
+            return auto
+        print(config_onboard_usage(), file=sys.stderr)
         return 2
     if args.command == "receipt":
         from .runtime_receipt import receipt_main
@@ -3099,6 +3228,85 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         return 0
     if args.command == "route":
+        if getattr(args, "models", False) or getattr(args, "tier", ""):
+            from .routing import evaluate_model_routing
+
+            model_decision = evaluate_model_routing(
+                tier=args.tier or None,
+                config_path=args.config or None,
+                repo=args.repo or None,
+                refresh=bool(args.refresh),
+            )
+            if args.json:
+                print(json.dumps(model_decision, ensure_ascii=False, indent=2))
+            else:
+                sel = model_decision.get("selection") or "default"
+                rec_sel = model_decision.get("recommended_selection") or "none"
+                print(f"selection: {sel}")
+                print(f"recommended_selection: {rec_sel}")
+                tokscale = model_decision.get("tokscale")
+                if isinstance(tokscale, dict):
+                    totals = (
+                        tokscale.get("totals")
+                        if isinstance(tokscale.get("totals"), dict)
+                        else {}
+                    )
+                    models = (
+                        tokscale.get("models")
+                        if isinstance(tokscale.get("models"), list)
+                        else []
+                    )
+                    print(
+                        f"tokscale: status={tokscale.get('status')} "
+                        f"reason={tokscale.get('reason')} "
+                        f"source={tokscale.get('source')} "
+                        f"models={len(models)} "
+                        f"pricing={totals.get('pricing') or 'unknown'}"
+                    )
+                    for diag in tokscale.get("diagnostics") or []:
+                        print(f"tokscale diagnostic: {diag}")
+                    for ts_row in models:
+                        if not isinstance(ts_row, dict):
+                            continue
+                        slot = (
+                            f"{ts_row.get('agent') or ts_row.get('client')}:"
+                            f"{ts_row.get('model')}"
+                        )
+                        extra = ""
+                        if (
+                            ts_row.get("pricing") == "known"
+                            and ts_row.get("cost") is not None
+                        ):
+                            extra = f" cost={ts_row.get('cost')}"
+                        print(
+                            f"  tokscale  {slot:<32} in={ts_row.get('input')} "
+                            f"out={ts_row.get('output')} "
+                            f"cache={ts_row.get('cache_read')} "
+                            f"pricing={ts_row.get('pricing')}{extra}"
+                        )
+                if model_decision.get("blocked_slots"):
+                    print(
+                        "blocked_slots: " + ", ".join(model_decision["blocked_slots"])
+                    )
+                if model_decision.get("demoted_slots"):
+                    print(
+                        "demoted_slots: " + ", ".join(model_decision["demoted_slots"])
+                    )
+                for item in model_decision.get("slots") or []:
+                    rem = (
+                        f"{item['remaining_ratio'] * 100:.0f}% left"
+                        if item.get("remaining_ratio") is not None
+                        else "unmeasured"
+                    )
+                    reasons = "; ".join(item.get("reasons") or []) or item.get(
+                        "telemetry_state", "unverified"
+                    )
+                    print(
+                        f"  {item['slot']:<38} status={item['status']:<8} "
+                        f"score={item['score']:>3} {rem:<12} {reasons}"
+                    )
+            return 0 if not model_decision.get("blocked_slots") else 1
+
         from .routing import evaluate_fleet_routing
 
         candidates = [
@@ -3170,8 +3378,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             inspect_message,
             mark_context_injected,
             receive_messages,
+            resolve_message_run_info,
             send_message,
         )
+
+        inline = bool(args.text) or "--text" in raw_args or "--text=" in raw_args
+        if inline or args.resolve_run:
+            actions = [
+                flag
+                for flag, selected in (
+                    ("--text", inline),
+                    ("--resolve-run", args.resolve_run),
+                    ("--file", args.file),
+                    ("--receive", args.receive),
+                    ("--ack", args.ack),
+                    ("--inspect", args.inspect),
+                    ("--mark-context-injected", args.mark_context_injected),
+                )
+                if selected
+            ]
+            if len(actions) > 1:
+                print(
+                    f"error: conflicting message actions: {', '.join(actions)}",
+                    file=sys.stderr,
+                )
+                return 2
 
         guest_bridge = guest_bridge_selected(args.run_id or "")
         if args.connect_container:
@@ -3182,6 +3413,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     (
                         args.session,
                         args.file,
+                        inline,
+                        args.resolve_run,
                         args.receive,
                         args.ack,
                         args.inspect,
@@ -3218,6 +3451,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if guest_bridge and not (args.receive or args.ack or args.inspect):
             print("error: bridge_action_unsupported", file=sys.stderr)
             return 2
+
+        if args.resolve_run:
+            try:
+                result = resolve_message_run_info(
+                    run_id=args.run_id, session=args.session
+                )
+            except MessageControlError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
 
         if args.inspect:
             try:
@@ -3282,20 +3526,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
-        if (args.run_id or args.session) and args.file:
-            try:
-                raw = Path(args.file).expanduser().read_bytes()
-            except OSError as exc:
-                print(
-                    f"error: message_file_unreadable:{type(exc).__name__}",
-                    file=sys.stderr,
-                )
-                return 2
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                print("error: message_file_not_utf8", file=sys.stderr)
-                return 2
+        if (args.run_id or args.session) and (args.file or inline):
+            text = args.text
+            if args.file:
+                try:
+                    text = Path(args.file).expanduser().read_bytes().decode("utf-8")
+                except OSError as exc:
+                    print(
+                        f"error: message_file_unreadable:{type(exc).__name__}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                except UnicodeDecodeError:
+                    print("error: message_file_not_utf8", file=sys.stderr)
+                    return 2
             try:
                 result = send_message(
                     run_id=args.run_id,
@@ -3341,7 +3585,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else 1
             )
         print(
-            "usage: vibecrafted message (--run-id ID | --session ID) --file FILE | --receive | --ack MESSAGE_ID | --inspect MESSAGE_ID | --mark-context-injected MESSAGE_ID --nonce NONCE",
+            "usage: vibecrafted message (--run-id ID | --session ID) "
+            "(--file FILE | --text TEXT | --resolve-run | --receive | --ack MESSAGE_ID)\n"
+            "       vibecrafted message --inspect MESSAGE_ID\n"
+            "       vibecrafted message --mark-context-injected MESSAGE_ID --nonce NONCE",
             file=sys.stderr,
         )
         return 2
@@ -3388,31 +3635,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             bus_ticket = _validate_bus_ticket(getattr(args, "bus_ticket", ""))
         except ValueError as exc:
             parser.error(str(exc))
-        prev_ticket = os.environ.get("X9BUS_LAUNCH_TICKET")
-        if bus_ticket:
-            os.environ["X9BUS_LAUNCH_TICKET"] = bus_ticket
-        try:
-            resume_result = manual_resume_session(
-                args.agent,
-                selection["agent_session_id"],
-                args.source_dir or package_root(),
-                prompt=prompt,
-                root=resume_root,
-                model=args.model,
-                source_text=prompt,
-                launch_meta={"session_selection": selection},
-                source_path=str(Path(args.prompt_file).expanduser().resolve())
-                if args.prompt_file
-                else "",
-                permissions=args.permissions,
-                sandbox=args.sandbox or None,
-            )
-        finally:
-            if bus_ticket:
-                if prev_ticket is None:
-                    os.environ.pop("X9BUS_LAUNCH_TICKET", None)
-                else:
-                    os.environ["X9BUS_LAUNCH_TICKET"] = prev_ticket
+        extra_env = {"X9BUS_LAUNCH_TICKET": bus_ticket} if bus_ticket else None
+        resume_result = manual_resume_session(
+            args.agent,
+            selection["agent_session_id"],
+            args.source_dir or package_root(),
+            prompt=prompt,
+            root=resume_root,
+            model=args.model,
+            source_text=prompt,
+            launch_meta={"session_selection": selection},
+            source_path=str(Path(args.prompt_file).expanduser().resolve())
+            if args.prompt_file
+            else "",
+            env=extra_env,
+            permissions=args.permissions,
+            sandbox=args.sandbox or None,
+        )
         if args.json:
             print(json.dumps(resume_result, ensure_ascii=False, indent=2))
         else:
@@ -3421,6 +3660,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "fork-session":
         from .workflow import manual_fork_session
 
+        try:
+            bus_ticket = _validate_bus_ticket(getattr(args, "bus_ticket", ""))
+        except ValueError as exc:
+            parser.error(str(exc))
+        extra_env = {"X9BUS_LAUNCH_TICKET": bus_ticket} if bus_ticket else None
         try:
             prompt = (
                 Path(args.file).expanduser().read_bytes().decode("utf-8")
@@ -3441,6 +3685,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parent_run_id=args.parent_run_id,
                 permissions=args.permissions,
                 session_selection=args.session_selection,
+                env=extra_env,
             )
         except (ValueError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)

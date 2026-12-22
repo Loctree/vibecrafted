@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -926,3 +927,153 @@ def test_cli_gemini_file_send_writes_inbox_receipt(
     saved = json.loads(receipt.read_text(encoding="utf-8"))
     assert saved["text"] == "gemini inbox note\n"
     assert saved["delivery_state"] == "inbox_pending"
+
+
+def test_cli_headless_coaching_round_trip(monkeypatch, tmp_path: Path, capsys) -> None:
+    from vibecrafted_core import cli
+
+    home = tmp_path / "home"
+    _run(home, "coach-run", agent="claude", session="native-coach")
+    meta = home / "control_plane/runtime_runs/coach-run/meta.json"
+    payload = json.loads(meta.read_text(encoding="utf-8"))
+    payload.update(status="running", root=str(tmp_path))
+    meta.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    by_run = ["--run-id", "coach-run"]
+    by_session = ["--session", "native-coach"]
+
+    def invoke(*args):
+        assert cli.main(["message", *args]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    info = {
+        "run_id": "coach-run",
+        "agent": "claude",
+        "status": "running",
+        "active": True,
+        "provider_session_id": "native-coach",
+        "runtime_session_id": "runtime-1",
+        "root": str(tmp_path),
+        "pending_count": 0,
+        "send_command": "vibecrafted message --run-id coach-run --text '<hint>'",
+        "receive_command": "vibecrafted message --run-id coach-run --receive",
+    }
+    assert invoke(*by_session, "--resolve-run") == info
+    receipt = invoke(*by_run, "--text", "use loct slice", "--json")
+    assert receipt["delivery_state"] == "inbox_pending"
+    second = invoke(*by_session, "--text", "sprawdź zależności", "--json")
+    assert invoke(*by_run, "--resolve-run") == {**info, "pending_count": 2}
+    inbox = {row["message_id"]: row for row in invoke(*by_run, "--receive")}
+    assert inbox[receipt["message_id"]]["text"] == "use loct slice"
+    assert inbox[second["message_id"]]["text"] == "sprawdź zależności"
+    marked = invoke(
+        "--mark-context-injected", receipt["message_id"], "--nonce", "coaching-nonce"
+    )
+    assert marked["delivery_state"] == "context_injected"
+    assert marked["context_injected_nonce"] == "coaching-nonce"
+    assert invoke(*by_session, "--resolve-run") == {**info, "pending_count": 1}
+    for item in (receipt, second):
+        assert (
+            invoke(*by_run, "--ack", item["message_id"])["delivery_state"]
+            == "agent_acknowledged"
+        )
+    assert invoke(*by_session, "--resolve-run") == info
+    payload["status"] = "completed"
+    meta.write_text(json.dumps(payload), encoding="utf-8")
+    assert invoke(*by_run, "--resolve-run") == {
+        **info,
+        "status": "completed",
+        "active": False,
+    }
+
+
+@pytest.mark.parametrize("new_action", [["--text", "coaching"], ["--resolve-run"]])
+@pytest.mark.parametrize(
+    "other_action",
+    [
+        ["--file", "unused"],
+        ["--receive"],
+        ["--ack", "msg-1"],
+        ["--inspect", "msg-1"],
+        ["--mark-context-injected", "msg-1", "--nonce", "nonce-1"],
+    ],
+)
+def test_cli_coaching_actions_reject_conflicts(new_action, other_action, capsys):
+    from vibecrafted_core import cli
+
+    assert cli.main(["message", "--run-id", "run-1", *new_action, *other_action]) == 2
+    assert "conflict" in capsys.readouterr().err
+
+
+def test_cli_resolve_run_requires_selector_and_rejects_text(capsys):
+    from vibecrafted_core import cli
+
+    assert cli.main(["message", "--resolve-run"]) == 2
+    assert "run_id_or_session_required" in capsys.readouterr().err
+    assert (
+        cli.main(["message", "--run-id", "run-1", "--resolve-run", "--text", "hint"])
+        == 2
+    )
+    assert "conflict" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("action", [["--text", "coaching"], ["--resolve-run"]])
+def test_cli_coaching_actions_keep_guest_rejection(action, capsys, monkeypatch):
+    from vibecrafted_core import cli
+
+    monkeypatch.setenv("VIBECRAFTED_MESSAGE_BRIDGE_REQUIRED", "1")
+    assert cli.main(["message", "--run-id", "run-1", *action]) == 2
+    assert "bridge_action_unsupported" in capsys.readouterr().err
+
+
+def test_resolve_run_falls_back_to_provider_session_id_when_agent_session_id_empty(
+    monkeypatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    _run(home, "init-claude-1", agent="claude", session="")
+    meta_path = home / "control_plane/runtime_runs/init-claude-1/meta.json"
+    payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    payload["agent_session_id"] = ""
+    payload["provider_session_id"] = "claude-native-uuid-42"
+    payload["status"] = "active"
+    meta_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+
+    by_run = message_control.resolve_message_run_info(run_id="init-claude-1")
+    assert by_run["run_id"] == "init-claude-1"
+    assert by_run["provider_session_id"] == "claude-native-uuid-42"
+    assert by_run["active"] is True
+
+    by_session = message_control.resolve_message_run_info(
+        session="claude-native-uuid-42"
+    )
+    assert by_session == by_run
+
+
+def test_resolve_run_infers_active_from_live_headless_worker_pid(
+    monkeypatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    _run(home, "impl-headless-1", agent="codex", session="codex-native-1")
+    meta_path = home / "control_plane/runtime_runs/impl-headless-1/meta.json"
+    payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    payload.pop("status", None)
+    payload["runtime"] = "headless"
+    payload["worker_pid"] = os.getpid()
+    meta_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+
+    live = message_control.resolve_message_run_info(run_id="impl-headless-1")
+    assert live["status"] == "active"
+    assert live["active"] is True
+
+    monkeypatch.setattr(message_control, "_pid_is_alive", lambda _pid: False)
+    orphaned = message_control.resolve_message_run_info(run_id="impl-headless-1")
+    assert orphaned["status"] == ""
+    assert orphaned["active"] is False
+
+    monkeypatch.setattr(message_control, "_pid_is_alive", lambda _pid: True)
+    payload["exit_code"] = 0
+    meta_path.write_text(json.dumps(payload), encoding="utf-8")
+    finished = message_control.resolve_message_run_info(run_id="impl-headless-1")
+    assert finished["active"] is False

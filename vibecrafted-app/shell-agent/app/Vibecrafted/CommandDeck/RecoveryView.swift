@@ -7,12 +7,15 @@ struct CommandDeckProblem: Equatable, Sendable {
   var title: LocalizedStringResource
   var summary: LocalizedStringResource
   var receipt: String?
+  /// Set when the installed runtime is only older than this App.
+  var upgrade: CommandDeckUpgrade?
 }
 
 struct RecoveryView: View {
   let phase: CommandDeckPhase
   let problem: CommandDeckProblem?
   let availableActions: Set<CommandDeckChromeAction>
+  var runtimeWork: CommandDeckRuntimeWork?
   var actions: (any CommandDeckActionHandling)?
 
   @Environment(\.commandDeckTheme) private var theme
@@ -24,11 +27,17 @@ struct RecoveryView: View {
     VStack(alignment: .leading, spacing: 16) {
       RecoveryIdentity(phase: phase, differentiateWithoutColor: differentiateWithoutColor)
       RecoveryCopy(phase: phase, problem: problem, locale: locale)
-      RecoveryActionRow(
-        availableActions: availableActions,
-        actions: actions,
-        focusedControl: $focusedControl
-      )
+      // A repair withdraws the verbs. Say what is running in their place, so
+      // the card is never a dead end.
+      if let runtimeWork {
+        RecoveryWorkRow(work: runtimeWork)
+      } else {
+        RecoveryActionRow(
+          availableActions: availableActions,
+          actions: actions,
+          focusedControl: $focusedControl
+        )
+      }
     }
     .padding(CommandDeckMetrics.overlayPadding)
     .frame(maxWidth: CommandDeckMetrics.overlayMaxWidth, alignment: .leading)
@@ -106,6 +115,25 @@ private struct RecoveryCopy: View {
     phase == .blocked
       ? "Set the server up again from the installed copy. Closing this window does not stop it."
       : "The server is still starting. Try again in a moment."
+  }
+}
+
+private struct RecoveryWorkRow: View {
+  let work: CommandDeckRuntimeWork
+
+  @Environment(\.commandDeckTheme) private var theme
+
+  var body: some View {
+    HStack(spacing: CommandDeckMetrics.chromeSpacing) {
+      ProgressView()
+        .controlSize(.small)
+        .tint(theme.palette.amber)
+        .accessibilityHidden(true)
+      Text(work == .installing ? "Setting the server up again…" : "Checking the installed runtime…")
+        .font(.body)
+        .foregroundStyle(theme.palette.ink)
+    }
+    .accessibilityElement(children: .combine)
   }
 }
 

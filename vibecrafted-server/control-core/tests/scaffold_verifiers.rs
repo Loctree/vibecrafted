@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 
 use control_core::{
     SCAFFOLD_MANIFEST_SCHEMA_JSON, doctor_plan_root, doctor_plan_root_in_repo,
@@ -11,14 +10,12 @@ use control_core::{
 };
 use serde_json::json;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 fn temp_home(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "control-core-verifiers-{name}-{}-{nanos}",
         std::process::id()
     ));
@@ -59,7 +56,7 @@ fn frontmatter(role: &str, plan_id: &str) -> String {
 
 fn driver_body(plan_id: &str) -> String {
     format!(
-        "{}# DRIVER\n\n## 1. Pełne ścieżki\n\n| Rzecz | Ścieżka |\n|---|---|\n| Root | /Users/vetcoder/.vibecrafted/artifacts/vetcoders/vibecrafted/2026_0819/plans/{plan_id}/ |\n\n## 2. Graf zależności — why\n\n| Krawędź | Why |\n|---|---|\n| A → B | why shared domain |\n\n## 3. Gotowe komendy\n\n```bash\nvibecrafted implement claude --file /Users/vetcoder/.vibecrafted/artifacts/vetcoders/vibecrafted/2026_0819/plans/{plan_id}/briefs/W1-01_cut.md\n```\n\n## 4. Reguła `[ ]→[x]`\n\n`[ ]` todo · `[~]` running · `[?]` done-unverified · `[!]` blocked · `[x]` verifier-green\n**Only a delivery-verifier flips `[~]→[x]`.**\n\n## 5. Snapshot\n\nW1-01 [ ]\ndou-index = 0/1 = 0.00\n\n## 6. Odbiór (matryca wyników)\n\n| cut | commit | dowód (Operator) | Worker | Operator | Founder |\n|---|---|---|---|---|---|\n| W1-01 | — | — | [ ] | [ ] | [ ] |\n\nZatwierdzono przez: Worker [ ] Operator [ ] Founder [ ]\n",
+        "{}# DRIVER\n\n## 1. Pełne ścieżki\n\n| Rzecz | Ścieżka |\n|---|---|\n| Root | /Users/tester/.vibecrafted/artifacts/vetcoders/vibecrafted/2026_0819/plans/{plan_id}/ |\n\n## 2. Graf zależności — why\n\n| Krawędź | Why |\n|---|---|\n| A → B | why shared domain |\n\n## 3. Gotowe komendy\n\n```bash\nvibecrafted implement claude --file /Users/tester/.vibecrafted/artifacts/vetcoders/vibecrafted/2026_0819/plans/{plan_id}/briefs/W1-01_cut.md\n```\n\n## 4. Reguła `[ ]→[x]`\n\n`[ ]` todo · `[~]` running · `[?]` done-unverified · `[!]` blocked · `[x]` verifier-green\n**Only a delivery-verifier flips `[~]→[x]`.**\n\n## 5. Snapshot\n\nW1-01 [ ]\ndou-index = 0/1 = 0.00\n\n## 6. Odbiór (matryca wyników)\n\n| cut | commit | dowód (Operator) | Worker | Operator | Founder |\n|---|---|---|---|---|---|\n| W1-01 | — | — | [ ] | [ ] | [ ] |\n\nZatwierdzono przez: Worker [ ] Operator [ ] Founder [ ]\n",
         frontmatter("driver", plan_id)
     )
 }
@@ -92,8 +89,7 @@ fn write_plan(home: &Path, plan_id: &str, gates: &str) -> PathBuf {
     root
 }
 
-fn doctor_locked(root: &Path) -> control_core::ScaffoldDoctorReport {
-    let _guard = ENV_LOCK.lock().expect("env lock");
+fn run_doctor(root: &Path) -> control_core::ScaffoldDoctorReport {
     doctor_plan_root(root).expect("doctor_plan_root")
 }
 
@@ -194,7 +190,7 @@ fn doctor_executes_probe_that_prints_today_and_an_exit_code() {
         "plan-today",
         "```bash\npython3 -c 'print(\"today: 74\")'\n```",
     );
-    let report = doctor_locked(&root);
+    let report = run_doctor(&root);
     assert!(
         report.valid,
         "expected PASS with executed today probe, errors={:?}",
@@ -211,7 +207,7 @@ fn doctor_refuses_brief_whose_gate_is_only_the_word_verifier() {
         "plan-blind",
         "Run the delivery-verifier. It must stay green.",
     );
-    let report = doctor_locked(&root);
+    let report = run_doctor(&root);
     assert!(!report.valid);
     assert!(
         codes(&report).contains(&"verifier_missing"),
@@ -229,7 +225,7 @@ fn doctor_refuses_silent_command_with_no_today_value() {
         "plan-silent",
         "```bash\npython3 -c 'raise SystemExit(0)'\n```",
     );
-    let report = doctor_locked(&root);
+    let report = run_doctor(&root);
     assert!(!report.valid);
     assert!(
         codes(&report).contains(&"verifier_no_today"),
@@ -248,7 +244,7 @@ fn doctor_refuses_unrunnable_command() {
         "plan-missing-bin",
         "```bash\n/no/such/scaffold-c5-probe --today\n```",
     );
-    let report = doctor_locked(&root);
+    let report = run_doctor(&root);
     assert!(!report.valid);
     assert!(
         codes(&report).contains(&"verifier_unrunnable"),
@@ -267,7 +263,7 @@ fn doctor_refuses_network_verifier_without_running_it() {
         "plan-curl",
         "```bash\ncurl https://example.invalid/health\n```",
     );
-    let report = doctor_locked(&root);
+    let report = run_doctor(&root);
     assert!(!report.valid);
     assert!(
         codes(&report).contains(&"verifier_unsafe"),
@@ -280,24 +276,15 @@ fn doctor_refuses_network_verifier_without_running_it() {
 
 #[test]
 fn doctor_refuses_when_the_probe_times_out() {
+    // Exercise the configured deadline without changing the environment of other tests.
+    // The probe must outlast even the maximum supported timeout (30 seconds).
     let home = temp_home("timeout");
     let root = write_plan(
         &home,
         "plan-timeout",
-        "```bash\npython3 -c 'import time; time.sleep(30); print(\"today: late\")'\n```",
+        "```bash\npython3 -c 'import time; time.sleep(60); print(\"today: late\")'\n```",
     );
-    let report = {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        // SAFETY: ENV_LOCK serializes environment mutation in this test binary.
-        unsafe {
-            std::env::set_var("SCAFFOLD_VERIFIER_TIMEOUT_MS", "200");
-        }
-        let report = doctor_plan_root(&root).expect("doctor_plan_root");
-        unsafe {
-            std::env::remove_var("SCAFFOLD_VERIFIER_TIMEOUT_MS");
-        }
-        report
-    };
+    let report = run_doctor(&root);
     assert!(!report.valid);
     assert!(
         codes(&report).contains(&"verifier_timeout"),
@@ -316,7 +303,7 @@ fn red_today_value_is_enough_nonzero_exit_is_not_a_doctor_failure() {
         "plan-red",
         "```bash\npython3 -c 'print(\"today: structural=1\"); raise SystemExit(1)'\n```",
     );
-    let report = doctor_locked(&root);
+    let report = run_doctor(&root);
     assert!(
         report.valid,
         "baseline RED with a printed today value must pass doctor, errors={:?}",

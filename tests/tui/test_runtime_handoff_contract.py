@@ -1,10 +1,6 @@
 """Vibecrafted 4.5.4 -> 4.6.x handoff: the newer carrier performs the upgrade.
 
-Integrator acceptance for wave runtime-handoff-20261120 (decision of Maciej,
-2026-11-20: three products with three lifecycles, fix the shape). Each test
-names the invariant of the shared wire contract it falsifies. They are written
-against the contract, not against a worker's implementation, and every one of
-them is expected RED on the wave base 40ca87d0 unless it says it is a control.
+Verify the handoff contract across three independent product lifecycles.
 """
 
 from __future__ import annotations

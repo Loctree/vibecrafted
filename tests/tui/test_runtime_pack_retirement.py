@@ -152,6 +152,25 @@ def test_ambiguous_provider_configuration_refuses_retirement(
     )
 
 
+@pytest.mark.parametrize("payload", [b"", b"{broken"])
+def test_runtime_metadata_uncertainty_defers_retirement_but_not_binary_update(
+    tmp_path, roots, capsys, quiet_census, payload
+):
+    old, _ = publish(tmp_path, roots, capsys, 0)
+    metadata = roots["crafted_home"] / "run/live-owner.json"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_bytes(payload)
+
+    _new, result = publish(tmp_path, roots, capsys, 1)
+
+    assert old.exists()
+    diagnostics = result["retirement"]["reference_diagnostics"]
+    diagnostic = next(item for item in diagnostics if item["path"] == str(metadata))
+    assert diagnostic["action"] == "cleanup deferred; metadata preserved"
+    assert diagnostic["parse_error"] in {"empty JSON metadata", "JSONDecodeError"}
+    assert metadata.read_bytes() == payload
+
+
 def _linux_census_process(tmp_path, roots, monkeypatch, *, uids, state="S"):
     """Public proc credentials plus actual private files; census itself runs real."""
     process = tmp_path / "proc/424242"
@@ -2049,3 +2068,141 @@ def test_owned_malformed_plist_remains_strict(roots, quiet_census):
         installer._runtime_retirement_references(
             roots, {"owned_files": {str(owned): "a" * 64}}
         )
+
+
+def test_retirement_skips_non_owner_artifacts_but_keeps_live_pin(
+    tmp_path, roots, capsys, quiet_census
+):
+    publish(tmp_path, roots, capsys, 0)
+    run = roots["crafted_home"] / "control_plane/runtime_runs/old"
+    private = run / "mcp-isolation/codex-home"
+    private.mkdir(parents=True)
+    (private / "auth.json").symlink_to(run / "never-read")
+    empty = run / "sanitation-resume-receipt.json"
+    empty.touch()
+    version = roots["runtime_home"] / "releases/9.9.9+current"
+    (run / "owner.json").write_text(
+        json.dumps({"status": "active", "root": str(version)})
+    )
+    diagnostics = []
+    references = installer._runtime_retirement_references(
+        roots, {}, diagnostics=diagnostics
+    )
+    assert ("active-owner:owner.json", str(version)) in references
+    assert any(d["path"] == str(empty) for d in diagnostics)
+    assert empty.read_bytes() == b""
+
+
+def test_run_results_array_does_not_pin_unreferenced_generations(
+    tmp_path, roots, capsys, quiet_census
+):
+    oldest, _ = publish(tmp_path, roots, capsys, 0)
+    run = roots["crafted_home"] / "control_plane/runtime_runs/init-fixture"
+    run.mkdir(parents=True)
+    artifact = run / "frame-0c1-results.json"
+    artifact.write_text('[{"status":"passed"}]')
+    rollback, _ = publish(tmp_path, roots, capsys, 1)
+    current, result = publish(tmp_path, roots, capsys, 2)
+
+    assert not oldest.exists()
+    assert rollback.is_dir() and current.is_dir()
+    assert result["retirement"]["status"] == "settled"
+    assert artifact.read_text() == '[{"status":"passed"}]'
+
+
+def test_interrupted_drift_tree_resumes_from_its_closed_inventory(
+    tmp_path, roots, capsys, quiet_census, monkeypatch
+):
+    publish(tmp_path, roots, capsys, 0)
+    target = roots["product_config"] / "custom-settings"
+    target.mkdir()
+    (target / "second").write_text("settings")
+    current = receipt(roots)
+    backups = []
+    for number in range(4):
+        (target / "first").write_text(str(number))
+        backups.append(
+            installer._backup_runtime_drift(
+                target, runtime_home=roots["runtime_home"], receipt=current
+            )
+        )
+    capsys.readouterr()
+    delete = installer._runtime_retirement_delete
+
+    def interrupt(path, proof):
+        assert path == backups[0]
+        (path / "first").unlink()
+        raise OSError("interrupted drift tree retirement")
+
+    monkeypatch.setattr(installer, "_runtime_retirement_delete", interrupt)
+    code, _ = retire(capsys)
+    assert code == 2
+    assert (backups[0] / "second").is_file()
+    assert str(backups[0]) in receipt(roots)["retirement_pending"]
+
+    monkeypatch.setattr(installer, "_runtime_retirement_delete", delete)
+    code, result = retire(capsys)
+    assert code == 0, result
+    assert not backups[0].exists()
+    assert receipt(roots)["drift_backup_history"][str(target)] == list(
+        map(str, backups[1:])
+    )
+
+
+def test_retirement_rejects_unknown_owner_alias_and_preserves_invalid_json(
+    tmp_path, roots, capsys, quiet_census
+):
+    generation, _ = publish(tmp_path, roots, capsys, 0)
+    run = roots["crafted_home"] / "control_plane/runtime_runs/old"
+    run.mkdir(parents=True)
+    owner = run / "owner.json"
+    owner.symlink_to(run / "unknown")
+    with pytest.raises(RuntimeError, match="aliased session"):
+        installer._runtime_retirement_references(roots, {})
+    owner.unlink()
+    owner.write_text("{")
+    diagnostics = []
+    references = installer._runtime_retirement_references(
+        roots, {}, diagnostics=diagnostics
+    )
+    assert ("uncertain-runtime-metadata", str(generation)) in references
+    issue = next(item for item in diagnostics if item["path"] == str(owner))
+    assert issue["parse_error"] == "JSONDecodeError"
+    assert issue["action"] == "cleanup deferred; metadata preserved"
+    assert owner.read_bytes() == b"{"
+
+
+@pytest.mark.parametrize("resuming", [False, True])
+def test_stale_copy_root_is_residual_before_expensive_retry(
+    tmp_path, roots, capsys, monkeypatch, quiet_census, resuming
+):
+    publish(tmp_path, roots, capsys, 0)
+    state = receipt(roots)
+    copy = roots["runtime_home"] / ".installer-backups/publication-moved"
+    copy.mkdir(parents=True)
+    (copy / "original").write_bytes(b"keep")
+    proof = installer._runtime_retirement_tree(copy)
+    proof["identity"][0] += 1
+    state.setdefault("retirement_copies", {})[str(copy)] = proof
+    if resuming:
+        state.setdefault("retirement_pending", {})[str(copy)] = dict(
+            proof, deleting=True
+        )
+    installer._checkpoint_runtime_install_receipt(roots["runtime_home"], state)
+    original = installer._runtime_retirement_delete
+
+    def reject_stale_attempt(path, evidence):
+        assert path != copy, "stale proof reached destructive pass"
+        original(path, evidence)
+
+    monkeypatch.setattr(installer, "_runtime_retirement_delete", reject_stale_attempt)
+    plan = installer._runtime_retirement_plan(roots, state)
+    entry = next(item for item in plan["copies"] if item["path"] == str(copy))
+    assert entry["action"] == "residual"
+    result = installer._finish_runtime_retirement(roots, state)
+    assert any(
+        item["path"] == str(copy) and "identity drift" in item["reason"]
+        for item in result["residuals"]
+    )
+    assert (copy / "original").read_bytes() == b"keep"
+    assert (str(copy) in receipt(roots)["retirement_pending"]) == resuming

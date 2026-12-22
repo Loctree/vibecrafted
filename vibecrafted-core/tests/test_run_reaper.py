@@ -53,21 +53,34 @@ def test_env_run_id_proves_ownership():
     assert plan.doomed[0].run_id == TERMINAL_RUN["run_id"]
 
 
-def test_worker_pgid_proves_ownership_without_env():
-    """The orphan case: parent is gone (ppid=1) and the env is unreadable."""
-    table = [entry(901, ppid=1, pgid=4242, command="/bin/sleep 99")]
+@pytest.mark.parametrize("recorded", ["worker_pgid", "worker_pid"])
+@pytest.mark.parametrize("pid", [4242, 4243])
+@pytest.mark.parametrize("current_run", [None, LIVE_RUN["run_id"]])
+def test_recycled_group_is_not_process_ownership(recorded, pid, current_run):
+    run = {"run_id": "old", "state": "completed", recorded: 4242}
+    table = [entry(pid, pgid=4242, command="editor")]
+    index = {pid: current_run} if current_run else {}
+    plan = run_reaper.plan_reap([run, LIVE_RUN], table, index, self_pid=1000, env={})
+    assert not plan.doomed
+    assert [c.pid for c in plan.unproven] == [pid]
+    assert not plan.unproven[0].proven
+
+
+def test_recheck_ownership_before_each_signal(monkeypatch):
     plan = run_reaper.plan_reap(
-        [TERMINAL_RUN], table, env_index={}, self_pid=1000, env={}
+        [TERMINAL_RUN], [entry(901)], {901: TERMINAL_RUN["run_id"]}, env={}
     )
-    assert [c.pid for c in plan.doomed] == [901]
-    assert plan.doomed[0].evidence == "worker_pgid"
-
-
-def test_worker_pid_also_registers_as_a_group():
-    run = {"run_id": "r-1", "state": "completed", "worker_pid": 7777}
-    table = [entry(902, pgid=7777)]
-    plan = run_reaper.plan_reap([run], table, env_index={}, self_pid=1000, env={})
-    assert [c.pid for c in plan.doomed] == [902]
+    sent = []
+    monkeypatch.setattr(
+        run_reaper, "_signal_pid", lambda p, sig: sent.append(sig) or "signalled"
+    )
+    monkeypatch.setattr(run_reaper, "build_env_index", dict)
+    run_reaper.execute_reap(plan, grace=0, alive_check=lambda _: True)
+    assert sent == []
+    observations = iter([{901: TERMINAL_RUN["run_id"]}, {901: LIVE_RUN["run_id"]}])
+    monkeypatch.setattr(run_reaper, "build_env_index", lambda: next(observations))
+    run_reaper.execute_reap(plan, grace=0, alive_check=lambda _: True)
+    assert sent == [signal.SIGTERM]
 
 
 # --------------------------------------------------------------------------
@@ -250,7 +263,7 @@ def test_escalation_stops_at_term_when_the_process_exits():
         should_run=True,
         doomed=(
             run_reaper.ReapCandidate(
-                pid=921, command="voc", run_id="r", evidence="worker_pgid"
+                pid=921, command="voc", run_id="r", evidence="env_run_id"
             ),
         ),
     )
@@ -397,7 +410,7 @@ def test_dry_run_never_signals(monkeypatch):
         env={},
         runs=[TERMINAL_RUN],
         table=[entry(940, pgid=4242)],
-        env_index={},
+        env_index={940: TERMINAL_RUN["run_id"]},
     )
     assert [c.pid for c in plan.doomed] == [940]
 
@@ -657,7 +670,7 @@ def test_reap_json_exposes_three_ownership_buckets():
             entry(7777, pgid=7777, command="voc survivor"),
             entry(8800, command="voc orphan"),
         ],
-        env_index={8800: LEGACY_MARKED["run_id"]},
+        env_index={8800: LEGACY_MARKED["run_id"], 7777: PROVABLE_TERMINAL["run_id"]},
         self_pid=1000,
         env={},
     )

@@ -2,12 +2,14 @@
   "meta": {
     "project": "Example Product",
     "title": "Example Product · Atlas Ekstrakcji V2",
-    "subtitle": "Stage 1.5 Founder Gate · przed wznowieniem Profesorów",
+    "subtitle": "Stage 1.5 Approval Gate · przed wznowieniem Profesorów",
     "hero_heading": "Jedna czysta mapa decyzji (2 bandy, 2 fale)",
     "hero_lead": "Zamiast ściany 100+ mikrowierszy — konkretne efekty produktowe, jawny kontrakt API, szczere stanowisko inżynierskie i atomowe cuty pod x9eval.",
     "baseline_ref": "target-repo@abcdef12",
     "donor_ref": "legacy-repo@98765432 (READ-ONLY)",
     "storage_key": "example_atlas_v2_state",
+    "operator": "Example Operator",
+    "author_family": "codex",
     "kpis": [
       { "value": "2 bandy", "label": "Fala A: Fundament · Fala B: Moduł flagowy" },
       { "value": "3 aliasy AI", "label": "soap · master · vision (/v1/responses)" },
@@ -62,12 +64,31 @@
   "decisions": [
     {
       "id": "D1",
-      "title": "Podział na 2 fale i budżet slotów",
-      "question": "Czy uruchamiamy Fundament w Fali A (x9) przed modułem flagowym w Fali B (x3)?",
-      "recommendation": "Tak — Fala B zależy od kontraktu routingu z Fali A; sekwencja 2 fal eliminuje konflikty interfejsów.",
+      "title": "Kolejność udostępniania funkcji",
+      "decision_class": "product",
+      "owner_impact": "Użytkownicy otrzymają notatki wcześniej, a na analizy poczekają do kolejnej wersji.",
+      "question": "Czy udostępnić notatki przed premierą modułu analitycznego?",
+      "recommendation": "Pierwsza wersja z notatkami pozwoli uwzględnić opinie użytkowników przed premierą analiz.",
       "options": [
-        "2 fale: Fala A (x9) -> Fala B (x3) (rekomendowane)",
-        "Obie fale naraz w x3"
+        "Najpierw notatki (rekomendowane)",
+        "Notatki i analizy w jednej wersji"
+      ]
+    }
+  ],
+  "engineering_decisions": [
+    {
+      "id": "E1",
+      "title": "Ponowienia żądań",
+      "decision": "Ponawiamy HTTP 429 zgodnie z Retry-After.",
+      "rationale": "Wspólna reguła dla aliasów ogranicza ryzyko ponawiania podczas limitu.",
+      "scope": "significant",
+      "peer_confronted": [
+        {
+          "peer": "Example Reviewer",
+          "family": "gemini",
+          "verdict": "OK",
+          "bus_message_id": "example-review-001"
+        }
       ]
     }
   ],

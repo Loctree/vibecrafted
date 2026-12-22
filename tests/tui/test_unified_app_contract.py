@@ -1329,8 +1329,7 @@ def test_native_app_bootstraps_and_launches_only_the_canonical_product_entry() -
     assert "connectCommandDeck()" in launch_handler
     assert "launchWorkspaceTerminal()" not in launch_handler
     assert "showMainWindowIfNeeded()" in launch_handler
-    # Decyzja Macieja 2026-10-06: full Dock identity; LSUIElement must be an
-    # explicit false so a regression back to tray-only accessory is loud.
+    # LSUIElement must be explicitly false to retain Dock presence.
     assert "\t<key>LSUIElement</key>\n\t<false/>" in info
     assert "\t<key>NSQuitAlwaysKeepsWindows</key>\n\t<false/>" in info
     tray = (
@@ -1364,7 +1363,9 @@ def test_native_app_bootstraps_and_launches_only_the_canonical_product_entry() -
     assert "#selector(requestQuit)" in delegate
     assert 'process.arguments = ["status", "--activity", "--json"]' in delegate
     assert "func applicationShouldTerminate(" in delegate
-    assert 'withTitle: "Stop Runtime Service"' in delegate
+    assert 'withTitle: "Stop Service"' in delegate
+    assert 'withTitle: "Repair Background Service"' in delegate
+    assert "Reconcile LaunchAgent" not in delegate
     # One caretaker/control_plane truth: the tray derives server health from the
     # caretaker verb, never from a second health JSON read in Swift.
     assert "process.arguments = serverCaretakerArguments()" in delegate

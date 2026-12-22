@@ -153,8 +153,7 @@ def test_single_native_host_source_contract() -> None:
     assert delegate.count("WebConsoleSession()") == 1
     assert delegate.count("MainWindowController(model:") == 1
     assert "if mainWindow == nil" in delegate
-    # Decyzja Macieja 2026-10-06: the app carries full Dock identity (icon,
-    # menu bar) alongside the tray; the accessory-only policy is reversed.
+    # The app has a Dock icon and menu bar alongside the tray.
     assert "NSApp.setActivationPolicy(.regular)" in delegate
     assert "NSApp.setActivationPolicy(.accessory)" not in delegate
     assert main.index("NSApplication.shared") < main.index("AppDelegate()")
@@ -516,6 +515,75 @@ def test_native_session_state_routes_and_reopen(tmp_path: Path) -> None:
         reconnect_server.shutdown()
         reconnect_server.server_close()
         reconnect_thread.join(timeout=5)
+
+
+def test_an_owed_upgrade_is_a_reachable_offer_and_not_a_dead_end(
+    tmp_path: Path,
+) -> None:
+    """Drive the shown window from offer to progress to the ordinary deck.
+
+    4.7.1 opened over 4.7.0 as a red "Blocked" card that named a button no part
+    of the window drew, between two empty columns.
+    """
+    sources = sorted((APP / "CommandDeck").glob("*.swift"))
+    sources += [
+        APP / "ServerMenuPolicy.swift",
+        APP / "LifecycleLog.swift",
+        APP / "Views/MainWindowController.swift",
+        SHELL / "tests/CommandDeckIntegrationTests.swift",
+    ]
+    binary = _compile(tmp_path, "upgrade-welcome-contract", sources)
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><title>deck</title><p>Ready</p>")
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = subprocess.run(
+            [str(binary), "--upgrade", f"http://127.0.0.1:{server.server_port}/"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert result.returncode == 0, (
+        f"harness exited {result.returncode}\n"
+        f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
+    )
+    assert "Upgrade welcome passed" in result.stdout
+
+
+def test_launch_presents_an_owed_upgrade_in_the_window_and_never_in_an_alert() -> None:
+    """Both launch paths may only show the offer; the installer needs a click."""
+    delegate = (APP / "AppDelegate.swift").read_text()
+    connect = delegate.split("private func connectCommandDeck()", 1)[1].split(
+        "private func finishConnectingCommandDeck(", 1
+    )[0]
+    assert "offerRuntimePackReinstall" not in connect
+    assert "runModal" not in connect
+    terminal = delegate.split("private func launchWorkspaceTerminal(", 1)[1].split(
+        "private func openWorkspaceTerminal(", 1
+    )[0]
+    outdated = terminal.split("case .outdated:", 1)[1]
+    assert "showMainWindowIfNeeded()" in outdated
+    assert "offerRuntimePackReinstall" not in outdated
+    assert "installCanonicalRuntime" not in outdated
+    # Only the card, which names both versions, may skip the confirmation.
+    assert delegate.count("confirmedUpgrade: offered.installed") == 1
+    assert "case .repairRuntime: handle(.repairRuntime)" not in delegate
 
 
 def test_native_tray_activity_uses_owner_count_and_exact_template(

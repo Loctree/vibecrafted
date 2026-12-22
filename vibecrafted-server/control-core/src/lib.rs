@@ -40,6 +40,7 @@
 //! ```
 
 pub mod events;
+mod fs_fingerprint;
 pub mod model;
 pub mod read;
 pub mod scaffold;
@@ -49,6 +50,7 @@ pub mod usage;
 mod usage_ccusage;
 pub mod usage_collect;
 pub mod usage_local;
+pub mod usage_tokscale;
 pub mod workspace;
 
 pub use events::{
@@ -84,6 +86,9 @@ pub use usage::{
     PROVIDER_POOLS, USAGE_PROVIDER_ADAPTERS, USAGE_REPORT_SCHEMA, UsageCost, UsageDimension,
     UsageDimensions, UsageFilter, UsageReport, UsageReportFilter, UsageRun, UsageTokens,
     UsageTotals, provider_pool,
+};
+pub use usage_tokscale::{
+    TOKSCALE_SCHEMA, TokscaleModelRow, TokscaleProviderSummary, TokscaleTelemetry, TokscaleTotals,
 };
 pub use workspace::{
     AttachmentIdentity, FrameSessionInventory, FrameSessionOwner, LiveFrameSession,

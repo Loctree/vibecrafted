@@ -1626,6 +1626,124 @@ def test_root_cli_agent_await_json_names_distinct_timeout_axes(
     assert payload["hard_cap_seconds"] == 11.0
 
 
+def test_root_cli_agent_await_reports_model_effective_over_provider_config_model(
+    monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
+) -> None:
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text('model = "gpt-5.5"\n', encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    transcript = tmp_path / "transcript.log"
+    transcript.write_text(
+        '{"type":"thread.started","thread_id":"codex-thread"}\n'
+        '{"type":"item.completed","item":{"type":"agent_message","text":"routed body"}}\n',
+        encoding="utf-8",
+    )
+    run = {
+        "run_id": "impl-routed",
+        "agent": "codex",
+        "state": "report_validated",
+        "skill": "implement",
+        "root": "/repo",
+        "artifact_ok": True,
+        "model_effective": "gpt-6.2-astra",
+        "provider_config_model": "gpt-5.5",
+        "latest_report": "/tmp/report.md",
+        "latest_transcript": str(transcript),
+    }
+    monkeypatch.setattr(
+        cli, "resolve_server_run_id", lambda *_args, **_kwargs: "impl-routed"
+    )
+    monkeypatch.setattr(
+        cli,
+        "await_run_from_server",
+        lambda run_id, **_kwargs: {
+            "outcome": "terminal",
+            "run_id": run_id,
+            "found": True,
+            "completed": True,
+            "timed_out": False,
+            "reason": "terminal",
+            "worker_alive": False,
+            "run": run,
+        },
+    )
+
+    assert (
+        cli.main(["codex", "await", "--run-id", "impl-routed", "--timeout", "0"]) == 0
+    )
+
+    out = capsys.readouterr().out
+    assert "model:      gpt-6.2-astra" in out
+    assert "session: codex-thread model: gpt-6.2-astra" in out
+    assert "routed body" in out
+    assert "gpt-5.5" not in out
+
+
+def test_root_cli_agent_await_reads_model_effective_from_resolved_meta(
+    monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path
+) -> None:
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text('model = "gpt-5.5"\n', encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_dir = home / "control_plane" / "runtime_runs" / "impl-meta-model"
+    run_dir.mkdir(parents=True)
+    transcript = run_dir / "transcript.log"
+    transcript.write_text(
+        '{"type":"thread.started","thread_id":"codex-meta-thread"}\n'
+        '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n',
+        encoding="utf-8",
+    )
+    (run_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": "impl-meta-model",
+                "agent": "codex",
+                "model_effective": "gpt-6.2-astra",
+                "provider_config_model": "gpt-5.5",
+                "transcript": str(transcript),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cli,
+        "await_run_from_server",
+        lambda run_id, **_kwargs: {
+            "outcome": "terminal",
+            "run_id": run_id,
+            "found": True,
+            "completed": True,
+            "timed_out": False,
+            "reason": "terminal",
+            "worker_alive": False,
+            "run": {
+                "run_id": run_id,
+                "agent": "codex",
+                "state": "report_validated",
+                "skill": "implement",
+                "root": "/repo",
+                "artifact_ok": True,
+                "latest_report": "/tmp/report.md",
+                "latest_transcript": str(transcript),
+            },
+        },
+    )
+
+    assert (
+        cli.main(["codex", "await", "--run-id", "impl-meta-model", "--timeout", "0"])
+        == 0
+    )
+
+    out = capsys.readouterr().out
+    assert "model:      gpt-6.2-astra" in out
+    assert "session: codex-meta-thread model: gpt-6.2-astra" in out
+    assert "gpt-5.5" not in out
+
+
 def test_root_cli_doctor_routes_to_installer_doctor(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
         cli.doctor_module,

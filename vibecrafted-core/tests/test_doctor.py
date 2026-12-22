@@ -248,6 +248,29 @@ def test_vc_frame_launcher_finding_flags_raw_binary(tmp_path: Path) -> None:
         assert "raw binary" in finding.message
 
 
+@pytest.mark.parametrize("admitted", [True, False])
+def test_macos_frame_checks_exact_external_binary(tmp_path, monkeypatch, admitted):
+    from vibecrafted_core import external_products
+
+    binary = tmp_path / "engine"
+    binary.write_bytes(b"\xcf\xfa\xed\xfe" + bytes(32))
+    binary.chmod(0o755)
+    entry = tmp_path / "vc-frame"
+    entry.symlink_to(binary)
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+
+    def resolve(*, search_path):
+        assert search_path == str(tmp_path)
+        if not admitted:
+            raise external_products.ProductUnavailable("invalid signature")
+        return binary.resolve()
+
+    monkeypatch.setattr(external_products, "resolve_frame", resolve)
+    finding = doctor._vc_frame_launcher_findings(which=lambda _: str(entry))[0]
+    assert finding.level == ("ok" if admitted else "fail")
+    assert ("verified external" if admitted else "invalid signature") in finding.message
+
+
 def test_vc_frame_launcher_finding_ok_for_pinned_wrapper(tmp_path: Path) -> None:
     wrapper = tmp_path / "bin" / "vc-frame"
     wrapper.parent.mkdir()
@@ -630,6 +653,7 @@ def test_doctor_run_includes_server_supervision_finding(monkeypatch) -> None:
     monkeypatch.setattr(doctor, "_vc_frame_launcher_findings", list)
     monkeypatch.setattr(doctor, "_vc_frame_generation_split_findings", list)
     monkeypatch.setattr(doctor, "_codex_mcp_config_findings", list)
+    monkeypatch.setattr(doctor, "_loctree_guard_parity_findings", list)
     monkeypatch.setattr(doctor, "_server_supervision_findings", lambda: [expected])
     monkeypatch.setattr(doctor, "_vc_frame_delivery_findings", list)
     monkeypatch.setattr(doctor, "_vc_frame_truth_drift_findings", list)
@@ -762,6 +786,28 @@ def test_delivery_reads_package_owned_runtime_generation(
         finding.component == "vc-frame:view" and "shipped defaults" in finding.message
         for finding in findings
     )
+
+
+def test_local_kdl_does_not_hide_shipped_drift(tmp_path):
+    defaults, view = tmp_path / "defaults", tmp_path / "view"
+    for folder in (defaults, view):
+        folder.mkdir()
+        (folder / "operator.kdl").write_text("shipped")
+    extra = view / "project-local.kdl"
+    extra.write_text("custom")
+    names = []
+    assert doctor._config_entry_matches(view, defaults, local_kdl=names)
+    assert names == [extra.name]
+    assert not doctor._config_entry_matches(view, defaults)
+    (view / "operator.kdl").write_text("modified")
+    assert not doctor._config_entry_matches(view, defaults, local_kdl=[])
+    (view / "operator.kdl").write_text("shipped")
+    (view / "extra.sh").write_text("unexpected")
+    assert not doctor._config_entry_matches(view, defaults, local_kdl=[])
+    (view / "extra.sh").unlink()
+    extra.unlink()
+    extra.symlink_to(defaults / "operator.kdl")
+    assert not doctor._config_entry_matches(view, defaults, local_kdl=[])
 
 
 def test_delivery_accepts_exact_physical_runtime_pack_config(

@@ -871,7 +871,6 @@ button:hover > .icon-box {
 }
 
 .quota-empty,
-.quota-unavailable,
 .usage-source-details {
   margin: 0;
   padding: 0 16px 12px;
@@ -879,27 +878,138 @@ button:hover > .icon-box {
   font: 12px/1.5 var(--font-body);
 }
 
-.quota-unavailable summary,
 .quota-source-details summary,
 .usage-source-details summary {
   cursor: pointer;
 }
 
-.quota-unmeasured {
+.usage-tokscale {
   display: grid;
+  gap: var(--space-3);
+  margin: 0 16px 16px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-page);
+}
+
+.usage-tokscale > .control-panel-head {
+  padding: var(--space-3) var(--space-4) 0;
+  margin: 0;
+}
+
+.usage-tokscale-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.usage-tokscale-badge {
+  font-family: var(--font-mono);
+  font-size: var(--type-mono-cap);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.usage-tokscale-badge[data-status="ok"] {
+  color: var(--status-success);
+}
+
+.usage-tokscale-badge[data-status="warn"] {
+  color: var(--status-warning);
+}
+
+.usage-tokscale-badge[data-status="blocked"] {
+  color: var(--status-danger);
+}
+
+.usage-tokscale-meta {
+  color: var(--text-muted);
+  font: 11px/1.4 var(--font-mono);
+}
+
+.usage-tokscale-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin: 0;
+  padding: 0 var(--space-4);
+}
+
+.usage-tokscale-totals dt {
+  color: var(--text-muted);
+  font: 10px/1 var(--font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.usage-tokscale-totals dd {
+  margin: 4px 0 0;
+  color: var(--text-primary);
+  font: 550 15px/1.15 var(--font-mono);
+}
+
+.usage-tokscale-totals dd.is-unknown,
+.usage-tokscale-provider-chip span.is-unknown,
+.usage-tokscale-table td.is-unknown {
+  color: var(--status-warning);
+}
+
+.usage-tokscale-totals[hidden],
+.usage-tokscale-providers[hidden],
+.usage-tokscale-details[hidden],
+.usage-tokscale-empty[hidden] {
+  display: none;
+}
+
+.usage-tokscale-providers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: var(--space-2);
+  padding: 0 var(--space-4);
+}
+
+.usage-tokscale-provider-chip {
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-surface);
+  background: var(--surface-card);
+  font-family: var(--font-mono);
+}
+
+.usage-tokscale-provider-chip strong {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.usage-tokscale-provider-chip span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.usage-tokscale-details,
+.usage-tokscale-empty {
+  margin: 0;
+  padding: 0 var(--space-4) var(--space-3);
+  color: var(--text-muted);
+  font: 12px/1.5 var(--font-body);
+}
+
+.usage-tokscale-details summary {
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.usage-tokscale-table {
   margin-top: 8px;
 }
 
-.quota-card-compact {
-  grid-template-columns: minmax(10rem, 0.8fr) minmax(0, 2fr) auto;
-  align-items: baseline;
-  padding: 8px 0;
-  border: 0;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.quota-card-compact p {
-  margin: 0;
+.usage-tokscale-table td:first-child {
+  display: table-cell;
+  min-width: 0;
 }
 
 .quota-source-details {
@@ -1315,15 +1425,8 @@ button:hover > .icon-box {
   text-decoration: underline dotted;
 }
 
-@media (max-width: 1100px) {
-  .quota-agents {
-    grid-template-columns: 1fr;
-  }
-}
-
 @media (max-width: 800px) {
-  .usage-charts,
-  .quota-card-compact {
+  .usage-charts {
     grid-template-columns: 1fr;
   }
 }
@@ -4382,4 +4485,385 @@ html[data-native-shell] .overview-open-project {
   .overview-route-card {
     padding: 8px;
   }
+}
+
+/* ======================================================================
+   One-screen console (desktop): the document never scrolls. Doors sit in
+   one top tab row; every route gets exactly one bounded pane, and the
+   primary routes (Overview, Runs, Cost & usage) split into inner panes.
+   ====================================================================== */
+@media (min-width: 721px) {
+  html,
+  body {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .server-app-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+  }
+
+  .server-navbar {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .server-sidebar {
+    grid-column: 1;
+    grid-row: 2;
+    flex-direction: row;
+    align-items: stretch;
+    gap: 4px;
+    min-width: 0;
+    padding: 0 8px;
+    border-right: 0;
+    border-bottom: var(--stroke-width) solid var(--border-subtle);
+    /* Narrow desktops wrap the doors onto a second row; no door is ever
+       clipped behind an invisible scroller. */
+    flex-wrap: wrap;
+    overflow: hidden;
+  }
+
+  .server-sidebar-nav,
+  .server-sidebar-footer {
+    display: flex;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 2px;
+    min-width: 0;
+    padding: 0;
+  }
+
+  .server-sidebar-footer {
+    margin-left: auto;
+  }
+
+  .server-sidebar .server-nav-label {
+    display: none;
+  }
+
+  .server-sidebar .server-nav-link {
+    min-height: 34px;
+    padding: 0 11px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    white-space: nowrap;
+    box-shadow: inset 0 -2px 0 transparent;
+  }
+
+  .server-sidebar .server-nav-link:hover,
+  .server-sidebar .server-nav-link:focus-visible {
+    background: var(--surface-card);
+  }
+
+  .server-sidebar .server-nav-link.is-active {
+    background: transparent;
+    color: var(--text-primary);
+    box-shadow: inset 0 -2px 0 var(--accent);
+  }
+
+  .server-sidebar-note {
+    flex: 0 1 auto;
+    margin: 0 0 0 8px;
+    padding: 0 4px;
+  }
+
+  @media (max-width: 1180px) {
+    .server-sidebar .server-nav-link {
+      padding: 0 7px;
+    }
+
+    .server-sidebar .server-nav-link strong {
+      font-size: 11px;
+    }
+
+    /* The navbar already carries the Fleet/Project focus. */
+    .server-sidebar-note {
+      display: none;
+    }
+  }
+
+  .server-route-main {
+    grid-column: 1;
+    grid-row: 3;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  html[data-sidebar="hidden"] .server-route-main {
+    grid-row: 2 / -1;
+  }
+
+  /* The fallback bounded pane: whatever a route renders scrolls inside the
+     region under the tabs, never the document. */
+  .server-route-main > * {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  /* Runs: header stays, the buckets and the inspector scroll on their own. */
+  .server-console-shell.runs-page {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow: hidden;
+    padding-bottom: 12px;
+  }
+
+  .runs-page > * {
+    flex: 0 0 auto;
+  }
+
+  .runs-page > .overview-desk-body {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  /* Cost & usage: totals pinned, then three bounded panes. */
+  .server-console-shell.usage-dashboard {
+    display: grid;
+    grid-template-rows: auto auto minmax(0, 1fr);
+    gap: 0;
+    overflow: hidden;
+    padding: 0;
+  }
+
+  .usage-dashboard > .usage-toolbar {
+    padding: 8px 16px 4px;
+  }
+
+  .usage-dashboard > .usage-summary-grid {
+    padding: 2px 16px 8px;
+  }
+
+  .usage-stage {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+    /* The quota board takes what its cards need; the panes below keep a
+       usable floor and scroll on their own. */
+    grid-template-rows: minmax(0, max-content) minmax(8rem, 1fr);
+    grid-template-areas:
+      "quota quota"
+      "charts detail";
+    gap: 12px;
+    min-height: 0;
+    padding: 12px 16px;
+  }
+
+  .usage-pane {
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    border: var(--stroke-width) solid var(--border-subtle);
+  }
+
+  .usage-stage > .quota-board {
+    grid-area: quota;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    margin: 0;
+    padding-bottom: 10px;
+  }
+
+  .usage-stage > .quota-board > .control-panel-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px 0;
+  }
+
+  .usage-stage > .quota-board > .control-panel-head > span {
+    flex: 1 1 auto;
+  }
+
+  .usage-stage > .usage-charts {
+    grid-area: charts;
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px;
+  }
+
+  .usage-stage > .usage-detail {
+    grid-area: detail;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .usage-detail .usage-tokscale {
+    margin: 0 12px 12px;
+  }
+
+  /* Sections keep their natural height; the pane scrolls, they never
+     squash into each other. */
+  .usage-detail > * {
+    flex: 0 0 auto;
+  }
+}
+
+/* Live quota: every agent family side by side, eight across on a laptop. */
+.quota-agents {
+  grid-template-columns: repeat(auto-fit, minmax(8.75rem, 1fr));
+  align-items: start;
+  gap: 8px;
+  padding: 0 12px;
+}
+
+.quota-card {
+  align-content: start;
+  gap: 6px;
+  padding: 10px;
+  border-radius: var(--radius-surface);
+}
+
+.quota-card-head {
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.quota-card-head h3 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.quota-pill {
+  font-size: 9px;
+}
+
+.quota-card .quota-headline {
+  margin: 0;
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quota-card .quota-detail {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.35;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.quota-drain-banner,
+.quota-routing-strip {
+  margin: 0 12px;
+  padding: 4px 10px;
+}
+
+.quota-routing-strip:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.quota-routing-head {
+  flex: 0 0 auto;
+}
+
+.quota-routing-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quota-card[data-state="exhausted"] .quota-headline {
+  color: var(--status-danger);
+}
+
+.quota-pill[data-state="stale"],
+.quota-card[data-state="stale"] .quota-pill {
+  color: var(--status-warning);
+}
+
+.quota-bars {
+  gap: 6px;
+}
+
+.quota-bar {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+}
+
+.quota-bar-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.quota-bar-head .quota-reset {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quota-track {
+  height: 0.6rem;
+}
+
+.quota-track-unknown {
+  border-style: dashed;
+  background: transparent;
+}
+
+.quota-bar-value {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.quota-stats {
+  display: grid;
+  grid-template-columns: repeat(3, auto);
+  justify-content: space-between;
+  gap: 4px 6px;
+  margin: 0;
+  padding-top: var(--space-2);
+  border-top: var(--stroke-width) solid var(--border-subtle);
+}
+
+.quota-stats dt {
+  color: var(--text-muted);
+  font: 9px/1.2 var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.quota-stats dd {
+  margin: 2px 0 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font: 550 11px/1.2 var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A hidden inspector is gone, not an empty pane under the list. */
+.overview-inspector[hidden] {
+  display: none;
+}
+
+.control-plane-details {
+  color: var(--text-muted);
+  font: 11px/1.5 var(--font-body);
+}
+
+.usage-report-meta:empty {
+  display: none;
 }

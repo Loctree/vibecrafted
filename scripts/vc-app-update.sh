@@ -702,6 +702,11 @@ acquire_lock() {
     echo "update lock is malformed: $lock" >&2
     exit 13
   fi
+  assert_no_symlink_components "$lock/owner.json"
+  if [[ -e "$lock/owner.json" && ! -f "$lock/owner.json" ]]; then
+    echo "update lock owner record is malformed: $lock/owner.json" >&2
+    exit 13
+  fi
   held="${lock}/held"
   if [[ -L "$held" ]]; then
     echo "update lock holder is a symlink: $held" >&2
@@ -734,6 +739,28 @@ acquire_lock() {
   fi
   atomic_write "$lock/owner.json" "$(printf '{"pid":"%s","start":"%s","transaction":"%s","schema":"io.vetcoders.vibecrafted.app-update-lock.v1"}' \
     "$$" "$(escape_json "$(process_lstart "$$")")" "$(escape_json "$TRANSACTION")")"
+}
+
+destination_lock_path() {
+  local root="${VIBECRAFTED_APP_UPDATE_LOCK_ROOT:-}" state hash
+  if [[ -z "$root" ]]; then
+    state="${XDG_STATE_HOME:-${HOME:+$HOME/.local/state}}"
+    if [[ -n "$state" ]]; then
+      root="$state/vibecrafted/app-update-locks"
+    else
+      state="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)" || return 13
+      root="$state/vc-update-locks-$(id -u)"
+    fi
+  fi
+  assert_no_symlink_components "$root"
+  (umask 077; mkdir -p -- "$root") || return 13
+  root="$(physical_existing_dir "$root")" || return 13
+  if [[ ! -O "$root" ]]; then
+    echo "update lock root is not owned by the current user: $root" >&2
+    return 13
+  fi
+  hash="$("$UPDATE_PYTHON" -I -S -c 'import hashlib, os, sys; print(hashlib.sha256(os.fsencode(sys.argv[1])).hexdigest()[:16])' "$DESTINATION")" || return 13
+  printf '%s/dest-%s.lock\n' "$root" "$hash"
 }
 
 # Called by the EXIT trap installed before acquire_lock. ShellCheck 0.11.0
@@ -2184,7 +2211,6 @@ PREPARED="${parent}/.vc-update-prepared-${TRANSACTION}.app"
 DISPLACED="${CAPTURE}/displaced.app"
 PRIOR="${CAPTURE}/prior.app"
 FAILED_NEW="${CAPTURE}/failed-new.app"
-LOCKDIR="${parent}/.vc-update.lock"
 SOURCE_IDENTITY=""
 PRIOR_IDENTITY=""
 
@@ -2218,6 +2244,7 @@ fi
 
 trap 'release_lock; cleanup_update_python' EXIT
 trap 'exit 143' TERM INT
+LOCKDIR="$(destination_lock_path)"
 acquire_lock
 
 if [[ "$MODE" == "settle" ]]; then

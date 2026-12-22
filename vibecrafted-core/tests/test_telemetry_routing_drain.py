@@ -222,3 +222,143 @@ def test_cli_route_and_drain_json(tmp_path: Path, monkeypatch, capsys) -> None:
     drain_payload = json.loads(capsys.readouterr().out)
     assert drain_payload["schema"] == routing.DRAIN_SCHEMA
     assert drain_payload["draining_count"] >= 1
+
+
+def test_auxiliary_extra_usage_and_stale_windows_never_false_exhaust_claude(
+    tmp_path: Path,
+) -> None:
+    now_s = time.time()
+    # 1. Exhausted auxiliary Extra Usage must not mask an available 7d subscription window
+    active_drain = native_quota.compute_drain_metrics(
+        "claude",
+        [
+            {
+                "id": "anthropic:7d",
+                "label": "Claude 7 Day",
+                "remaining_ratio": 0.92,
+                "window_minutes": 10080,
+                "resets_at": int(now_s + 86400),
+                "stale": False,
+            },
+            {
+                "id": "anthropic:extra",
+                "label": "Claude Extra Usage",
+                "remaining_ratio": 0.0,
+                "window_minutes": 0,
+                "resets_at": None,
+                "stale": False,
+            },
+        ],
+        now=now_s,
+    )
+    assert active_drain["state"] in {"idle", "steady"}
+    assert active_drain["routable"] is True
+    assert active_drain["routing_score"] >= 80
+
+    # 2. All-stale windows + stale pre-baked drain on disk must yield stale/routable, never exhausted
+    vc_home = tmp_path / "vc-home"
+    claude_dir = vc_home / "telemetry" / "claude"
+    claude_dir.mkdir(parents=True)
+    (claude_dir / "quota.json").write_text(
+        json.dumps(
+            {
+                "quota": {
+                    "windows": [
+                        {
+                            "id": "anthropic:7d",
+                            "label": "Claude 7 Day",
+                            "used_ratio": 0.0,
+                            "remaining_ratio": 1.0,
+                            "window_minutes": 10080,
+                            "resets_at": int(now_s - 3600),
+                            "stale": True,
+                        },
+                        {
+                            "id": "anthropic:extra",
+                            "label": "Claude Extra Usage",
+                            "used_ratio": 1.0,
+                            "remaining_ratio": 0.0,
+                            "window_minutes": 0,
+                            "resets_at": None,
+                            "stale": True,
+                        },
+                    ],
+                    "drain": {
+                        "state": "exhausted",
+                        "routable": False,
+                        "routing_score": 0,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    board = routing._local_board(
+        agents=["claude"], home=vc_home, omp_db_path=tmp_path / "missing.db"
+    )
+    decision = routing.evaluate_fleet_routing(candidates=["claude"], board=board)
+    assert decision["recommended_agent"] == "claude"
+    cand = decision["candidates"][0]
+    assert cand["routable"] is True
+    assert cand["drain_state"] == "stale"
+
+
+def test_cli_route_tier_ranks_and_gates_models_from_telemetry(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    vc_home = tmp_path / "vc-home"
+    caps_file = tmp_path / "caps.json"
+    caps_file.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {"available": True},
+                    "codex": {"available": True},
+                    "agy": {"available": True},
+                    "grok": {"available": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    snap = tmp_path / "telemetry.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "anthropic:5h",
+                    },
+                    "codex": {
+                        "remaining_ratio": 0.88,
+                        "stale": False,
+                        "window_id": "codex:7d",
+                    },
+                    "agy": {
+                        "remaining_ratio": 0.75,
+                        "stale": False,
+                        "window_id": "agy:weekly",
+                    },
+                    "grok": {
+                        "remaining_ratio": 0.95,
+                        "stale": False,
+                        "window_id": "grok:daily",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(vc_home))
+    monkeypatch.setenv("X9RUN_HOME", str(vc_home))
+    monkeypatch.setenv("X9RUN_CAPABILITIES_FILE", str(caps_file))
+    monkeypatch.setenv("X9RUN_TELEMETRY_FILE", str(snap))
+
+    rc = cli.main(["route", "--tier", "profesor", "--json"])
+    assert rc == 1  # claude slot in profesor is quota-blocked
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema"] == routing.MODEL_ROUTING_SCHEMA
+    assert any(s.startswith("claude:") for s in payload["blocked_slots"])
+    assert all(not s.startswith("claude:") for s in payload["recommended_slots"])

@@ -17,10 +17,15 @@ final class AppModel {
   }
 
   private(set) var state: State
+  private var upgrade: CommandDeckUpgrade?
   private(set) var endpoint: URL?
   private var lastLoadedURL: URL?
   private(set) var webState: WebConsoleLoadState = .idle
   var availableActions: Set<CommandDeckChromeAction> = [.showDiagnostics]
+  /// What the App is doing to the runtime right now. It outlives a state
+  /// transition: the status poll blocks again every few seconds while the
+  /// installer is still running.
+  var runtimeWork: CommandDeckRuntimeWork?
   @ObservationIgnored var endpointDidChange: ((URL?) -> Void)?
 
   /// Session callbacks are coordination plumbing, not renderable state.
@@ -118,21 +123,26 @@ final class AppModel {
     return CommandDeckPresentation(
       phase: phase,
       problem: reason.map { CommandDeckProblem(
-        title: "Couldn't reach the server", summary: "\($0)", receipt: nil) },
+        title: upgrade == nil ? "Couldn't reach the server" : "Update Available",
+        summary: "\($0)", receipt: nil, upgrade: upgrade) },
       endpointCaption: endpoint.map { ($0.host ?? "Server") + (isNavigating ? " · Loading" : "") },
-      availableActions: availableActions)
+      availableActions: availableActions,
+      runtimeWork: runtimeWork)
   }
 
-  func block(reason: String) {
+  /// `upgrade` marks an installation that is merely older than this App. It is
+  /// presented as an update to accept, never as a failure.
+  func block(reason: String, upgrade: CommandDeckUpgrade? = nil) {
     invalidateEndpoint()
-    transition(to: .blocked(reason))
+    transition(to: .blocked(reason), upgrade: upgrade)
   }
 
   func setStateChangeHandler(_ handler: ((State) -> Void)?) {
     stateChangeHandler = handler
   }
 
-  private func transition(to newState: State) {
+  private func transition(to newState: State, upgrade: CommandDeckUpgrade? = nil) {
+    self.upgrade = upgrade
     state = newState
     stateChangeHandler?(newState)
   }

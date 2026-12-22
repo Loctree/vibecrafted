@@ -56,6 +56,8 @@ _workflow = importlib.import_module("vibecrafted_core.workflow")
 launch_workflow = _workflow.launch_workflow
 normalize_launch_spec = _workflow.normalize_launch_spec
 
+_user_onboarding = importlib.import_module("vibecrafted_core.user_onboarding")
+
 PRODUCT_LINE = _installer_brand.PRODUCT_LINE
 TAGLINE = _installer_brand.TAGLINE
 VAPOR_HEADER = _installer_brand.VAPOR_HEADER
@@ -876,10 +878,19 @@ class InstallerHTTPServer(ThreadingHTTPServer):
         self,
         server_address: tuple[str, int],
         controller: InstallController,
+        *,
+        user_onboard: bool = False,
     ) -> None:
         """Bind server_address and attach controller for handlers to read via self.server."""
         super().__init__(server_address, InstallerRequestHandler)
         self.controller = controller
+        self.user_onboard = user_onboard
+
+
+def should_start_user_onboarding(*, requested: bool) -> bool:
+    """Show preferences first for a clean GUI install, unless already configured."""
+
+    return requested or not _user_onboarding.onboarding_is_complete()
 
 
 STATIC_MIME_TYPES: dict[str, str] = {
@@ -927,8 +938,25 @@ class InstallerRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/control-plane":
                 self._send_json(self.server.controller.control_plane_payload())
                 return
+            if path == "/api/user-onboard":
+                self._send_json(
+                    _user_onboarding.state_payload(
+                        operator_home=None,
+                        language=_user_onboarding.resolve_language(),
+                        force=True,
+                    )
+                )
+                return
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             return
+
+        user_html = self._user_onboard_html(path)
+        if user_html is not None:
+            self._send_html(user_html)
+            return
+
+        if getattr(self.server, "user_onboard", False) and path == "/install":
+            path = "/"
 
         static_file = self._resolve_static(path)
         if static_file is not None:
@@ -940,6 +968,18 @@ class InstallerRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
+    def _user_onboard_html(self, path: str) -> str | None:
+        """Four-section user wizard HTML, or None when this path is the installer."""
+
+        if getattr(self.server, "user_onboard", False) and path in {"/", ""}:
+            return _user_onboarding.build_html(
+                language=_user_onboarding.resolve_language(),
+                operator_home=None,
+                force=True,
+                finish_url="/install",
+            )
+        return _user_onboarding.handle_installer_get(path, operator_home=None)
 
     def _resolve_static(self, url_path: str) -> Path | None:
         """Map a URL path to a file inside the site bundle, refusing path escapes.
@@ -1037,6 +1077,27 @@ class InstallerRequestHandler(BaseHTTPRequestHandler):
                 payload,
                 status=HTTPStatus.ACCEPTED if ok else HTTPStatus.BAD_REQUEST,
             )
+            return
+        if parsed.path == "/api/user-onboard/cancel":
+            self._send_json({"ok": True, "cancelled": True, "written": False})
+            return
+        if parsed.path == "/api/user-onboard":
+            try:
+                payload = self._read_json()
+                body = _user_onboarding.apply_http_payload(payload, surface="gui")
+            except json.JSONDecodeError as exc:
+                self._send_json(
+                    {"error": f"invalid JSON: {exc}"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            except (_user_onboarding.UserOnboardingError, ValueError) as exc:
+                self._send_json(
+                    {"error": str(exc)},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            self._send_json(body)
             return
         self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -1727,6 +1788,13 @@ def build_html(preflight: dict[str, Any]) -> str:
                 font-weight: 700;
               }
 
+              a.primary {
+                display: inline-block;
+                padding: 12px 18px;
+                border-radius: 999px;
+                text-decoration: none;
+              }
+
               .secondary {
                 background: rgba(255, 255, 255, 0.06);
                 color: var(--text);
@@ -2249,7 +2317,7 @@ def build_html(preflight: dict[str, Any]) -> str:
                           <section class="success-panel" id="finish-panel" hidden>
                             <strong>Install finished cleanly.</strong>
                             <p class="summary-copy" id="finish-summary">
-                              Install complete. Open START_HERE, then use the command deck.
+                              Install complete. Set preferences, then open START_HERE and use the command deck.
                             </p>
                             <ul class="next-steps">
                               <li><code>vibecrafted help</code></li>
@@ -2257,6 +2325,7 @@ def build_html(preflight: dict[str, Any]) -> str:
                               <li><code>vibecrafted init claude</code></li>
                             </ul>
                             <div class="button-row">
+                              <a class="primary" href="/user" id="user-onboard-link">Set preferences</a>
                               <button class="secondary open-guide-button" type="button">Open START_HERE</button>
                             </div>
                             <p class="guide-feedback" id="finish-feedback"></p>
@@ -2853,7 +2922,7 @@ def build_html(preflight: dict[str, Any]) -> str:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse installer_gui CLI arguments (--source, --host, --port, --no-open, --bundle-dir)."""
+    """Parse installer_gui CLI arguments (--source, --host, --port, --no-open, --bundle-dir, --user-onboard)."""
     parser = argparse.ArgumentParser(
         description="Launch the browser-based guided installer for Vibecrafted."
     )
@@ -2893,6 +2962,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Source revision the selected Runtime Pack was verified against.",
     )
+    parser.add_argument(
+        "--user-onboard",
+        action="store_true",
+        help=(
+            "Serve the four-section user-preferences wizard at / even when a "
+            "site bundle is present. /user stays available either way."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -2905,12 +2982,18 @@ def main(argv: list[str] | None = None) -> int:
         runtime_pack=args.runtime_pack,
         expected_source_revision=args.expected_source_revision,
     )
-    server = InstallerHTTPServer((args.host, args.port), controller)
+    user_onboard = should_start_user_onboarding(requested=args.user_onboard)
+    server = InstallerHTTPServer(
+        (args.host, args.port), controller, user_onboard=user_onboard
+    )
     host, port = server.server_address[:2]
     host = host.decode() if isinstance(host, bytes) else str(host)
     url = f"http://{host}:{port}/"
 
-    print(f"Vibecrafted control plane ready at {url}")
+    if user_onboard:
+        print(f"Vibecrafted user onboarding ready at {url}")
+    else:
+        print(f"Vibecrafted control plane ready at {url}")
     print("Press Ctrl-C to stop the local server.")
     if not args.no_open:
         _open_target(url)

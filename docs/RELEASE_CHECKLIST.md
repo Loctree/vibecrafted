@@ -1,4 +1,4 @@
-# Cut 4.6.2 with six carriers
+# Cut 4.7.1 with six carriers
 
 This is the Agent-Operator preparation sequence. Merging into `main`, creating
 and pushing the release tag, publication, and replacing a live App remain
@@ -7,8 +7,8 @@ Founder actions. [RELEASE_KICKOFF.md](RELEASE_KICKOFF.md) defines the product;
 
 ## 0. One immutable release
 
-One GitHub Release `v4.6.2` carries one framework commit and one recorded
-terminal/Frame donor tuple. `VERSION` is already `4.6.2`.
+One GitHub Release `v4.7.1` carries one framework commit and one recorded
+terminal/Frame donor tuple. `VERSION` is already `4.7.1`.
 
 The publisher's closed allowlist contains **16 assets**:
 
@@ -23,8 +23,9 @@ The publisher's closed allowlist contains **16 assets**:
 | `release-output.json`                                                 | `.sig`            | source tuple and bound macOS carriers |
 
 Sidecars append their suffix to the complete carrier filename.
-Windows MSI/EXE are Authenticode-unsigned; their documented trust path is
-checksum verification, plus the embedded Runtime Pack's product signature.
+The default Windows MSI/EXE release uses checksum verification and the embedded
+Runtime Pack's product signature. Authenticode-signed releases also include
+`windows-release.json` with verified installer provenance.
 
 `portable-output.json` is local publisher input. Native Linux packs are built
 and installed by the Linux matrix; they are outside this publisher's closed
@@ -36,7 +37,7 @@ The portable archive is a source distribution, not proof of a native runtime.
 Inspect the exact source and donor commits before any build:
 
 ```bash
-test "$(tr -d '[:space:]' < VERSION)" = "4.6.2"
+test "$(tr -d '[:space:]' < VERSION)" = "4.7.1"
 git status --porcelain
 git rev-parse HEAD
 git -C ../vc-terminal status --porcelain
@@ -186,8 +187,8 @@ RELEASE_SHA="$(git rev-parse HEAD)"
 gh workflow run gate-rehearsal.yml --ref main
 # Wait for success on exactly RELEASE_SHA, then admit immediately before tagging.
 bash scripts/check-release-rehearsal.sh "$RELEASE_SHA" && \
-  git tag -a v4.6.2 -m "Vibecrafted 4.5.1" "$RELEASE_SHA"
-git push origin v4.6.2
+  git tag -a v4.7.1 -m "Vibecrafted $(cat VERSION)" "$RELEASE_SHA"
+git push origin v4.7.1
 gh run list --workflow release.yml --commit "$(git rev-parse HEAD)"
 ```
 
@@ -202,6 +203,14 @@ Branch/PR artifacts use rehearsal signatures. Tag artifacts must use
 `VC_SIGNING_KEY` and verify against the committed product public key.
 Download the **tag's** Windows pack, MSI/EXE and sidecars into `dist/`; verify
 their exact SHA/date/version stem agrees with the macOS receipt.
+
+CI MSI/EXE are unsigned drafts. Authenticode signing with the Certum hardware
+certificate is an operator step on the card host:
+[release/WINDOWS_CERTUM_SIGNING.md](release/WINDOWS_CERTUM_SIGNING.md)
+(`scripts/windows_signing.py` writes `windows-signing-receipt.json` bound to
+the CI `windows-release.json`). For a signed release, use that receipt to
+generate the signed-carrier publication manifest and run
+`VIBECRAFTED_REQUIRE_WINDOWS_AUTHENTICODE=1 make publish-release`.
 
 Before publication, inspect the latest source-gate run and require zero open
 CodeQL alerts on `main`. A historical green run is not candidate evidence.

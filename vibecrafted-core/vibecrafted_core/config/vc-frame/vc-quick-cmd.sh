@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 # vc-quick-cmd.sh — the ❯_ Quick cmd shell behind the compact-bar chip
 #
-# One shot unless this pane is pinned. Quick cmd is where short, often
-# emergency commands are typed (decyzja Macieja 2026-10-05), so the loop is a
-# real interactive zsh speaking the SAME completion and syntax-highlighting
-# base as the product shell — not a bash `read -e` imitation that can only
-# complete filenames. The pane sets VC_QUICK_CMD=1 and the product profile's
-# Quick lane then skips the tool chrome: no Atuin daemon, no Starship prompt,
-# no zoxide hooks; built-in Up/Down recall and Ctrl+R incremental search stay.
+# Quick cmd uses the interactive product zsh for completion and highlighting.
+# The pane sets VC_QUICK_CMD=1 and the product profile's
+# Quick lane keeps Starship and zoxide while skipping the product Atuin integration;
+# built-in Up/Down recall and Ctrl+R incremental search stay.
 #
 # The one-shot rule lives in zsh hooks: preexec arms after a real command,
 # precmd prints [exit N] on failure, probes pin state and closes an unpinned
@@ -31,9 +28,7 @@ export VC_QUICK_CMD=1
 _pane="${VC_FRAME_PANE_ID:-${ZELLIJ_PANE_ID:-}}"
 export VC_QUICK_PANE_ID="${_pane}"
 
-# Whole lines, exactly as the Founder wrote the first one. The second line
-# used to promise "Ctrl+N anytime", which does not open a tab — the truthful
-# affordance is the [+] button in the tab bar (zgłoszenie Macieja 2026-10-05).
+# The tab bar opens a persistent shell.
 printf '%s\n' \
   'This is one shot ephemeral shell unless you PIN ● it. Type command and forget.' \
   'You can open a real shell by pressing [+] in the tab bar anytime.'
@@ -209,7 +204,7 @@ fi
 
 # Same base as the product terminal: completions, autosuggestions, syntax
 # highlighting, aliases. The VC_QUICK_CMD lane inside the profile skips
-# Atuin/Starship/zoxide init for this pane.
+# the product Atuin integration for this pane.
 _vc_quick_profile="$HOME/.config/vibecrafted/vc-terminal/interactive.zsh"
 [[ ! -r "${_vc_quick_profile}" ]] || source "${_vc_quick_profile}"
 
@@ -224,9 +219,11 @@ if [[ "${_VC_QUICK_CMD_PROFILE:-product}" == "personal" ]] && [[ -z "${_VC_TERMI
   fi
 fi
 
-# Quick cmd identity prompt; the profile's offline fallback is for full panes.
-PROMPT='❯_ '
-RPROMPT=''
+# Keep Starship when available. Preserve the compact offline prompt otherwise.
+if (( ! $+functions[starship_precmd] && ! $+functions[prompt_starship_precmd] )); then
+  PROMPT='❯_ '
+  RPROMPT=''
+fi
 
 # Prints "pinned" or "unpinned". Never fails the caller.
 _vc_quick_pin_state() {
@@ -404,4 +401,10 @@ unset _stage _stage_source
 # that rc keeps it.
 unset _vc_quick_owner_pid
 export VIBECRAFTED_USER_ZDOTDIR="${VIBECRAFTED_USER_ZDOTDIR:-${ZDOTDIR:-$HOME}}"
+# Re-entering the product profile as the user profile can unset ZDOTDIR
+# before zsh reads our generated .zshrc, losing the prompt and close hooks.
+case "${VIBECRAFTED_USER_ZDOTDIR%/}" in
+  "$HOME/.config/vibecrafted/vc-terminal"|"$_zdot"|"${VIBECRAFTED_RUNTIME_ROOT:-}/config/runtime-pin/zsh")
+    export VIBECRAFTED_USER_ZDOTDIR="$HOME" ;;
+esac
 ZDOTDIR="${_zdot}" exec zsh -d -l -i

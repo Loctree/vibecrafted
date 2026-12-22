@@ -94,7 +94,9 @@ def test_app_quit_is_ui_only_and_stop_has_native_confirmation() -> None:
     ]
     assert "activeRunSummary()" in confirmation
     assert 'alert.addButton(withTitle: "Cancel")' in confirmation
-    assert 'alert.addButton(withTitle: "Stop Runtime Service")' in confirmation
+    assert 'alert.addButton(withTitle: "Stop Service")' in confirmation
+    assert "through its service owner" not in confirmation
+    assert "Generation:" not in confirmation
     request_quit = delegate[
         delegate.index("@objc private func requestQuit()") : delegate.index(
             "@objc private func checkForUpdatesFromMenu()"

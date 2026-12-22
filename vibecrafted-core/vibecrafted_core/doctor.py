@@ -6,13 +6,16 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 from xml.parsers.expat import ExpatError
@@ -88,14 +91,7 @@ def _vc_frame_windows_launcher_findings(path: Path) -> list[_Finding]:
 def _vc_frame_launcher_findings(
     which: Callable[[str], str | None] = shutil.which,
 ) -> list[_Finding]:
-    """PATH ``vc-frame`` must be the product wrapper, not a raw Mach-O.
-
-    A copied binary or an old wrapper without the Darwin ``/tmp`` pin is how
-    Claude/CLI keep overflowing macOS sockaddr_un after the app was fixed.
-    On Windows the product entry is a ``.cmd`` that launches
-    ``libexec\\vc-frame.exe`` — shebang + Darwin pin checks do not apply.
-    """
-
+    """Check the platform entry and use installer admission for external macOS Frame."""
     resolved = which("vc-frame")
     if not resolved:
         return [
@@ -118,10 +114,29 @@ def _vc_frame_launcher_findings(
     except OSError:
         target = path
     try:
-        head = path.read_text(encoding="utf-8", errors="ignore")[:4096]
+        with path.open("rb") as stream:
+            head = stream.read(4096).decode("utf-8", errors="ignore")
     except OSError as exc:
         return [_Finding("warn", "vc-frame:path", f"cannot read {path}: {exc}")]
     if not head.lstrip().startswith("#!"):
+        if sys.platform == "darwin" and _is_native_executable(target):
+            from .external_products import ProductUnavailable, resolve_frame
+
+            # Validate precisely this PATH winner. The resolver checks Developer ID
+            # before running --version and skips runtime-owned launchers.
+            try:
+                native = resolve_frame(search_path=str(path.absolute().parent))
+            except ProductUnavailable as exc:
+                return [_Finding("fail", "vc-frame:path", str(exc))]
+            if native != target:
+                return [
+                    _Finding("fail", "vc-frame:path", f"Frame path changed: {path}")
+                ]
+            return [
+                _Finding(
+                    "ok", "vc-frame:path", f"verified external vc-frame at {native}"
+                )
+            ]
         if sys.platform == "win32":
             return [
                 _Finding(
@@ -190,7 +205,8 @@ def _is_native_executable(path: Path) -> bool:
     try:
         if not path.is_file() or not os.access(path, os.X_OK):
             return False
-        magic = path.read_bytes()[:4]
+        with path.open("rb") as stream:
+            magic = stream.read(4)
     except OSError:
         return False
     return magic == b"\x7fELF" or magic in {
@@ -540,6 +556,338 @@ def _codex_mcp_config_findings(config_path: Path | None = None) -> list[_Finding
     return findings
 
 
+_LOCTREE_GUARD = "loctree_first_guard_v2"
+_FOREIGN_HOME = re.compile(r"(?<![\w/])/(?:Users|home)/")
+_GUARD_REFERENCE = re.compile(r"\bloctree_first_guard_v2\b")
+_JSONC_TOKENS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+_JSONC_TRAILING_COMMA = re.compile(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])')
+
+_PRIMARY_GUARD_CONFIGS = {
+    "claude": (
+        ".claude/settings.json",
+        ({"Bash", "Grep"},),
+        ({"Edit", "Write"},),
+        (),
+    ),
+    "codex": (
+        ".codex/hooks.json",
+        ({"Bash"}, {"bash"}, {"exec_command"}),
+        ({"Edit"}, {"edit"}, {"apply_patch"}),
+        (),
+    ),
+    "agy": (
+        ".gemini/config/hooks.json",
+        ({"run_command", "grep_search"},),
+        ({"edit_file", "write_file"}, {"replace_file_content", "write_to_file"}),
+        ({"run_command", "call_mcp_tool"},),
+    ),
+}
+_SECONDARY_GUARD_CONFIGS = {
+    "gemini": (".gemini/settings.json",),
+    "grok": (".grok/hooks", ".grok/settings.json"),
+    "kimi": (".kimi-code/hooks", ".kimi/settings.json"),
+    "junie": (".junie/settings.json",),
+    "cursor": (".cursor/hooks.json",),
+    "copilot": (".copilot/settings.json",),
+    "omp": (".omp",),
+    "opencode": (".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"),
+}
+
+
+def _read_hook_config(path: Path) -> dict[str, Any]:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError("config is not a regular file")
+    source = path.read_text(encoding="utf-8")
+    if path.suffix == ".jsonc":
+        source = _JSONC_TOKENS.sub(
+            lambda token: " " if token[0].startswith("/") else token[0], source
+        )
+        source = _JSONC_TRAILING_COMMA.sub(
+            lambda token: "" if token[0] == "," else token[0], source
+        )
+    try:
+        payload = json.loads(source)
+    except (json.JSONDecodeError, RecursionError):
+        raise ValueError("invalid JSON") from None
+    if not isinstance(payload, dict):
+        raise TypeError("expected a JSON object")
+    return payload
+
+
+def _hook_enabled(value: dict[str, Any]) -> bool:
+    return value.get("enabled") is not False and value.get("disabled") is not True
+
+
+def _hook_commands(hooks: Any, matcher: str = "*") -> Iterator[tuple[str, str]]:
+    """Read enabled command entries, including nested matcher groups."""
+    if isinstance(hooks, list):
+        for entry in hooks:
+            yield from _hook_commands(entry, matcher)
+    elif isinstance(hooks, dict) and _hook_enabled(hooks):
+        selected = hooks.get("matcher") or matcher
+        if not isinstance(selected, str):
+            return
+        command = hooks.get("command") or hooks.get("bash")
+        if isinstance(command, str) and hooks.get("type", "command") == "command":
+            yield selected, command
+        elif "hooks" in hooks:
+            yield from _hook_commands(hooks["hooks"], selected)
+
+
+def _has_foreign_hook_home(value: str, home: Path) -> bool:
+    return any(
+        not value.startswith(f"{home}/", match.start())
+        for match in _FOREIGN_HOME.finditer(value)
+    )
+
+
+def _local_guard_adapter(source: str, home: Path) -> str:
+    """Read a local adapter as text without importing it or following it outside HOME."""
+    if source.startswith(("~/", "$HOME/", "${HOME}/")):
+        source = source.split("/", 1)[1]
+    try:
+        path = (home / source).resolve()
+        if not path.is_relative_to(home) or not path.is_file():
+            return ""
+        return path.read_text(encoding="utf-8")
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def _references_guard(source: str) -> bool:
+    return any(
+        _GUARD_REFERENCE.search(line)
+        for line in source.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+
+
+def _guard_hook_command(command: str, home: Path) -> tuple[bool, bool, bool]:
+    """Return whether the command invokes v2, requests recording, and names another HOME."""
+    foreign = _has_foreign_hook_home(command, home)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False, False, foreign
+    invokes_guard = records = False
+    for separator, words in groupby(tokens, lambda token: token.strip(";&|") == ""):
+        if separator:
+            continue
+        argv = iter(words)
+        program = next(argv)
+        while (
+            Path(program).name in {"env", "command"}
+            or program in {"then", "else", "do", "*)"}
+            or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", program)
+        ):
+            program = next(argv, "")
+        if re.fullmatch(r"python(?:[23](?:\.\d+)?)?", Path(program).name):
+            program = next(argv, "")
+            while program in {"-B", "-E", "-I", "-s", "-S", "-u", "-m", "--"}:
+                program = next(argv, "")
+        is_guard = Path(program).name in {_LOCTREE_GUARD, f"{_LOCTREE_GUARD}.py"}
+        if not is_guard and program.endswith(".py"):
+            source = _local_guard_adapter(program, home)
+            is_guard = _references_guard(source)
+            if is_guard:
+                foreign |= _has_foreign_hook_home(source, home)
+        if is_guard:
+            invokes_guard = True
+            records |= any(flag in {"--record", "--context"} for flag in argv)
+    return invokes_guard, records, foreign
+
+
+def _primary_guard_problems(
+    path: Path,
+    home: Path,
+    *,
+    family: str,
+    search: tuple[set[str], ...],
+    edit: tuple[set[str], ...],
+    record: tuple[set[str], ...],
+) -> list[str]:
+    config = _read_hook_config(path)
+    hooks = config.get("hooks")
+    if not _hook_enabled(config):
+        bundles = []
+    elif isinstance(hooks, dict):
+        bundles = [hooks]
+    else:
+        # Agy also supports a file of named hook bundles.
+        bundles = list(config.values()) if family == "agy" else []
+
+    covered: dict[str, set[str]] = {"PreToolUse": set(), "PostToolUse": set()}
+    foreign = False
+    for event, tools in covered.items():
+        for bundle in bundles:
+            if not isinstance(bundle, dict) or not _hook_enabled(bundle):
+                continue
+            for matcher, command in _hook_commands(bundle.get(event)):
+                invokes_guard, records, foreign_path = _guard_hook_command(
+                    command, home
+                )
+                foreign |= foreign_path
+                if invokes_guard and (event == "PreToolUse" or records):
+                    pattern = matcher.strip().removeprefix("^").removesuffix("$")
+                    tools.update(
+                        tool.strip()
+                        for tool in pattern.strip("()").removeprefix("?:").split("|")
+                    )
+
+    pre, post = covered["PreToolUse"], covered["PostToolUse"]
+    problems = []
+    if not ("*" in pre or ".*" in pre or any(required <= pre for required in search)):
+        problems.append("missing PreToolUse search matcher invoking v2")
+    if not ("*" in pre or ".*" in pre or any(required <= pre for required in edit)):
+        problems.append("missing PreToolUse High Fan-In edit matcher invoking v2")
+    if not post or (
+        record
+        and not (
+            "*" in post or ".*" in post or any(required <= post for required in record)
+        )
+    ):
+        problems.append("missing PostToolUse --record matcher invoking v2")
+    if foreign:
+        problems.append("foreign home path in hook command or adapter")
+    return problems
+
+
+def _secondary_guard_active(path: Path, home: Path) -> bool:
+    if path.is_dir():
+        candidates = sorted(path.iterdir())
+        if path.name != "hooks" and (path / "hooks").is_dir():
+            candidates.extend(sorted((path / "hooks").iterdir()))
+        error = None
+        for entry in candidates:
+            if entry.suffix not in {".json", ".jsonc", ".py", ".sh"}:
+                continue
+            try:
+                if entry.is_file() and _secondary_guard_active(entry, home):
+                    return True
+            except (OSError, RecursionError, TypeError, ValueError) as exc:
+                error = exc
+        if error is not None:
+            raise error
+        return False
+    if path.suffix in {".py", ".sh"}:
+        adapter = _local_guard_adapter(str(path), home)
+        return bool(
+            (path.stem == _LOCTREE_GUARD or _references_guard(adapter))
+            and not _has_foreign_hook_home(adapter, home)
+            and path.resolve().is_relative_to(home)
+        )
+    config = _read_hook_config(path)
+    if not _hook_enabled(config):
+        return False
+    hooks = config.get("hooks", {})
+    groups = hooks.values() if isinstance(hooks, dict) else [hooks]
+    for group in groups:
+        for _, command in _hook_commands(group):
+            invokes_guard, _, foreign = _guard_hook_command(command, home)
+            if invokes_guard and not foreign:
+                return True
+    plugins = config.get("plugin")
+    return isinstance(plugins, list) and any(
+        isinstance(plugin, str)
+        and Path(plugin).stem == _LOCTREE_GUARD
+        and not _has_foreign_hook_home(plugin, home)
+        for plugin in plugins
+    )
+
+
+def _loctree_guard_parity_findings(
+    *,
+    home: Path | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    guard_path: Path | None = None,
+) -> list[_Finding]:
+    """Check optional Loctree v2 hook coverage without running provider hooks."""
+    resolved_home = (home or Path.home()).resolve()
+    override = os.environ.get("LOCTREE_GUARD_PATH")
+    script = guard_path or (
+        Path(override).expanduser()
+        if override
+        else resolved_home / ".vibecrafted/hooks" / f"{_LOCTREE_GUARD}.py"
+    )
+    try:
+        if not stat.S_ISREG(script.stat().st_mode):
+            raise OSError("not a regular file")
+        with script.open("rb"):
+            pass
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return [
+            _Finding(
+                "fail",
+                "loctree-guard:script",
+                "v2 guard must be a readable regular file",
+            )
+        ]
+
+    findings: list[_Finding] = []
+    for family, (relative, search, edit, record) in _PRIMARY_GUARD_CONFIGS.items():
+        try:
+            problems = _primary_guard_problems(
+                resolved_home / relative,
+                resolved_home,
+                family=family,
+                search=search,
+                edit=edit,
+                record=record,
+            )
+        except FileNotFoundError:
+            if not which(family):
+                continue
+            problems = ["config missing"]
+        except (OSError, UnicodeError, RecursionError):
+            problems = ["config unreadable or malformed"]
+        except (TypeError, ValueError) as exc:
+            problems = [str(exc)]
+        findings.append(
+            _Finding(
+                "fail" if problems else "ok",
+                f"loctree-guard:{family}",
+                f"{relative}: "
+                + (
+                    ", ".join(problems)
+                    if problems
+                    else "v2 search, edit and recording hooks configured"
+                ),
+            )
+        )
+
+    for family, paths in _SECONDARY_GUARD_CONFIGS.items():
+        if not which(family):
+            continue
+        problems = []
+        for relative in paths:
+            try:
+                if _secondary_guard_active(resolved_home / relative, resolved_home):
+                    findings.append(
+                        _Finding(
+                            "ok",
+                            f"loctree-guard:{family}",
+                            f"{relative}: v2 hook configured",
+                        )
+                    )
+                    break
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeError, RecursionError):
+                problems.append(f"{relative}: config unreadable or malformed")
+            except (TypeError, ValueError) as exc:
+                problems.append(f"{relative}: {exc}")
+        else:
+            message = f"{family} CLI is installed but has no active {_LOCTREE_GUARD} hook configured"
+            if problems:
+                message += f" ({', '.join(problems)})"
+            findings.append(_Finding("warn", f"loctree-guard:{family}", message))
+    return findings
+
+
 def _server_supervision_findings(
     *,
     platform: str | None = None,
@@ -736,8 +1084,10 @@ def _packaged_asset_findings() -> list[_Finding]:
     return findings
 
 
-def _config_entry_matches(candidate: Path, expected: Path) -> bool:
-    """True only for an unaliased physical copy with identical closed contents."""
+def _config_entry_matches(
+    candidate: Path, expected: Path, *, local_kdl: list[str] | None = None
+) -> bool:
+    """Require exact shipped contents. Optionally report additional flat KDL files."""
 
     def inventory(root: Path) -> dict[str, tuple[str, str, int]] | None:
         if root.is_symlink():
@@ -779,9 +1129,23 @@ def _config_entry_matches(candidate: Path, expected: Path) -> bool:
 
     try:
         candidate_inventory = inventory(candidate)
-        return candidate_inventory is not None and candidate_inventory == inventory(
-            expected
-        )
+        defaults = inventory(expected)
+        if candidate_inventory is None or defaults is None:
+            return False
+        if local_kdl is None:
+            return candidate_inventory == defaults
+        extras = candidate_inventory.keys() - defaults.keys()
+        if any(
+            "/" in name
+            or not name.endswith(".kdl")
+            or candidate_inventory[name][0] != "file"
+            for name in extras
+        ):
+            return False
+        if not defaults.items() <= candidate_inventory.items():
+            return False
+        local_kdl.extend(sorted(extras))
+        return True
     except OSError:
         return False
 
@@ -803,7 +1167,7 @@ def _vc_frame_delivery_findings(
     tools_home: Path | None = None,
     path_env: str | None = None,
 ) -> list[_Finding]:
-    """Inspect installer-owned copies, allowing preferences only in config.kdl."""
+    """Check shipped assets and distinguish additional local KDL files."""
     findings: list[_Finding] = []
     view = vc_frame_user_config_dir(home)
     repair = (
@@ -851,6 +1215,7 @@ def _vc_frame_delivery_findings(
     names.update(path.name for path in generated.iterdir() if path.name != ".DS_Store")
     for name in sorted(names):
         path, default = view / name, generated / name
+        local_kdl = [] if name in {"layouts", "themes"} else None
         if name in {"layouts", "themes"}:
             expected_type = default.is_dir()
         elif name in {"config.kdl", *OPERATOR_SCRIPT_NAMES}:
@@ -890,12 +1255,20 @@ def _vc_frame_delivery_findings(
             findings.append(
                 _Finding("ok", "vc-frame:view", f"physical {path}: {detail}")
             )
-        elif not _config_entry_matches(path, default):
+        elif not _config_entry_matches(path, default, local_kdl=local_kdl):
             findings.append(
                 _Finding(
                     "fail",
                     "vc-frame:view",
                     f"missing, modified or misrouted owned asset: {path}; {repair}",
+                )
+            )
+        elif local_kdl:
+            findings.append(
+                _Finding(
+                    "warn",
+                    "vc-frame:view",
+                    f"shipped assets match at {path}, additional local KDL files: {', '.join(local_kdl)}",
                 )
             )
         else:
@@ -1454,6 +1827,7 @@ def doctor_run(
     findings.extend(_vc_frame_launcher_findings())
     findings.extend(_vc_frame_generation_split_findings())
     findings.extend(_codex_mcp_config_findings())
+    findings.extend(_loctree_guard_parity_findings())
     findings.extend(_server_supervision_findings())
     findings.extend(_vc_frame_delivery_findings())
     findings.extend(_vc_frame_truth_drift_findings())

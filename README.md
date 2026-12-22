@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: BUSL-1.1" src="https://img.shields.io/badge/license-BUSL--1.1-blue.svg"></a>
-  <a href="VERSION"><img alt="Version 4.6.2" src="https://img.shields.io/badge/version-4.6.2-informational.svg"></a>
+  <a href="VERSION"><img alt="Version 4.7.1" src="https://img.shields.io/badge/version-4.7.1-informational.svg"></a>
   <a href="docs/INSTALL.md"><img alt="Platform: macOS, Linux, Windows native + WSL2" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20native%20%2B%20WSL2-lightgrey.svg"></a>
 </p>
 
@@ -169,11 +169,9 @@ The `//` is not decoration. It is the mark.
 
 Check the [latest GitHub Release](https://github.com/vetcoders/vibecrafted/releases/latest)
 for the assets it actually carries
-(`gh release view --repo vetcoders/vibecrafted --json tagName,assets`). Tags
-`v4.0.0` through `v4.3.3` were never published as GitHub Releases; the newest
-release before 4.4 is `v3.5.0`, a source tarball without DMG, Runtime Packs,
-portable archive or Windows installers. When the latest release lacks the
-carrier you need, use the bootstrap on macOS or Linux, and WSL2 on Windows.
+(`gh release view --repo vetcoders/vibecrafted --json tagName,assets`).
+When the latest release lacks the carrier you need, use the bootstrap on macOS
+or Linux, and WSL2 on Windows.
 The bootstrap installs the version named in
 [`channel/main.json`](https://vibecrafted.io/channel/main.json), which the
 website publishes on its own schedule. The badge at the top of this file is
@@ -301,8 +299,7 @@ vibecrafted status                   # today's runs
 **macOS desktop app:** the intended end-user shape is one Developer ID signed
 and notarized `Vibecrafted_<version>-<YYYYMMDD>-<sha8>.dmg` carrying matching
 builds of `vc-terminal`, `vc-frame`, `vc-start` and the complete runtime.
-The DMG belongs to the 4.x release contract; no GitHub Release up to `v4.3.3`
-attached one. Check what a release actually carries
+Check the assets attached to the GitHub Release
 (`gh release view --repo vetcoders/vibecrafted --json assets -q '.assets[].name'`);
 if it lists a DMG, download it and its adjacent `.dmg.sha256`, verify the
 checksum, then open the DMG. Until a release with the DMG is published, use the

@@ -82,8 +82,7 @@ AGENTS_REQUIRED=0
 # releases, PyPI) — the Runtime Pack never carries them, precisely so an
 # install can never deliver a stale vendored copy. The channels exist to make
 # strictness safe: a foundation the channel cannot deliver is a HARD FAIL by
-# default (decyzja Macieja 2026-10-06; the 2026-09-25 "advisory" softening was
-# an agent rationalization, not a product decision). Set REQUIRE_FOUNDATIONS=0
+# default. Set REQUIRE_FOUNDATIONS=0
 # only for environments that knowingly run without the product spine, e.g.
 # hermetic CI exercising the installer itself. vc-frame joined them when it
 # got its own GitHub release (Vibecrafted 4.6.0 stopped carrying it).
@@ -692,11 +691,60 @@ vcframe_link_is_managed() {
   [[ "$target" == "$VCFRAME_STORE/"*/vc-frame ]]
 }
 
-# S4: only the previous generation's receipt can authorize a legacy file.
-# Never derive the expected hash from the launcher being replaced.
+# Prints "major.minor.patch" from `vc-frame --version` (strips +g.../-rc... suffixes).
+vcframe_binary_version() {
+  local bin="$1" output
+  output="$("$bin" --version 2>/dev/null | head -n 1 || true)"
+  [[ -n "$output" && -n "$FOUNDATIONS_PYTHON" ]] || return 1
+  "$FOUNDATIONS_PYTHON" -I - "$output" <<'PY'
+import re
+import sys
+
+match = re.fullmatch(
+    r"vc-frame\s+(\d+\.\d+\.\d+)(?:[-+][0-9A-Za-z.-]+)?\s*",
+    sys.argv[1],
+)
+if not match:
+    raise SystemExit(1)
+print(match.group(1))
+PY
+}
+
+# Returns 0 when semver $1 < semver $2, 1 otherwise.
+semver_lt() {
+  [[ -n "$FOUNDATIONS_PYTHON" ]] || return 1
+  "$FOUNDATIONS_PYTHON" -I - "$1" "$2" <<'PY'
+import sys
+
+def parse(raw: str) -> tuple[int, int, int]:
+    parts = raw.strip().split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        raise ValueError(raw)
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+try:
+    raise SystemExit(0 if parse(sys.argv[1]) < parse(sys.argv[2]) else 1)
+except ValueError:
+    raise SystemExit(1)
+PY
+}
+
+# S4: only a managed store symlink, a receipted legacy file, or (on macOS)
+# an authentic Developer-ID-signed io.vetcoders.vc-frame binary may be
+# replaced during an upgrade. Never derive the expected hash from the
+# launcher being replaced.
+vcframe_link_is_signed_product() {
+  local link="$1"
+  [[ "$(detect_os)" == "macos" && -f "$link" && ! -L "$link" ]] || return 1
+  codesign --verify --strict \
+    -R "=anchor apple generic and identifier \"io.vetcoders.vc-frame\" and certificate leaf[subject.OU] = \"$PUBLISHER_MACOS_TEAM_ID\"" \
+    "$link" >/dev/null 2>&1
+}
+
 vcframe_link_is_replaceable() {
   local link="$1" expected="${VIBECRAFTED_LEGACY_VCFRAME_SHA256:-}"
   vcframe_link_is_managed "$link" && return 0
+  vcframe_link_is_signed_product "$link" && return 0
   [[ -f "$link" && ! -L "$link" && "$expected" =~ ^[[:xdigit:]]{64}$ ]] || return 1
   [[ "$(sha256_of "$link")" == "$expected" ]]
 }
@@ -709,16 +757,119 @@ vcframe_cockpit_or_hint() {
   fi
 }
 
+vcframe_prune_store() {
+  "$FOUNDATIONS_PYTHON" -I - "$VCFRAME_STORE" "$1" "$2" <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+root, active, link = map(Path, sys.argv[1:])
+flags = os.O_RDONLY | os.O_NOFOLLOW
+root_fd = 9  # The publisher holds this directory's flock through pruning.
+if root.resolve() != root.absolute() or not os.path.samestat(
+    root.lstat(), os.fstat(root_fd)
+):
+    raise SystemExit(1)
+
+def signature(info):
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+        info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+candidates = []
+for name in os.listdir(root_fd):
+    if name == active.name or not re.fullmatch(r"\d+\.\d+\.\d+-[a-f0-9]{12}", name):
+        continue
+    try:
+        metadata = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        if stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.geteuid():
+            candidates.append((metadata.st_mtime_ns, name, metadata))
+    except FileNotFoundError:
+        continue
+
+lsof = shutil.which("lsof")
+kept_previous = False
+for _, name, metadata in sorted(candidates, reverse=True):
+    directory = root / name
+    binary = directory / "vc-frame"
+    try:
+        child = os.open(name, flags | os.O_DIRECTORY, dir_fd=root_fd)
+        try:
+            if not os.path.samestat(metadata, os.fstat(child)) or os.listdir(child) != ["vc-frame"]:
+                continue
+            observed = os.stat("vc-frame", dir_fd=child, follow_symlinks=False)
+            if not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1 or observed.st_uid != os.geteuid():
+                continue
+            with os.fdopen(os.open("vc-frame", flags | os.O_NONBLOCK, dir_fd=child), "rb") as stream:
+                if signature(os.fstat(stream.fileno())) != signature(observed):
+                    continue
+                digest = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+                if digest.hexdigest()[:12] != name.rsplit("-", 1)[1]:
+                    continue
+            if lsof:
+                census = subprocess.run(
+                    [lsof, "-nP", "-t", "--", str(binary)],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                if census.stdout or census.returncode == 0:
+                    continue
+                if census.returncode != 1 or census.stderr:
+                    # lsof found no usable answer for this candidate.
+                    continue
+            elif not kept_previous:
+                kept_previous = True
+                continue
+            if (
+                link.resolve() != active / "vc-frame"
+                or not os.path.samestat(root.lstat(), os.fstat(root_fd))
+                or not os.path.samestat(directory.lstat(), os.fstat(child))
+                or signature(os.stat("vc-frame", dir_fd=child, follow_symlinks=False))
+                != signature(observed)
+            ):
+                continue
+            os.unlink("vc-frame", dir_fd=child)
+            os.rmdir(name, dir_fd=root_fd)
+        finally:
+            os.close(child)
+    except (OSError, subprocess.SubprocessError):
+        continue
+PY
+}
+
 install_vcframe() {
-  local probe pin repository version target asset base link
-  if probe="$(vcframe_resolve)"; then
-    ok "vc-frame already installed: $probe"
-    # Keep the historical dry-run cockpit check; real provisioning precedes
-    # runtime config publication and is admitted solely by the S2 resolver.
-    if (( CHECK_ONLY )); then vcframe_cockpit_or_hint; else return 0; fi
-    return
-  fi
+  local probe="" pin="" repository version target asset base link
+  local installed_version="" downloaded_version="" needs_upgrade=0
   link="$LAUNCHER_PREFIX/vc-frame"
+  if probe="$(vcframe_resolve)"; then
+    if ! pin="$(source_component vc-frame 2>/dev/null)" || [[ "$pin" != *" "* ]]; then
+      ok "vc-frame already installed: $probe"
+      if (( CHECK_ONLY )); then vcframe_cockpit_or_hint; else return 0; fi
+      return
+    fi
+    version="${pin##* }"
+    installed_version="$(vcframe_binary_version "$probe" || true)"
+    if [[ -n "$installed_version" ]] && semver_lt "$installed_version" "$version"; then
+      needs_upgrade=1
+      info "vc-frame $installed_version at $probe is older than pinned $version; upgrading"
+    else
+      ok "vc-frame already installed: $probe"
+      # Keep the historical dry-run cockpit check; real provisioning precedes
+      # runtime config publication and is admitted solely by the S2 resolver.
+      if (( CHECK_ONLY )); then vcframe_cockpit_or_hint; else return 0; fi
+      return
+    fi
+  fi
   # Off macOS a Runtime Pack carries the vc-frame engine (libexec/vc-frame)
   # and publishes this launcher in front of it before foundations run. The
   # resolver skips runtime launchers by design; this one is the runtime's own
@@ -729,9 +880,11 @@ install_vcframe() {
     return 0
   fi
 
-  if ! pin="$(source_component vc-frame)" || [[ "$pin" != *" "* ]]; then
-    warn "This runtime pins no vc-frame release in $SOURCE_COMPONENTS."
-    return 1
+  if [[ -z "$pin" ]]; then
+    if ! pin="$(source_component vc-frame)" || [[ "$pin" != *" "* ]]; then
+      warn "This runtime pins no vc-frame release in $SOURCE_COMPONENTS."
+      return 1
+    fi
   fi
   repository="${pin% *}"
   version="${pin##* }"
@@ -743,8 +896,12 @@ install_vcframe() {
   asset="vc-frame-${target}.tar.gz"
 
   if (( CHECK_ONLY )); then
-    info "vc-frame: $probe"
-    info "Would install vc-frame $version from $base/$asset -> $VCFRAME_STORE/$version-<sha>/vc-frame, linked at $link"
+    if (( needs_upgrade )); then
+      info "Would upgrade vc-frame $installed_version -> $version from $base/$asset -> $VCFRAME_STORE/$version-<sha>/vc-frame, linked at $link"
+    else
+      info "vc-frame: $probe"
+      info "Would install vc-frame $version from $base/$asset -> $VCFRAME_STORE/$version-<sha>/vc-frame, linked at $link"
+    fi
     return 0
   fi
 
@@ -755,7 +912,7 @@ install_vcframe() {
   fi
   has_cmd curl || { warn "curl is required to download vc-frame."; return 1; }
 
-  local work expected observed digest store staged
+  local work expected observed digest store
   work="$(mktemp -d "${TMPDIR:-/tmp}/vibecrafted-vc-frame.XXXXXX")" || return 1
   if ! fetch_release_file "$base/$asset" "$work/$asset" \
     || ! fetch_release_file "$base/$asset.sha256" "$work/$asset.sha256"; then
@@ -794,19 +951,48 @@ install_vcframe() {
     rm -rf "$work"
     return 1
   fi
+  downloaded_version="$(vcframe_binary_version "$work/stage/vc-frame" || true)"
+  if [[ -z "$downloaded_version" ]] || semver_lt "$downloaded_version" "$version"; then
+    warn "Downloaded vc-frame reports '${downloaded_version:-unknown}', older than pinned $version; refusing to install it."
+    rm -rf "$work"
+    return 1
+  fi
 
   # Content-addressed directory: a republished asset never rewrites the
   # binary that a running server was started from.
   digest="$(sha256_of "$work/stage/vc-frame")"
   store="$VCFRAME_STORE/$version-${digest:0:12}"
+  # Serialize store publication and pruning across concurrent installers.
+  mkdir -p "$VCFRAME_STORE" || { rm -rf "$work"; return 1; }
+  if [[ -L "$VCFRAME_STORE" ]]; then
+    warn "Refusing an aliased vc-frame store: $VCFRAME_STORE"
+    rm -rf "$work"
+    return 1
+  fi
+  publish_vcframe "$work" "$digest" "$store" "$link" "$version" "$base/$asset" 9<"$VCFRAME_STORE"
+}
+
+publish_vcframe() {
+  local work="$1" digest="$2" store="$3" link="$4" version="$5" release="$6"
+  local staged probe installed_version
+  if ! "$FOUNDATIONS_PYTHON" -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'; then
+    warn "Cannot acquire the vc-frame store lock: $VCFRAME_STORE"
+    rm -rf "$work"
+    return 1
+  fi
+  if [[ -L "$store" || -L "$store/vc-frame" ]]; then
+    warn "Refusing an aliased vc-frame store entry: $store"
+    rm -rf "$work"
+    return 1
+  fi
   if [[ -e "$store" ]]; then
-    if [[ "$(sha256_of "$store/vc-frame" 2>/dev/null)" != "$digest" ]]; then
+    if [[ ! -d "$store" || ! -f "$store/vc-frame" ||
+      "$(sha256_of "$store/vc-frame" 2>/dev/null)" != "$digest" ]]; then
       warn "$store exists with different contents; not overwriting it."
       rm -rf "$work"
       return 1
     fi
   else
-    mkdir -p "$VCFRAME_STORE" || { rm -rf "$work"; return 1; }
     staged="$(mktemp -d "$VCFRAME_STORE/.staging.XXXXXX")" || { rm -rf "$work"; return 1; }
     if ! install -m 0755 "$work/stage/vc-frame" "$staged/vc-frame" \
       || ! mv "$staged" "$store"; then
@@ -837,11 +1023,19 @@ install_vcframe() {
     *":$LAUNCHER_PREFIX:"*) ;;
     *) export PATH="$LAUNCHER_PREFIX:$PATH" ;;
   esac
-  if ! probe="$(vcframe_resolve)"; then
+  if ! probe="$(vcframe_resolve 9<&-)"; then
     warn "vc-frame installed at $store, but this PATH still resolves: $probe"
     return 1
   fi
-  ok "Installed vc-frame $version from $base/$asset: $link -> $store/vc-frame"
+  installed_version="$(vcframe_binary_version "$probe" 9<&- || true)"
+  if [[ -n "$installed_version" ]] && semver_lt "$installed_version" "$version"; then
+    warn "vc-frame $version installed at $store, but PATH resolves older $installed_version at $probe"
+    return 1
+  fi
+  ok "Installed vc-frame $version from $release: $link -> $store/vc-frame"
+  if ! vcframe_prune_store "$store" "$link"; then
+    warn "Could not safely prune superseded vc-frame binaries in $VCFRAME_STORE."
+  fi
   return 0
 }
 
@@ -1053,6 +1247,7 @@ prview_release_target() {
   case "$(detect_os)-$(detect_arch)" in
     macos-aarch64) printf 'aarch64-apple-darwin\n' ;;
     linux-x86_64)  printf 'x86_64-unknown-linux-gnu\n' ;;
+    linux-aarch64) printf 'aarch64-unknown-linux-musl\n' ;;
     *) return 1 ;;
   esac
 }
