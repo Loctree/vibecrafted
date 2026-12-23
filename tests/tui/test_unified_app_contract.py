@@ -41,7 +41,7 @@ SCHEMA_PATH = (
 @pytest.mark.parametrize(
     ("version_line", "accepted"),
     [
-        (b"vc-terminal 4.6.1 (4e3c5c02)", True),
+        (b"vc-terminal 4.6.1 (c891fa74)", True),
         (b"alacritty 0.18.0 (c095ab1d)", True),
         (b"vc-terminal 4.6.1", True),
         (b"unrelated executable (alacritty)", False),

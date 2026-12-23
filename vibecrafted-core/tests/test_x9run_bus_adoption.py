@@ -53,7 +53,7 @@ def test_env_allowlist_preserves_x9bus_launch_ticket() -> None:
     ("terminal_line", "terminal_version"),
     [
         ("alacritty 0.18.0 (c095ab1d)\n", "0.18.0"),
-        ("vc-terminal 4.6.1 (4e3c5c02)\n", "4.6.1"),
+        ("vc-terminal 4.6.1 (c891fa74)\n", "4.6.1"),
     ],
 )
 def test_external_products_capabilities_reads_build_info_background_cols(
