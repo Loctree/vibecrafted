@@ -1374,3 +1374,448 @@ def test_unselected_legacy_source_retains_proven_window_without_extension(
         json.dumps({"hosts": ["a"], "primary": "a", "intents": []})
     )
     assert cli(work, "status").returncode == 0
+
+
+def test_sweep_numbers_shards_sequentially_across_multiple_sources_and_append(
+    tmp_path: Path,
+) -> None:
+    d1, d2 = tmp_path / "d1", tmp_path / "d2"
+    d1.mkdir()
+    d2.mkdir()
+    (d1 / "2026-11-01_a.txt").write_text("a")
+    (d1 / "2026-11-02_b.txt").write_text("b")
+    (d1 / "2026-11-03_c.txt").write_text("c")
+    (d2 / "2026-11-04_d.txt").write_text("d")
+    (d2 / "2026-11-05_e.txt").write_text("e")
+    note = tmp_path / "NOW.md"
+    note.write_text("current note\n")
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+
+    fresh_work = tmp_path / "work"
+    res = cli(
+        fresh_work,
+        "sweep",
+        "--source",
+        f"dir:{d1}",
+        "--source",
+        f"dir:{empty_dir}",
+        "--source",
+        f"dir:{d2}",
+        "--source",
+        f"file:{note}",
+        "--since",
+        "2026-11-01",
+        "--until",
+        "2026-11-05",
+        "--shard-size",
+        "2",
+    )
+    assert res.returncode == 0, res.stderr
+    sweep = json.loads((fresh_work / "sweep.json").read_text())
+    assert sweep["shards"] == ["s01", "s02", "s03", "s04"]
+
+    manifests = {
+        sid: json.loads((fresh_work / "shards" / sid / "_manifest.json").read_text())
+        for sid in sweep["shards"]
+    }
+    assert manifests["s01"] == {
+        "shard": "s01",
+        "files": 2,
+        "from": "2026-11-01",
+        "to": "2026-11-02",
+    }
+    assert manifests["s02"] == {
+        "shard": "s02",
+        "files": 1,
+        "from": "2026-11-03",
+        "to": "2026-11-03",
+    }
+    assert manifests["s03"] == {
+        "shard": "s03",
+        "files": 2,
+        "from": "2026-11-04",
+        "to": "2026-11-05",
+    }
+    assert manifests["s04"] == {
+        "shard": "s04",
+        "files": 1,
+        "from": None,
+        "to": None,
+    }
+    assert (fresh_work / "shards/s04/NOW.md").read_text() == "current note\n"
+
+    # Follow-up append continues after s04 via _next_shard_index.
+    (d1 / "2026-11-06_f.txt").write_text("f")
+    app = cli(fresh_work, "append", "--until", "2026-11-06")
+    assert app.returncode == 0, app.stderr
+    assert (fresh_work / "shards/s05/2026-11-06_f.txt").read_text() == "f"
+    updated = json.loads((fresh_work / "sweep.json").read_text())
+    assert updated["shards"] == ["s01", "s02", "s03", "s04", "s05"]
+
+
+def test_sweep_aicx_project_flag_and_repo_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    recorded = tmp_path / "argv.json"
+    fake_aicx = fake_bin / "aicx"
+    fake_aicx.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(recorded)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        'print(json.dumps([{"id": "i1"}]))\n'
+    )
+    fake_aicx.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    # 1. Multiple --aicx-project values without --repo.
+    w1 = tmp_path / "w1"
+    r1 = cli(
+        w1,
+        "sweep",
+        "--source",
+        "aicx",
+        "--aicx-project",
+        "alpha",
+        "--aicx-project",
+        "/beta",
+        "--aicx-hours",
+        "24",
+    )
+    assert r1.returncode == 0, r1.stderr
+    argv1 = json.loads(recorded.read_text())
+    assert argv1[:6] == ["intents", "-p", "alpha", "-p", "/beta", "--hours"]
+    s1 = json.loads((w1 / "sweep.json").read_text())["sources"][0]
+    assert s1["state"] == "read" and s1["rows"] == 1
+
+    # 2. Fallback to --repo when --aicx-project is omitted.
+    w2 = tmp_path / "w2"
+    r2 = cli(
+        w2,
+        "sweep",
+        "--source",
+        "aicx",
+        "--repo",
+        str(tmp_path / "sample-repo"),
+    )
+    assert r2.returncode == 0, r2.stderr
+    argv2 = json.loads(recorded.read_text())
+    assert argv2[:4] == ["intents", "-p", "/sample-repo", "--hours"]
+
+    # 3. Missing both --repo and --aicx-project marks aicx unavailable.
+    w3 = tmp_path / "w3"
+    r3 = cli(w3, "sweep", "--source", "aicx")
+    assert r3.returncode == 0, r3.stderr
+    s3 = json.loads((w3 / "sweep.json").read_text())["sources"][0]
+    assert s3["state"] == "unavailable"
+    assert "--repo required for aicx" in s3["reason"]
+
+
+def test_sweep_file_source_coverage_shards_and_verify_quotes(tmp_path: Path) -> None:
+    undated = tmp_path / "BACKLOG.md"
+    undated.write_text("Keep the queue deterministic.\n")
+    dated = tmp_path / "2026-12-01_notes.md"
+    dated.write_text("Ship dated note cleanly.\n")
+    missing = tmp_path / "MISSING.md"
+    not_a_file = tmp_path / "folder"
+    not_a_file.mkdir()
+
+    # With sharding enabled.
+    w_sharded = tmp_path / "sharded"
+    res = cli(
+        w_sharded,
+        "sweep",
+        "--source",
+        f"file:{undated}",
+        "--source",
+        f"file:{dated}",
+        "--source",
+        f"file:{missing}",
+        "--source",
+        f"file:{not_a_file}",
+        "--shard-size",
+        "120",
+    )
+    assert res.returncode == 0, res.stderr
+    sweep = json.loads((w_sharded / "sweep.json").read_text())
+    by_src = {entry["source"]: entry for entry in sweep["sources"]}
+    assert by_src[f"file:{undated}"]["state"] == "read"
+    assert by_src[f"file:{undated}"]["files"] == 1
+    assert by_src[f"file:{undated}"]["bytes"] == undated.stat().st_size
+    assert by_src[f"file:{undated}"]["first"] is None
+    assert by_src[f"file:{undated}"]["last"] is None
+    assert by_src[f"file:{dated}"]["first"] == "2026-12-01"
+    assert by_src[f"file:{dated}"]["last"] == "2026-12-01"
+    assert by_src[f"file:{missing}"]["state"] == "unavailable"
+    assert by_src[f"file:{missing}"]["files"] == 0
+    assert by_src[f"file:{not_a_file}"]["state"] == "unavailable"
+    assert sweep["shards"] == ["s01", "s02"]
+    assert json.loads((w_sharded / "shards/s01/_manifest.json").read_text()) == {
+        "shard": "s01",
+        "files": 1,
+        "from": None,
+        "to": None,
+    }
+    assert json.loads((w_sharded / "shards/s02/_manifest.json").read_text()) == {
+        "shard": "s02",
+        "files": 1,
+        "from": "2026-12-01",
+        "to": "2026-12-01",
+    }
+
+    extractions = tmp_path / "extractions"
+    extractions.mkdir()
+    (extractions / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "b1",
+                    "source": "BACKLOG.md",
+                    "quote": "Keep the queue deterministic.",
+                    "kind": "constraint",
+                },
+                {
+                    "id": "b2",
+                    "source": "2026-12-01_notes.md",
+                    "quote": "Ship dated note cleanly.",
+                    "kind": "task",
+                },
+            ]
+        )
+    )
+    vq1 = cli(w_sharded, "verify-quotes", "--extractions", str(extractions), "--strict")
+    assert vq1.returncode == 0, vq1.stderr + vq1.stdout
+    rows1 = {r["id"]: r for r in json.loads((w_sharded / "intents.json").read_text())}
+    assert rows1["b1"]["date"] == ""
+    assert rows1["b2"]["date"] == "2026-12-01"
+
+    # With --shard-size 0: no shards dir, verify-quotes resolves via sweep.json file:.
+    w_noshard = tmp_path / "noshard"
+    res0 = cli(
+        w_noshard,
+        "sweep",
+        "--source",
+        f"file:{undated}",
+        "--source",
+        f"file:{dated}",
+        "--shard-size",
+        "0",
+    )
+    assert res0.returncode == 0, res0.stderr
+    assert not (w_noshard / "shards").exists()
+    vq0 = cli(w_noshard, "verify-quotes", "--extractions", str(extractions), "--strict")
+    assert vq0.returncode == 0, vq0.stderr + vq0.stdout
+
+    # Direct source_path checks (None, empty, single-file root, and dir: layouts).
+    spec = importlib.util.spec_from_file_location("intents_source_path_test", CLI)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.source_path([undated], None) is None
+    assert module.source_path([undated], "") is None
+    assert module.source_path([undated], "OTHER.md") is None
+    assert module.source_path([undated], str(dated)) is None
+    assert module.source_path([undated], "BACKLOG.md") == undated
+    assert module.source_path([undated], str(undated)) == undated
+    nested = tmp_path / "root" / "2026-12-02" / "090000_raw.txt"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("nested")
+    assert (
+        module.source_path([tmp_path / "root"], "2026-12-02_090000_raw.txt") == nested
+    )
+    assert module.source_path([undated], f"file:{undated}") == undated
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside")
+    assert module.source_path([tmp_path / "root"], str(outside)) is None
+
+
+def test_verify_quotes_disambiguates_same_basename_file_sources(
+    tmp_path: Path,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    file_a = dir_a / "BACKLOG.md"
+    file_b = dir_b / "BACKLOG.md"
+    file_a.write_text("Alpha backlog requirement: enforce strict isolation.\n")
+    file_b.write_text("Beta backlog requirement: preserve quote provenance.\n")
+
+    # 1. Sharded sweep: each extraction shard resolves against its own shard copy first.
+    w_sharded = tmp_path / "sharded"
+    sweep_res = cli(
+        w_sharded,
+        "sweep",
+        "--source",
+        f"file:{file_a}",
+        "--source",
+        f"file:{file_b}",
+        "--shard-size",
+        "10",
+    )
+    assert sweep_res.returncode == 0, sweep_res.stderr
+    ext_sharded = tmp_path / "ext_sharded"
+    ext_sharded.mkdir()
+    (ext_sharded / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "a1",
+                    "source": "BACKLOG.md",
+                    "quote": "enforce strict isolation.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    (ext_sharded / "s02.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "b1",
+                    "source": "BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    vq_sharded = cli(
+        w_sharded, "verify-quotes", "--extractions", str(ext_sharded), "--strict"
+    )
+    assert vq_sharded.returncode == 0, vq_sharded.stderr + vq_sharded.stdout
+    catalog = {
+        row["id"]: row for row in json.loads((w_sharded / "intents.json").read_text())
+    }
+    assert set(catalog) == {"a1", "b1"}
+    assert catalog["a1"]["_shard"] == "s01"
+    assert catalog["b1"]["_shard"] == "s02"
+
+    # Cross-shard quote under bare basename must still fail against the local shard.
+    ext_mismatch = tmp_path / "ext_mismatch"
+    ext_mismatch.mkdir()
+    (ext_mismatch / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "wrong1",
+                    "source": "BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    w_mismatch = tmp_path / "sharded_mismatch"
+    assert (
+        cli(
+            w_mismatch,
+            "sweep",
+            "--source",
+            f"file:{file_a}",
+            "--source",
+            f"file:{file_b}",
+            "--shard-size",
+            "10",
+        ).returncode
+        == 0
+    )
+    vq_mismatch = cli(
+        w_mismatch, "verify-quotes", "--extractions", str(ext_mismatch), "--strict"
+    )
+    assert vq_mismatch.returncode == 1
+    assert (
+        "QUOTE NOT VERBATIM" in (w_mismatch / "verify-quotes.problems.txt").read_text()
+    )
+
+    # Unsharded extraction file name over sharded workdir must report collision, not guess.
+    ext_unmapped = tmp_path / "ext_unmapped"
+    ext_unmapped.mkdir()
+    (ext_unmapped / "combined.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "c1",
+                    "source": "BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    vq_unmapped = cli(
+        w_mismatch, "verify-quotes", "--extractions", str(ext_unmapped), "--strict"
+    )
+    assert vq_unmapped.returncode == 1
+    assert "AMBIGUOUS SOURCE" in (w_mismatch / "verify-quotes.problems.txt").read_text()
+
+    # 2. Unsharded sweep (--shard-size 0): bare basename raises explicit collision error,
+    # while explicit path / file: / disambiguated relative suffix verify cleanly.
+    w_noshard = tmp_path / "noshard"
+    assert (
+        cli(
+            w_noshard,
+            "sweep",
+            "--source",
+            f"file:{file_a}",
+            "--source",
+            f"file:{file_b}",
+            "--shard-size",
+            "0",
+        ).returncode
+        == 0
+    )
+    ext_bare = tmp_path / "ext_bare"
+    ext_bare.mkdir()
+    (ext_bare / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "amb1",
+                    "source": "BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    vq_bare = cli(
+        w_noshard, "verify-quotes", "--extractions", str(ext_bare), "--strict"
+    )
+    assert vq_bare.returncode == 1
+    assert "AMBIGUOUS SOURCE" in (w_noshard / "verify-quotes.problems.txt").read_text()
+
+    ext_explicit = tmp_path / "ext_explicit"
+    ext_explicit.mkdir()
+    (ext_explicit / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "exp_a",
+                    "source": str(file_a),
+                    "quote": "enforce strict isolation.",
+                    "kind": "constraint",
+                },
+                {
+                    "id": "exp_b",
+                    "source": f"file:{file_b}",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                },
+                {
+                    "id": "rel_b",
+                    "source": "b/BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                },
+            ]
+        )
+    )
+    vq_explicit = cli(
+        w_noshard, "verify-quotes", "--extractions", str(ext_explicit), "--strict"
+    )
+    assert vq_explicit.returncode == 0, vq_explicit.stderr + vq_explicit.stdout
+    assert {
+        row["id"] for row in json.loads((w_noshard / "intents.json").read_text())
+    } == {"exp_a", "exp_b", "rel_b"}
