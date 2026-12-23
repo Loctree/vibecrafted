@@ -1299,14 +1299,14 @@ _FALLBACK_CATALOG: dict[str, Any] = {
     "defaults": {"fleets": "claude,codex,agy"},
     "agents": {
         "claude": {
-            "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+            "models": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
         },
-        "codex": {"models": ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"]},
+        "codex": {"models": ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.3-astra"]},
         "agy": {
             "models": [
                 "gemini-4-neon-high",
                 "gemini-4-carbon-high",
-                "gemini-4-hydrogen-high",
+                "gemini-helium-high",
             ]
         },
     },
@@ -1315,51 +1315,51 @@ _FALLBACK_CATALOG: dict[str, Any] = {
             "slots": [
                 "claude:claude-haiku-5-5",
                 "codex:gpt-6.1-terra",
-                "agy:gemini-4-hydrogen-high",
+                "agy:gemini-helium-high",
             ]
         },
         "absolwent": {
             "slots": [
-                "claude:claude-sonnet-5-5",
+                "claude:claude-sonnet-5-6",
                 "codex:gpt-6.2-sol",
                 "agy:gemini-4-carbon-high",
             ]
         },
         "magister": {
             "slots": [
-                "claude:claude-sonnet-5-5:high",
+                "claude:claude-sonnet-5-6:high",
                 "codex:gpt-6.2-sol:high",
                 "agy:gemini-4-neon-high",
             ]
         },
         "doktor": {
             "slots": [
-                "claude:claude-opus-5-5",
-                "codex:gpt-6.2-astra:high",
+                "claude:claude-opus-5-6",
+                "codex:gpt-6.3-astra:high",
                 "agy:gemini-4-neon-high",
                 "grok:grok-4.7:high",
             ]
         },
         "profesor": {
             "slots": [
-                "claude:claude-opus-5-5:high",
-                "codex:gpt-6.2-astra:high",
+                "claude:claude-opus-5-6:high",
+                "codex:gpt-6.3-astra:high",
                 "agy:gemini-4-neon-high",
                 "grok:grok-4.7:high",
             ]
         },
         "x3": {
             "slots": [
-                "claude:claude-opus-5-5:high",
-                "codex:gpt-6.2-astra:high",
+                "claude:claude-opus-5-6:high",
+                "codex:gpt-6.3-astra:high",
                 "agy:gemini-4-neon-high",
             ]
         },
         "x6": {
             "slots": [
-                "claude:claude-opus-5-5",
-                "claude:claude-sonnet-5-5",
-                "codex:gpt-6.2-astra",
+                "claude:claude-opus-5-6",
+                "claude:claude-sonnet-5-6",
+                "codex:gpt-6.3-astra",
                 "codex:gpt-6.2-sol",
                 "agy:gemini-4-neon-high",
                 "agy:gemini-4-carbon-high",

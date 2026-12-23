@@ -337,7 +337,7 @@ def test_default_slots_are_the_shipped_order_and_dry_run_has_no_calls(wave):
     result = run("--prompt", "check", "--dry-run", "--manifest", str(manifest))
     assert result.returncode == 0, result.stderr
     assert "AGENT\tMODEL\tEFFORT\tSOURCE ENTRY" in result.stdout
-    assert "claude-opus-5-5 (unverified)" in result.stdout
+    assert "claude-opus-5-6 (unverified)" in result.stdout
     payload = json.loads(manifest.read_text())
     assert payload["dry_run"] is True
     assert payload["finalized"] is True

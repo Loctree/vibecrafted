@@ -25,11 +25,11 @@ Dostępność runtime'ów:
 
 - Claude: dla rozległych, długich zadań preferuj opus[1m], dla lżejszych sonnet[1m].
 - `agy` / Gemini: przed przypięciem modelu zewnętrznego sprawdź żywe ID przez
-  `agy models` (`gemini-4-neon-*`, `gemini-4-carbon-*`, `gemini-4-hydrogen-*`,
+  `agy models` (`gemini-4-neon-*`, `gemini-4-carbon-*`, `gemini-helium-*`,
   `gemini-pro-orchestrator-*`). Natywne `invoke_subagent(Model="flash_lite")`
   rozwiązuje się na `gemini-3.5-flash-lite` (wyłącznie tani mechaniczny
-  inwentarz/ekstrakcja), **nie** na `gemini-4-hydrogen-*` — nigdy nie zastępuj
-  nim `agy --model gemini-4-hydrogen-xhigh`.
+  inwentarz/ekstrakcja), **nie** na `gemini-helium-*` / `gemini-4-hydrogen-*` — nigdy nie zastępuj
+  nim `agy --model gemini-helium-xhigh`.
 - Etykieta roli subagenta nie dowodzi modelu ani reasoning effort. Potwierdzając
   routing, korzystaj z dostępnych metadanych runtime'u; nie wymagaj pollingu
   po każdym spawnie.

@@ -458,7 +458,15 @@ def test_model_routing_uses_snapshot_tokscale_without_blocks(
                         "window_id": "grok:daily",
                     },
                 },
-                "tokscale": MODELS_JSON,
+                "tokscale": {
+                    **MODELS_JSON,
+                    "entries": [
+                        {**entry, "model": "gpt-6.3-astra"}
+                        if entry["model"] == "gpt-6.2-astra"
+                        else entry
+                        for entry in MODELS_JSON["entries"]
+                    ],
+                },
             }
         ),
         encoding="utf-8",
@@ -473,7 +481,7 @@ def test_model_routing_uses_snapshot_tokscale_without_blocks(
         capabilities_file=caps,
     )
     by_slot = {row["slot"]: row for row in decision["slots"]}
-    astra = by_slot["codex:gpt-6.2-astra:high"]
+    astra = by_slot["codex:gpt-6.3-astra:high"]
     grok = by_slot["grok:grok-4.7:high"]
     assert astra["status"] != "blocked"
     assert grok["status"] != "blocked"

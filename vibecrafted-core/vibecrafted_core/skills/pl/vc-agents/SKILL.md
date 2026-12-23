@@ -182,7 +182,7 @@ vibecrafted <launcher> <agent> --repo "$(pwd)" --model <founder's cost pick> \
 Natychmiast po dispatchu uzbrój w tle `vc-await <agent> --run-id <id>` (podgląd:
 `vc-observe <agent> --run-id <id> --tail 25`). Przed pinem `agy` sprawdź
 `agy models` (`invoke_subagent(Model="flash_lite")` = `gemini-3.5-flash-lite`,
-NIE `gemini-4-hydrogen-*`). Każde rozliczenie podaje `vibecrafted usage --run-id <id>`
+NIE `gemini-helium-*` / `gemini-4-hydrogen-*`). Każde rozliczenie podaje `vibecrafted usage --run-id <id>`
 i koszt providera. Jeśli narzędzia są niedostępne, jawnie zgłoś brak poprawnej konfiguracji spawnu.
 
 ## Artefakty i obserwacja
