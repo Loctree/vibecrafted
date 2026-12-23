@@ -175,6 +175,13 @@ jobs:
           if (-not (Test-Path -LiteralPath "$($pack.FullName).sha256")) {
             throw "missing $($pack.Name).sha256"
           }
+          $packShaBytes = [System.IO.File]::ReadAllBytes("$($pack.FullName).sha256")
+          if ([Array]::IndexOf($packShaBytes, [byte]13) -ge 0) {
+            throw "$($pack.Name).sha256 must use LF-only line endings"
+          }
+          if ($packShaBytes.Length -ge 3 -and $packShaBytes[0] -eq 0xEF -and $packShaBytes[1] -eq 0xBB -and $packShaBytes[2] -eq 0xBF) {
+            throw "$($pack.Name).sha256 must not carry a UTF-8 BOM"
+          }
           if (-not (Test-Path -LiteralPath "$($pack.FullName).sig")) {
             throw "missing $($pack.Name).sig"
           }
@@ -361,6 +368,15 @@ jobs:
           }
           if (-not (Test-Path -LiteralPath "$($exe.FullName).sha256")) {
             throw "missing $($exe.Name).sha256"
+          }
+          foreach ($shaPath in @("$($msi.FullName).sha256", "$($exe.FullName).sha256")) {
+            $shaBytes = [System.IO.File]::ReadAllBytes($shaPath)
+            if ([Array]::IndexOf($shaBytes, [byte]13) -ge 0) {
+              throw "$shaPath must use LF-only line endings"
+            }
+            if ($shaBytes.Length -ge 3 -and $shaBytes[0] -eq 0xEF -and $shaBytes[1] -eq 0xBB -and $shaBytes[2] -eq 0xBF) {
+              throw "$shaPath must not carry a UTF-8 BOM"
+            }
           }
           Write-Host "MSI: $($msi.Name)"
           Write-Host "EXE: $($exe.Name)"

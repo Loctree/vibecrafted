@@ -97,5 +97,7 @@ if ($packed.Length -lt 1MB) {
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 $hash = ([BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.IO.File]::ReadAllBytes($Output))) -replace '-', '').ToLowerInvariant()
 $checksum = "$Output.sha256"
-Set-Content -LiteralPath $checksum -Value "$hash  $([IO.Path]::GetFileName($Output))" -Encoding ascii
+# UTF-8 without BOM and LF-only so macOS/Linux `shasum -a 256 -c` accepts the sidecar.
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+[System.IO.File]::WriteAllText($checksum, "$hash  $([IO.Path]::GetFileName($Output))`n", $utf8NoBom)
 Write-Output $Output
