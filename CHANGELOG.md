@@ -339,7 +339,7 @@ line|once|daemon` plus `telemetry line` / `telemetry once` run those
 
 - Research agents now prefer canonical `~/.config/vibecrafted/config.toml`
   (`runtime.picking.research.default_agents`, respecting `XDG_CONFIG_HOME`)
-  over deprecated `~/.vibecrafted/config/research.yaml`. Hosts such as Silver
+  over deprecated `~/.vibecrafted/config/research.yaml`. Hosts
   with both files now use the TOML roster. Legacy `install.toml` remains below
   YAML; environment and explicit agent overrides remain above TOML. YAML model
   and synthesizer settings remain a compatibility fallback. Any existing YAML

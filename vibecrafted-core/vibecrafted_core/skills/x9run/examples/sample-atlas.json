@@ -12,8 +12,8 @@
     "author_family": "codex",
     "kpis": [
       { "value": "2 bandy", "label": "Fala A: Fundament · Fala B: Moduł flagowy" },
-      { "value": "3 aliasy AI", "label": "soap · master · vision (/v1/responses)" },
-      { "value": "1 luka P0", "label": "sealed_env czyta dziś tylko 1 parę endpoint/model" },
+      { "value": "3 aliasy AI", "label": "summary · review · search (/v1/responses)" },
+      { "value": "1 luka P0", "label": "model_config czyta dziś tylko 1 parę endpoint/model" },
       { "value": "2 sesje ciepłe", "label": "Profesorowie gotowi do --session resume" }
     ]
   },
@@ -22,29 +22,29 @@
     "lead": "Klient wysyła kanoniczny alias zadania na publiczne Responses API albo lokalny serwer po Tailscale (100% parzystości kontraktu).",
     "rows": [
       {
-        "task": "Generowanie notatki strukturalnej",
-        "alias": "soap",
-        "env": "AI_SOAP_PRIMARY_MODEL",
+        "task": "Podsumowanie zgłoszenia błędu",
+        "alias": "summary",
+        "env": "AI_SUMMARY_PRIMARY_MODEL",
         "target": "primary-27b",
         "fallback": "frontier-fast",
         "local": "TAK — lokalny silnik ze schematem JSON",
-        "policy": "Ścisła wierność transkryptowi (faithfulness gate)."
+        "policy": "Ścisła wierność treści zgłoszenia (faithfulness gate)."
       },
       {
-        "task": "Konsultacja specjalistyczna / ER",
-        "alias": "master",
-        "env": "AI_MASTER_PRIMARY_MODEL",
-        "target": "frontier-master + RAG",
+        "task": "Przegląd zmian w kodzie",
+        "alias": "review",
+        "env": "AI_REVIEW_PRIMARY_MODEL",
+        "target": "frontier-large + indeks repozytorium",
         "fallback": "frontier-backup",
         "local": "Awaryjnie offline z wyraźnym banerem",
-        "policy": "Aktywne wsparcie decyzji, prefiks stabilny bajtowo pod Redis cache + previous_response_id."
+        "policy": "Uwagi z dowodem w kodzie, prefiks stabilny bajtowo pod Redis cache + previous_response_id."
       }
     ],
     "contract_points": [
       "Bajtowo stabilny prefiks systemowy + łańcuchowanie previous_response_id wyłącznie po response.completed.",
       "Persistent wss:// z automatycznym fallbackiem na HTTP SSE przed pierwszym widocznym bajtem."
     ],
-    "p0_alert": "sealed_env.rs czyta obecnie tylko 1 parę (endpoint, model) — naprawa jako P0 Cut 1.1."
+    "p0_alert": "model_config.rs czyta obecnie tylko 1 parę (endpoint, model) — naprawa jako P0 Cut 1.1."
   },
   "engine_audit": {
     "title": "2. Uczciwy werdykt o lokalnym workerze",
@@ -59,19 +59,19 @@
       "1 model w pamięci naraz; brak KV prefix-cache między turami.",
       "Tekst-only (brak analizy obrazów/PDF)."
     ],
-    "verdict": "Świetny do lokalnych notatek offline; wielomodelowy routing i vision należą do Responses API."
+    "verdict": "Świetny do lokalnych podsumowań offline; wielomodelowy routing i analiza obrazów należą do Responses API."
   },
   "decisions": [
     {
       "id": "D1",
       "title": "Kolejność udostępniania funkcji",
       "decision_class": "product",
-      "owner_impact": "Użytkownicy otrzymają notatki wcześniej, a na analizy poczekają do kolejnej wersji.",
-      "question": "Czy udostępnić notatki przed premierą modułu analitycznego?",
-      "recommendation": "Pierwsza wersja z notatkami pozwoli uwzględnić opinie użytkowników przed premierą analiz.",
+      "owner_impact": "Użytkownicy otrzymają podsumowania wcześniej, a na analizy poczekają do kolejnej wersji.",
+      "question": "Czy udostępnić podsumowania przed premierą modułu analitycznego?",
+      "recommendation": "Pierwsza wersja z podsumowaniami pozwoli uwzględnić opinie użytkowników przed premierą analiz.",
       "options": [
-        "Najpierw notatki (rekomendowane)",
-        "Notatki i analizy w jednej wersji"
+        "Najpierw podsumowania (rekomendowane)",
+        "Podsumowania i analizy w jednej wersji"
       ]
     }
   ],
@@ -98,10 +98,10 @@
       "title": "Band 1 — Fundament: Per-Flow Responses Router i P0 Kontrakty",
       "wave": "Fala A · Fundament",
       "slots_rec": "x9 (krytyczny fundament)",
-      "routing": "PER-FLOW: soap · master · vision",
+      "routing": "PER-FLOW: summary · review · search",
       "summary": "Zamykamy P0 routingu, persistent WS+SSE transport i testy kontraktu.",
       "keep_redesign": [
-        "Pełna mapa aliasów z zaszyfrowanej paczki sealed_env.",
+        "Pełna mapa aliasów z pliku model_config.",
         "Transport WS + SSE z previous_response_id i realnym TCP cancel."
       ],
       "drop": [
@@ -113,7 +113,7 @@
       ],
       "bugs_count": 2,
       "bugs_preview": [
-        "sealed_env.rs gubi aliasy poza jednym domyślnym modelem.",
+        "model_config.rs gubi aliasy poza jednym domyślnym modelem.",
         "Brak ponowienia na HTTP 429 z Retry-After."
       ]
     },

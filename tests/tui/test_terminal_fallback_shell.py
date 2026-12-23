@@ -1,6 +1,6 @@
 """The promised fallback shell survives a failed workspace entry (F9).
 
-The 2026-09-28 Silver report: when ``vc-start`` exits non-zero, the old entry
+The 2026-09-28 host report: when ``vc-start`` exits non-zero, the old entry
 script ran the product command through an *interactive* intermediate zsh
 (``-lic``); after that child exited, the final ``exec /bin/zsh -l`` was left in
 an orphaned foreground group and died on ``can't set tty pgrp: Input/output

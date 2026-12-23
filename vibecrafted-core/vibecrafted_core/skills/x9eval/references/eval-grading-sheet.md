@@ -1,6 +1,6 @@
 # Blind Evaluation Sharding, Honest Self-Audit & Offline Grading Sheets
 
-`atlas_gen.py render-eval` extends the exact same 4-mineral-shade offline HTML system to **domain benchmarks** (e.g., domain-eval 65-case clinical evaluation suites, multi-tier Gateway routing calibration).
+`atlas_gen.py render-eval` extends the exact same 4-mineral-shade offline HTML system to **domain benchmarks** (e.g., a multi-case technical evaluation suite, multi-tier Gateway routing calibration).
 
 ## 1. Strict Blindness & Zero-Leakage Protocol
 
