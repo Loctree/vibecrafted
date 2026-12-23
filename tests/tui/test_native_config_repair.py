@@ -535,6 +535,7 @@ final class ControllerFixture {
       nextResolution = .unusable("fixture receipt refused")
     }
     if scenario.contains("missing-carrier") { signedCarrierRevisions = nil }
+    if scenario.contains("outdated") { nextResolution = .outdated("4.3.9+g11111111") }
   }
   func currentProductUpdateIdentity() -> Identity {
     Identity(appGeneration: carrier, packGeneration: canonicalInstall?.root.lastPathComponent)
@@ -583,6 +584,12 @@ final class ControllerFixture {
     presentHealthyRepairResult(note: "Configuration inspection found no changes to make.")
   }
 
+  /// The versioned button on the upgrade card, and every other upgrade entry.
+  func upgradeFromCard(showing installed: String) {
+    offerRuntimePackReinstall(configuration: "", confirmedUpgrade: installed)
+  }
+  func upgradeFromMenu() { offerRuntimePackReinstall(configuration: "") }
+
   // EXACT_PRODUCTION_METHODS
 }
 
@@ -590,7 +597,13 @@ let scenario = CommandLine.arguments[1]
 NSAlert.accept = scenario.contains("accept")
 let controller = ControllerFixture(scenario)
 var beforeFinish = 0
-if scenario.hasPrefix("repair") {
+if scenario.hasPrefix("card-stale") {
+  controller.upgradeFromCard(showing: "4.3.8+g22222222")
+} else if scenario.hasPrefix("card") {
+  controller.upgradeFromCard(showing: "4.3.9+g11111111")
+} else if scenario.hasPrefix("menu") {
+  controller.upgradeFromMenu()
+} else if scenario.hasPrefix("repair") {
   controller.healthyRepair()
 } else {
   controller.startup()
@@ -715,6 +728,39 @@ def test_startup_revalidates_before_offering_the_carrier(
     result = _controller(carrier_controller_binary, "startup-" + condition + "-accept")
     assert result["force_refresh_calls"] == 1
     assert result["alerts"] == []
+    assert result["install_calls"] == 0
+
+
+def test_opening_over_an_older_runtime_asks_nothing_and_installs_nothing(
+    carrier_controller_binary,
+):
+    result = _controller(carrier_controller_binary, "startup-outdated-accept")
+    assert result["alerts"] == []
+    assert result["install_calls"] == 0
+
+
+def test_the_upgrade_card_is_the_confirmation(carrier_controller_binary):
+    """The card names both versions, so a second dialog would ask twice."""
+    result = _controller(carrier_controller_binary, "card-outdated")
+    assert result["force_refresh_calls"] == 1
+    assert result["alerts"] == []
+    assert result["install_calls"] == 1
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "card-stale-outdated-cancel",  # another older generation is active now
+        "card-cancel",  # the runtime is no longer outdated at all
+        "menu-outdated-cancel",  # the menu names no installed generation
+    ],
+)
+def test_consent_covers_only_the_generation_the_card_named(
+    carrier_controller_binary, scenario
+):
+    result = _controller(carrier_controller_binary, scenario)
+    assert len(result["alerts"]) == 1
+    assert result["alerts"][0]["buttons"][0] == "Cancel"
     assert result["install_calls"] == 0
 
 

@@ -309,13 +309,228 @@ struct CommandDeckIntegrationTests {
     try require(model.state == .connecting, "Reappearing endpoint reused stale loaded state")
     model.refreshEndpoint(caretakerData: nil, runtimeReady: false)
     try require(model.endpoint == nil && !model.presentation.exposesCanvas, "Missing runtime stayed online")
-    model.block(reason: "older generation", requiresUpgrade: true)
-    try require(model.presentation.problem?.requiresUpgrade == true, "Missing upgrade action")
-    try require(model.presentation.problem.map { String(localized: $0.title) } == "Runtime upgrade required",
+    let offered = CommandDeckUpgrade(installed: "4.7.0+gf5da867e", target: "4.7.1")
+    model.block(reason: "older generation", upgrade: offered)
+    try require(model.presentation.pendingUpgrade == offered, "Missing upgrade action")
+    try require(model.presentation.problem.map { String(localized: $0.title) } == "Update Available",
       "Upgrade reported as server outage")
+    // The status poll drops and re-applies the same verdict while the
+    // installer runs; progress must survive it.
+    model.runtimeWork = .installing
+    model.refreshEndpoint(caretakerData: nil, runtimeReady: false)
+    model.block(reason: "older generation", upgrade: offered)
+    try require(model.presentation.runtimeWork == .installing, "Status poll erased upgrade progress")
+    model.runtimeWork = nil
     model.block(reason: "server unavailable")
-    try require(model.presentation.problem?.requiresUpgrade == false, "Stale upgrade action")
+    try require(model.presentation.pendingUpgrade == nil, "Stale upgrade action")
+  }
 
+  /// Every string the mounted window exposes, titles and values included.
+  static func visibleTexts(_ window: NSWindow) -> [String] {
+    accessibilityNodes(window.contentView!).flatMap { node -> [String] in
+      ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"].compactMap { key in
+        guard node.responds(to: NSSelectorFromString(key)) else { return nil }
+        return node.value(forKey: key) as? String
+      }
+    }
+  }
+
+  static func identified(_ identifier: String, in window: NSWindow) -> NSObject? {
+    accessibilityNodes(window.contentView!).first {
+      $0.responds(to: NSSelectorFromString("accessibilityIdentifier"))
+        && $0.value(forKey: "accessibilityIdentifier") as? String == identifier
+    }
+  }
+
+  /// The element's rectangle in window coordinates, as assistive clients see it.
+  static func windowRect(_ node: NSObject, in window: NSWindow) throws -> NSRect {
+    // SwiftUI's nodes answer the selectors without adopting the protocol.
+    guard node.responds(to: NSSelectorFromString("accessibilityFrame")),
+      let screenRect = (node.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+    else { throw Failure(message: "Element exposes no frame") }
+    return window.convertFromScreen(screenRect)
+  }
+
+  /// A real pointer click through the window's own hit-testing. An
+  /// accessibility press would also succeed on a covered or clipped button.
+  static func click(_ point: NSPoint, in window: NSWindow) async throws {
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+      else { throw Failure(message: "No pointer event") }
+      window.sendEvent(event)
+      try await tick()
+    }
+  }
+
+  /// Share of a rectangle painted in the accent colour.
+  static func accentCoverage(_ rect: NSRect, in window: NSWindow) throws -> Double {
+    let view = window.contentView!
+    guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+      throw Failure(message: "No bitmap")
+    }
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
+    var hits = 0, total = 0
+    for x in stride(from: rect.minX, to: rect.maxX, by: 2) {
+      for y in stride(from: rect.minY, to: rect.maxY, by: 2) {
+        guard let color = bitmap.colorAt(x: Int(x * scale), y: Int((view.bounds.height - y) * scale))?
+          .usingColorSpace(.sRGB) else { continue }
+        total += 1
+        if color.redComponent - color.blueComponent > 0.3 { hits += 1 }
+      }
+    }
+    return total == 0 ? 0 : Double(hits) / Double(total)
+  }
+
+  /// No split pane may be taller than its window, or its top- and
+  /// bottom-aligned content is laid out off screen.
+  static func requireChromeInsideWindow(_ window: NSWindow, _ checkpoint: String) throws {
+    let content = window.contentView!
+    let splits = accessibilityNodes(content).compactMap { $0 as? NSSplitView }
+    try require(!splits.isEmpty, "No native split at \(checkpoint)")
+    for split in splits {
+      let rect = content.convert(split.bounds, from: split)
+      try require(rect.height <= content.bounds.height + 1 && rect.minY >= -1,
+        "Chrome is laid out outside the window at \(checkpoint): \(rect) in \(content.bounds)")
+    }
+  }
+
+  /// A newer App over an older runtime: one calm offer, one reachable verb,
+  /// visible progress, then the ordinary deck.
+  static func upgradeWelcomeContract(_ endpoint: URL) async throws {
+    // SwiftUI builds its accessibility tree only for an assistive client.
+    // This is the attribute VoiceOver sets on the application.
+    // The protocol API has no equivalent, hence the selector.
+    func assistiveClient(_ present: Bool) {
+      _ = NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+        with: NSNumber(value: present), with: "AXEnhancedUserInterface")
+    }
+    assistiveClient(true)
+    defer { assistiveClient(false) }
+    let resolver = RuntimeEndpointResolver { _ in
+      ServerNavigationState(server: endpoint, workspaces: endpoint, unavailableReason: nil)
+    }
+    let model = AppModel(endpointResolver: resolver)
+    let session = WebConsoleSession(websiteDataStore: .nonPersistent())
+    let actions = Actions()
+    model.endpointDidChange = { session.apply(endpoint: $0) }
+    session.events.stateDidChange = { model.receiveWebState($0) }
+    let controller = MainWindowController(
+      frameAutosaveName: nil, model: model, session: session, actions: actions)
+    controller.showWindow(nil)
+    defer { controller.close() }
+    guard let window = controller.window else { throw Failure(message: "Upgrade window missing") }
+    let installed = "4.7.0+gf5da867e"
+    let offered = CommandDeckUpgrade.offer(installed: installed, carrier: "4.7.1")
+    let sizes = [NSSize(width: 1200, height: 800), NSSize(width: 800, height: 600)]
+    func hasSplit() -> Bool {
+      accessibilityNodes(window.contentView!).contains { $0 is NSSplitView }
+    }
+    func shows(_ text: String) -> Bool { visibleTexts(window).contains { $0.contains(text) } }
+
+    // Same order as launch: the window is shown, then the runtime is refused.
+    model.beginConnecting()
+    model.block(reason: "older generation", upgrade: offered)
+    model.availableActions = [.showDiagnostics, .repairRuntime, .retryConnection]
+    try await waitFor { identified("command-deck-upgrade", in: window) != nil }
+    for size in sizes {
+      window.setContentSize(size)
+      try await Task.sleep(for: .milliseconds(300))
+      try require(!hasSplit(), "Upgrade offer kept the sidebar and inspector columns")
+      try require(window.toolbar?.items.contains { $0.label.contains("Inspector") } != true,
+        "Upgrade offer kept an inspector button with no inspector")
+      try require(!shows("Blocked"), "An available update is presented as Blocked")
+      for text in ["Update Available", "4.7.0+gf5da867e", "4.7.1", "running agents are kept"] {
+        try require(shows(text), "Upgrade offer does not say: \(text)")
+      }
+      guard let button = identified("command-deck-upgrade", in: window) else {
+        throw Failure(message: "No upgrade button at \(size)")
+      }
+      let rect = try windowRect(button, in: window)
+      try require(rect.width > 100 && rect.height > 20 && window.contentView!.bounds.contains(rect),
+        "Upgrade button is not inside the window at \(size): \(rect)")
+      let coverage = try accentCoverage(rect, in: window)
+      try require(coverage > 0.5, "Upgrade button is not painted at \(size): \(coverage)")
+      actions.received = []
+      try await click(NSPoint(x: rect.midX, y: rect.midY), in: window)
+      try require(actions.received == [.repairRuntime],
+        "Clicking the upgrade button dispatched \(actions.received) at \(size)")
+    }
+
+    // Re-reading the installation disables the verb; it never removes it.
+    model.availableActions = [.showDiagnostics]
+    model.runtimeWork = .inspecting
+    try await Task.sleep(for: .milliseconds(200))
+    guard let waiting = identified("command-deck-upgrade", in: window) else {
+      throw Failure(message: "Upgrade button vanished while the runtime was inspected")
+    }
+    try require(!shows("Upgrading to"), "Inspection was reported as an upgrade")
+    actions.received = []
+    let waitingRect = try windowRect(waiting, in: window)
+    try await click(NSPoint(x: waitingRect.midX, y: waitingRect.midY), in: window)
+    try require(actions.received.isEmpty, "A disabled upgrade button dispatched an action")
+
+    model.runtimeWork = .installing
+    try await waitFor { shows("Upgrading to Vibecrafted 4.7.1…") }
+    try require(shows("Upgrade in progress"), "A running upgrade shows no progress indicator")
+    try require(shows("Your settings and sessions are preserved."), "A running upgrade does not say what is kept")
+    try require(identified("command-deck-upgrade", in: window) == nil && !shows("Blocked")
+      && !shows("Update Available"), "A running upgrade still shows the offer")
+
+    // The upgrade succeeded: the ordinary chrome comes back complete.
+    window.setContentSize(sizes[0])
+    model.runtimeWork = nil
+    model.beginConnecting()
+    try await waitFor { hasSplit() }
+    try await Task.sleep(for: .milliseconds(300))
+    try requireChromeInsideWindow(window, "connecting after upgrade")
+    model.refreshEndpoint(caretakerData: nil, runtimeReady: true)
+    try await waitFor { model.presentation.exposesCanvas }
+    try await waitFor { window.toolbar?.items.contains { $0.label == "Hide Inspector" } == true }
+    try await Task.sleep(for: .milliseconds(300))
+    try requireChromeInsideWindow(window, "online after upgrade")
+    try require(session.webView.window === window && session.webView.bounds.height > 200,
+      "The web document did not return after the upgrade")
+
+    // A genuine failure keeps its own words and verb, and long copy may not
+    // push the sidebar and inspector out of the window.
+    let reason = String(repeating: "The installed runtime receipt could not be verified. ", count: 6)
+    model.block(reason: reason)
+    model.availableActions = [.showDiagnostics, .repairRuntime, .retryConnection]
+    try await waitFor { shows("Blocked") && shows("Reinitialize") }
+    try require(identified("command-deck-upgrade", in: window) == nil, "A failure offered an upgrade")
+    for size in sizes {
+      window.setContentSize(size)
+      try await Task.sleep(for: .milliseconds(300))
+      try requireChromeInsideWindow(window, "blocked at \(size)")
+      let content = window.contentView!
+      guard let repair = accessibilityNodes(content).first(where: {
+        !($0 is NSView) && $0.responds(to: NSSelectorFromString("accessibilityLabel"))
+          && $0.value(forKey: "accessibilityLabel") as? String == "Reinitialize"
+      }) else { throw Failure(message: "A failure offers no repair at \(size)") }
+      let rect = try windowRect(repair, in: window)
+      try require(rect.height > 20 && content.bounds.contains(rect),
+        "Long failure copy pushed the repair button out of the window at \(size): \(rect)")
+    }
+    model.availableActions = [.showDiagnostics]
+    model.runtimeWork = .inspecting
+    try await waitFor { shows("Checking the installed runtime…") }
+    model.runtimeWork = .installing
+    try await waitFor { shows("Setting the server up again…") }
+
+    // The same old generation must not take over Nightly with a carrier offer.
+    let nightly = "4.7.2-dev"
+    model.runtimeWork = nil
+    model.availableActions = [.showDiagnostics, .retryConnection]
+    model.block(reason: runtimeOutdatedReason(installed: installed, carrier: nightly),
+      upgrade: CommandDeckUpgrade.offer(installed: installed, carrier: nightly))
+    try await waitFor { shows("Nightly requires runtime 4.7.1") }
+    try require(hasSplit() && model.presentation.pendingUpgrade == nil
+      && identified("command-deck-upgrade", in: window) == nil && !shows("Reinitialize"),
+      "Nightly offered to install a bundled runtime")
+    print("Upgrade welcome passed")
   }
 
   static func trayMenuContract() throws {
@@ -1697,6 +1912,10 @@ struct CommandDeckIntegrationTests {
     _ = NSApplication.shared
     if CommandLine.arguments.dropFirst().first == "--tray" {
       try await trayActivityContract(sourceURL: URL(fileURLWithPath: CommandLine.arguments[2]))
+      return
+    }
+    if CommandLine.arguments.dropFirst().first == "--upgrade" {
+      try await upgradeWelcomeContract(URL(string: CommandLine.arguments[2])!)
       return
     }
     try windowGeometryContract()
