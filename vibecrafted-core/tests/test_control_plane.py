@@ -467,7 +467,7 @@ def test_operator_stop_is_sticky_over_late_failure_and_artifact_aliases(
             "message": "worker active",
             "payload": {
                 "state": "active",
-                "root": "/workspace/vetcoders/vibecrafted",
+                "root": "/Volumes/work/vetcoders/vibecrafted",
                 "agent": "codex",
                 "skill": "workflow",
                 "mode": "workflow",
@@ -1255,7 +1255,7 @@ def test_sync_state_active_truth_quarantines_pytest_events_and_separates_stalls(
                 "message": "worker heartbeat",
                 "payload": {
                     "state": "active",
-                    "root": "/workspace/vetcoders/vibecrafted",
+                    "root": "/Volumes/work/vetcoders/vibecrafted",
                     "launcher_pid": os.getpid(),
                     "liveness": "pid_alive",
                     "heartbeat_at": now.isoformat(),
@@ -1271,7 +1271,7 @@ def test_sync_state_active_truth_quarantines_pytest_events_and_separates_stalls(
                     "health": "active",
                     "liveness": "pid_alive",
                     "heartbeat_at": (now - dt.timedelta(hours=2)).isoformat(),
-                    "root": "/workspace/vetcoders/vibecrafted",
+                    "root": "/Volumes/work/vetcoders/vibecrafted",
                 },
             },
             {

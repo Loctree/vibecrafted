@@ -429,7 +429,7 @@ def test_the_ancestor_walk_stops_before_generic_system_roots() -> None:
 _UNSHIPPED_COMPONENTS = frozenset({"tests", "test", "__tests__", ".github", ".loctree"})
 
 # One tracked shipping file still names the workshop, and it is NOT an oversight:
-# docs/adr/ownership-matrix.json declares `/workspace` as a
+# docs/adr/ownership-matrix.json uses `**/vc-workspace/**` (e.g. under `/Volumes/work`) as a
 # forbidden_path_patterns entry for the `checkout-free-install` rule, pinned by
 # tests/test_ownership_contract.py. Two correct rules collide on one string —
 # "installed artifacts must never resolve into a checkout" needs to name the
