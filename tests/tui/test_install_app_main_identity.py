@@ -869,6 +869,10 @@ def test_settlement_only_recovery_of_startup_service_lease(
         ("v2-without-git-sha", True),
         ("v2-with-matching-git-sha", True),
         ("v2-missing-vibecrafted", False),
+        ("v2-both-missing-frame", False),
+        ("v2-both-extra-key", False),
+        ("v2-provenance-version-mismatch", False),
+        ("v2-provenance-version-missing", False),
         ("v2-conflicting-git-sha", False),
         ("v2-bad-sha", False),
         ("v1", True),
@@ -887,7 +891,17 @@ def test_settlement_only_recovery_validates_product_schema(
         "vc-frame": "b" * 40,
         "vc-terminal": "c" * 40,
     }
-    if product_case == "v2-without-git-sha":
+    if product_case == "v2-both-missing-frame":
+        del revisions["vc-frame"]
+    elif product_case == "v2-both-extra-key":
+        revisions["unexpected"] = "e" * 40
+    if product_case in {
+        "v2-without-git-sha",
+        "v2-both-missing-frame",
+        "v2-both-extra-key",
+        "v2-provenance-version-mismatch",
+        "v2-provenance-version-missing",
+    }:
         product: dict[str, object] = {
             "schema": "io.vetcoders.vibecrafted.product.v2",
             "source_revisions": revisions,
@@ -940,6 +954,17 @@ def test_settlement_only_recovery_validates_product_schema(
             json.dumps(product)
         )
     generation.mkdir(parents=True)
+    if product_case.startswith("v2-"):
+        provenance = {
+            "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
+            "source_revisions": revisions,
+            "version": "9.0.0",
+        }
+        if product_case == "v2-provenance-version-mismatch":
+            provenance["version"] = "8.0.0"
+        elif product_case == "v2-provenance-version-missing":
+            del provenance["version"]
+        (generation / "runtime-pack-provenance.json").write_text(json.dumps(provenance))
     (generation / "runtime-manifest.json").write_text(
         json.dumps({"source_revision": "a" * 40, "version": "9.0.0"})
     )

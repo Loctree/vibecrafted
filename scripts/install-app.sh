@@ -307,11 +307,14 @@ try:
     if product_schema == "io.vetcoders.vibecrafted.product.v2":
         product_revisions = product.get("source_revisions")
         require(isinstance(product_revisions, dict)
-                and "vibecrafted" in product_revisions
-                and all(isinstance(key, str) and bool(key)
-                        and isinstance(val, str) and bool(re.fullmatch(r"[0-9a-f]{40}", val))
-                        for key, val in product_revisions.items()),
+                and set(product_revisions) == {"vibecrafted", "vc-terminal", "vc-frame"}
+                and all(isinstance(val, str) and bool(re.fullmatch(r"[0-9a-f]{40}", val))
+                        for val in product_revisions.values()),
                 "invalid product source revisions")
+        provenance = decode(read_bound(generation / "runtime-pack-provenance.json"))
+        require(provenance.get("schema") == "io.vetcoders.vibecrafted.runtime-pack-provenance.v1"
+                and provenance.get("source_revisions") == product_revisions
+                and provenance.get("version") == version, "wrong published Runtime Pack")
         revision = product_revisions["vibecrafted"]
         if "git_sha" in product:
             require(isinstance(product["git_sha"], str) and product["git_sha"] == revision,

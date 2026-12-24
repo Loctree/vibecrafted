@@ -1743,13 +1743,10 @@ def publication():
             product_revisions = product.get("source_revisions")
             require(
                 isinstance(product_revisions, dict)
-                and "vibecrafted" in product_revisions
+                and set(product_revisions) == {"vibecrafted", "vc-terminal", "vc-frame"}
                 and all(
-                    isinstance(key, str)
-                    and bool(key)
-                    and isinstance(val, str)
-                    and bool(re.fullmatch(r"[0-9a-f]{40}", val))
-                    for key, val in product_revisions.items()
+                    isinstance(val, str) and bool(re.fullmatch(r"[0-9a-f]{40}", val))
+                    for val in product_revisions.values()
                 ),
                 "invalid product source revisions",
             )
@@ -1760,7 +1757,8 @@ def publication():
                     "product git_sha disagrees with source_revisions",
                 )
             require(manifest.get("source_revision") == revision and manifest.get("version") == version, "published source is not signed App source")
-            expected = dict(product_revisions)
+            require(provenance.get("version") == version, "runtime pack provenance version mismatch")
+            expected = product_revisions
         elif product_schema == "io.vetcoders.vibecrafted.product.v1":
             revision = product.get("git_sha", "")
             require(isinstance(revision, str) and bool(re.fullmatch(r"[0-9a-f]{40}", revision)) and manifest.get("source_revision") == revision and manifest.get("version") == version, "published source is not signed App source")

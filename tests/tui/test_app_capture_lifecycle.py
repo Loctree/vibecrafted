@@ -352,6 +352,8 @@ def publish(
     number: int,
     *,
     source_revisions: dict[str, str] | None = None,
+    provenance_version: str | None = None,
+    omit_provenance_version: bool = False,
     **extra: object,
 ) -> None:
     runtime = Path(env["VIBECRAFTED_RUNTIME_HOME"])
@@ -364,17 +366,19 @@ def publish(
     (payload / "source-provenance.json").write_text(
         json.dumps(source, ensure_ascii=True, sort_keys=True, indent=2) + "\n"
     )
-    write_json(
-        payload / "runtime-pack-provenance.json",
-        {
-            "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
-            "source_revisions": (
-                dict(source_revisions)
-                if source_revisions is not None
-                else {"vibecrafted": f"{number:040x}"}
-            ),
-        },
-    )
+    provenance = {
+        "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
+        "source_revisions": (
+            dict(source_revisions)
+            if source_revisions is not None
+            else {"vibecrafted": f"{number:040x}"}
+        ),
+    }
+    if not omit_provenance_version:
+        provenance["version"] = (
+            version if provenance_version is None else provenance_version
+        )
+    write_json(payload / "runtime-pack-provenance.json", provenance)
     # The only modeled boundary is external process/service teardown. The real
     # installer materializes and publishes, and its real read-only resolver is
     # invoked by the production helper before any disposal.
@@ -1450,6 +1454,10 @@ def test_product_v2_manifest_settles_capture(lane, with_git_sha):
         "non-string-sha",
         "conflicting-git-sha",
         "null-git-sha",
+        "both-missing-frame",
+        "both-extra-key",
+        "provenance-version-missing",
+        "provenance-version-mismatch",
         "provenance-mismatch",
         "unknown-schema",
     ],
@@ -1492,13 +1500,26 @@ def test_product_v2_and_unknown_schema_fail_closed(lane, case):
         product["git_sha"] = f"{9:040x}"
     elif case == "null-git-sha":
         product["git_sha"] = None
+    elif case == "both-missing-frame":
+        del published_revisions["vc-frame"]
+        product["source_revisions"] = published_revisions
+    elif case == "both-extra-key":
+        published_revisions["unexpected"] = f"{4:040x}"
+        product["source_revisions"] = published_revisions
     elif case == "provenance-mismatch":
         del published_revisions["vc-frame"]
     elif case == "unknown-schema":
         product["schema"] = "io.vetcoders.vibecrafted.product.v9"
     app(parent / "Vibecrafted.app", 0)
     args, state = replace(parent, env, 1, product_manifest=product)
-    publish(parent, env, 1, source_revisions=published_revisions)
+    publish(
+        parent,
+        env,
+        1,
+        source_revisions=published_revisions,
+        omit_provenance_version=case == "provenance-version-missing",
+        provenance_version="9.0.0" if case == "provenance-version-mismatch" else None,
+    )
     result = run([*args, "--mode", "settle"], env)
     assert result.returncode == 20, result.stderr
     assert (parent / ".vc-update-capture-capture-test-00000001/prior.app").is_dir()
