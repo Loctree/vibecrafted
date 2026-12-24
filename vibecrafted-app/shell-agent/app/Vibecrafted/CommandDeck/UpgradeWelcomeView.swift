@@ -9,6 +9,12 @@ struct CommandDeckUpgrade: Equatable, Sendable {
   var installed: String
   /// The release this App carries, as a person reads it.
   var target: String
+
+  /// Nightly can refuse an older runtime but carries no installer to offer.
+  static func offer(installed: String, carrier: String) -> Self? {
+    guard nightlyRuntimeFloor(carrier) == nil else { return nil }
+    return Self(installed: installed, target: runtimeGenerationVersion(carrier))
+  }
 }
 
 /// What a person sees when a newer App opens over an older runtime. An update

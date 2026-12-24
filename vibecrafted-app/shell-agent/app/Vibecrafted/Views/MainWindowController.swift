@@ -108,6 +108,9 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
   /// The corner mark projects it across this window. Absent, the mark stays
   /// quiet. Never a second window, and never a guessed port.
   var frameWebURL: (() -> URL?)?
+  /// Native GhosttyKit + `vc-frame` launch spec when compiled with `GhosttyKit`.
+  /// Takes precedence over the web fallback while keeping the same `vc_` mark.
+  var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   /// Product route to restore when the projection bar goes back.
   private var dashboardPath = "/"
 
@@ -127,6 +130,7 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
         model: model, session: session, actions: actions, navigationHandler: self,
         openPath: { [weak self] path in self?.openWorkspacePath(path) },
         frameOrigin: { [weak self] in self?.configuredFrameOrigin() },
+        nativeFrameSpec: { [weak self] in self?.configuredNativeFrameSpec() },
         presentFrame: { [weak self] in self?.presentConfiguredFrame() ?? false },
         restoreFrame: { [weak self] in self?.restoreFromFrame() }),
       in: window)
@@ -163,6 +167,11 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
   private func configuredFrameOrigin() -> URL? {
     guard case .runtime = session.scope else { return nil }
     return frameWebURL?()
+  }
+
+  private func configuredNativeFrameSpec() -> NativeFrameLaunchSpec? {
+    // Runtime adoption is independent of WKWebView loading and web configuration.
+    nativeFrameSpec?()
   }
 
   private static func dashboardRoute(from url: URL) -> String {
@@ -219,6 +228,7 @@ private struct CommandDeckRootView: View {
   let navigationHandler: any CommandDeckNavigationHandling
   var openPath: (String) -> Void
   var frameOrigin: () -> URL?
+  var nativeFrameSpec: () -> NativeFrameLaunchSpec?
   var presentFrame: () -> Bool
   var restoreFrame: () -> Void
 
@@ -226,8 +236,9 @@ private struct CommandDeckRootView: View {
     CommandDeckView(
       presentation: model.presentation, actions: actions,
       navigation: session.navigation, navigationHandler: navigationHandler,
-      openPath: openPath, frameOrigin: frameOrigin, presentFrame: presentFrame,
-      restoreFrame: restoreFrame
+      openPath: openPath, frameOrigin: frameOrigin,
+      nativeFrameSpec: nativeFrameSpec,
+      presentFrame: presentFrame, restoreFrame: restoreFrame
     ) {
       WebConsoleHost(session: session)
     }

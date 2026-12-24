@@ -4915,7 +4915,14 @@ def await_run(
             last_run = _select_run(projected, target) if projected else None
 
         projected: dict[str, Any] = {}
-        if kind == "missing":
+        # Terminal/EOF wakes used to skip this pass and overlay runtime meta.
+        # Meta stores process ``status`` (completed/failed), never the
+        # supervisor lifecycle ``state``. A portable await that caught the
+        # dispatcher terminal line therefore printed ``completed`` with empty
+        # liveness even after the event stream had reached report_validated.
+        # Socket-missing already reconciled; every wake that can finish a run
+        # must read the same durable projection.
+        if kind in {"missing", "eof", "terminal", "identity_changed"}:
             # One scoped reconciliation materializes legacy artifact meta and
             # its settlement event — a single triad read per wake, not a poller.
             try:
