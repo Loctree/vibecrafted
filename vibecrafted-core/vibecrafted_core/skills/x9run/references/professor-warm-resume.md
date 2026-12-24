@@ -38,7 +38,7 @@ Immediately record every launched Professor in `scaffolds/professor_sessions.jso
   {
     "scope": "all-bands",
     "agent": "claude",
-    "model": "claude-opus-5-5",
+    "model": "claude-opus-5-6",
     "effort": "high",
     "run_id": "scaf-261128-150126-38834",
     "state": "parked",

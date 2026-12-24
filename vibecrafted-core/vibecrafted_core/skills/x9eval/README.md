@@ -24,7 +24,7 @@ x9eval --auto-reroute --file /path/to/plans/band-1/briefs/w1-01.md \
   --manifest /tmp/wave1_manifest.json
 
 # 3. Subset or model override (classic flags)
-x9eval --only claude,codex --c1 claude-opus-5-5 --prompt "Audit module" --dry-run
+x9eval --only claude,codex --c1 claude-opus-5-6 --prompt "Audit module" --dry-run
 
 # 4. Render an offline Blind Eval Grading Sheet
 uv run ~/.agents/skills/x9eval/scripts/atlas_gen.py render-eval \

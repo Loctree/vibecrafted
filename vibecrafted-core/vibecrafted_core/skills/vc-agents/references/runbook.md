@@ -51,7 +51,7 @@ launch receipt's `next_commands`): `vc-await <agent> --run-id <id>` /
 group), `usage [--run-id ...]` (per-run tokens + provider-reported cost — quote
 it in every settle). Before pinning an `agy` model, inspect live IDs via
 `agy models` — native `invoke_subagent(Model="flash_lite")` resolves to
-`gemini-3.5-flash-lite`, **not** `gemini-4-hydrogen-*`. If these tools are
+`gemini-3.5-flash-lite`, **not** `gemini-helium-*` / `gemini-4-hydrogen-*`. If these tools are
 unavailable, stop pretending spawn is correctly configured and say so explicitly.
 
 ## Output convention

@@ -205,7 +205,7 @@ vibecrafted <launcher> <agent> --repo "$(pwd)" --model <founder's cost pick> \
 ```
 
 Check `agy models` before pinning `agy` (`invoke_subagent(Model="flash_lite")`
-is `gemini-3.5-flash-lite`, NOT `gemini-4-hydrogen-*`). Arm background
+is `gemini-3.5-flash-lite`, NOT `gemini-helium-*` / `gemini-4-hydrogen-*`). Arm background
 `vc-await <agent> --run-id <id>` immediately, tail with
 `vc-observe <agent> --run-id <id> --tail 25`, and quote `vibecrafted usage --run-id <id>`
 at settle. If unavailable, report it explicitly.

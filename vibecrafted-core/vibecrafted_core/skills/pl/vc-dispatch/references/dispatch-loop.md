@@ -44,7 +44,7 @@ tierze. Pin jedzie z planem do launchera (`Cut.model` →
 cursor i agy, `-m` dla codex). Dla `agy` sprawdź żywe ID przez `agy models`
 przed przypięciem — natywne `invoke_subagent(Model="flash_lite")` rozwiązuje
 się na `gemini-3.5-flash-lite` (wyłącznie tani grep/inwentarz), **nie** na
-`gemini-4-hydrogen-*` (`gemini-4-hydrogen-low/medium/high/xhigh`). Cut bez pinu
+`gemini-helium-*` / `gemini-4-hydrogen-*` (`gemini-helium-low/medium/high/xhigh`). Cut bez pinu
 leci na defaulcie konta — a to NIE-decyzja, nie bezpieczny default: pinuj
 świadomie, a brak pinu traktuj jako smell do rozwiązania przed startem.
 
