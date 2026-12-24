@@ -919,7 +919,13 @@ def test_public_stop_uses_lifecycle_owner_and_reaps_inert_write(
     while time.monotonic() < deadline:
         leaves = list(home.rglob("*marbles-L1.meta.json"))
         if leaves:
-            leaf = json.loads(leaves[0].read_text())
+            # A path seen by rglob can be gone or partially written by the
+            # time it is read while the child starts; keep polling.
+            try:
+                leaf = json.loads(leaves[0].read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                time.sleep(0.05)
+                continue
             if leaf.get("worker_pid"):
                 break
         time.sleep(0.05)
