@@ -54,7 +54,7 @@ NIGHTLY_APP := build/$(NIGHTLY_NAME).app
 NIGHTLY_DATA := build/DerivedData-Nightly
 
 nightly: bindings
-	@VC_REQUIRE_GHOSTTY_KIT=1 ./scripts/generate-xcode.sh
+	@VC_ENABLE_GHOSTTY_KIT=1 VC_REQUIRE_GHOSTTY_KIT=1 ./scripts/generate-xcode.sh
 	@xcodebuild -project app/Vibecrafted.xcodeproj -scheme Vibecrafted -configuration Release \
 		-derivedDataPath "$(CURDIR)/$(NIGHTLY_DATA)" \
 		PRODUCT_NAME="$(NIGHTLY_NAME)" PRODUCT_BUNDLE_IDENTIFIER=io.vetcoders.vibecrafted.nightly \
@@ -64,7 +64,7 @@ nightly: bindings
 	@ditto "$(NIGHTLY_DATA)/Build/Products/Release/$(NIGHTLY_NAME).app" "$(NIGHTLY_APP)"
 	@plutil -replace CFBundleDisplayName -string "$(NIGHTLY_NAME)" "$(NIGHTLY_APP)/Contents/Info.plist"
 	@plutil -remove CFBundleURLTypes "$(NIGHTLY_APP)/Contents/Info.plist"
-	@VC_REQUIRE_GHOSTTY_KIT=1 ./scripts/generate-xcode.sh --resources "$(NIGHTLY_APP)/Contents/Resources"
+	@VC_ENABLE_GHOSTTY_KIT=1 VC_REQUIRE_GHOSTTY_KIT=1 ./scripts/generate-xcode.sh --resources "$(NIGHTLY_APP)/Contents/Resources"
 	@../../scripts/build-vibecrafted-icon.sh ../../docs/presence/logo-master.png "$(NIGHTLY_APP)/Contents/Resources/Vibecrafted.icns"
 	@# Ad-hoc code has no Team ID. Hardened library validation would reject
 	@# the embedded FFI dylib at launch even after a successful strict verify.

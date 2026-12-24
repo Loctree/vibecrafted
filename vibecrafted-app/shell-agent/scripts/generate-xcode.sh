@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Generate Vibecrafted.xcodeproj via XcodeGen.
-# Automatically links GhosttyKit.xcframework (from sibling vc_ donor or
-# VC_GHOSTTY_KIT_XCFRAMEWORK) when present, while keeping app/project.yml
-# 100% standalone when GhosttyKit is absent.
+# Links GhosttyKit.xcframework (from sibling vc_ donor or
+# VC_GHOSTTY_KIT_XCFRAMEWORK) ONLY when explicitly opted in via
+# VC_ENABLE_GHOSTTY_KIT=1 or VC_REQUIRE_GHOSTTY_KIT=1 (and not disabled via
+# VC_DISABLE_GHOSTTY_KIT=1), keeping default and stable builds 100% standalone.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,8 +39,18 @@ resolve_ghostty_kit() {
   return 1
 }
 
+if [[ "${VC_DISABLE_GHOSTTY_KIT:-0}" == "1" && "${VC_REQUIRE_GHOSTTY_KIT:-0}" == "1" ]]; then
+  echo "ERROR: Conflicting flags: VC_DISABLE_GHOSTTY_KIT=1 and VC_REQUIRE_GHOSTTY_KIT=1." >&2
+  exit 1
+fi
+
+GHOSTTY_OPT_IN=0
+if [[ "${VC_ENABLE_GHOSTTY_KIT:-0}" == "1" || "${VC_REQUIRE_GHOSTTY_KIT:-0}" == "1" ]]; then
+  GHOSTTY_OPT_IN=1
+fi
+
 GHOSTTY_KIT=""
-if [[ "${VC_DISABLE_GHOSTTY_KIT:-0}" != "1" ]]; then
+if [[ "${VC_DISABLE_GHOSTTY_KIT:-0}" != "1" && "${GHOSTTY_OPT_IN}" == "1" ]]; then
   GHOSTTY_KIT="$(resolve_ghostty_kit || true)"
 fi
 
@@ -48,7 +59,17 @@ if [[ -z "${GHOSTTY_KIT}" ]]; then
     echo "ERROR: Nightly requires GhosttyKit.xcframework. Set VC_GHOSTTY_KIT_XCFRAMEWORK." >&2
     exit 1
   fi
-  echo "XcodeGen: generating Vibecrafted.xcodeproj (web-fallback mode; GhosttyKit.xcframework not present)"
+  if [[ "${1:-}" == "--resources" ]]; then
+    echo "XcodeGen: skipping Ghostty resources (GhosttyKit disabled or opt-in not enabled)"
+    exit 0
+  fi
+  if [[ "${VC_DISABLE_GHOSTTY_KIT:-0}" == "1" ]]; then
+    echo "XcodeGen: generating Vibecrafted.xcodeproj (web-fallback mode; GhosttyKit disabled)"
+  elif [[ "${GHOSTTY_OPT_IN}" == "0" ]]; then
+    echo "XcodeGen: generating Vibecrafted.xcodeproj (web-fallback mode; GhosttyKit opt-in not enabled)"
+  else
+    echo "XcodeGen: generating Vibecrafted.xcodeproj (web-fallback mode; GhosttyKit.xcframework not present)"
+  fi
   (cd "${APP_DIR}" && xcodegen generate)
   exit 0
 fi

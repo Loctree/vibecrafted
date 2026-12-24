@@ -33,6 +33,59 @@ final class NativeFrameSurfaceHandle {
   }
 }
 
+/// Resolves bundled Ghostty runtime resources (`ghostty/` and `terminfo/`)
+/// inside `Contents/Resources` and exports them with `overwrite = 0` so
+/// Finder/LaunchServices launches discover bundled assets while explicit user
+/// or smoke-test overrides win.
+enum NativeFrameBundledResources {
+  static let entries: [(envKey: String, subdirectory: String)] = [
+    ("GHOSTTY_RESOURCES_DIR", "ghostty"),
+    ("TERMINFO", "terminfo"),
+  ]
+
+  static func directory(
+    named subdirectory: String,
+    in resourceURL: URL?,
+    fileManager: FileManager = .default
+  ) -> URL? {
+    guard let resourceURL else { return nil }
+    let candidate = resourceURL.appendingPathComponent(subdirectory, isDirectory: true)
+    var isDirectory: ObjCBool = false
+    guard fileManager.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+      isDirectory.boolValue
+    else { return nil }
+    return candidate
+  }
+
+  static func resolveEnvironmentDefaults(
+    resourceURL: URL? = Bundle.main.resourceURL,
+    fileManager: FileManager = .default
+  ) -> [(envKey: String, path: String)] {
+    entries.compactMap { entry in
+      guard let url = directory(
+        named: entry.subdirectory,
+        in: resourceURL,
+        fileManager: fileManager
+      ) else { return nil }
+      return (entry.envKey, url.path)
+    }
+  }
+
+  static func apply(
+    resourceURL: URL? = Bundle.main.resourceURL,
+    fileManager: FileManager = .default
+  ) {
+    for (envKey, path) in resolveEnvironmentDefaults(
+      resourceURL: resourceURL,
+      fileManager: fileManager
+    ) {
+      _ = path.withCString { cPath in
+        setenv(envKey, cPath, 0)
+      }
+    }
+  }
+}
+
 #if canImport(GhosttyKit)
 import Carbon.HIToolbox
 import GhosttyKit
@@ -87,6 +140,10 @@ final class NativeFrameGhosttyRuntime {
     if let app { return app }
     guard !initialized else { return nil }
     initialized = true
+
+    // Export bundled Ghostty resources and terminfo before ghostty_init so
+    // Finder/LaunchServices launches find them without overwriting user overrides.
+    NativeFrameBundledResources.apply()
 
     // Pass argc=1 so Ghostty reads only argv[0] and never parses Vibecrafted.app flags.
     guard ghostty_init(1, CommandLine.unsafeArgv) == GHOSTTY_SUCCESS else {
@@ -326,9 +383,9 @@ final class NativeFrameGhosttyRuntime {
 @MainActor
 final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
   nonisolated(unsafe) private var surface: ghostty_surface_t?
-  private var registeredAddress: UInt?
+  nonisolated(unsafe) private var registeredAddress: UInt?
   private var trackingArea: NSTrackingArea?
-  private var windowObservers: [NSObjectProtocol] = []
+  nonisolated(unsafe) private var windowObservers: [NSObjectProtocol] = []
   private var markedTextStorage = NSMutableAttributedString()
   private var keyTextAccumulator: [String]?
   private var cellSize = CGSize(width: 9, height: 18)
@@ -362,21 +419,32 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
   deinit {
     let remainingSurface = surface
     surface = nil
+    let remainingAddress = registeredAddress
+    registeredAddress = nil
+    let remainingObservers = windowObservers
+    windowObservers.removeAll()
+    for observer in remainingObservers {
+      NotificationCenter.default.removeObserver(observer)
+    }
     if Thread.isMainThread {
       MainActor.assumeIsolated {
-        if let address = registeredAddress {
-          NativeFrameGhosttyRuntime.shared.unregisterView(address: address)
-          registeredAddress = nil
+        if let remainingAddress {
+          NativeFrameGhosttyRuntime.shared.unregisterView(address: remainingAddress)
         }
         if let remainingSurface {
           ghostty_surface_free(remainingSurface)
         }
       }
-    } else if let remainingSurface {
-      let address = UInt(bitPattern: remainingSurface)
+    } else if remainingSurface != nil || remainingAddress != nil {
+      let surfaceBits = remainingSurface.map { UInt(bitPattern: $0) }
       DispatchQueue.main.async {
-        if let ptr = UnsafeMutableRawPointer(bitPattern: address) {
-          ghostty_surface_free(ptr)
+        MainActor.assumeIsolated {
+          if let remainingAddress {
+            NativeFrameGhosttyRuntime.shared.unregisterView(address: remainingAddress)
+          }
+          if let surfaceBits, let ptr = UnsafeMutableRawPointer(bitPattern: surfaceBits) {
+            ghostty_surface_free(ptr)
+          }
         }
       }
     }
