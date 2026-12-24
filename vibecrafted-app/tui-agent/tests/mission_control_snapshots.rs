@@ -470,7 +470,7 @@ fn mission_control_tab_tailscale_probe_snapshot() {
     };
     state.fleet_health = vec![
         FleetHealthSignal {
-            label: "tailscale host-b".to_string(),
+            label: "tailscale spare".to_string(),
             status: FleetHealthStatus::Ok,
             detail: "online (100.64.0.11)".to_string(),
         },

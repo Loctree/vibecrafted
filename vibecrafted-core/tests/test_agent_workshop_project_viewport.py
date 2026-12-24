@@ -56,7 +56,7 @@ def draw(form, screen: Screen, *, inner: int) -> str:
 def test_fitting_path_recovers_from_stale_scroll_and_refocus(workshop) -> None:
     screen = Screen(84)
     form = workshop.Workshop(screen, mode="launcher")
-    path = "/workspace/Loctree/loctree-suite"
+    path = "/Volumes/work/Loctree/loctree-suite"
     form.path = path
     form.path_scroll = len(path) - 10
 

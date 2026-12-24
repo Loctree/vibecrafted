@@ -23,6 +23,18 @@ while IFS= read -r file; do
     esac
 done <<< "$ALL_FILES"
 
+echo "▸ tailnet addresses and bytecode (full)"
+# The pre-commit rules again, over every tracked file: a commit made without
+# the hook must not leave the host. Account homes stay a staged-only rule here,
+# because older documentation still carries placeholder homes.
+if ! git ls-files -z \
+    | env -u PYTHONPATH -u PYTHONHOME \
+      scripts/project-python scripts/payload_hygiene.py --host-paths --null \
+      --rule tailnet-ip --rule bytecode; then
+    echo "FATAL: tracked files failed the identity gate; refuse the push" >&2
+    exit 1
+fi
+
 echo "▸ vc_frame pane targeting guard"
 # The spawn libraries live under the core package. The old root path matched
 # nothing and 2>/dev/null hid it, so this guard passed blind; an empty target
