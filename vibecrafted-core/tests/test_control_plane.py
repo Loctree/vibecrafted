@@ -2320,6 +2320,105 @@ def test_await_run_completes_when_dead_worker_missing_report_is_terminal(
     assert "report_missing" in payload["run"]["artifact_errors"]
 
 
+@pytest.mark.parametrize("signal_kind", ["terminal", "eof"])
+def test_await_run_terminal_wake_projects_report_validated_over_process_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, signal_kind: str
+) -> None:
+    """A dispatcher terminal/EOF wake must report lifecycle truth, not meta.status.
+
+    Runtime meta records process ``status: completed`` and never stores the
+    supervisor lifecycle ``state``. The portable unfinalized-resume control
+    greps await output for ``report_validated``. When await caught the
+    dispatcher terminal line, it overlaid ``status`` as ``state`` and printed
+    ``completed`` with empty liveness, even though the event stream had already
+    reached ``report_validated``.
+    """
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "rsme-unfinalized-terminal-wake"
+    run_dir = home / "control_plane" / "runtime_runs" / run_id
+    run_dir.mkdir(parents=True)
+    report = tmp_path / "unfinalized-report.md"
+    report.write_text(
+        "---\n"
+        f"run_id: {run_id}\n"
+        "agent: codex\n"
+        "skill: workflow\n"
+        "status: completed\n"
+        "claim_status: completed\n"
+        "finalized: false\n"
+        "claim: launcher salvage\n"
+        "---\n\n"
+        "# Salvaged report\n",
+        encoding="utf-8",
+    )
+    transcript = run_dir / "transcript.log"
+    transcript.write_text("worker finished\n", encoding="utf-8")
+    (run_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "completed",
+                "agent": "codex",
+                "skill": "workflow",
+                "mode": "workflow",
+                "root": str(tmp_path),
+                "report": str(report),
+                "transcript": str(transcript),
+                "exit_code": 0,
+                "started_at": "2026-12-23T23:04:43+00:00",
+                "completed_at": "2026-12-23T23:04:44+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    for offset, (state, message) in enumerate(
+        (
+            ("completed", "process completed"),
+            ("artifact_seen", "artifacts inspected"),
+            ("report_validated", "artifact contract validated"),
+        )
+    ):
+        control_plane._append_event(
+            {
+                "ts": f"2026-12-23T23:04:4{4 + offset}+00:00",
+                "run_id": run_id,
+                "kind": f"lifecycle:{state}",
+                "message": message,
+                "payload": {
+                    "state": state,
+                    "agent": "codex",
+                    "skill": "workflow",
+                    "mode": "workflow",
+                    "root": str(tmp_path),
+                    "report": str(report),
+                    "transcript": str(transcript),
+                    "exit_code": 0,
+                    "liveness": "terminal",
+                    "artifact_ok": True,
+                },
+            }
+        )
+
+    monkeypatch.setattr(
+        control_plane,
+        "wait_for_run_signal",
+        lambda _run_id, **_kwargs: {
+            "kind": signal_kind,
+            "run_id": run_id,
+            "state": "report_validated",
+        },
+    )
+
+    payload = control_plane.await_run(
+        run_id, timeout_seconds=1, interval_seconds=0.1, hard_cap_seconds=1
+    )
+
+    assert payload["completed"] is True
+    assert payload["run"]["state"] == "report_validated"
+    assert payload["run"]["liveness"] == "terminal"
+
+
 def test_await_run_times_out_when_metadata_missing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
