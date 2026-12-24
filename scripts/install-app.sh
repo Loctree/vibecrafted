@@ -303,9 +303,28 @@ try:
             and installed.get("schema") == "vibecrafted.runtime-install.v1"
             and installed.get("version") == version and pointer.get("runtime_root") == str(generation)
             and pointer.get("app_root") == installed.get("app_root") == str(destination), "wrong published App")
+    product_schema = product.get("schema")
+    if product_schema == "io.vetcoders.vibecrafted.product.v2":
+        product_revisions = product.get("source_revisions")
+        require(isinstance(product_revisions, dict)
+                and "vibecrafted" in product_revisions
+                and all(isinstance(key, str) and bool(key)
+                        and isinstance(val, str) and bool(re.fullmatch(r"[0-9a-f]{40}", val))
+                        for key, val in product_revisions.items()),
+                "invalid product source revisions")
+        revision = product_revisions["vibecrafted"]
+        if "git_sha" in product:
+            require(isinstance(product["git_sha"], str) and product["git_sha"] == revision,
+                    "product git_sha disagrees with source_revisions")
+    elif product_schema == "io.vetcoders.vibecrafted.product.v1":
+        revision = product.get("git_sha", "")
+        require(isinstance(revision, str) and bool(re.fullmatch(r"[0-9a-f]{40}", revision)),
+                "published source does not match replacement")
+    else:
+        require(False, "wrong product schema")
     manifest = decode(read_bound(generation / "runtime-manifest.json"))
-    require(manifest.get("source_revision") == product.get("git_sha")
-            and manifest.get("version") == version and re.fullmatch(r"[0-9a-f]{40}", product.get("git_sha", "")),
+    require(manifest.get("source_revision") == revision
+            and manifest.get("version") == version,
             "published source does not match replacement")
     current = runtime / "tools/vibecrafted-current"
     physical(current.parent)

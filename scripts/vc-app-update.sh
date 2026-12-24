@@ -1737,12 +1737,38 @@ def publication():
         product = read(dest / "Contents/Resources/product-manifest.json")
         manifest = read(generation / "runtime-manifest.json")
         provenance = read(generation / "runtime-pack-provenance.json")
-        require(product.get("schema") == "io.vetcoders.vibecrafted.product.v1" and manifest.get("schema") == "vibecrafted.runtime-generation.v2", "wrong product/generation schema")
-        revision = product.get("git_sha", "")
-        require(bool(re.fullmatch(r"[0-9a-f]{40}", revision)) and manifest.get("source_revision") == revision and manifest.get("version") == version, "published source is not signed App source")
-        expected = {"vibecrafted": revision}
-        for module in product.get("modules", []):
-            expected[module["module"]] = module["git_sha"]
+        require(manifest.get("schema") == "vibecrafted.runtime-generation.v2", "wrong product/generation schema")
+        product_schema = product.get("schema")
+        if product_schema == "io.vetcoders.vibecrafted.product.v2":
+            product_revisions = product.get("source_revisions")
+            require(
+                isinstance(product_revisions, dict)
+                and "vibecrafted" in product_revisions
+                and all(
+                    isinstance(key, str)
+                    and bool(key)
+                    and isinstance(val, str)
+                    and bool(re.fullmatch(r"[0-9a-f]{40}", val))
+                    for key, val in product_revisions.items()
+                ),
+                "invalid product source revisions",
+            )
+            revision = product_revisions["vibecrafted"]
+            if "git_sha" in product:
+                require(
+                    isinstance(product["git_sha"], str) and product["git_sha"] == revision,
+                    "product git_sha disagrees with source_revisions",
+                )
+            require(manifest.get("source_revision") == revision and manifest.get("version") == version, "published source is not signed App source")
+            expected = dict(product_revisions)
+        elif product_schema == "io.vetcoders.vibecrafted.product.v1":
+            revision = product.get("git_sha", "")
+            require(isinstance(revision, str) and bool(re.fullmatch(r"[0-9a-f]{40}", revision)) and manifest.get("source_revision") == revision and manifest.get("version") == version, "published source is not signed App source")
+            expected = {"vibecrafted": revision}
+            for module in product.get("modules", []):
+                expected[module["module"]] = module["git_sha"]
+        else:
+            require(False, "wrong product/generation schema")
         require(provenance.get("schema") == "io.vetcoders.vibecrafted.runtime-pack-provenance.v1" and provenance.get("source_revisions") == expected, "published modules do not match signed App")
         return pointer, install, generation, expected
 

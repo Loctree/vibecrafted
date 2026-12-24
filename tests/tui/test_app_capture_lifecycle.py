@@ -195,7 +195,7 @@ def test_private_native_copy_never_replaces_existing_destination(
     assert not list(tmp_path.glob(".native-copy-*"))
 
 
-def app(path: Path, number: int) -> Path:
+def app(path: Path, number: int, *, product_manifest: dict | None = None) -> Path:
     resources = path / "Contents/Resources"
     resources.mkdir(parents=True)
     executable = path / "Contents/MacOS/Vibecrafted"
@@ -227,7 +227,9 @@ def app(path: Path, number: int) -> Path:
         )
     write_json(
         resources / "product-manifest.json",
-        {
+        product_manifest
+        if product_manifest is not None
+        else {
             "schema": "io.vetcoders.vibecrafted.product.v1",
             "version": "4.3.1",
             "git_sha": f"{number:040x}",
@@ -310,8 +312,18 @@ def run(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str
     )
 
 
-def replace(parent: Path, env: dict[str, str], number: int) -> tuple[list[str], Path]:
-    source = app(parent.parent / f"source-{number}.app", number)
+def replace(
+    parent: Path,
+    env: dict[str, str],
+    number: int,
+    *,
+    product_manifest: dict | None = None,
+) -> tuple[list[str], Path]:
+    source = app(
+        parent.parent / f"source-{number}.app",
+        number,
+        product_manifest=product_manifest,
+    )
     transaction = f"capture-test-{number:08d}"
     state = Path(env["VIBECRAFTED_HOME"]) / "transactions" / transaction
     state.mkdir(parents=True)
@@ -334,7 +346,14 @@ def replace(parent: Path, env: dict[str, str], number: int) -> tuple[list[str], 
     return args, state
 
 
-def publish(parent: Path, env: dict[str, str], number: int, **extra: object) -> None:
+def publish(
+    parent: Path,
+    env: dict[str, str],
+    number: int,
+    *,
+    source_revisions: dict[str, str] | None = None,
+    **extra: object,
+) -> None:
     runtime = Path(env["VIBECRAFTED_RUNTIME_HOME"])
     version = f"4.3.1+g{number:08x}"
     payload = seed_runtime_pack(
@@ -349,7 +368,11 @@ def publish(parent: Path, env: dict[str, str], number: int, **extra: object) -> 
         payload / "runtime-pack-provenance.json",
         {
             "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
-            "source_revisions": {"vibecrafted": f"{number:040x}"},
+            "source_revisions": (
+                dict(source_revisions)
+                if source_revisions is not None
+                else {"vibecrafted": f"{number:040x}"}
+            ),
         },
     )
     # The only modeled boundary is external process/service teardown. The real
@@ -1386,3 +1409,97 @@ def test_cleanup_warning_cannot_hide_authority_drift_during_census(lane, documen
     assert "cleanup authority changed during census" in result.stderr
     assert not (state / "receipt.json.settlement-deferred.json").exists()
     assert list(parent.glob(".vc-update-capture-*"))
+
+
+@pytest.mark.parametrize("with_git_sha", [False, True])
+def test_product_v2_manifest_settles_capture(lane, with_git_sha):
+    parent, env = lane
+    revisions = {
+        "vibecrafted": f"{1:040x}",
+        "vc-frame": f"{2:040x}",
+        "vc-terminal": f"{3:040x}",
+    }
+    product: dict[str, object] = {
+        "schema": "io.vetcoders.vibecrafted.product.v2",
+        "version": "4.7.1",
+        "source_revisions": revisions,
+    }
+    if with_git_sha:
+        product["git_sha"] = revisions["vibecrafted"]
+        product["modules"] = []
+    app(parent / "Vibecrafted.app", 0)
+    args, state = replace(parent, env, 1, product_manifest=product)
+    publish(parent, env, 1, source_revisions=revisions)
+    result = run([*args, "--mode", "settle"], env)
+    assert result.returncode == 0, result.stderr
+    assert not list(parent.glob(".vc-update-capture-*"))
+    settlement = json.loads((state / "receipt.json.settlement.json").read_text())
+    assert settlement["status"] == "disposed"
+    assert settlement["publication"]["source_revisions"] == revisions
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-source-revisions",
+        "non-dict-source-revisions",
+        "missing-vibecrafted",
+        "empty-key",
+        "short-sha",
+        "uppercase-sha",
+        "non-string-sha",
+        "conflicting-git-sha",
+        "null-git-sha",
+        "provenance-mismatch",
+        "unknown-schema",
+    ],
+)
+def test_product_v2_and_unknown_schema_fail_closed(lane, case):
+    parent, env = lane
+    revisions: dict[str, object] = {
+        "vibecrafted": f"{1:040x}",
+        "vc-frame": f"{2:040x}",
+        "vc-terminal": f"{3:040x}",
+    }
+    published_revisions: dict[str, str] = {
+        "vibecrafted": f"{1:040x}",
+        "vc-frame": f"{2:040x}",
+        "vc-terminal": f"{3:040x}",
+    }
+    product: dict[str, object] = {
+        "schema": "io.vetcoders.vibecrafted.product.v2",
+        "version": "4.7.1",
+        "source_revisions": dict(revisions),
+    }
+    if case == "missing-source-revisions":
+        del product["source_revisions"]
+    elif case == "non-dict-source-revisions":
+        product["source_revisions"] = []
+    elif case == "missing-vibecrafted":
+        product["source_revisions"] = {
+            "vc-frame": f"{2:040x}",
+            "vc-terminal": f"{3:040x}",
+        }
+    elif case == "empty-key":
+        product["source_revisions"] = {**revisions, "": f"{4:040x}"}
+    elif case == "short-sha":
+        product["source_revisions"] = {**revisions, "vc-frame": "a" * 39}
+    elif case == "uppercase-sha":
+        product["source_revisions"] = {**revisions, "vc-terminal": "A" * 40}
+    elif case == "non-string-sha":
+        product["source_revisions"] = {**revisions, "vc-frame": 123}
+    elif case == "conflicting-git-sha":
+        product["git_sha"] = f"{9:040x}"
+    elif case == "null-git-sha":
+        product["git_sha"] = None
+    elif case == "provenance-mismatch":
+        del published_revisions["vc-frame"]
+    elif case == "unknown-schema":
+        product["schema"] = "io.vetcoders.vibecrafted.product.v9"
+    app(parent / "Vibecrafted.app", 0)
+    args, state = replace(parent, env, 1, product_manifest=product)
+    publish(parent, env, 1, source_revisions=published_revisions)
+    result = run([*args, "--mode", "settle"], env)
+    assert result.returncode == 20, result.stderr
+    assert (parent / ".vc-update-capture-capture-test-00000001/prior.app").is_dir()
+    assert not (state / "receipt.json.settlement.json").exists()
