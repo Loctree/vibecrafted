@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-21",
+  "generated_at": "2026-12-23",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -2784,6 +2784,7 @@
           "2182131bfffb544eed75caab40a5a28580f17fe9",
           "3bd16434efd55a66d146060f0f9670b8d6bf9853",
           "89dc182cf17cd7bd1cdd7fd7fdf5907ef0968b43",
+          "b20850559b43b27e97529b4aca0db18253f20393",
           "ef93a11deda8a5127591b4d4bd6f927f9ef41e87"
         ],
         "examples/codescribe-two-hosts.md": [
@@ -2898,7 +2899,8 @@
           "bda53380312ff7ca750634b1b2e00877b1cd111b",
           "c6f9f294941f48058be29918337478b3bacfde62",
           "cd1a80ff844a66b6df65fef7852703706eac38f8",
-          "d5c9a4104c2d6795fa9b19c18d44162633d75ee4"
+          "d5c9a4104c2d6795fa9b19c18d44162633d75ee4",
+          "efbc62645d270118c844af331e5b4a3fde88bd83"
         ]
       }
     },
@@ -5456,7 +5458,8 @@
           "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
         ],
         "examples/sample-eval.json": [
-          "5839855baecb0c7266b6425657cab50c5371e0b6"
+          "5839855baecb0c7266b6425657cab50c5371e0b6",
+          "c88756cd5657b2a074a57c19e32539819e62a900"
         ],
         "examples/screenscribe-3x9-wave.md": [
           "126cf85b583970a73d8f2e7a42c7b22132031bb8"
@@ -5471,12 +5474,16 @@
           "1fe95c3d47881f706cace7f573229d3249471a3f"
         ],
         "references/eval-grading-sheet.md": [
+          "095004926387e72f2dd588c1e5029a1b63335d45",
+          "57351395eda0c69562970693fc43325db2dbbd8b",
           "6493d9625b728dd43f68f4534ee667ecbabd94bf",
           "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
         ],
         "references/outsourced-integrator.md": [
           "0ea98582b95766b25930cdad0bf5f871090c8fdd",
+          "7b8ba9e0debaea5031c7dba06f0bf491a2f5331b",
           "988bcbc4b133bcf406704781d03a922b3762ba77",
+          "9c9fb9db0406cf0140b18412c2beee2289483dc8",
           "db09d58275c22ae49b3df4a5febc1ffed3e0cb08"
         ],
         "references/worker-steering-and-quorum.md": [
@@ -5573,10 +5580,12 @@
         "examples/sample-atlas.json": [
           "4ab919555c9bf97b6aaeeee0350ee00daafde50d",
           "6553370b85bee3b7a711ce1ea74f6b4bc9e91e2d",
+          "ebb54aa908d235d98fc13c42d1ad3e1c0709a785",
           "f69cd0b38fae5a1752f5940b70482f97f7f792bb"
         ],
         "examples/sample-eval.json": [
-          "5839855baecb0c7266b6425657cab50c5371e0b6"
+          "5839855baecb0c7266b6425657cab50c5371e0b6",
+          "c88756cd5657b2a074a57c19e32539819e62a900"
         ],
         "examples/screenscribe-3x9-wave.md": [
           "126cf85b583970a73d8f2e7a42c7b22132031bb8",
@@ -5592,7 +5601,10 @@
           "dcf26e93b85be383d598cfcdf6252054d23325a0"
         ],
         "references/eval-grading-sheet.md": [
+          "231ee259861db5225e79cb77c3daa77c9ba87321",
           "2e5ef3f0fa7420d1b547fb89fc54bff84e7ffad1",
+          "4734b92af5d025599ce7c5c3d286c30eb300b6e8",
+          "57351395eda0c69562970693fc43325db2dbbd8b",
           "6493d9625b728dd43f68f4534ee667ecbabd94bf",
           "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
         ],
@@ -5608,7 +5620,9 @@
         ],
         "references/outsourced-integrator.md": [
           "25e41604f2ed2b1623180472d216e64c03b35e47",
+          "26b31c19f18957b20af3d353775d64d07d9be8ee",
           "988bcbc4b133bcf406704781d03a922b3762ba77",
+          "9c9fb9db0406cf0140b18412c2beee2289483dc8",
           "e47aeeacbcd3d99af04f79191365345c462dbcb3"
         ],
         "references/pipeline-architecture.md": [

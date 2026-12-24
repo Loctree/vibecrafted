@@ -40,7 +40,12 @@ name, restores a hard fail.
 
 Usage:
     payload_hygiene.py --root <dir> --label <name> --forbid <literal> [...]
-    payload_hygiene.py --host-paths [--null] [--no-skip-unshipped] [file ...]
+    payload_hygiene.py --host-paths [--null] [--no-skip-unshipped]
+                       [--rule <name> ...] [file ...]
+
+`--host-paths` applies three rules to the named files: `host-account` (account
+homes), `tailnet-ip` (a CGNAT address outside the documentation range) and
+`bytecode` (a compiled Python file). `--rule` selects a subset.
 
 Exit 0 when the payload names none of the forbidden literals, 1 otherwise.
 
@@ -51,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import re
 import shutil
@@ -77,6 +83,27 @@ _HOST_ACCOUNT_PATH_RE = re.compile(
 # Paths that never reach a customer (mirrors tests/tui/test_payload_hygiene.py).
 UNSHIPPED_COMPONENTS = frozenset({"tests", "test", "__tests__", ".github", ".loctree"})
 _BINARY_PROBE = 8192
+
+# Tailscale assigns node addresses from the RFC 6598 shared range, so such an
+# address names one machine on one private tailnet. The first /24 is this
+# repository's documentation range; every example and fixture uses it.
+_TAILNET_RANGE = ipaddress.ip_network("100.64.0.0/10")
+_TAILNET_DOC_RANGE = ipaddress.ip_network("100.64.0.0/24")
+# A dotted quad that is not part of a longer dotted number. A trailing full
+# stop is punctuation, so an address that ends a sentence still matches.
+_TAILNET_CANDIDATE_RE = re.compile(rb"(?<!\d)(?<!\d\.)100(?:\.\d{1,3}){3}(?!\d|\.\d)")
+_BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
+
+RULE_HOST_ACCOUNT = "host-account"
+RULE_TAILNET_IP = "tailnet-ip"
+RULE_BYTECODE = "bytecode"
+_RULE_FAILURES = {
+    RULE_HOST_ACCOUNT: "staged text names a host account path "
+    "(/Users/<account> or /home/<account>)",
+    RULE_TAILNET_IP: "text names a private tailnet address; "
+    f"use the documentation range {_TAILNET_DOC_RANGE}",
+    RULE_BYTECODE: "compiled Python bytecode (*.pyc, *.pyo) must not be tracked",
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -228,17 +255,34 @@ def find_host_account_paths(data: bytes) -> list[tuple[int, str]]:
     return hits
 
 
-def scan_text_files_for_host_accounts(
+def find_tailnet_addresses(data: bytes) -> list[tuple[int, str]]:
+    """Return (1-based line, address) for each private tailnet address."""
+    hits: list[tuple[int, str]] = []
+    for match in _TAILNET_CANDIDATE_RE.finditer(data):
+        raw = match.group().decode("ascii")
+        try:
+            address = ipaddress.ip_address(raw)
+        except ValueError:  # an octet above 255 is not an address
+            continue
+        if address in _TAILNET_RANGE and address not in _TAILNET_DOC_RANGE:
+            hits.append((data.count(b"\n", 0, match.start()) + 1, raw))
+    return hits
+
+
+def scan_named_files(
     files: list[str],
     *,
     repo_root: Path | None = None,
     skip_unshipped: bool = True,
+    rules: frozenset[str] = frozenset(_RULE_FAILURES),
 ) -> list[dict[str, object]]:
-    """Scan named files for `/Users/<account>` and `/home/<account>`.
+    """Apply the selected commit-time rules to named files.
 
-    Fail-closed on unreadable files. Skip binaries (NUL in the first probe)
-    and, by default, unshipped test/github trees. Release `--root --forbid`
-    scanning is unchanged.
+    Fail-closed on unreadable files. The text rules skip binaries (NUL in the
+    first probe). `skip_unshipped` exempts test/github trees from the
+    host-account rule only: a public repository publishes its tests, and
+    fixtures are where private addresses were actually pasted. Release
+    `--root --forbid` scanning is unchanged.
     """
     root = repo_root if repo_root is not None else Path.cwd()
     offenders: list[dict[str, object]] = []
@@ -254,7 +298,20 @@ def scan_text_files_for_host_accounts(
                 relative = str(path.relative_to(root))
             except ValueError:
                 relative = str(path)
-        if skip_unshipped and is_unshipped_path(relative):
+        # Decided by name, before anything can skip the file: bytecode is binary.
+        if RULE_BYTECODE in rules and path.suffix.lower() in _BYTECODE_SUFFIXES:
+            offenders.append(
+                {"file": relative, "line": 0, "path": path.name, "rule": RULE_BYTECODE}
+            )
+            continue
+        finders = []
+        if RULE_HOST_ACCOUNT in rules and not (
+            skip_unshipped and is_unshipped_path(relative)
+        ):
+            finders.append((RULE_HOST_ACCOUNT, find_host_account_paths))
+        if RULE_TAILNET_IP in rules:
+            finders.append((RULE_TAILNET_IP, find_tailnet_addresses))
+        if not finders:
             continue
         if path.is_symlink() or not path.is_file():
             continue
@@ -266,20 +323,18 @@ def scan_text_files_for_host_accounts(
                     "file": relative,
                     "line": 0,
                     "path": "<unreadable>",
+                    "rule": finders[0][0],
                     "error": str(error),
                 }
             )
             continue
         if b"\x00" in data[:_BINARY_PROBE]:
             continue
-        for line, host_path in find_host_account_paths(data):
-            offenders.append(
-                {
-                    "file": relative,
-                    "line": line,
-                    "path": host_path,
-                }
-            )
+        for rule, finder in finders:
+            for line, literal in finder(data):
+                offenders.append(
+                    {"file": relative, "line": line, "path": literal, "rule": rule}
+                )
     offenders.sort(key=lambda row: (str(row["file"]), int(row["line"] or 0)))
     return offenders
 
@@ -294,7 +349,7 @@ def _read_nul_paths() -> list[str]:
 
 
 def _host_paths_main(args: argparse.Namespace) -> int:
-    """Commit-time account-home gate. Does not touch release --forbid semantics."""
+    """Commit- and push-time identity gate. Does not touch release --forbid semantics."""
     paths = list(args.files)
     if args.nul_paths:
         paths.extend(_read_nul_paths())
@@ -306,26 +361,33 @@ def _host_paths_main(args: argparse.Namespace) -> int:
         return 2
 
     repo_root = args.repo_root.resolve() if args.repo_root else Path.cwd()
-    offenders = scan_text_files_for_host_accounts(
+    rules = frozenset(args.rules or _RULE_FAILURES)
+    offenders = scan_named_files(
         paths,
         repo_root=repo_root,
         skip_unshipped=not args.no_skip_unshipped,
+        rules=rules,
     )
+    hits = {
+        rule: sum(row["rule"] == rule for row in offenders)
+        for rule in _RULE_FAILURES
+        if rule in rules
+    }
     if args.as_json:
         print(
             json.dumps(
                 {
                     "schema": "io.vetcoders.vibecrafted.host-paths.v1",
                     "files_given": len(paths),
+                    "rules": sorted(rules),
                     "offenders": offenders,
                 },
                 indent=2,
             )
         )
     else:
-        print(
-            f"host-paths: {len(paths)} files given, {len(offenders)} host-account hit(s)"
-        )
+        summary = ", ".join(f"{count} {rule} hit(s)" for rule, count in hits.items())
+        print(f"host-paths: {len(paths)} files given, {summary}")
         for row in offenders:
             where = row["file"]
             line = row.get("line") or 0
@@ -334,14 +396,10 @@ def _host_paths_main(args: argparse.Namespace) -> int:
             if row.get("error"):
                 print(f"    error: {row['error']}", file=sys.stderr)
 
-    if offenders:
-        print(
-            "FATAL: staged text names a host account path "
-            "(/Users/<account> or /home/<account>); refuse the commit",
-            file=sys.stderr,
-        )
-        return 1
-    return 0
+    for rule, count in hits.items():
+        if count:
+            print(f"FATAL: {_RULE_FAILURES[rule]}", file=sys.stderr)
+    return 1 if offenders else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -349,7 +407,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--host-paths",
         action="store_true",
-        help="scan named text files for /Users/<account> and /home/<account>",
+        help="scan named files for account homes, tailnet addresses and bytecode",
+    )
+    parser.add_argument(
+        "--rule",
+        action="append",
+        dest="rules",
+        choices=sorted(_RULE_FAILURES),
+        help="with --host-paths, apply only this rule; repeatable (default: all)",
     )
     parser.add_argument(
         "--null",
@@ -360,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-skip-unshipped",
         action="store_true",
-        help="with --host-paths, do not skip tests/.github/.loctree trees",
+        help="with --host-paths, apply host-account to tests/.github/.loctree too",
     )
     parser.add_argument(
         "--repo-root",

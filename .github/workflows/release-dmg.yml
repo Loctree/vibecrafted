@@ -30,11 +30,11 @@ on:
       frame_ref:
         description: vc-frame immutable donor revision
         required: false
-        default: 4aff54bab448ebbc101b18d8942e260d1e867765
+        default: f95bf34554464cbbd15d81586a8e9ded12be7c77
       terminal_ref:
         description: vc-terminal immutable donor revision
         required: false
-        default: 83df7ac9107ab1a6ef9eef4e8ed8bdf0b7373f8d
+        default: f61f4e76212b290ae2dcfc7ea1e9e748b2d85575
       notarize:
         description: submit to Apple notary (false = sign only)
         type: boolean
@@ -99,14 +99,14 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: Loctree/vc-frame
-          ref: ${{ inputs.frame_ref || '4aff54bab448ebbc101b18d8942e260d1e867765' }}
+          ref: ${{ inputs.frame_ref || 'f95bf34554464cbbd15d81586a8e9ded12be7c77' }}
           path: vc-frame
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: Loctree/vc-terminal
-          ref: ${{ inputs.terminal_ref || '83df7ac9107ab1a6ef9eef4e8ed8bdf0b7373f8d' }}
+          ref: ${{ inputs.terminal_ref || 'f61f4e76212b290ae2dcfc7ea1e9e748b2d85575' }}
           path: vc-terminal
           fetch-depth: 0
           persist-credentials: false

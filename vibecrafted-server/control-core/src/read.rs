@@ -2474,9 +2474,9 @@ struct RglobListings {
 
 /// Listings shared by every walk in this process. Long-lived readers (voc,
 /// vc-server) recompute the view on every control-plane change; relisting the
-/// artifact tree each time (22,684 directories on the Founder's Mac, ~1.1 s of
+/// artifact tree each time (22,684 directories on a workstation, ~1.1 s of
 /// CPU per view) held every idle voc near a third of a core while any run was
-/// writing events (thermal report, Silver, 2026-09-23).
+/// writing events (thermal report, 2026-09-23).
 static RGLOB_LISTINGS: LazyLock<Mutex<RglobListings>> = LazyLock::new(Mutex::default);
 
 /// A directory modified this recently may change again within the same

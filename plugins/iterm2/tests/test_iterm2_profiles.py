@@ -155,11 +155,18 @@ def test_no_profile_names_carry_legacy_experimental_prefix() -> None:
 
 
 def test_generated_profiles_do_not_ship_plugin_machine_defaults() -> None:
+    """Every identity-bearing field holds the product name or a neutral default."""
     doc = profiles.build_profiles_document()
-    forbidden = ("dra" + "gon", "host-b", "silver", "div0")
-    payload = json.dumps(doc)
-    for literal in forbidden:
-        assert literal not in payload
+    assert doc["Profiles"]
+    for p in doc["Profiles"]:
+        assert p["Name"] == "Vibecrafted"
+        assert p["Badge Text"] == "Vibecrafted"
+        assert p["Tags"] == ["vibecrafted", "plugin"]
+        assert p["Custom Window Title"] == r"Vibecrafted - \(session.path)"
+        assert p["Working Directory"] == "Recycle"
+        assert p["Custom Directory"] == "Recycle"
+        # Keys that would bind a profile to one machine or one account.
+        assert not {"Command", "Custom Command", "Initial Text", "Bound Hosts"} & set(p)
 
 
 def test_all_profile_names_use_vibecrafted_namespace() -> None:

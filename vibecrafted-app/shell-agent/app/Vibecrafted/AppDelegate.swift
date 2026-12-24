@@ -286,9 +286,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       "launch ppid=\(getppid()) launchedByLS=\(launchedByLS) args=[\(launchArgs)]")
 
     // Vibecrafted is a full Dock application with its own icon and menu bar,
-    // alongside the tray item (decyzja Macieja 2026-10-06; reverses 1cd41e51,
-    // which hid the app as a tray-only accessory and left the window without
-    // app identity). LSUIElement in Info.plist is false for the same reason.
+    // alongside the tray item. This reverses 1cd41e51, which hid the app as a
+    // tray-only accessory and left the window without app identity.
+    // LSUIElement in Info.plist is false for the same reason.
     NSApp.setActivationPolicy(.regular)
     if !isNightly { observeTerminalOwnerRequests() }
     configureCommandDeck()
