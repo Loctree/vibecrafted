@@ -875,3 +875,114 @@ def test_windows_installer_doctor_failure_is_attributed_to_receipt_markers(
     assert "truthy=$truthy count=$count" in failure
     assert '@("preparing", "ancillary") -contains' in failure
     assert "install_phase=other" in failure
+
+
+def test_windows_installer_inherits_pack_release_date_across_utc_midnight() -> None:
+    """MSI/EXE must inherit YYYYMMDD from the Runtime Pack filename, not UTC clock.
+
+    When windows-runtime-pack finishes at 23:55 UTC and windows-installers runs
+    at 00:05 UTC, recomputing (Get-Date).ToUniversalTime() splits the date stem
+    between the pack and the MSI/EXE and breaks publish-vibecrafted-release.sh.
+    """
+    build = BUILD_SCRIPT.read_text(encoding="utf-8")
+    assert "function Get-PackReleaseDate" in build
+    assert "$releaseDate = Get-PackReleaseDate -PackBasename $packBasename" in build
+    # Date must be derived from the resolved pack basename, not unconditionally
+    # before $packBasename is parsed.
+    assert build.index("$packBasename = [System.IO.Path]::GetFileName($Pack)") < (
+        build.index("$releaseDate = Get-PackReleaseDate -PackBasename $packBasename")
+    )
+
+    helper = build.split("function Get-PackReleaseDate", 1)[1].split("\n}\n", 1)[0]
+    match = re.search(r"-match\s+'([^']+)'", helper)
+    assert match is not None, helper
+    pattern = re.compile(match.group(1), re.IGNORECASE)
+
+    # Canonical Runtime Pack stem from day D must yield day D.
+    canonical = pattern.match(
+        "Vibecrafted_RuntimePack_4.7.2-20261223-8ce3b5c6-win32-x64.tar.gz"
+    )
+    assert canonical is not None
+    assert canonical.group(1) == "20261223"
+
+    # Prerelease / build metadata before the date stem still yields day D.
+    prerelease = pattern.match(
+        "Vibecrafted_RuntimePack_4.7.2-rc.1-20261223-8ce3b5c6-win32-x64.tar.gz"
+    )
+    assert prerelease is not None
+    assert prerelease.group(1) == "20261223"
+
+    # Dateless pack basename falls back to UTC Get-Date inside Get-PackReleaseDate.
+    assert pattern.match("Vibecrafted_RuntimePack_4.7.2-win32-x64.tar.gz") is None
+    assert '(Get-Date).ToUniversalTime().ToString("yyyyMMdd")' in helper
+
+
+def test_windows_sha256_writers_enforce_lf_only_utf8_no_bom(tmp_path: Path) -> None:
+    """Every Windows .sha256 writer must emit LF-only without BOM (never Set-Content).
+
+    PowerShell Set-Content / Out-File writes CRLF on Windows, which makes macOS
+    `shasum -a 256 -c` fail with `No such file or directory` due to trailing CR.
+    """
+    build = BUILD_SCRIPT.read_text(encoding="utf-8")
+    write_fn = build.split("function Write-SiblingSha256", 1)[1].split("\n}\n", 1)[0]
+    assert "Write-Utf8NoBom" in write_fn
+    assert '"`n"' in write_fn or "`n" in write_fn
+    assert "Set-Content" not in write_fn
+    assert "Out-File" not in write_fn
+
+    pack_script = (REPO_ROOT / "scripts" / "package-runtime-pack.ps1").read_text(
+        encoding="utf-8"
+    )
+    pack_sha_block = pack_script.split('$checksum = "$Output.sha256"', 1)[1]
+    assert "System.Text.UTF8Encoding" in pack_sha_block
+    assert "[System.IO.File]::WriteAllText" in pack_sha_block
+    assert "`n" in pack_sha_block
+    assert "Set-Content" not in pack_sha_block
+    assert "Out-File" not in pack_sha_block
+
+    sign_script = (REPO_ROOT / "scripts" / "sign-windows-release.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        'Write-AsciiFile (Join-Path $StagingDir "$name.sha256") ($line + "`n")'
+        in sign_script
+    )
+    assert "[System.IO.File]::WriteAllText($Path, $Content, $encoding)" in sign_script
+
+    workflow = (REPO_ROOT / ".github" / "workflows" / "install-windows.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "must use LF-only line endings" in workflow
+    assert "must not carry a UTF-8 BOM" in workflow
+
+    # Behavioral check on POSIX hosts with shasum: LF passes, CRLF fails.
+    import hashlib
+    import shutil
+
+    shasum = shutil.which("shasum")
+    if shasum is not None:
+        artifact = tmp_path / "Vibecrafted_4.7.2-20261223-8ce3b5c6-windows-x64.msi"
+        artifact.write_bytes(b"msi-fixture-bytes")
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+
+        lf_sidecar = tmp_path / f"{artifact.name}.sha256"
+        lf_sidecar.write_bytes(f"{digest}  {artifact.name}\n".encode())
+        ok = subprocess.run(
+            [shasum, "-a", "256", "-c", lf_sidecar.name],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok.returncode == 0, ok.stderr
+
+        crlf_sidecar = tmp_path / f"{artifact.name}.crlf.sha256"
+        crlf_sidecar.write_bytes(f"{digest}  {artifact.name}\r\n".encode())
+        bad = subprocess.run(
+            [shasum, "-a", "256", "-c", crlf_sidecar.name],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad.returncode != 0, bad.stdout

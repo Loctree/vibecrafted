@@ -65,8 +65,18 @@ function Write-SiblingSha256([string]$Path) {
     $hash = Get-FileSha256Hex $Path
     $name = [System.IO.Path]::GetFileName($Path)
     $checksumPath = "$Path.sha256"
-    Set-Content -LiteralPath $checksumPath -Value "$hash  $name" -Encoding ascii
+    # UTF-8 without BOM and LF-only so macOS/Linux `shasum -a 256 -c` accepts the sidecar.
+    Write-Utf8NoBom -Path $checksumPath -Content "$hash  $name`n"
     return $checksumPath
+}
+
+function Get-PackReleaseDate([string]$PackBasename) {
+    # Inherit the UTC date stem from the Runtime Pack filename so MSI/EXE stay
+    # aligned with the pack even when the installer job crosses UTC midnight.
+    if ($PackBasename -match '^Vibecrafted_RuntimePack_\d+\.\d+\.\d+(?:[+-][0-9A-Za-z.-]+)?-(\d{8})-[0-9a-f]{8}-[A-Za-z0-9._-]+\.tar\.gz$') {
+        return $Matches[1]
+    }
+    return (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
 }
 
 function Invoke-OptionalAuthenticodeSign([string]$Path) {
@@ -100,7 +110,6 @@ if (-not $SourceRevision) {
 if ($SourceRevision -notmatch '^[0-9a-f]{40}$') {
     Die "source revision must be a full Git SHA"
 }
-$releaseDate = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
 $shortSha = $SourceRevision.Substring(0, 8)
 
 if ([string]::IsNullOrWhiteSpace($Pack)) {
@@ -126,6 +135,7 @@ $versionParts = $versionRaw.Split(".")
 while ($versionParts.Count -lt 4) { $versionParts += "0" }
 $productVersion = ($versionParts[0..3] -join ".")
 $packBasename = [System.IO.Path]::GetFileName($Pack)
+$releaseDate = Get-PackReleaseDate -PackBasename $packBasename
 
 function Get-BaseSemVer([string]$Value) {
     $trimmed = ($Value -replace '[\r\n]+', '').Trim()
