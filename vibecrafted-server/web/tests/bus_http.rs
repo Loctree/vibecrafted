@@ -104,6 +104,7 @@ impl Drop for EnvRestore {
         for (key, value) in &self.saved {
             // SAFETY: bus_http holds ENV_LOCK across the mutation, so this
             // process environment is written from one test thread at a time.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- env_lock is held across the mutation
             unsafe {
                 match value {
                     Some(value) => std::env::set_var(key, value),
@@ -121,6 +122,7 @@ fn env_lock() -> &'static Mutex<()> {
 
 fn set_env(key: &str, value: &str) {
     // SAFETY: caller holds ENV_LOCK for the whole mutation.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- the caller holds env_lock
     unsafe { std::env::set_var(key, value) }
 }
 
@@ -129,6 +131,7 @@ fn install_fake(label: &str) -> FakeCli {
     let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = (0..100)
         .find_map(|attempt| {
+            // nosemgrep: rust.lang.security.temp-dir.temp-dir -- create_dir below refuses an existing path
             let candidate = std::env::temp_dir().join(format!(
                 "vc-bus-fake-{label}-{}-{nonce}-{attempt}",
                 std::process::id()
@@ -158,6 +161,7 @@ fn install_fake(label: &str) -> FakeCli {
     }
     // SAFETY: caller holds ENV_LOCK. Prepends the fixture so `vibecrafted`
     // resolves to it, and leaves the rest of PATH so `env python3` still works.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- the caller holds env_lock
     unsafe { std::env::set_var("PATH", path) }
     set_env("VC_BUS_FAKE_LOG", &log.display().to_string());
     set_env("VC_BUS_FAKE_SENDER_RUN", SENDER_RUN);
@@ -203,7 +207,7 @@ fn envelope(run_id: &str, text: &str, id: &str) -> Value {
     json!({
         "spec": "fleet.envelope/0.1",
         "id": id,
-        "source": "fleet:fable",
+        "source": "fleet:orchestrator",
         "type": "fleet.message",
         "time": "2026-09-26T19:40:00Z",
         "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
@@ -231,6 +235,7 @@ fn router(token: &str) -> axum::Router {
         .site_addr("127.0.0.1:0".parse::<SocketAddr>().expect("addr"))
         .reload_port(0)
         .build();
+    // nosemgrep: rust.lang.security.temp-dir.temp-dir -- state root for an in-process test router
     mcp_routes_with(std::env::temp_dir(), token, Duration::from_millis(200))
         .merge(bus_routes_with(token))
         .with_state(opts)

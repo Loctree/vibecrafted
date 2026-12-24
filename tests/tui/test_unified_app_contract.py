@@ -41,7 +41,7 @@ SCHEMA_PATH = (
 @pytest.mark.parametrize(
     ("version_line", "accepted"),
     [
-        (b"vc-terminal 4.6.1 (4e3c5c02)", True),
+        (b"vc-terminal 4.6.1 (c891fa74)", True),
         (b"alacritty 0.18.0 (c095ab1d)", True),
         (b"vc-terminal 4.6.1", True),
         (b"unrelated executable (alacritty)", False),
@@ -1848,7 +1848,7 @@ def test_module_negative_controls_fail_closed_with_stable_codes(
     elif mutation == "host_bound_path":
         _write_executable(
             root / "bin/vc-terminal",
-            "#!/bin/sh\nexec /workspace/bin/vc-terminal\n",
+            "#!/bin/sh\nexec /Volumes/work/bin/vc-terminal\n",
         )
         manifest["files"][0] = _entry(
             root,
@@ -4768,8 +4768,8 @@ def test_terminal_policy_uses_operator_toml_and_primary_shell_chain() -> None:
     assert "exec /usr/bin/open" in path_command
     path_pattern = re.compile(path_hint["regex"])
     for rendered_path in (
-        "/workspace/README.md",
-        "/workspace/Project With Spaces/README.md",
+        "/Volumes/work/README.md",
+        "/Volumes/work/Project With Spaces/README.md",
         "~/Documents/proof.pdf",
         "./report.md:12",
         "../report.md:12:3",
