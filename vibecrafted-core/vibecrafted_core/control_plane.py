@@ -4744,6 +4744,46 @@ def _finalize_await_result(
     }
 
 
+def _await_accepts_projection(
+    projected_run: dict[str, Any],
+    last_run: dict[str, Any] | None,
+    runtime_meta: dict[str, Any],
+) -> bool:
+    """True when a scoped projection may replace the run ``await_run`` already read.
+
+    ``sync_state`` folds events and launcher artifacts but does not read the
+    runtime meta's ``status`` / ``exit_code``. A stream that never received its
+    terminal event therefore projects a finished run as ``running``, or
+    reconciles its dead pid to ``failed``. The projection may refine a terminal
+    meta (``completed`` -> ``report_validated``), never contradict it.
+    """
+    if last_run is None or not runtime_meta:
+        return True
+    state = str(projected_run.get("state") or "")
+    if state not in FINAL_STATES:
+        # A live projection is stale only against a finished run. During launch
+        # it carries the launcher pid before the meta does; dropping it there
+        # would declare a run that is still booting dead.
+        return not _run_is_terminal(last_run)
+    meta_exit_code = _coerce_int(runtime_meta.get("exit_code"))
+    if meta_exit_code is None or _accepted_operator_stop_payload(projected_run):
+        return True
+    projected_exit_code = _coerce_int(projected_run.get("exit_code"))
+    if projected_exit_code is not None and projected_exit_code != meta_exit_code:
+        return False
+    if meta_exit_code == 0:
+        # Artifact verdicts (report_missing, report_invalid, ...) are compatible
+        # with a clean exit; process-failure verdicts are not, unless the meta
+        # itself records the same state.
+        return state == str(last_run.get("state") or "") or state not in {
+            "failed",
+            "ghost",
+            "timed_out",
+            "quota_exhausted",
+        }
+    return state not in {"report_validated", "completed", "closed", "converged"}
+
+
 def await_run(
     run_id: str,
     *,
@@ -4906,31 +4946,34 @@ def await_run(
                 or runtime_meta.get("latest_transcript")
                 or ""
             )
-        if last_run is None and kind != "missing":
-            # Legacy/non-dispatcher records get one reconciliation pass per wake.
-            try:
-                projected = sync_state(only_run_id=target)
-            except OSError:
-                projected = {}
-            last_run = _select_run(projected, target) if projected else None
-
         projected: dict[str, Any] = {}
-        # Terminal/EOF wakes used to skip this pass and overlay runtime meta.
-        # Meta stores process ``status`` (completed/failed), never the
-        # supervisor lifecycle ``state``. A portable await that caught the
-        # dispatcher terminal line therefore printed ``completed`` with empty
-        # liveness even after the event stream had reached report_validated.
-        # Socket-missing already reconciled; every wake that can finish a run
-        # must read the same durable projection.
-        if kind in {"missing", "eof", "terminal", "identity_changed"}:
-            # One scoped reconciliation materializes legacy artifact meta and
-            # its settlement event — a single triad read per wake, not a poller.
+        # Meta stores process ``status``, never the supervisor lifecycle
+        # ``state``, so every wake that can finish a run reads the durable
+        # projection too. Records without meta or snapshot need it on any wake.
+        # Exactly one scoped pass per wake serves both cases.
+        if last_run is None or kind in {
+            "missing",
+            "eof",
+            "terminal",
+            "identity_changed",
+        }:
             try:
                 projected = sync_state(only_run_id=target)
-            except OSError:
+            except (OSError, ControlPlaneStorageError):
+                # A full disk must not cost the caller the facts already read.
                 projected = {}
             projected_run = _select_run(projected, target) if projected else None
-            if projected_run is not None:
+            if projected_run is not None and _await_accepts_projection(
+                projected_run, last_run, runtime_meta
+            ):
+                meta_exit_code = _coerce_int(runtime_meta.get("exit_code"))
+                if (
+                    meta_exit_code is not None
+                    and _coerce_int(projected_run.get("exit_code")) is None
+                ):
+                    # Event-only projections may not know the exit code; losing
+                    # a nonzero one here would finalize the await as rc=0.
+                    projected_run["exit_code"] = meta_exit_code
                 last_run = projected_run
 
         child_source = projected or {
