@@ -5475,6 +5475,7 @@
         ],
         "references/eval-grading-sheet.md": [
           "095004926387e72f2dd588c1e5029a1b63335d45",
+          "57351395eda0c69562970693fc43325db2dbbd8b",
           "6493d9625b728dd43f68f4534ee667ecbabd94bf",
           "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
         ],
@@ -5482,6 +5483,7 @@
           "0ea98582b95766b25930cdad0bf5f871090c8fdd",
           "7b8ba9e0debaea5031c7dba06f0bf491a2f5331b",
           "988bcbc4b133bcf406704781d03a922b3762ba77",
+          "9c9fb9db0406cf0140b18412c2beee2289483dc8",
           "db09d58275c22ae49b3df4a5febc1ffed3e0cb08"
         ],
         "references/worker-steering-and-quorum.md": [
@@ -5599,8 +5601,10 @@
           "dcf26e93b85be383d598cfcdf6252054d23325a0"
         ],
         "references/eval-grading-sheet.md": [
+          "231ee259861db5225e79cb77c3daa77c9ba87321",
           "2e5ef3f0fa7420d1b547fb89fc54bff84e7ffad1",
           "4734b92af5d025599ce7c5c3d286c30eb300b6e8",
+          "57351395eda0c69562970693fc43325db2dbbd8b",
           "6493d9625b728dd43f68f4534ee667ecbabd94bf",
           "87f14850c8fefbcb347bd4deb8e9defc011b2cb1"
         ],
@@ -5616,7 +5620,9 @@
         ],
         "references/outsourced-integrator.md": [
           "25e41604f2ed2b1623180472d216e64c03b35e47",
+          "26b31c19f18957b20af3d353775d64d07d9be8ee",
           "988bcbc4b133bcf406704781d03a922b3762ba77",
+          "9c9fb9db0406cf0140b18412c2beee2289483dc8",
           "e47aeeacbcd3d99af04f79191365345c462dbcb3"
         ],
         "references/pipeline-architecture.md": [
