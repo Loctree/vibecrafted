@@ -128,10 +128,12 @@ final class NativeFrameGhosttyRuntime {
 
   func shutdown() {
     for view in activeViews.values.compactMap(\.view) { view.teardown() }
+    activeViews.removeAll()
     for observer in observers { NotificationCenter.default.removeObserver(observer) }
     observers.removeAll()
-    if let app { ghostty_app_free(app) }
-    self.app = nil
+    let retiringApp = app
+    app = nil
+    if let retiringApp { ghostty_app_free(retiringApp) }
     if let config { ghostty_config_free(config) }
     config = nil
   }
@@ -431,6 +433,7 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
         if let remainingAddress {
           NativeFrameGhosttyRuntime.shared.unregisterView(address: remainingAddress)
         }
+        guard NativeFrameGhosttyRuntime.shared.app != nil else { return }
         if let remainingSurface {
           ghostty_surface_free(remainingSurface)
         }
@@ -442,6 +445,8 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
           if let remainingAddress {
             NativeFrameGhosttyRuntime.shared.unregisterView(address: remainingAddress)
           }
+          // Shutdown may have freed the app while this cleanup was queued.
+          guard NativeFrameGhosttyRuntime.shared.app != nil else { return }
           if let surfaceBits, let ptr = UnsafeMutableRawPointer(bitPattern: surfaceBits) {
             ghostty_surface_free(ptr)
           }

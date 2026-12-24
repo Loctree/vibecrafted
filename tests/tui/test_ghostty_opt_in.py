@@ -191,8 +191,32 @@ def test_require_flag_enforces_ghostty_presence(
         assert "Nightly requires GhosttyKit.xcframework" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "missing", ["ghostty", "terminfo", "terminfo/78/xterm-ghostty"]
+)
+def test_required_resources_fail_closed(tmp_path: Path, missing: str) -> None:
+    script, fake_bin, _ = _make_synthetic_checkout(tmp_path, with_resources=True)
+    resource = tmp_path / "vc_/zig-out/share" / missing
+    resource.rename(tmp_path / "omitted")
+    dest = tmp_path / "resources"
+    env = _base_env(fake_bin)
+    env["VC_REQUIRE_GHOSTTY_KIT"] = "1"
+    result = subprocess.run(
+        [str(script), "--resources", str(dest)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "ERROR:" in result.stderr and f"/share/{missing}" in result.stderr
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("flag", ["VC_ENABLE_GHOSTTY_KIT", "VC_REQUIRE_GHOSTTY_KIT"])
 def test_resources_flag_respects_opt_in_and_copies_when_enabled(
     tmp_path: Path,
+    flag: str,
 ) -> None:
     script, fake_bin, _ = _make_synthetic_checkout(
         tmp_path, with_donor=True, with_resources=True
@@ -222,7 +246,7 @@ shutil.copytree(src, dst, dirs_exist_ok=True)
 
     enabled_dest = tmp_path / "enabled-resources"
     env = _base_env(fake_bin)
-    env["VC_ENABLE_GHOSTTY_KIT"] = "1"
+    env[flag] = "1"
     enabled = subprocess.run(
         [str(script), "--resources", str(enabled_dest)],
         env=env,
@@ -249,6 +273,16 @@ def test_makefile_and_release_script_isolate_stable_from_ghostty() -> None:
         == 2
     )
 
+    before_signing = nightly_block.split("generate-xcode.sh --resources", 1)[1].split(
+        "@codesign", 1
+    )[0]
+    assert '@test -d "$(NIGHTLY_APP)/Contents/Resources/ghostty" ||' in before_signing
+    assert (
+        '@test -f "$(NIGHTLY_APP)/Contents/Resources/terminfo/78/xterm-ghostty" ||'
+        in before_signing
+    )
+    assert before_signing.count("exit 1") == 2
+
     release_script = RELEASE_SCRIPT.read_text(encoding="utf-8")
     assert (
         'VC_DISABLE_GHOSTTY_KIT=1 make -C "$SOURCE_ROOT/vibecrafted-app/shell-agent" bindings xcode'
@@ -273,3 +307,7 @@ def test_ghostty_runtime_exports_bundled_resources_and_cleans_up_deinit() -> Non
     deinit_block = source.split("  deinit {\n", 1)[1].split("  func teardown()", 1)[0]
     assert "NotificationCenter.default.removeObserver(observer)" in deinit_block
     assert deinit_block.count("unregisterView(address: remainingAddress)") == 2
+    queued = deinit_block.split("DispatchQueue.main.async {", 1)[1]
+    assert queued.index(
+        "guard NativeFrameGhosttyRuntime.shared.app != nil else { return }"
+    ) < queued.index("ghostty_surface_free(ptr)")

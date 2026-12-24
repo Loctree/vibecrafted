@@ -79,13 +79,23 @@ echo "XcodeGen: linking native Metal GhosttyKit.xcframework from ${GHOSTTY_KIT}"
 # live alongside the donor build and must retain their relative layout.
 if [[ "${1:-}" == "--resources" ]]; then
   share="$GHOSTTY_KIT/../../zig-out/share"
-  if [[ -f "$share/terminfo/78/xterm-ghostty" && -d "$share/ghostty/shell-integration" ]]; then
-    ditto "$share/terminfo" "$2/terminfo"
-    ditto "$share/ghostty/shell-integration" "$2/ghostty/shell-integration"
-    find "$2/terminfo" "$2/ghostty/shell-integration" -name .DS_Store -type f -delete
-  else
-    echo "Ghostty resources unavailable, using system xterm-256color"
+  missing=""
+  if [[ ! -d "$share/ghostty/shell-integration" ]]; then
+    missing="$share/ghostty/shell-integration"
+  elif [[ ! -f "$share/terminfo/78/xterm-ghostty" ]]; then
+    missing="$share/terminfo/78/xterm-ghostty"
   fi
+  if [[ -n "$missing" ]]; then
+    if [[ "${VC_REQUIRE_GHOSTTY_KIT:-0}" == "1" ]]; then
+      echo "ERROR: Nightly missing required Ghostty resource: $missing" >&2
+      exit 1
+    fi
+    echo "Ghostty resources unavailable, skipping optional copy"
+    exit 0
+  fi
+  ditto "$share/terminfo" "$2/terminfo"
+  ditto "$share/ghostty/shell-integration" "$2/ghostty/shell-integration"
+  find "$2/terminfo" "$2/ghostty/shell-integration" -name .DS_Store -type f -delete
   exit 0
 fi
 mkdir -p "${SHELL_AGENT_DIR}/build"

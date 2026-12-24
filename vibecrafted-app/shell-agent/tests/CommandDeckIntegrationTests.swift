@@ -921,8 +921,8 @@ struct CommandDeckIntegrationTests {
     try require(parsedSessions[1].isCurrent && !parsedSessions[1].isExited, "Current session flag mismatch")
     try require(parsedSessions[2].isExited, "Exited session flag mismatch")
 
-    let parsedTabs = NativeFrameTabSummary.parseTabNamesOutput("1 · Staś · vc-frame\n2 · Centrala\n")
-    try require(parsedTabs.count == 2 && parsedTabs[0].id == 1 && parsedTabs[0].name == "1 · Staś · vc-frame", "Tab parse mismatch")
+    let parsedTabs = NativeFrameTabSummary.parseTabNamesOutput("1 · Operator · vc-frame\n2 · Centrala\n")
+    try require(parsedTabs.count == 2 && parsedTabs[0].id == 1 && parsedTabs[0].name == "1 · Operator · vc-frame", "Tab parse mismatch")
     print("Witness: native frame contract enforces UTF-8, chromeless quoting, and session/tab parsing")
   }
 
