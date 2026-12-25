@@ -1114,13 +1114,18 @@ def _append_last_error(previous: str, explanation: str, *, limit: int = 4) -> st
     return "; ".join(parts[-limit:])
 
 
-def _reconcile_dead_launcher(run: dict[str, Any]) -> dict[str, Any]:
+def _reconcile_dead_launcher(
+    run: dict[str, Any], *, probe_processes: bool = True
+) -> dict[str, Any]:
     """Settle a run whose launcher/worker evidence disagrees with its recorded state.
 
     Prefers live worker process evidence over the ephemeral launcher pid; only
     transitions to stalled/failed/gc/report_missing/report_invalid once the
     worker is demonstrably gone and stale past the configured thresholds. See
     the inline P0 comment below for why a dead launcher pid alone is never proof.
+
+    ``probe_processes=False`` is for a caller that already holds the recorded
+    worker exit: the worker counts as gone without a process-table scan.
     """
     result = dict(run)
     state = str(result.get("state") or "")
@@ -1172,7 +1177,11 @@ def _reconcile_dead_launcher(run: dict[str, Any]) -> dict[str, Any]:
     # still alive, the run is live regardless of the launcher pid, exit_code, or
     # stale terminal-looking metadata — reconciling it to success/stalled/recovery
     # here makes await capable of rc=0 on a live worker.
-    worker_alive, process_reason = _worker_process_truth(result)
+    worker_alive, process_reason = (
+        _worker_process_truth(result)
+        if probe_processes
+        else (False, "worker_exit_recorded")
+    )
     if worker_alive:
         return result
     if _has_success_evidence(result):
@@ -3852,9 +3861,17 @@ def accepted_operator_stop_since(
 
 
 def _project_run_payload(
-    run_id: str, status: RunStatus, previous: dict[str, Any] | None
+    run_id: str,
+    status: RunStatus,
+    previous: dict[str, Any] | None,
+    *,
+    probe_processes: bool = True,
 ) -> dict[str, Any]:
-    """Project one run's status to a candidate snapshot payload."""
+    """Project one run's status to a candidate snapshot payload.
+
+    ``probe_processes=False`` treats the worker as gone without scanning the
+    process table; see :func:`sync_state`.
+    """
     incoming = _status_to_payload(status)
     if previous is not None and _accepted_operator_stop_payload(previous):
         # Snapshots are also reducer inputs after event rotation. Preserve the
@@ -3887,7 +3904,7 @@ def _project_run_payload(
         previous is not None
         and str(previous.get("state") or "") == "gc"
         and str(previous.get("settlement_verdict") or "")
-        and not _worker_is_alive(incoming)
+        and not (probe_processes and _worker_is_alive(incoming))
         and _coerce_int(incoming.get("exit_code")) is None
     ):
         return dict(previous)
@@ -3896,12 +3913,12 @@ def _project_run_payload(
         and previous.get("terminal_reason") == "orphaned_no_live_process"
         and incoming.get("state") in ACTIVE_STATES | {"prepared"}
         and not _has_success_evidence(incoming)
-        and not _worker_is_alive(incoming)
+        and not (probe_processes and _worker_is_alive(incoming))
         and (_activity_age_seconds(incoming, _now()) or 0) > RUN_STALL_SECONDS
     ):
         return dict(previous)
     payload = _artifact_projection(incoming, previous)
-    payload = _reconcile_dead_launcher(payload)
+    payload = _reconcile_dead_launcher(payload, probe_processes=probe_processes)
     run_dir = _runtime_run_dir(run_id)
     runtime_meta = _read_json(run_dir / "meta.json") if run_dir.is_dir() else {}
     # Runtime meta is the durable half of the settlement transaction. If a
@@ -3945,7 +3962,7 @@ def _project_run_payload(
     # Launcher PIDs are ephemeral and can be reused by an unrelated process
     # months later. A current worker PID is durable process evidence; the
     # launch window is covered independently by a fresh heartbeat.
-    has_live_process = _worker_is_alive(payload)
+    has_live_process = probe_processes and _worker_is_alive(payload)
     payload["worker_alive"] = has_live_process
     payload["process_truth"] = (
         "terminal"
@@ -4031,7 +4048,10 @@ def _project_run_payload(
 
 
 def sync_state(
-    only_run_id: str | None = None, *, include_orphans: bool = True
+    only_run_id: str | None = None,
+    *,
+    include_orphans: bool = True,
+    probe_processes: bool = True,
 ) -> dict[str, Any]:
     """Project on-disk run artifacts into control-plane snapshots.
 
@@ -4042,6 +4062,10 @@ def sync_state(
     that can actually conflict. The full board rebuild
     (``only_run_id is None``) stays behind the bounded ``_sync_lock`` and is
     used by dashboards/status-all.
+
+    ``probe_processes=False`` skips the ``ps`` scan for the scoped target only,
+    for a caller that already holds its recorded worker exit. Child rounds have
+    exits of their own and are always probed, as is every unscoped pass.
     """
     scope = str(only_run_id or "").strip()
     scoped = bool(scope)
@@ -4109,7 +4133,12 @@ def sync_state(
             ):
                 continue
             previous = previous_snapshots.get(run_id)
-            payload = _project_run_payload(run_id, status, previous)
+            payload = _project_run_payload(
+                run_id,
+                status,
+                previous,
+                probe_processes=probe_processes or run_id != scope,
+            )
             committed = _write_run_snapshot(
                 _snapshot_path(run_id),
                 previous,
@@ -4744,6 +4773,46 @@ def _finalize_await_result(
     }
 
 
+def _await_accepts_projection(
+    projected_run: dict[str, Any],
+    last_run: dict[str, Any] | None,
+    runtime_meta: dict[str, Any],
+) -> bool:
+    """True when a scoped projection may replace the run ``await_run`` already read.
+
+    ``sync_state`` folds events and launcher artifacts but does not read the
+    runtime meta's ``status`` / ``exit_code``. A stream that never received its
+    terminal event therefore projects a finished run as ``running``, or
+    reconciles its dead pid to ``failed``. The projection may refine a terminal
+    meta (``completed`` -> ``report_validated``), never contradict it.
+    """
+    if last_run is None or not runtime_meta:
+        return True
+    state = str(projected_run.get("state") or "")
+    if state not in FINAL_STATES:
+        # A live projection is stale only against a finished run. During launch
+        # it carries the launcher pid before the meta does; dropping it there
+        # would declare a run that is still booting dead.
+        return not _run_is_terminal(last_run)
+    meta_exit_code = _coerce_int(runtime_meta.get("exit_code"))
+    if meta_exit_code is None or _accepted_operator_stop_payload(projected_run):
+        return True
+    projected_exit_code = _coerce_int(projected_run.get("exit_code"))
+    if projected_exit_code is not None and projected_exit_code != meta_exit_code:
+        return False
+    if meta_exit_code == 0:
+        # Artifact verdicts (report_missing, report_invalid, ...) are compatible
+        # with a clean exit; process-failure verdicts are not, unless the meta
+        # itself records the same state.
+        return state == str(last_run.get("state") or "") or state not in {
+            "failed",
+            "ghost",
+            "timed_out",
+            "quota_exhausted",
+        }
+    return state not in {"report_validated", "completed", "closed", "converged"}
+
+
 def await_run(
     run_id: str,
     *,
@@ -4790,6 +4859,12 @@ def await_run(
             meta = read_run_meta(
                 _runtime_run_dir(target) / "meta.json", expected_run_id=target
             )
+            if (
+                event.get("kind") == "terminal"
+                and _coerce_int(meta.get("exit_code")) is not None
+            ):
+                # The worker already exited; there is no live writer to verify.
+                return
             identity = meta.get("worker_identity")
             if not isinstance(identity, dict) or event.get(
                 "dispatcher_pid"
@@ -4906,24 +4981,46 @@ def await_run(
                 or runtime_meta.get("latest_transcript")
                 or ""
             )
-        if last_run is None and kind != "missing":
-            # Legacy/non-dispatcher records get one reconciliation pass per wake.
-            try:
-                projected = sync_state(only_run_id=target)
-            except OSError:
-                projected = {}
-            last_run = _select_run(projected, target) if projected else None
-
         projected: dict[str, Any] = {}
-        if kind == "missing":
-            # One scoped reconciliation materializes legacy artifact meta and
-            # its settlement event — a single triad read per wake, not a poller.
+        # Meta stores process ``status``, never the supervisor lifecycle
+        # ``state``, so every wake that can finish a run reads the durable
+        # projection too. Records without meta or snapshot need it on any wake.
+        # Exactly one scoped pass per wake serves both cases.
+        if last_run is None or kind in {
+            "missing",
+            "eof",
+            "terminal",
+            "identity_changed",
+        }:
+            # The dispatcher announces ``terminal`` after it has reaped the
+            # worker. With the exit code on disk, a ``ps`` scan can only repeat
+            # that verdict, at ~250 ms of wake latency. Any other wake, or a
+            # terminal one without the receipt, still needs process truth.
+            exit_recorded = (
+                kind == "terminal"
+                and _coerce_int(runtime_meta.get("exit_code")) is not None
+            )
             try:
-                projected = sync_state(only_run_id=target)
-            except OSError:
+                projected = (
+                    sync_state(only_run_id=target, probe_processes=False)
+                    if exit_recorded
+                    else sync_state(only_run_id=target)
+                )
+            except (OSError, ControlPlaneStorageError):
+                # A full disk must not cost the caller the facts already read.
                 projected = {}
             projected_run = _select_run(projected, target) if projected else None
-            if projected_run is not None:
+            if projected_run is not None and _await_accepts_projection(
+                projected_run, last_run, runtime_meta
+            ):
+                meta_exit_code = _coerce_int(runtime_meta.get("exit_code"))
+                if (
+                    meta_exit_code is not None
+                    and _coerce_int(projected_run.get("exit_code")) is None
+                ):
+                    # Event-only projections may not know the exit code; losing
+                    # a nonzero one here would finalize the await as rc=0.
+                    projected_run["exit_code"] = meta_exit_code
                 last_run = projected_run
 
         child_source = projected or {

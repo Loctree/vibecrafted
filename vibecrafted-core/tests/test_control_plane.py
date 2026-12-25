@@ -2320,6 +2320,496 @@ def test_await_run_completes_when_dead_worker_missing_report_is_terminal(
     assert "report_missing" in payload["run"]["artifact_errors"]
 
 
+@pytest.mark.parametrize("signal_kind", ["terminal", "eof", "identity_changed"])
+def test_await_run_terminal_wake_projects_report_validated_over_process_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, signal_kind: str
+) -> None:
+    """A dispatcher wake that can end a run must report lifecycle truth, not meta.status.
+
+    Runtime meta records process ``status: completed`` and never stores the
+    supervisor lifecycle ``state``. The portable unfinalized-resume control
+    greps await output for ``report_validated``. When await caught the
+    dispatcher terminal line, it overlaid ``status`` as ``state`` and printed
+    ``completed`` with empty liveness, even though the event stream had already
+    reached ``report_validated``.
+    """
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "rsme-unfinalized-terminal-wake"
+    run_dir = home / "control_plane" / "runtime_runs" / run_id
+    run_dir.mkdir(parents=True)
+    report = tmp_path / "unfinalized-report.md"
+    report.write_text(
+        "---\n"
+        f"run_id: {run_id}\n"
+        "agent: codex\n"
+        "skill: workflow\n"
+        "status: completed\n"
+        "claim_status: completed\n"
+        "finalized: false\n"
+        "claim: launcher salvage\n"
+        "---\n\n"
+        "# Salvaged report\n",
+        encoding="utf-8",
+    )
+    transcript = run_dir / "transcript.log"
+    transcript.write_text("worker finished\n", encoding="utf-8")
+    (run_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "completed",
+                "agent": "codex",
+                "skill": "workflow",
+                "mode": "workflow",
+                "root": str(tmp_path),
+                "report": str(report),
+                "transcript": str(transcript),
+                "exit_code": 0,
+                "started_at": "2026-12-23T23:04:43+00:00",
+                "completed_at": "2026-12-23T23:04:44+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    for offset, (state, message) in enumerate(
+        (
+            ("completed", "process completed"),
+            ("artifact_seen", "artifacts inspected"),
+            ("report_validated", "artifact contract validated"),
+        )
+    ):
+        control_plane._append_event(
+            {
+                "ts": f"2026-12-23T23:04:4{4 + offset}+00:00",
+                "run_id": run_id,
+                "kind": f"lifecycle:{state}",
+                "message": message,
+                "payload": {
+                    "state": state,
+                    "agent": "codex",
+                    "skill": "workflow",
+                    "mode": "workflow",
+                    "root": str(tmp_path),
+                    "report": str(report),
+                    "transcript": str(transcript),
+                    "exit_code": 0,
+                    "liveness": "terminal",
+                    "artifact_ok": True,
+                },
+            }
+        )
+
+    monkeypatch.setattr(
+        control_plane,
+        "wait_for_run_signal",
+        lambda _run_id, **_kwargs: {
+            "kind": signal_kind,
+            "run_id": run_id,
+            "state": "report_validated",
+        },
+    )
+
+    payload = control_plane.await_run(
+        run_id, timeout_seconds=1, interval_seconds=0.1, hard_cap_seconds=1
+    )
+
+    assert payload["completed"] is True
+    assert payload["run"]["state"] == "report_validated"
+    assert payload["run"]["liveness"] == "terminal"
+
+
+def _seed_probe_run(home: Path, tmp_path: Path, run_id: str, meta: dict) -> None:
+    """Finished run whose projection carries a complete, probe-worthy worker pid."""
+    report = tmp_path / f"{run_id}.md"
+    report.write_text(
+        f"---\nrun_id: {run_id}\nagent: codex\nskill: workflow\n"
+        "status: completed\nfinalized: false\n---\n\n# Report\n",
+        encoding="utf-8",
+    )
+    worker = {
+        "worker_pid": 999999999,
+        "worker_pgid": 999999999,
+        "worker_identity": {
+            "pid": 999999999,
+            "ppid": 1,
+            "pgid": 999999999,
+            "start_token": "gone",
+            "command_sha256": "0" * 64,
+            "run_id": run_id,
+        },
+    }
+    run_dir = home / "control_plane" / "runtime_runs" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "completed",
+                "agent": "codex",
+                "skill": "workflow",
+                "root": str(tmp_path),
+                "report": str(report),
+                **worker,
+                **meta,
+            }
+        ),
+        encoding="utf-8",
+    )
+    control_plane._append_event(
+        {
+            "ts": "2026-12-23T23:04:46+00:00",
+            "run_id": run_id,
+            "kind": "lifecycle:report_validated",
+            "message": "artifact contract validated",
+            "payload": {
+                "state": "report_validated",
+                "agent": "codex",
+                "skill": "workflow",
+                "root": str(tmp_path),
+                "report": str(report),
+                "exit_code": 0,
+                "liveness": "terminal",
+                "artifact_ok": True,
+                **worker,
+            },
+        }
+    )
+
+
+def _record_process_probes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record worker probes by run id, and every process-table scan as ``ps``."""
+    probes: list[str] = []
+    real_truth = control_plane._worker_process_truth
+
+    def truth(run: dict[str, Any]) -> tuple[bool, str]:
+        probes.append(str(run.get("run_id") or ""))
+        return real_truth(run)
+
+    def scan(*_args: object, **_kwargs: object) -> list[Any]:
+        probes.append("ps")
+        return []
+
+    monkeypatch.setattr(control_plane, "_worker_process_truth", truth)
+    monkeypatch.setattr(process_control, "build_process_table", scan)
+    monkeypatch.setattr(process_control, "build_env_index", lambda *_a, **_k: {})
+    return probes
+
+
+@pytest.mark.parametrize("with_child", [False, True], ids=["solo", "with-child"])
+def test_await_run_terminal_wake_with_exit_code_never_probes_target(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_child: bool
+) -> None:
+    """The dispatcher's recorded exit is process truth; child rounds keep theirs."""
+    import subprocess
+
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "wflw-exit-recorded"
+    child_id = f"{run_id}-L1"
+    _seed_probe_run(home, tmp_path, run_id, {"exit_code": 0})
+    if with_child:
+        _seed_probe_run(home, tmp_path, child_id, {"exit_code": 0})
+    probes = _record_process_probes(monkeypatch)
+
+    def no_subprocess(*args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError(f"terminal wake spawned a process: {args}")
+
+    monkeypatch.setattr(subprocess, "Popen", no_subprocess)
+
+    def signal(_run_id: str, **kwargs: Any) -> dict[str, Any]:
+        event = {"kind": "terminal", "run_id": run_id, "dispatcher_pid": 1}
+        kwargs["_on_event"](event)
+        return event
+
+    monkeypatch.setattr(control_plane, "wait_for_run_signal", signal)
+    observed: list[str] = []
+
+    payload = control_plane.await_run(
+        run_id,
+        timeout_seconds=1,
+        interval_seconds=0.1,
+        hard_cap_seconds=1,
+        on_poll=lambda run: observed.append(str((run or {}).get("state"))),
+    )
+
+    assert run_id not in probes
+    if with_child:
+        assert child_id in probes
+    else:
+        assert probes == []
+    assert observed == ["report_validated"]
+    assert payload["completed"] is True
+    assert payload["await_rc"] == 0
+    assert payload["run"]["state"] == "report_validated"
+
+
+@pytest.mark.parametrize(
+    ("signal_kind", "meta"),
+    [
+        ("eof", {"exit_code": 0}),
+        ("missing", {"exit_code": 0}),
+        ("identity_changed", {"exit_code": 0}),
+        ("terminal", {}),
+        ("terminal", {"exit_code": None}),
+    ],
+)
+def test_await_run_still_probes_without_a_terminal_exit_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    signal_kind: str,
+    meta: dict[str, Any],
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "wflw-exit-unproven"
+    _seed_probe_run(home, tmp_path, run_id, meta)
+    probes = _record_process_probes(monkeypatch)
+    # Isolate the projection pass from await's own later liveness check.
+    real_sync = control_plane.sync_state
+    during_sync: list[str] = []
+
+    def sync(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = real_sync(*args, **kwargs)
+        during_sync.extend(probes)
+        return result
+
+    monkeypatch.setattr(control_plane, "sync_state", sync)
+    monkeypatch.setattr(
+        control_plane,
+        "wait_for_run_signal",
+        lambda _run_id, **_kwargs: {"kind": signal_kind, "run_id": run_id},
+    )
+
+    payload = control_plane.await_run(
+        run_id, timeout_seconds=1, interval_seconds=0.1, hard_cap_seconds=1
+    )
+
+    assert run_id in during_sync
+    assert "ps" in during_sync
+    assert payload["completed"] is True
+    assert payload["run"]["state"] == "report_validated"
+
+
+def _seed_finished_run_with_stale_projection(
+    home: Path,
+    tmp_path: Path,
+    run_id: str,
+    *,
+    exit_code: int = 0,
+    snapshot: bool = True,
+    event_state: str = "running",
+) -> None:
+    """Terminal runtime meta whose board snapshot and event stream lag behind."""
+    report = tmp_path / "report.md"
+    report.write_text("# Report\n\nwork delivered\n", encoding="utf-8")
+    run_dir = home / "control_plane" / "runtime_runs" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "completed" if exit_code == 0 else "failed",
+                "agent": "codex",
+                "skill": "workflow",
+                "root": str(tmp_path),
+                "report": str(report),
+                "exit_code": exit_code,
+                "started_at": "2026-12-23T23:00:00+00:00",
+                "completed_at": "2026-12-23T23:04:44+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale = {
+        "state": "running",
+        "agent": "codex",
+        "skill": "workflow",
+        "root": str(tmp_path),
+        "liveness": "pid_alive",
+        "worker_pid": 999999999,
+        "worker_pgid": 999999999,
+    }
+    if snapshot:
+        path = control_plane._snapshot_path(run_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    **stale,
+                    "run_id": run_id,
+                    "health": "active",
+                    "updated_at": "2026-12-23T23:03:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+    control_plane._append_event(
+        {
+            "ts": "2026-12-23T23:03:00+00:00",
+            "run_id": run_id,
+            "kind": f"lifecycle:{event_state}",
+            "message": event_state,
+            "payload": {**stale, "state": event_state},
+        }
+    )
+
+
+@pytest.mark.parametrize("signal_kind", ["terminal", "eof", "identity_changed"])
+@pytest.mark.parametrize("snapshot", [True, False], ids=["stale-snapshot", "no-board"])
+def test_await_run_stale_projection_never_overwrites_terminal_meta(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, signal_kind: str, snapshot: bool
+) -> None:
+    """Meta says exit 0; a stream stuck at ``running`` must not make it failed."""
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "wflw-stale-projection"
+    _seed_finished_run_with_stale_projection(home, tmp_path, run_id, snapshot=snapshot)
+    monkeypatch.setattr(
+        control_plane,
+        "wait_for_run_signal",
+        lambda _run_id, **_kwargs: {"kind": signal_kind, "run_id": run_id},
+    )
+
+    payload = control_plane.await_run(
+        run_id, timeout_seconds=1, interval_seconds=0.1, hard_cap_seconds=1
+    )
+
+    assert payload["completed"] is True
+    assert payload["timed_out"] is False
+    assert payload["reason"] == "terminal"
+    assert payload["await_rc"] == 0
+    assert payload["run"]["state"] == "completed"
+    assert payload["run"]["exit_code"] == 0
+
+
+@pytest.mark.parametrize("stream_state", ["running", "report_validated"])
+def test_await_run_keeps_nonzero_meta_exit_code_over_projection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stream_state: str
+) -> None:
+    """A lagging or optimistic stream cannot launder a recorded failure."""
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "wflw-nonzero-meta"
+    _seed_finished_run_with_stale_projection(
+        home, tmp_path, run_id, exit_code=7, event_state=stream_state
+    )
+    monkeypatch.setattr(
+        control_plane,
+        "wait_for_run_signal",
+        lambda _run_id, **_kwargs: {"kind": "eof", "run_id": run_id},
+    )
+
+    payload = control_plane.await_run(
+        run_id, timeout_seconds=1, interval_seconds=0.1, hard_cap_seconds=1
+    )
+
+    assert payload["completed"] is True
+    assert payload["await_rc"] == 7
+    assert payload["run"]["state"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("projection", "accepted"),
+    [
+        ({"state": "running"}, False),
+        ({"state": "running", "exit_code": 0}, False),
+        ({"state": "failed"}, False),
+        ({"state": "failed", "exit_code": 1}, False),
+        ({"state": "report_validated"}, True),
+        ({"state": "report_validated", "exit_code": 0}, True),
+        ({"state": "report_missing"}, True),
+        ({"state": "stopped", "exit_code": 143, "operator_stop_accepted": True}, True),
+    ],
+)
+def test_await_projection_may_refine_but_not_contradict_clean_exit(
+    projection: dict[str, Any], accepted: bool
+) -> None:
+    meta = {"status": "completed", "exit_code": 0}
+    last_run = {"state": "completed", "exit_code": 0}
+
+    assert (
+        control_plane._await_accepts_projection(projection, last_run, meta) is accepted
+    )
+
+
+def test_await_run_keeps_live_launcher_known_only_to_the_projection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """During boot the spawn event knows the launcher pid before the meta does."""
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "marb-booting"
+    run_dir = home / "control_plane" / "runtime_runs" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "meta.json").write_text(
+        json.dumps({"run_id": run_id, "status": "initialized", "launcher_pid": None}),
+        encoding="utf-8",
+    )
+    now = dt.datetime.now(dt.UTC).isoformat()
+    control_plane._append_event(
+        {
+            "ts": now,
+            "run_id": run_id,
+            "kind": "lifecycle:process_spawned",
+            "message": "spawned",
+            "payload": {
+                "state": "process_spawned",
+                "agent": "codex",
+                "root": str(tmp_path),
+                "launcher_pid": os.getpid(),
+            },
+        }
+    )
+    monkeypatch.setattr(
+        control_plane,
+        "wait_for_run_signal",
+        lambda _run_id, **_kwargs: {"kind": "missing", "run_id": run_id},
+    )
+
+    payload = control_plane.await_run(run_id, timeout_seconds=0, interval_seconds=0.01)
+
+    assert payload["completed"] is False
+    assert payload["worker_alive"] is True
+    assert payload["reason"] == "signal_missing_live"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError("io"), control_plane.ControlPlaneStorageError("disk full")],
+    ids=["oserror", "storage"],
+)
+@pytest.mark.parametrize("known", [True, False], ids=["meta", "unknown-run"])
+def test_await_run_syncs_once_and_survives_projection_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception, known: bool
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "wflw-sync-error"
+    if known:
+        _seed_finished_run_with_stale_projection(home, tmp_path, run_id)
+    calls: list[str | None] = []
+
+    def failing_sync(only_run_id: str | None = None) -> NoReturn:
+        calls.append(only_run_id)
+        raise error
+
+    monkeypatch.setattr(control_plane, "sync_state", failing_sync)
+    monkeypatch.setattr(
+        control_plane,
+        "wait_for_run_signal",
+        lambda _run_id, **_kwargs: {"kind": "eof", "run_id": run_id},
+    )
+
+    payload = control_plane.await_run(
+        run_id, timeout_seconds=1, interval_seconds=0.1, hard_cap_seconds=1
+    )
+
+    assert calls == [run_id]
+    assert payload["completed"] is known
+    assert payload["await_rc"] == (0 if known else 124)
+
+
 def test_await_run_times_out_when_metadata_missing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
