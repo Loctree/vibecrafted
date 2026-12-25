@@ -1114,13 +1114,18 @@ def _append_last_error(previous: str, explanation: str, *, limit: int = 4) -> st
     return "; ".join(parts[-limit:])
 
 
-def _reconcile_dead_launcher(run: dict[str, Any]) -> dict[str, Any]:
+def _reconcile_dead_launcher(
+    run: dict[str, Any], *, probe_processes: bool = True
+) -> dict[str, Any]:
     """Settle a run whose launcher/worker evidence disagrees with its recorded state.
 
     Prefers live worker process evidence over the ephemeral launcher pid; only
     transitions to stalled/failed/gc/report_missing/report_invalid once the
     worker is demonstrably gone and stale past the configured thresholds. See
     the inline P0 comment below for why a dead launcher pid alone is never proof.
+
+    ``probe_processes=False`` is for a caller that already holds the recorded
+    worker exit: the worker counts as gone without a process-table scan.
     """
     result = dict(run)
     state = str(result.get("state") or "")
@@ -1172,7 +1177,11 @@ def _reconcile_dead_launcher(run: dict[str, Any]) -> dict[str, Any]:
     # still alive, the run is live regardless of the launcher pid, exit_code, or
     # stale terminal-looking metadata — reconciling it to success/stalled/recovery
     # here makes await capable of rc=0 on a live worker.
-    worker_alive, process_reason = _worker_process_truth(result)
+    worker_alive, process_reason = (
+        _worker_process_truth(result)
+        if probe_processes
+        else (False, "worker_exit_recorded")
+    )
     if worker_alive:
         return result
     if _has_success_evidence(result):
@@ -3852,9 +3861,17 @@ def accepted_operator_stop_since(
 
 
 def _project_run_payload(
-    run_id: str, status: RunStatus, previous: dict[str, Any] | None
+    run_id: str,
+    status: RunStatus,
+    previous: dict[str, Any] | None,
+    *,
+    probe_processes: bool = True,
 ) -> dict[str, Any]:
-    """Project one run's status to a candidate snapshot payload."""
+    """Project one run's status to a candidate snapshot payload.
+
+    ``probe_processes=False`` treats the worker as gone without scanning the
+    process table; see :func:`sync_state`.
+    """
     incoming = _status_to_payload(status)
     if previous is not None and _accepted_operator_stop_payload(previous):
         # Snapshots are also reducer inputs after event rotation. Preserve the
@@ -3887,7 +3904,7 @@ def _project_run_payload(
         previous is not None
         and str(previous.get("state") or "") == "gc"
         and str(previous.get("settlement_verdict") or "")
-        and not _worker_is_alive(incoming)
+        and not (probe_processes and _worker_is_alive(incoming))
         and _coerce_int(incoming.get("exit_code")) is None
     ):
         return dict(previous)
@@ -3896,12 +3913,12 @@ def _project_run_payload(
         and previous.get("terminal_reason") == "orphaned_no_live_process"
         and incoming.get("state") in ACTIVE_STATES | {"prepared"}
         and not _has_success_evidence(incoming)
-        and not _worker_is_alive(incoming)
+        and not (probe_processes and _worker_is_alive(incoming))
         and (_activity_age_seconds(incoming, _now()) or 0) > RUN_STALL_SECONDS
     ):
         return dict(previous)
     payload = _artifact_projection(incoming, previous)
-    payload = _reconcile_dead_launcher(payload)
+    payload = _reconcile_dead_launcher(payload, probe_processes=probe_processes)
     run_dir = _runtime_run_dir(run_id)
     runtime_meta = _read_json(run_dir / "meta.json") if run_dir.is_dir() else {}
     # Runtime meta is the durable half of the settlement transaction. If a
@@ -3945,7 +3962,7 @@ def _project_run_payload(
     # Launcher PIDs are ephemeral and can be reused by an unrelated process
     # months later. A current worker PID is durable process evidence; the
     # launch window is covered independently by a fresh heartbeat.
-    has_live_process = _worker_is_alive(payload)
+    has_live_process = probe_processes and _worker_is_alive(payload)
     payload["worker_alive"] = has_live_process
     payload["process_truth"] = (
         "terminal"
@@ -4031,7 +4048,10 @@ def _project_run_payload(
 
 
 def sync_state(
-    only_run_id: str | None = None, *, include_orphans: bool = True
+    only_run_id: str | None = None,
+    *,
+    include_orphans: bool = True,
+    probe_processes: bool = True,
 ) -> dict[str, Any]:
     """Project on-disk run artifacts into control-plane snapshots.
 
@@ -4042,6 +4062,10 @@ def sync_state(
     that can actually conflict. The full board rebuild
     (``only_run_id is None``) stays behind the bounded ``_sync_lock`` and is
     used by dashboards/status-all.
+
+    ``probe_processes=False`` skips the ``ps`` scan for the scoped target only,
+    for a caller that already holds its recorded worker exit. Child rounds have
+    exits of their own and are always probed, as is every unscoped pass.
     """
     scope = str(only_run_id or "").strip()
     scoped = bool(scope)
@@ -4109,7 +4133,12 @@ def sync_state(
             ):
                 continue
             previous = previous_snapshots.get(run_id)
-            payload = _project_run_payload(run_id, status, previous)
+            payload = _project_run_payload(
+                run_id,
+                status,
+                previous,
+                probe_processes=probe_processes or run_id != scope,
+            )
             committed = _write_run_snapshot(
                 _snapshot_path(run_id),
                 previous,
@@ -4830,6 +4859,12 @@ def await_run(
             meta = read_run_meta(
                 _runtime_run_dir(target) / "meta.json", expected_run_id=target
             )
+            if (
+                event.get("kind") == "terminal"
+                and _coerce_int(meta.get("exit_code")) is not None
+            ):
+                # The worker already exited; there is no live writer to verify.
+                return
             identity = meta.get("worker_identity")
             if not isinstance(identity, dict) or event.get(
                 "dispatcher_pid"
@@ -4957,8 +4992,20 @@ def await_run(
             "terminal",
             "identity_changed",
         }:
+            # The dispatcher announces ``terminal`` after it has reaped the
+            # worker. With the exit code on disk, a ``ps`` scan can only repeat
+            # that verdict, at ~250 ms of wake latency. Any other wake, or a
+            # terminal one without the receipt, still needs process truth.
+            exit_recorded = (
+                kind == "terminal"
+                and _coerce_int(runtime_meta.get("exit_code")) is not None
+            )
             try:
-                projected = sync_state(only_run_id=target)
+                projected = (
+                    sync_state(only_run_id=target, probe_processes=False)
+                    if exit_recorded
+                    else sync_state(only_run_id=target)
+                )
             except (OSError, ControlPlaneStorageError):
                 # A full disk must not cost the caller the facts already read.
                 projected = {}

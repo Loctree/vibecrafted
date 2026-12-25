@@ -2419,6 +2419,178 @@ def test_await_run_terminal_wake_projects_report_validated_over_process_status(
     assert payload["run"]["liveness"] == "terminal"
 
 
+def _seed_probe_run(home: Path, tmp_path: Path, run_id: str, meta: dict) -> None:
+    """Finished run whose projection carries a complete, probe-worthy worker pid."""
+    report = tmp_path / f"{run_id}.md"
+    report.write_text(
+        f"---\nrun_id: {run_id}\nagent: codex\nskill: workflow\n"
+        "status: completed\nfinalized: false\n---\n\n# Report\n",
+        encoding="utf-8",
+    )
+    worker = {
+        "worker_pid": 999999999,
+        "worker_pgid": 999999999,
+        "worker_identity": {
+            "pid": 999999999,
+            "ppid": 1,
+            "pgid": 999999999,
+            "start_token": "gone",
+            "command_sha256": "0" * 64,
+            "run_id": run_id,
+        },
+    }
+    run_dir = home / "control_plane" / "runtime_runs" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "status": "completed",
+                "agent": "codex",
+                "skill": "workflow",
+                "root": str(tmp_path),
+                "report": str(report),
+                **worker,
+                **meta,
+            }
+        ),
+        encoding="utf-8",
+    )
+    control_plane._append_event(
+        {
+            "ts": "2026-12-23T23:04:46+00:00",
+            "run_id": run_id,
+            "kind": "lifecycle:report_validated",
+            "message": "artifact contract validated",
+            "payload": {
+                "state": "report_validated",
+                "agent": "codex",
+                "skill": "workflow",
+                "root": str(tmp_path),
+                "report": str(report),
+                "exit_code": 0,
+                "liveness": "terminal",
+                "artifact_ok": True,
+                **worker,
+            },
+        }
+    )
+
+
+def _record_process_probes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record worker probes by run id, and every process-table scan as ``ps``."""
+    probes: list[str] = []
+    real_truth = control_plane._worker_process_truth
+
+    def truth(run: dict[str, Any]) -> tuple[bool, str]:
+        probes.append(str(run.get("run_id") or ""))
+        return real_truth(run)
+
+    def scan(*_args: object, **_kwargs: object) -> list[Any]:
+        probes.append("ps")
+        return []
+
+    monkeypatch.setattr(control_plane, "_worker_process_truth", truth)
+    monkeypatch.setattr(process_control, "build_process_table", scan)
+    monkeypatch.setattr(process_control, "build_env_index", lambda *_a, **_k: {})
+    return probes
+
+
+@pytest.mark.parametrize("with_child", [False, True], ids=["solo", "with-child"])
+def test_await_run_terminal_wake_with_exit_code_never_probes_target(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_child: bool
+) -> None:
+    """The dispatcher's recorded exit is process truth; child rounds keep theirs."""
+    import subprocess
+
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "wflw-exit-recorded"
+    child_id = f"{run_id}-L1"
+    _seed_probe_run(home, tmp_path, run_id, {"exit_code": 0})
+    if with_child:
+        _seed_probe_run(home, tmp_path, child_id, {"exit_code": 0})
+    probes = _record_process_probes(monkeypatch)
+
+    def no_subprocess(*args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError(f"terminal wake spawned a process: {args}")
+
+    monkeypatch.setattr(subprocess, "Popen", no_subprocess)
+
+    def signal(_run_id: str, **kwargs: Any) -> dict[str, Any]:
+        event = {"kind": "terminal", "run_id": run_id, "dispatcher_pid": 1}
+        kwargs["_on_event"](event)
+        return event
+
+    monkeypatch.setattr(control_plane, "wait_for_run_signal", signal)
+    observed: list[str] = []
+
+    payload = control_plane.await_run(
+        run_id,
+        timeout_seconds=1,
+        interval_seconds=0.1,
+        hard_cap_seconds=1,
+        on_poll=lambda run: observed.append(str((run or {}).get("state"))),
+    )
+
+    assert run_id not in probes
+    if with_child:
+        assert child_id in probes
+    else:
+        assert probes == []
+    assert observed == ["report_validated"]
+    assert payload["completed"] is True
+    assert payload["await_rc"] == 0
+    assert payload["run"]["state"] == "report_validated"
+
+
+@pytest.mark.parametrize(
+    ("signal_kind", "meta"),
+    [
+        ("eof", {"exit_code": 0}),
+        ("missing", {"exit_code": 0}),
+        ("identity_changed", {"exit_code": 0}),
+        ("terminal", {}),
+        ("terminal", {"exit_code": None}),
+    ],
+)
+def test_await_run_still_probes_without_a_terminal_exit_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    signal_kind: str,
+    meta: dict[str, Any],
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "wflw-exit-unproven"
+    _seed_probe_run(home, tmp_path, run_id, meta)
+    probes = _record_process_probes(monkeypatch)
+    # Isolate the projection pass from await's own later liveness check.
+    real_sync = control_plane.sync_state
+    during_sync: list[str] = []
+
+    def sync(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = real_sync(*args, **kwargs)
+        during_sync.extend(probes)
+        return result
+
+    monkeypatch.setattr(control_plane, "sync_state", sync)
+    monkeypatch.setattr(
+        control_plane,
+        "wait_for_run_signal",
+        lambda _run_id, **_kwargs: {"kind": signal_kind, "run_id": run_id},
+    )
+
+    payload = control_plane.await_run(
+        run_id, timeout_seconds=1, interval_seconds=0.1, hard_cap_seconds=1
+    )
+
+    assert run_id in during_sync
+    assert "ps" in during_sync
+    assert payload["completed"] is True
+    assert payload["run"]["state"] == "report_validated"
+
+
 def _seed_finished_run_with_stale_projection(
     home: Path,
     tmp_path: Path,
