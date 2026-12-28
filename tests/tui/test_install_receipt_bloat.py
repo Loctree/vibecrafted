@@ -150,6 +150,95 @@ def _receipt_bytes(receipt: dict) -> bytes:
     ).encode()
 
 
+def test_retirement_bounds_drift_history_without_claiming_foreign_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = {"runtime_home": tmp_path / "runtime"}
+    runtime_home = paths["runtime_home"]
+    product = tmp_path / "config/vibecrafted"
+    product.mkdir(parents=True)
+    target = product / "config.toml"
+    receipt = {"schema": installer.RUNTIME_INSTALL_SCHEMA}
+    backups = []
+    for number in range(7):
+        target.write_text(f"version = {number}\n")
+        backups.append(
+            installer._backup_runtime_drift(
+                target, runtime_home=runtime_home, receipt=receipt
+            )
+        )
+    receipt["retirement_rollback"] = {
+        "receipt": {"drift_backups": {str(target): str(backups[1])}}
+    }
+    # A user-created alias at a formerly receipted path must survive.
+    foreign = tmp_path / "foreign"
+    foreign.write_text("foreign")
+    backups[2].unlink()
+    backups[2].symlink_to(foreign)
+    monkeypatch.setattr(installer, "_runtime_retirement_references", lambda *_: [])
+    result = {"residuals": [], "deleted_bytes": 0}
+    installer._finish_runtime_drift_retirement(paths, receipt, result)
+    installer._checkpoint_runtime_install_receipt(runtime_home, receipt)
+
+    assert not backups[0].exists() and not backups[3].exists()
+    assert backups[2].is_symlink() and foreign.read_text() == "foreign"
+    assert [item["path"] for item in result["residuals"]] == [str(backups[2])]
+    assert result["drift_backups_pruned"] == 2
+    expected = [backups[index] for index in (1, 2, 4, 5, 6)]
+    stored = installer._load_runtime_install_receipt(
+        installer._runtime_receipt_path(runtime_home)
+    )
+    assert stored["drift_backup_history"] == {str(target): list(map(str, expected))}
+    assert all(backup.exists() for backup in expected)
+
+
+def test_retirement_recovers_interruption_after_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = {"runtime_home": tmp_path / "runtime"}
+    runtime_home = paths["runtime_home"]
+    target = tmp_path / "config.toml"
+    receipt = {"schema": installer.RUNTIME_INSTALL_SCHEMA}
+    backups = []
+    for number in range(4):
+        target.write_text(f"version = {number}\n")
+        backups.append(
+            installer._backup_runtime_drift(
+                target, runtime_home=runtime_home, receipt=receipt
+            )
+        )
+    monkeypatch.setattr(installer, "_runtime_retirement_references", lambda *_: [])
+    prune = installer._runtime_drift_prune_one
+
+    def interrupt(*args):
+        prune(*args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(installer, "_runtime_drift_prune_one", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        installer._finish_runtime_drift_retirement(
+            paths, receipt, {"residuals": [], "deleted_bytes": 0}
+        )
+    recovered = installer._load_runtime_install_receipt(
+        installer._runtime_receipt_path(runtime_home)
+    )
+    assert recovered["drift_backup_history"][str(target)] == list(map(str, backups[1:]))
+    assert not backups[0].exists()
+
+
+def test_backup_files_in_product_config_are_not_installer_owned(tmp_path: Path) -> None:
+    product = tmp_path / "config/vibecrafted"
+    backup = product / "vc-terminal/launch-primary-shell.zsh.bak-20260101"
+    backup.parent.mkdir(parents=True)
+    backup.write_text("previous settings")
+    current = backup.with_name("launch-primary-shell.zsh")
+    receipt = {"owned_files": {str(backup): "a" * 64, str(current): "b" * 64}}
+    installer._reconcile_runtime_receipt_ownership({"product_config": product}, receipt)
+
+    assert receipt["owned_files"] == {str(current): "b" * 64}
+    assert backup.read_text() == "previous settings"
+
+
 def _receipt_publication_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     home = tmp_path / "home"
     home.mkdir()

@@ -171,12 +171,70 @@ def _settlement_publication_function() -> ast.FunctionDef:
 
 
 def _installed_frame_engine(candidate_app: Path) -> Path | None:
-    # The physically admitted candidate App owns the engine under test.
-    # An arbitrary Founder-installed generation cannot stand in for these bytes.
+    # A paired App owns the engine bytes. An independent App owns the resolver
+    # that validates the standalone product's signing identity and version.
     candidate = candidate_app / "Contents/Helpers/vc-frame"
     if candidate.is_file() and os.access(candidate, os.X_OK):
         return candidate
-    return None
+
+    runtime = candidate_app / "Contents/Resources/runtime"
+    wrapper = runtime / "bin/vc-frame"
+    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
+        return None
+    result = subprocess.run(
+        [
+            str(runtime / "bin/python3"),
+            "-I",
+            "-B",
+            str(runtime / "vibecrafted-core/vibecrafted_core/external_products.py"),
+            "frame",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    engine = Path(result.stdout.strip())
+    assert engine.is_absolute() and engine.is_file() and os.access(engine, os.X_OK), (
+        f"candidate App resolved an invalid vc-frame engine: {result.stdout!r}"
+    )
+    return engine
+
+
+def test_installed_frame_engine_prefers_paired_bundle_helper(tmp_path: Path) -> None:
+    app = tmp_path / "Candidate.app"
+    helper = app / "Contents/Helpers/vc-frame"
+    helper.parent.mkdir(parents=True)
+    helper.touch(mode=0o755)
+    wrapper = app / "Contents/Resources/runtime/bin/vc-frame"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.touch(mode=0o755)
+
+    assert _installed_frame_engine(app) == helper
+
+
+def test_installed_frame_engine_resolves_independent_product(tmp_path: Path) -> None:
+    app = tmp_path / "Candidate App.app"
+    runtime = app / "Contents/Resources/runtime"
+    wrapper = runtime / "bin/vc-frame"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.touch(mode=0o755)
+    (runtime / "bin/python3").symlink_to(sys.executable)
+    resolver = runtime / "vibecrafted-core/vibecrafted_core/external_products.py"
+    resolver.parent.mkdir(parents=True)
+    engine = tmp_path / "Standalone Frame" / "vc-frame"
+    engine.parent.mkdir()
+    engine.symlink_to(sys.executable)
+    resolver.write_text(
+        "import sys\n"
+        "assert sys.flags.isolated and sys.flags.dont_write_bytecode\n"
+        "assert sys.argv[1:] == ['frame']\n"
+        f"print({str(engine)!r})\n",
+        encoding="utf-8",
+    )
+
+    assert _installed_frame_engine(app) == engine
 
 
 def test_product_update_publication_reloads_pending_state_under_install_lease(
@@ -1327,6 +1385,52 @@ if [[ "$4" == complete ]]; then complete_replacement; else restore_prior_runtime
         assert published.read_text() == "prior-generation"
 
 
+@pytest.fixture(autouse=True)
+def isolate_update_locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VIBECRAFTED_APP_UPDATE_LOCK_ROOT", str(tmp_path / "locks"))
+
+
+def _update_held(destination: Path) -> Path:
+    digest = hashlib.sha256(os.fsencode(destination.resolve())).hexdigest()[:16]
+    return (
+        Path(os.environ["VIBECRAFTED_APP_UPDATE_LOCK_ROOT"])
+        / f"dest-{digest}.lock/held"
+    )
+
+
+def test_update_helper_keeps_destination_lock_out_of_applications(
+    tmp_path: Path,
+) -> None:
+    applications = tmp_path / "Applications"
+    applications.mkdir()
+    dest = applications / "Installed.app"
+    dest.mkdir()
+    source = tmp_path / "Unsigned.app"
+    source.mkdir()
+    state = tmp_path / "state"
+    env = _helper_env(XDG_STATE_HOME=str(state))
+    env.pop("VIBECRAFTED_APP_UPDATE_LOCK_ROOT")
+    result = _run_helper(
+        [
+            "--source",
+            str(source),
+            "--destination",
+            str(dest),
+            "--receipt",
+            str(tmp_path / "receipt.json"),
+            "--transaction",
+            "unsigned-candidate",
+        ],
+        env,
+    )
+    assert result.returncode != 0
+    lock_root = state / "vibecrafted/app-update-locks"
+    digest = hashlib.sha256(os.fsencode(dest.resolve())).hexdigest()[:16]
+    assert (lock_root / f"dest-{digest}.lock/held").is_file(), result.stderr
+    assert not (applications / ".vc-update.lock").exists()
+    assert sorted(applications.iterdir()) == [dest]
+
+
 def _helper_env(**extra: str) -> dict[str, str]:
     env = os.environ.copy()
     for key in _FRAME_IDENTITY_ENV:
@@ -1752,9 +1856,8 @@ def _assert_shared_recovered_tuple(
     session.assert_survived()
 
 
-def _app_helpers(dest: Path) -> tuple[Path, Path]:
-    # These physical fixtures have already passed signed artifact admission.
-    # Preserve the authenticated historical product's geometry for rollback.
+def _app_helpers(dest: Path) -> tuple[Path, Path] | None:
+    """Validate the admitted App's executables and return any paired helpers."""
     manifest = json.loads(
         (dest / "Contents/Resources/product-manifest.json").read_text()
     )
@@ -1762,11 +1865,60 @@ def _app_helpers(dest: Path) -> tuple[Path, Path]:
     assert program in {
         "Contents/MacOS/vc-terminal",
         "Contents/Helpers/vc-terminal.app/Contents/MacOS/alacritty",
+        "Contents/Resources/runtime/bin/vc-terminal",
     }
     terminal = dest / program
-    assert terminal.is_file() and os.access(terminal, os.X_OK)
-    frame = dest / "Contents/Helpers/vc-frame"
-    return terminal, frame
+    independent = program == "Contents/Resources/runtime/bin/vc-terminal"
+    frame = (
+        terminal.with_name("vc-frame")
+        if independent
+        else dest / "Contents/Helpers/vc-frame"
+    )
+    for executable in (terminal, frame):
+        assert executable.is_file() and os.access(executable, os.X_OK), (
+            f"App entry point is missing or not executable: {executable}"
+        )
+    return None if independent else (terminal, frame)
+
+
+@pytest.mark.parametrize(
+    ("program", "frame_path", "paired"),
+    [
+        ("Contents/MacOS/vc-terminal", "Contents/Helpers/vc-frame", True),
+        (
+            "Contents/Helpers/vc-terminal.app/Contents/MacOS/alacritty",
+            "Contents/Helpers/vc-frame",
+            True,
+        ),
+        (
+            "Contents/Resources/runtime/bin/vc-terminal",
+            "Contents/Resources/runtime/bin/vc-frame",
+            False,
+        ),
+    ],
+)
+def test_app_helpers_respect_signed_launch_layout(
+    tmp_path: Path, program: str, frame_path: str, paired: bool
+) -> None:
+    app = tmp_path / "Installed.app"
+    terminal, frame = app / program, app / frame_path
+    for executable in (terminal, frame):
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch(mode=0o755)
+    manifest = app / "Contents/Resources/product-manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(
+        json.dumps({"launch_contract": {"program": program}}), encoding="utf-8"
+    )
+
+    assert _app_helpers(app) == ((terminal, frame) if paired else None)
+
+    if not paired:
+        for executable in (terminal, frame):
+            executable.chmod(0o644)
+            with pytest.raises(AssertionError, match="not executable"):
+                _app_helpers(app)
+            executable.chmod(0o755)
 
 
 def _install_signed_pack(
@@ -1777,7 +1929,7 @@ def _install_signed_pack(
     allow_older: bool = False,
     fail_after: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    terminal, frame = _app_helpers(dest)
+    helpers = _app_helpers(dest)
     if not allow_older:
         command = [
             "/bin/bash",
@@ -1786,11 +1938,10 @@ def _install_signed_pack(
             str(pack),
             "--app-root",
             str(dest),
-            "--terminal-host",
-            str(terminal),
-            "--frame-helper",
-            str(frame),
         ]
+        if helpers is not None:
+            terminal, frame = helpers
+            command += ["--terminal-host", str(terminal), "--frame-helper", str(frame)]
         run_env = env
         if fail_after:
             command += ["--fail-after", fail_after]
@@ -1846,30 +1997,31 @@ def _install_signed_pack(
     )
     if verified.returncode != 0:
         return verified
-    agree_env = verify_env
-    for app_copy, pack_copy in (
-        (terminal, payload / "libexec/vc-terminal"),
-        (frame, payload / "libexec/vc-frame"),
-    ):
-        agreed = subprocess.run(
-            [
-                str(pack_python),
-                "-m",
-                "vibecrafted_core.runtime_pack_contract",
-                "helpers-agree",
-                "--app-copy",
-                str(app_copy),
-                "--pack-copy",
-                str(pack_copy),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            env=agree_env,
-            check=False,
-        )
-        if agreed.returncode != 0:
-            return agreed
+    if helpers is not None:
+        terminal, frame = helpers
+        for app_copy, pack_copy in (
+            (terminal, payload / "libexec/vc-terminal"),
+            (frame, payload / "libexec/vc-frame"),
+        ):
+            agreed = subprocess.run(
+                [
+                    str(pack_python),
+                    "-m",
+                    "vibecrafted_core.runtime_pack_contract",
+                    "helpers-agree",
+                    "--app-copy",
+                    str(app_copy),
+                    "--pack-copy",
+                    str(pack_copy),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=verify_env,
+                check=False,
+            )
+            if agreed.returncode != 0:
+                return agreed
     return subprocess.run(
         [
             str(pack_python),
@@ -2328,7 +2480,7 @@ def test_product_update_helper_rejects_overlapping_lock(tmp_path: Path) -> None:
                     break
                 time.sleep(0.05)
             assert admission.is_file()
-            held = dest.parent / ".vc-update.lock" / "held"
+            held = _update_held(dest)
             assert held.is_file()
             invalid = _run_helper(
                 [
@@ -2409,6 +2561,7 @@ def test_product_update_helper_missing_receipt_is_not_success(tmp_path: Path) ->
                 "adopted",
             ],
             env=_helper_env(),
+            timeout=90,
         )
         assert result.returncode == 40
         assert not receipt.exists() or '"replaced":true' not in receipt.read_text(
@@ -2721,7 +2874,7 @@ while True:
 
 
 class _IsolatedFrameSession:
-    """Exact signed candidate-App Frame, isolated from the Founder namespace.
+    """The candidate App's admitted native Frame in a private socket namespace.
 
     Create path is `--layout` plus `attach --create-background`: the detached
     create is the only form that needs no TTY, and `--layout` is the surface
@@ -3353,7 +3506,7 @@ def test_product_update_whole_tuple_recovery_interrupted_then_resumed(
                     time.sleep(0.2)
                 assert mid is not None and mid["version"] == prior_pub["version"]
                 assert _identity_token(dest) == apps.current_identity
-                held = dest.parent / ".vc-update.lock" / "held"
+                held = _update_held(dest)
                 assert held.is_file()
                 held_inode = held.stat()
                 held_key = (held_inode.st_dev, held_inode.st_ino)

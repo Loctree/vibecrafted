@@ -532,11 +532,12 @@ def render_message_help() -> str:
     return """
 ⚒  message
 ─────────────────────────────────────────
-  Send to a tracked run, or read its durable provider inbox.
+  Resolve a tracked run, send it a message, or read its durable provider inbox.
 
 Usage:
-  vibecrafted message (--run-id <id> | --session <id>) --file <path> \\
+  vibecrafted message (--run-id <id> | --session <id>) (--file <path> | --text <text>) \\
     [--idempotency-key <key>] [--retry] [--json]
+  vibecrafted message (--run-id <id> | --session <id>) --resolve-run
   vibecrafted message --connect-container --run-id <id>
   vibecrafted message --run-id <id> --receive
   vibecrafted message --run-id <id> --ack <message-id>
@@ -547,6 +548,8 @@ Options:
   --run-id <id>            Exact tracked run
   --session <id>           Exact runtime or provider session (must be unique)
   --file <path>            UTF-8 message body file
+  --text <text>            UTF-8 inline message body (alternative to --file)
+  --resolve-run            Show the run, pending inbox count, and coaching commands (JSON)
   --receive                Read unacknowledged messages at a recipient checkpoint
   --ack <message-id>       Recipient claims receipt of one inbox message
   --idempotency-key <key>  Replay key; same body+run is a receipt replay

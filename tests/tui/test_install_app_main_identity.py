@@ -861,3 +861,200 @@ def test_settlement_only_recovery_of_startup_service_lease(
         ).exists()
     stderr = next((tmp_path / "state").rglob("complete.stderr"))
     assert "canonical destination verifier refused:" in stderr.read_text()
+
+
+@pytest.mark.parametrize(
+    "product_case,accepted",
+    [
+        ("v2-without-git-sha", True),
+        ("v2-with-matching-git-sha", True),
+        ("v2-missing-vibecrafted", False),
+        ("v2-both-missing-frame", False),
+        ("v2-both-extra-key", False),
+        ("v2-provenance-version-mismatch", False),
+        ("v2-provenance-version-missing", False),
+        ("v2-conflicting-git-sha", False),
+        ("v2-bad-sha", False),
+        ("v1", True),
+        ("unknown-schema", False),
+    ],
+)
+def test_settlement_only_recovery_validates_product_schema(
+    tmp_path: Path, fence: None, harness: Harness, product_case: str, accepted: bool
+) -> None:
+    from dataclasses import replace
+
+    from vibecrafted_core import server_supervisor as supervisor
+
+    revisions = {
+        "vibecrafted": "a" * 40,
+        "vc-frame": "b" * 40,
+        "vc-terminal": "c" * 40,
+    }
+    if product_case == "v2-both-missing-frame":
+        del revisions["vc-frame"]
+    elif product_case == "v2-both-extra-key":
+        revisions["unexpected"] = "e" * 40
+    if product_case in {
+        "v2-without-git-sha",
+        "v2-both-missing-frame",
+        "v2-both-extra-key",
+        "v2-provenance-version-mismatch",
+        "v2-provenance-version-missing",
+    }:
+        product: dict[str, object] = {
+            "schema": "io.vetcoders.vibecrafted.product.v2",
+            "source_revisions": revisions,
+        }
+    elif product_case == "v2-with-matching-git-sha":
+        product = {
+            "schema": "io.vetcoders.vibecrafted.product.v2",
+            "git_sha": "a" * 40,
+            "source_revisions": revisions,
+        }
+    elif product_case == "v2-missing-vibecrafted":
+        product = {
+            "schema": "io.vetcoders.vibecrafted.product.v2",
+            "source_revisions": {"vc-frame": "b" * 40, "vc-terminal": "c" * 40},
+        }
+    elif product_case == "v2-conflicting-git-sha":
+        product = {
+            "schema": "io.vetcoders.vibecrafted.product.v2",
+            "git_sha": "d" * 40,
+            "source_revisions": revisions,
+        }
+    elif product_case == "v2-bad-sha":
+        product = {
+            "schema": "io.vetcoders.vibecrafted.product.v2",
+            "source_revisions": {**revisions, "vc-frame": "short"},
+        }
+    elif product_case == "v1":
+        product = {"schema": "io.vetcoders.vibecrafted.product.v1", "git_sha": "a" * 40}
+    else:
+        product = {"schema": "io.vetcoders.vibecrafted.product.v9", "git_sha": "a" * 40}
+
+    private_harness = replace(
+        harness,
+        wrapper=harness.wrapper.replace(
+            "deadline = time.monotonic() + 60",
+            "deadline = time.monotonic() + 5",
+        ),
+    )
+    wrapper, environment, allowed = _private_wrapper(tmp_path, private_harness)
+    source = wrapper.parents[1] / "dist/Vibecrafted.app"
+    destination = Path(environment["INSTALL_APP_DESTINATION"])
+    runtime = tmp_path / "runtime"
+    generation = runtime / "releases/9.0.0"
+    environment["VIBECRAFTED_RUNTIME_HOME"] = str(runtime)
+    environment["MAIN_FAKE_CENSUS"] = json.dumps([[], [], []])
+    environment["MAIN_FAKE_SIGNATURE"] = json.dumps({})
+    for app in (source, destination):
+        (app / "Contents/Resources").mkdir(parents=True, exist_ok=True)
+        (app / "Contents/Resources/product-manifest.json").write_text(
+            json.dumps(product)
+        )
+    generation.mkdir(parents=True)
+    if product_case.startswith("v2-"):
+        provenance = {
+            "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
+            "source_revisions": revisions,
+            "version": "9.0.0",
+        }
+        if product_case == "v2-provenance-version-mismatch":
+            provenance["version"] = "8.0.0"
+        elif product_case == "v2-provenance-version-missing":
+            del provenance["version"]
+        (generation / "runtime-pack-provenance.json").write_text(json.dumps(provenance))
+    (generation / "runtime-manifest.json").write_text(
+        json.dumps({"source_revision": "a" * 40, "version": "9.0.0"})
+    )
+    (runtime / "tools").mkdir()
+    (runtime / "tools/vibecrafted-current").symlink_to(generation)
+    pointer = {
+        "schema": "vibecrafted.active-runtime.v1",
+        "version": "9.0.0",
+        "runtime_root": str(generation),
+        "app_root": str(destination),
+    }
+    (runtime / "active.json").write_text(json.dumps(pointer))
+    (runtime / "install-receipt.json").write_text(
+        json.dumps({**pointer, "schema": "vibecrafted.runtime-install.v1"})
+    )
+    python = _executable(
+        generation / "bin/python3",
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n',
+    )
+    verifier = destination / "Contents/Resources/runtime/scripts/vetcoders_install.py"
+    verifier.parent.mkdir(parents=True)
+    verifier.write_text(
+        "import json,os,sys\nfrom pathlib import Path\n"
+        "runtime=Path(sys.argv[sys.argv.index('--runtime-home')+1])\n"
+        "print(json.dumps({'schema':'vibecrafted.runtime-resolution.v1','status':'ready',"
+        "'reason':'','runtime':{'root':str(runtime/'releases/9.0.0'),"
+        "'app_root':os.environ['INSTALL_APP_DESTINATION']}}))\n"
+    )
+    codesign = _executable(
+        tmp_path / "private-codesign",
+        "#!/bin/sh\n"
+        'if [ "$1" = --display ]; then\n'
+        "printf 'Identifier=io.vetcoders.vibecrafted\\nTeamIdentifier=TEAM\\nCDHash=aaaa\\n'\n"
+        "fi\n",
+    )
+    wrapper.write_text(
+        wrapper.read_text().replace('"/usr/bin/codesign"', json.dumps(str(codesign)))
+    )
+    helper_python = wrapper.parent / "vc-app-update.py"
+    helper_python.write_text(
+        f"#!{sys.executable}\n"
+        "import json,os,sys\nfrom pathlib import Path\n"
+        "args=sys.argv[1:]\n"
+        "def arg(name): return args[args.index(name)+1]\n"
+        "with open(os.environ['MAIN_TEST_LOG'],'a') as out:\n"
+        "    out.write(json.dumps(['helper',*args])+'\\n')\n"
+        "if arg('--mode')=='settle':\n"
+        "    Path(arg('--receipt')+'.settlement.json').write_text(json.dumps({"
+        "'schema':'io.vetcoders.vibecrafted.app-capture-settlement.v1',"
+        "'status':'disposed','transaction':arg('--transaction')}))\n"
+        "    raise SystemExit(0)\n"
+        "base={'transaction':arg('--transaction'),'destination':arg('--destination'),"
+        "'source':arg('--source'),'source_identity':'cdhash:aaaa','identifier':'io.vetcoders.vibecrafted',"
+        "'team_id':'TEAM','mode':'replace','operation':'replace','journal':arg('--journal'),"
+        "'receipt':arg('--receipt'),'candidate_identity':'cdhash:aaaa',"
+        "'parent':str(Path(arg('--destination')).parent),"
+        "'capture':str(Path(arg('--destination')).parent/('.vc-update-capture-'+arg('--transaction')))}\n"
+        "for option,schema,extra in ("
+        "('--receipt','io.vetcoders.vibecrafted.app-replacement.v1',{'replaced':True,'relaunched':True,'detail':'replaced'}),"
+        "('--admission','io.vetcoders.vibecrafted.app-replacement-admission.v1',{'status':'ready'}),"
+        "('--journal','io.vetcoders.vibecrafted.app-update-journal.v1',{'phase':'relaunched'})):\n"
+        "    Path(arg(option)).write_text(json.dumps({**base,'schema':schema,**extra}))\n"
+        "print('capture settlement incomplete (retry with the same transaction): canonical destination verifier refused: '+"
+        "json.dumps({'schema':'vibecrafted.runtime-resolution.v1','status':'unusable',"
+        "'reason':'runtime installation is in progress','runtime':None}),file=sys.stderr)\n"
+        "raise SystemExit(20)\n"
+    )
+    paths = supervisor.SupervisorPaths.create(
+        home=tmp_path / "state", runtime_home=runtime, operator_home=tmp_path / "home"
+    )
+    with supervisor._ToolsInstallMutationLease(paths):
+        pass
+    command = _child(["/bin/bash", str(wrapper)], allowed=(*allowed, codesign, python))
+    result = subprocess.run(
+        command,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    events = _logs(Path(environment["MAIN_TEST_LOG"]))
+    settlements = [
+        event[1:]
+        for event in events
+        if event[0] == "helper" and event[1:][event[1:].index("--mode") + 1] == "settle"
+    ]
+    if accepted:
+        assert result.returncode == 0, result.stderr
+        assert len(settlements) == 1
+    else:
+        assert result.returncode == 20, result.stderr
+        assert len(settlements) == 0

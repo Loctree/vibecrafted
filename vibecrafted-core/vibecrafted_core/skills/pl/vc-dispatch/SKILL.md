@@ -91,7 +91,7 @@ pre-flight → DISPATCH → SPANKO → SPRAWDZENIE → FLIP → BATON → next c
                 └── refire ←┘  (partial delivery / convergence pressure)
 ```
 
-Każdy cut deklaruje jawny pin `model` zgodny ze swoją klasą (`--model` dla claude/cursor/agy, `-m` dla codex); dla `agy` sprawdzaj najpierw `agy models` (`invoke_subagent(Model="flash_lite")` rozwiązuje się na `gemini-3.5-flash-lite`, NIE `gemini-4-hydrogen-*`). Nigdy cicho nie podmieniaj pinu Foundera.
+Każdy cut deklaruje jawny pin `model` zgodny ze swoją klasą (`--model` dla claude/cursor/agy, `-m` dla codex); dla `agy` sprawdzaj najpierw `agy models` (`invoke_subagent(Model="flash_lite")` rozwiązuje się na `gemini-3.5-flash-lite`, NIE `gemini-helium-*` / `gemini-4-hydrogen-*`). Nigdy cicho nie podmieniaj jawnego pinu.
 
 1. **Pre-flight:** udowodnij niepuste komendy verify (`--collect-only`, sondy semantyczne, `--doctor` → `--dry-run` z bramką placeholderów wg [references/toml-plan-preflight.md](references/toml-plan-preflight.md)).
 2. **Dispatch:** jeden plik promptu (`--file <p.md>`, nigdy argv) pod `ulimit -f unlimited`; domyślnie headless, bramki na pierwszym planie + raport + commit w turze workera; zapisz receipt (wraz z `next_commands`).

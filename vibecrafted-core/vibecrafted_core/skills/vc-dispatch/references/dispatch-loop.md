@@ -44,8 +44,8 @@ rides the plan into the launcher (`Cut.model` → `WorkflowLaunchSpec.model` →
 the agent's model flag: `--model` for claude, cursor, and agy, `-m` for codex).
 For `agy`, check live IDs via `agy models` before pinning — native
 `invoke_subagent(Model="flash_lite")` resolves to `gemini-3.5-flash-lite`
-(cheap inventory/grep only), **not** `gemini-4-hydrogen-*`
-(`gemini-4-hydrogen-low/medium/high/xhigh`). An unpinned
+(cheap inventory/grep only), **not** `gemini-helium-*` / `gemini-4-hydrogen-*`
+(`gemini-helium-low/medium/high/xhigh`). An unpinned
 cut runs on the account default — which is a non-decision, not a safe default:
 pin deliberately, and treat a missing pin as a smell to resolve before launch.
 

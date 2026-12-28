@@ -193,7 +193,7 @@ out["sections"]["overhead"] = overhead
 env_id = "e2e00000000000000000000000000001"
 envelope = {
     "spec": "fleet.envelope/0.1", "id": env_id, "messageId": env_id,
-    "source": "fleet:fable", "type": "fleet.message",
+    "source": "fleet:orchestrator", "type": "fleet.message",
     "time": "2026-09-27T00:00:00Z",
     "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
     "contextId": "ctx-probe",

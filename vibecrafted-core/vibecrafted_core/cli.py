@@ -819,6 +819,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     message.add_argument("--file", default="", help="UTF-8 message body file")
     message.add_argument(
+        "--text", default="", help="UTF-8 inline message body (alternative to --file)"
+    )
+    message.add_argument(
+        "--resolve-run",
+        action="store_true",
+        help="resolve the selected run and show its coaching commands (JSON)",
+    )
+    message.add_argument(
         "--receive",
         action="store_true",
         help="recipient checkpoint: read unacknowledged inbox and queue messages; inspect attached receipts by id",
@@ -3370,8 +3378,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             inspect_message,
             mark_context_injected,
             receive_messages,
+            resolve_message_run_info,
             send_message,
         )
+
+        inline = bool(args.text) or "--text" in raw_args or "--text=" in raw_args
+        if inline or args.resolve_run:
+            actions = [
+                flag
+                for flag, selected in (
+                    ("--text", inline),
+                    ("--resolve-run", args.resolve_run),
+                    ("--file", args.file),
+                    ("--receive", args.receive),
+                    ("--ack", args.ack),
+                    ("--inspect", args.inspect),
+                    ("--mark-context-injected", args.mark_context_injected),
+                )
+                if selected
+            ]
+            if len(actions) > 1:
+                print(
+                    f"error: conflicting message actions: {', '.join(actions)}",
+                    file=sys.stderr,
+                )
+                return 2
 
         guest_bridge = guest_bridge_selected(args.run_id or "")
         if args.connect_container:
@@ -3382,6 +3413,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     (
                         args.session,
                         args.file,
+                        inline,
+                        args.resolve_run,
                         args.receive,
                         args.ack,
                         args.inspect,
@@ -3418,6 +3451,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if guest_bridge and not (args.receive or args.ack or args.inspect):
             print("error: bridge_action_unsupported", file=sys.stderr)
             return 2
+
+        if args.resolve_run:
+            try:
+                result = resolve_message_run_info(
+                    run_id=args.run_id, session=args.session
+                )
+            except MessageControlError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
 
         if args.inspect:
             try:
@@ -3482,20 +3526,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
-        if (args.run_id or args.session) and args.file:
-            try:
-                raw = Path(args.file).expanduser().read_bytes()
-            except OSError as exc:
-                print(
-                    f"error: message_file_unreadable:{type(exc).__name__}",
-                    file=sys.stderr,
-                )
-                return 2
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                print("error: message_file_not_utf8", file=sys.stderr)
-                return 2
+        if (args.run_id or args.session) and (args.file or inline):
+            text = args.text
+            if args.file:
+                try:
+                    text = Path(args.file).expanduser().read_bytes().decode("utf-8")
+                except OSError as exc:
+                    print(
+                        f"error: message_file_unreadable:{type(exc).__name__}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                except UnicodeDecodeError:
+                    print("error: message_file_not_utf8", file=sys.stderr)
+                    return 2
             try:
                 result = send_message(
                     run_id=args.run_id,
@@ -3541,7 +3585,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else 1
             )
         print(
-            "usage: vibecrafted message (--run-id ID | --session ID) --file FILE | --receive | --ack MESSAGE_ID | --inspect MESSAGE_ID | --mark-context-injected MESSAGE_ID --nonce NONCE",
+            "usage: vibecrafted message (--run-id ID | --session ID) "
+            "(--file FILE | --text TEXT | --resolve-run | --receive | --ack MESSAGE_ID)\n"
+            "       vibecrafted message --inspect MESSAGE_ID\n"
+            "       vibecrafted message --mark-context-injected MESSAGE_ID --nonce NONCE",
             file=sys.stderr,
         )
         return 2

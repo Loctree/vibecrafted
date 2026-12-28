@@ -72,25 +72,26 @@ fn usage_html() -> String {
 }
 
 #[test]
-fn usage_first_view_prioritizes_analytics_and_discloses_missing_quota_compactly() {
+fn usage_first_view_shows_every_agent_family_side_by_side() {
     let html = usage_html();
     let totals = html.find("class=\"usage-summary-grid\"").unwrap();
-    let charts = html.find("class=\"usage-charts\"").unwrap();
+    let charts = html.find("class=\"usage-charts").unwrap();
     let quotas = html.find("data-quota-board").unwrap();
     assert!(
         totals < charts && charts < quotas,
-        "analytics must precede unavailable quota sources"
+        "totals, then charts, then the quota board"
     );
     assert!(!html[..charts].contains("quota-card"));
-    let unavailable = element_with_class(&html, "quota-unavailable");
-    let tag = unavailable.split('>').next().unwrap();
-    assert!(tag.starts_with("<details"));
-    assert!(
-        !tag.contains(" open"),
-        "missing sources are disclosed on demand"
-    );
-    assert!(html.contains("No fresh remaining-limit measurements available"));
+    // One grid holds every family; no accordion hides stale or absent agents.
+    assert!(html.contains("id=\"quota-agents\""));
+    assert!(!html.contains("quota-unavailable"));
+    assert!(!html.contains("quota-unmeasured"));
+    assert!(!html.contains("quota-card-compact"));
+    assert!(html.contains("No agents reported yet"));
+    // Raw source detail stays available, collapsed, per card.
     assert!(html.contains("Source and scope"));
+    // Each region is its own bounded pane on the one-screen layout.
+    assert_eq!(html.matches(" usage-pane\"").count(), 3);
     if let Some(path) = std::env::var_os("VIBECRAFTED_USAGE_HTML_ARTIFACT") {
         std::fs::write(path, &html).unwrap();
     }

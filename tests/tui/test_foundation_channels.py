@@ -393,19 +393,32 @@ def test_a_working_foundation_is_left_exactly_as_the_user_installed_it(
     assert not capture.exists()
 
 
-def _prview_release(tmp_path: Path, *, checksum: str | None = None) -> str:
+def _prview_release(
+    tmp_path: Path,
+    *,
+    target: str | None = None,
+    checksum: str | None = None,
+    member: str = "prview",
+) -> str:
     """A file:// release directory shaped like vetcoders/prview-rs releases."""
-    target = {
-        ("Darwin", "arm64"): "aarch64-apple-darwin",
-        ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
-    }.get((platform.system(), platform.machine()), "unpublished-host")
+    if target is None:
+        target = {
+            ("Darwin", "arm64"): "aarch64-apple-darwin",
+            ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+            ("Linux", "aarch64"): "aarch64-unknown-linux-musl",
+            ("Linux", "arm64"): "aarch64-unknown-linux-musl",
+        }.get((platform.system(), platform.machine()), "unpublished-host")
     release = tmp_path / "release"
     staged = tmp_path / "staged"
-    _executable(staged / "prview", "#!/bin/sh\necho 'prview 0.0.0-test'\n")
+    _executable(
+        staged / "prview",
+        '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 1\n'
+        "echo 'prview 0.0.0-test'\n",
+    )
     release.mkdir()
     asset = release / f"prview-{target}.tar.gz"
     with tarfile.open(asset, "w:gz") as archive:
-        archive.add(staged / "prview", arcname="prview")
+        archive.add(staged / "prview", arcname=member)
     digest = checksum or hashlib.sha256(asset.read_bytes()).hexdigest()
     (release / "SHA256SUMS").write_text(f"{digest}  {asset.name}\n", encoding="utf-8")
     return target
@@ -471,7 +484,7 @@ def test_a_matching_prview_asset_still_needs_the_publishers_signature_on_macos(
     if target == "aarch64-apple-darwin":
         assert "is not signed by Developer ID team MW223P3NPX" in output
         assert not installed.exists()
-    elif target == "x86_64-unknown-linux-gnu":
+    elif target in {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-musl"}:
         assert installed.is_file(), output
         assert "Installed prview 0.0.0-test from GitHub releases" in output
     else:
@@ -496,6 +509,76 @@ def test_prview_never_overwrites_another_install_in_the_launcher_bin(
         assert (
             "exists but does not run; not overwriting" in result.stdout + result.stderr
         )
+
+
+@pytest.fixture(params=["aarch64", "arm64"])
+def linux_arm64_path(tmp_path: Path, request: pytest.FixtureRequest) -> list[Path]:
+    fake_bin = tmp_path / "bin"
+    _executable(
+        fake_bin / "uname",
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  -s) echo Linux ;;\n"
+        f"  -m) echo {request.param} ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    return [fake_bin]
+
+
+def test_prview_linux_arm64_installs_musl_release(
+    tmp_path: Path, linux_arm64_path: list[Path]
+) -> None:
+    # This release has only the musl archive, so a different target fails to download.
+    _prview_release(tmp_path, target="aarch64-unknown-linux-musl")
+
+    result = _run_installer(
+        tmp_path,
+        "prview",
+        path=linux_arm64_path,
+        PRVIEW_RELEASE_BASE=(tmp_path / "release").as_uri(),
+        REQUIRE_FOUNDATIONS="1",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    installed = tmp_path / "home/.local/bin/prview"
+    version = subprocess.run(
+        [str(installed), "--version"], capture_output=True, text=True, check=True
+    )
+    assert version.stdout == "prview 0.0.0-test\n"
+
+
+@pytest.mark.parametrize(
+    "checksum,member,diagnostic",
+    [
+        pytest.param(
+            "0" * 64, "prview", "does not match the release SHA256SUMS", id="checksum"
+        ),
+        pytest.param(None, "subdir/prview", "carries no prview binary", id="nested"),
+    ],
+)
+def test_prview_linux_arm64_refuses_invalid_musl_release(
+    tmp_path: Path,
+    linux_arm64_path: list[Path],
+    checksum: str | None,
+    member: str,
+    diagnostic: str,
+) -> None:
+    _prview_release(
+        tmp_path, target="aarch64-unknown-linux-musl", checksum=checksum, member=member
+    )
+
+    result = _run_installer(
+        tmp_path,
+        "prview",
+        path=linux_arm64_path,
+        PRVIEW_RELEASE_BASE=(tmp_path / "release").as_uri(),
+        REQUIRE_FOUNDATIONS="1",
+    )
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert f"prview-aarch64-unknown-linux-musl.tar.gz {diagnostic}" in result.stderr
+    assert not (tmp_path / "home/.local/bin/prview").exists()
 
 
 # --- vc-frame from its own GitHub release ---------------------------------------
@@ -724,16 +807,29 @@ def test_an_older_compatible_vc_frame_upgrades_to_pinned_release(
     target = _vcframe_release(tmp_path, version="4.7.0")
     if target == "unpublished-host":
         pytest.skip("unpublished host target")
-    old_store = _frame_store(tmp_path) / "4.6.2-000000000000"
-    old = _executable(
-        old_store / "vc-frame", "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
-    )
+    store = _frame_store(tmp_path)
+    old_contents = "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
+    old_digest = hashlib.sha256(old_contents.encode()).hexdigest()[:12]
+    old_store = store / f"4.6.2-{old_digest}"
+    old = _executable(old_store / "vc-frame", old_contents)
+    idle_contents = "#!/bin/sh\necho 'vc-frame 4.6.1'\n"
+    idle_digest = hashlib.sha256(idle_contents.encode()).hexdigest()[:12]
+    idle = _executable(store / f"4.6.1-{idle_digest}/vc-frame", idle_contents)
+    foreign = _executable(store / "4.6.0-000000000000/vc-frame")
+    alias = store / "4.5.0-111111111111"
+    alias.symlink_to(foreign.parent, target_is_directory=True)
     link = tmp_path / "home/.local/bin/vc-frame"
     link.parent.mkdir(parents=True)
     link.symlink_to(old)
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir(exist_ok=True)
+    _executable(
+        fake_bin / "lsof",
+        '#!/bin/sh\ncase "$4" in\n'
+        "  */4.6.2-*/vc-frame) echo 1234; exit 0 ;;\n"
+        "  *) exit 1 ;;\nesac\n",
+    )
     if platform.system() == "Darwin":
         _executable(
             fake_bin / "codesign",
@@ -768,10 +864,9 @@ def test_an_older_compatible_vc_frame_upgrades_to_pinned_release(
     assert link.is_symlink()
     assert link.resolve().parent.name.startswith("4.7.0-")
     assert "Installed vc-frame 4.7.0" in output
-    assert (
-        old.read_text(encoding="utf-8")
-        == "#!/bin/sh\necho 'vc-frame 4.6.2+g0ad5e74e'\n"
-    )
+    assert old.read_text(encoding="utf-8") == old_contents
+    assert not idle.parent.exists()
+    assert alias.is_symlink() and foreign.is_file()
 
     # Second run when already at 4.7.0 skips re-download completely.
     rerun = _run_installer(

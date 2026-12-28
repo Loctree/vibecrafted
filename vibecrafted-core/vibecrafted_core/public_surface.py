@@ -537,7 +537,8 @@ def _check_version_bump(repo: Path, findings: list[Finding]) -> None:
         findings.append(Finding("fail", "version_bump", f"missing {script}"))
         return
     completed = subprocess.run(
-        [sys.executable, str(script), "--check", "--file", str(version_file)],
+        # Native entrypoints need a leading Python flag to run a script.
+        [sys.executable, "-B", str(script), "--check", "--file", str(version_file)],
         cwd=repo,
         capture_output=True,
         text=True,
@@ -755,6 +756,7 @@ def _check_readme_text(
         prose_level,
         f"{label} install prose names a different version",
         blocks_install=False,
+        ok_message=f"{label} install prose agrees with the reference",
     )
 
 
@@ -812,11 +814,14 @@ def _report_pins(
     message: str,
     *,
     blocks_install: bool,
+    ok_message: str = "",
 ) -> None:
     if level == "ignore":
         return
     drifted = sorted(pin for pin in pins if pin and pin != reference)
     if not drifted:
+        if ok_message:
+            findings.append(Finding("ok", surface, ok_message, expected=reference))
         return
     findings.append(
         Finding(

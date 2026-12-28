@@ -10,37 +10,37 @@ embargo = true
 max_slots = 12
 
 [agents.claude]
-models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+models = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
 
 [agents.codex]
-models = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"]
+models = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.3-astra"]
 
 [agents.agy]
-models = ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"]
+models = ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-helium-high"]
 
 [fleets.student]
-slots = ["claude:claude-haiku-5-5", "codex:gpt-6.1-terra", "agy:gemini-4-hydrogen-high"]
+slots = ["claude:claude-haiku-5-5", "codex:gpt-6.1-terra", "agy:gemini-helium-high"]
 
 [fleets.absolwent]
-slots = ["claude:claude-sonnet-5-5", "codex:gpt-6.2-sol", "agy:gemini-4-carbon-high"]
+slots = ["claude:claude-sonnet-5-6", "codex:gpt-6.2-sol", "agy:gemini-4-carbon-high"]
 
 [fleets.magister]
-slots = ["claude:claude-sonnet-5-5:high", "codex:gpt-6.2-sol:high", "agy:gemini-4-neon-high"]
+slots = ["claude:claude-sonnet-5-6:high", "codex:gpt-6.2-sol:high", "agy:gemini-4-neon-high"]
 
 [fleets.doktor]
-slots = ["claude:claude-opus-5-5", "codex:gpt-6.2-astra:high", "agy:gemini-4-neon-high", "grok:grok-4.7:high"]
+slots = ["claude:claude-opus-5-6", "codex:gpt-6.3-astra:high", "agy:gemini-4-neon-high", "grok:grok-4.7:high"]
 
 [fleets.profesor]
-slots = ["claude:claude-opus-5-5:high", "codex:gpt-6.2-astra:high", "agy:gemini-4-neon-high", "grok:grok-4.7:high"]
+slots = ["claude:claude-opus-5-6:high", "codex:gpt-6.3-astra:high", "agy:gemini-4-neon-high", "grok:grok-4.7:high"]
 
 [fleets.x3]
-slots = ["claude:claude-opus-5-5:high", "codex:gpt-6.2-astra:high", "agy:gemini-4-neon-high"]
+slots = ["claude:claude-opus-5-6:high", "codex:gpt-6.3-astra:high", "agy:gemini-4-neon-high"]
 
 [fleets.x6]
 slots = [
-  "claude:claude-opus-5-5",
-  "claude:claude-sonnet-5-5",
-  "codex:gpt-6.2-astra",
+  "claude:claude-opus-5-6",
+  "claude:claude-sonnet-5-6",
+  "codex:gpt-6.3-astra",
   "codex:gpt-6.2-sol",
   "agy:gemini-4-neon-high",
   "agy:gemini-4-carbon-high",

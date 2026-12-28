@@ -53,6 +53,7 @@ fn set_process_env(
         key,
         previous: std::env::var_os(key),
     });
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- this binary owns its only test
     unsafe {
         std::env::set_var(key, value);
     }
@@ -60,6 +61,7 @@ fn set_process_env(
 
 impl Fixture {
     fn new() -> Self {
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir -- test scratch under a name unique to this process
         let home = std::env::temp_dir().join(format!(
             "vc-tools-http-{}-{}",
             std::process::id(),
@@ -200,6 +202,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         for saved in self.saved_env.drain(..).rev() {
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- this binary owns its only test
             unsafe {
                 match saved.previous {
                     Some(value) => std::env::set_var(saved.key, value),
@@ -515,6 +518,7 @@ async fn tool_surfaces_keep_their_boundaries() {
     fixture.aicx("hang", json!([]));
     let (status, _, _) = call(&app, "/api/aicx/search?q=native", Some("127.0.0.1:5000")).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- this binary owns its only test
     unsafe {
         std::env::set_var("VC_AICX_BIN", fixture.home.join("missing-aicx"));
     }

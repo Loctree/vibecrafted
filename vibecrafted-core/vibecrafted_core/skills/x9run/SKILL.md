@@ -95,8 +95,8 @@ Deep references:
 #### Product-Only Gate (Zero Engineering-Trivia Padding) — NON-NEGOTIABLE
 
 - Decision Cards in Phase 0.5 / Decision Atlases are **strictly reserved** for genuine **product, business, user-facing, or Class-1 approval** choices (target **0–3 cards**).
-- Engineering choices (bug fixes, CI repair, PR rebase order, refactors, model/slot routing, hygiene, test/skill sync) belong to the **Principal Engineer**: decide autonomously, run Class-0 execution immediately, and summarize in a read-only **Execution Plan** table—never pad with fake votes.
-- With **0 genuine product decisions**, emit a concise **Execution Brief / Status view** instead of filler cards.
+- Record engineering choices in read-only `engineering_decisions`. Significant choices require a peer review. See the [Atlas input and delivery rules](references/html-gate-and-delivery.md#31-product-only-gate-zero-engineering-trivia-padding).
+- Use `decisions: []` for an Execution Brief or Status view with zero product questions.
 
 ### Phase 1 & 1.5 — Conceptual Specs & Warm-Resumed Cold-Eyes Professors
 

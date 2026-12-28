@@ -55,7 +55,7 @@ Komendy towarzyszące (oraz skróty CLI `vc-*` w `~/.local/bin`, zwracane w
 `usage [--run-id ...]` (tokeny i koszt raportowany przez providera — podaj przy
 rozliczeniu). Przed pinem modelu `agy` sprawdź żywe ID przez `agy models` —
 natywne `invoke_subagent(Model="flash_lite")` to `gemini-3.5-flash-lite`,
-**nie** `gemini-4-hydrogen-*`. Jeśli narzędzia są niedostępne, zgłoś brak konfiguracji spawnu.
+**nie** `gemini-helium-*` / `gemini-4-hydrogen-*`. Jeśli narzędzia są niedostępne, zgłoś brak konfiguracji spawnu.
 
 ## Konwencja wyjścia
 

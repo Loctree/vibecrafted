@@ -23,6 +23,10 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<!-- Bound a crash-loop: without this, a bad ProgramArguments (for example the
+	     runtime python door) can rewrite an unbounded log under KeepAlive. -->
+	<key>ThrottleInterval</key>
+	<integer>60</integer>
 	<key>StandardOutPath</key>
 	<string>__AGY_HOME__/logs/agy-monitor.log</string>
 	<key>StandardErrorPath</key>

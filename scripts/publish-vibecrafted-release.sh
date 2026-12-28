@@ -142,9 +142,7 @@ test "$(uv run python3 -c 'import json; print(json.load(open("dist/portable-outp
   shasum -a 256 -c "$(basename "$PORTABLE_CHECKSUM")"
 )
 
-# Windows channel (prep): same ver-date-sha stem as the DMG. Carriers are
-# Authenticode-unsigned; trust is .sha256 (+ .sig for the Runtime Pack), the
-# same provenance idea as the portable tarball not being Apple-notarized.
+# Windows channel: same ver-date-sha stem as the DMG.
 # Never invent a wildcard here — every asset must be named before upload.
 if [[ "$DMG_NAME" =~ ^Vibecrafted_"$VERSION"-([0-9]{8})-([0-9a-f]{8})\.dmg$ ]]; then
   WINDOWS_DATE="${BASH_REMATCH[1]}"
@@ -178,6 +176,49 @@ done
 openssl dgst -sha256 -verify "$RUNTIME_PACK_PUBLIC_KEY" \
   -signature "$WINDOWS_PACK_SIGNATURE" "$WINDOWS_PACK" >/dev/null \
   || die "Windows Runtime Pack signature verification failed"
+
+WINDOWS_SIGNING_RECEIPT="$DIST/windows-signing-receipt.json"
+WINDOWS_CI_MANIFEST="$DIST/windows-unsigned/windows-release.json"
+WINDOWS_AUTHENTICODE=unsigned
+WINDOWS_MANIFEST_ASSETS=()
+WINDOWS_MANIFEST_UPLOADS=()
+verify_windows_authenticode() {
+  local directory="$1"
+  if [[ "$WINDOWS_AUTHENTICODE" = verified ]]; then
+    uv run python3 "$ROOT/scripts/windows_release_manifest.py" \
+      --directory "$directory" --public-key "$RUNTIME_PACK_PUBLIC_KEY" \
+      --ci-manifest "$WINDOWS_CI_MANIFEST" --signing-receipt "$WINDOWS_SIGNING_RECEIPT" \
+      --source-sha "$HEAD_SHA" --terminal-sha "$VC_TERMINAL_SHA" --frame-sha "$VC_FRAME_SHA" \
+      --require-authenticode --check
+  else
+    uv run python3 - "$directory/$WINDOWS_MSI_NAME" "$directory/$WINDOWS_EXE_NAME" <<'PY'
+import sys
+from pathlib import Path
+from scripts.windows_signing import SigningError, authenticode_present
+
+try:
+    for argument in sys.argv[1:]:
+        path = Path(argument)
+        if authenticode_present(path):
+            raise SystemExit(f"{path.name} requires windows-signing-receipt.json")
+except (OSError, SigningError) as exc:
+    raise SystemExit(str(exc)) from exc
+PY
+  fi
+}
+case "${VIBECRAFTED_REQUIRE_WINDOWS_AUTHENTICODE:-0}" in
+  0) ;;
+  1) WINDOWS_AUTHENTICODE=verified ;;
+  *) die "VIBECRAFTED_REQUIRE_WINDOWS_AUTHENTICODE must be 0 or 1" ;;
+esac
+if [[ -e "$WINDOWS_SIGNING_RECEIPT" || -L "$WINDOWS_SIGNING_RECEIPT" ]]; then
+  WINDOWS_AUTHENTICODE=verified
+fi
+if [[ "$WINDOWS_AUTHENTICODE" = verified ]]; then
+  WINDOWS_MANIFEST_ASSETS+=(windows-release.json)
+  WINDOWS_MANIFEST_UPLOADS+=("$DIST/windows-release.json")
+fi
+verify_windows_authenticode "$DIST" || die "Windows Authenticode validation failed"
 
 RUN_ID="$(gh run list --repo "$REPO" --workflow release.yml --commit "$HEAD_SHA" \
   --json databaseId,status,conclusion --jq 'map(select(.status == "completed" and .conclusion == "success"))[0].databaseId // empty')"
@@ -221,6 +262,7 @@ gh release upload "$TAG" --repo "$REPO" \
   "$WINDOWS_PACK" \
   "$WINDOWS_PACK_CHECKSUM" \
   "$WINDOWS_PACK_SIGNATURE" \
+  "${WINDOWS_MANIFEST_UPLOADS[@]+"${WINDOWS_MANIFEST_UPLOADS[@]}"}" \
   "$RELEASE_OUTPUT#release-output.json" \
   "$RELEASE_SIGNATURE#release-output.json.sig" \
   --clobber
@@ -244,6 +286,7 @@ EXPECTED_ASSETS="$(printf '%s\n' \
   "$WINDOWS_PACK_NAME" \
   "$WINDOWS_PACK_NAME.sha256" \
   "$WINDOWS_PACK_NAME.sig" \
+  "${WINDOWS_MANIFEST_ASSETS[@]+"${WINDOWS_MANIFEST_ASSETS[@]}"}" \
   "release-output.json" \
   "release-output.json.sig" | LC_ALL=C sort)"
 ACTUAL_ASSETS="$(find "$DOWNLOAD_DIR" -maxdepth 1 -type f -exec basename {} \; | LC_ALL=C sort)"
@@ -262,6 +305,10 @@ cmp "$WINDOWS_EXE_CHECKSUM" "$DOWNLOAD_DIR/$WINDOWS_EXE_NAME.sha256"
 cmp "$WINDOWS_PACK" "$DOWNLOAD_DIR/$WINDOWS_PACK_NAME"
 cmp "$WINDOWS_PACK_CHECKSUM" "$DOWNLOAD_DIR/$WINDOWS_PACK_NAME.sha256"
 cmp "$WINDOWS_PACK_SIGNATURE" "$DOWNLOAD_DIR/$WINDOWS_PACK_NAME.sig"
+for asset in "${WINDOWS_MANIFEST_ASSETS[@]+"${WINDOWS_MANIFEST_ASSETS[@]}"}"; do
+  cmp "$DIST/$asset" "$DOWNLOAD_DIR/$asset"
+done
+verify_windows_authenticode "$DOWNLOAD_DIR" || die "downloaded Windows Authenticode validation failed"
 cmp "$RELEASE_OUTPUT" "$DOWNLOAD_DIR/release-output.json"
 cmp "$RELEASE_SIGNATURE" "$DOWNLOAD_DIR/release-output.json.sig"
 (
@@ -434,7 +481,7 @@ bash $PORTABLE_ROOT_NAME/install.sh
 
 ## Sign-off
 
-PASS — the release has exactly six canonically named installable carriers built from one commit: \`$DMG_NAME\` for macOS desktop, \`$RUNTIME_PACK_NAME\` for macOS CLI, \`$PORTABLE_NAME\` as the cross-platform source fallback, plus the Windows MSI/EXE (\`$WINDOWS_MSI_NAME\` / \`$WINDOWS_EXE_NAME\`) and Windows Runtime Pack (\`$WINDOWS_PACK_NAME\`). Windows MSI/EXE are Authenticode-unsigned; trust is provenance (.sha256 / .sig), same idea as the portable tarball not being Apple-notarized. App and CLI consume one Runtime Pack authority; no donor repo owns a competing app, installer or update channel.
+PASS — the release has exactly six canonically named installable carriers built from one commit: \`$DMG_NAME\` for macOS desktop, \`$RUNTIME_PACK_NAME\` for macOS CLI, \`$PORTABLE_NAME\` as the cross-platform source fallback, plus the Windows MSI/EXE (\`$WINDOWS_MSI_NAME\` / \`$WINDOWS_EXE_NAME\`) and Windows Runtime Pack (\`$WINDOWS_PACK_NAME\`). Windows MSI/EXE Authenticode status is \`$WINDOWS_AUTHENTICODE\`. App and CLI consume one Runtime Pack authority; no donor repo owns a competing app, installer or update channel.
 EOF
 
 gh release edit "$TAG" --repo "$REPO" --notes-file "$REPORT" --draft=false --latest

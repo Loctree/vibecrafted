@@ -174,7 +174,7 @@ def test_gate_rejects_missing_resume_rule() -> None:
 def test_operator_docs_do_not_advise_checkout_linked_install() -> None:
     forbidden_recipes = (
         "ln -sfn <repo>",
-        "ln -sfn /workspace",
+        "ln -sfn /Volumes/work",
     )
     for path in OPERATOR_RUNTIME_DOCS:
         body = path.read_text(encoding="utf-8")

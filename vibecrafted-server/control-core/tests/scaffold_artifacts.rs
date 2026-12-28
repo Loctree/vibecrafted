@@ -13,7 +13,7 @@ fn temp_home(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    std::env::temp_dir().join(format!("control-core-{name}-{nanos}"))
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("control-core-{name}-{nanos}"))
 }
 
 fn plan_root(home: &Path, plan_id: &str) -> PathBuf {
@@ -316,7 +316,7 @@ fn portable_export_removes_host_paths_and_freezes_no_branch() {
         ),
     )
     .expect("portable fixture driver");
-    let repo_root = "/workspace/vetcoders/vibecrafted";
+    let repo_root = "/Volumes/work/vetcoders/vibecrafted";
     fs::write(
         root.join("notes/architecture.md"),
         format!(

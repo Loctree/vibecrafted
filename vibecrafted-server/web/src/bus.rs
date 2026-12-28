@@ -28,7 +28,7 @@ pub mod api {
     const MAX_BODY: usize = 64 * 1024;
     const CLI_TIMEOUT: Duration = Duration::from_secs(20);
     const CLI_OUTPUT_LIMIT: usize = 256 * 1024;
-    const FLEET_ROLES: [&str; 5] = ["fable", "worker", "slack-projector", "monika", "maciej"];
+    const FLEET_ROLES: [&str; 5] = ["orchestrator", "worker", "notifier", "reviewer", "operator"];
     const TASK_STATES: [&str; 9] = [
         "submitted",
         "working",
@@ -863,6 +863,7 @@ pub mod api {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
             let path =
+                // nosemgrep: rust.lang.security.temp-dir.temp-dir -- create_new below refuses an existing path or symlink
                 std::env::temp_dir().join(format!("vc-bus-{}-{nonce}.json", std::process::id()));
             // Body stays off argv via a tempfile. Unix keeps mode 0600; Windows
             // uses the same path-based create_new write without POSIX mode bits

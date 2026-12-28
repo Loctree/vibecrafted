@@ -321,7 +321,7 @@ fn load_dashboard_data_from(
 
     let mut warnings = state.warnings;
     if control_status == "unavailable" {
-        warnings.push(format!("Control-plane data unavailable: {control_error}"));
+        warnings.push(format!("Run data could not be read: {control_error}"));
     }
     let (workspace_status, workspace_error, workspaces, sessions, live_frame_sessions) =
         match plane.load_workspace_projection() {
@@ -838,11 +838,11 @@ fn retained_run_history(settlement: DashboardSettlement) -> impl IntoView {
             data-total-settled=settlement.total_settled
         >
             <div class="control-panel-head">
-                <h2>"Retained run history"</h2>
+                <h2>"Run history"</h2>
                 <span>{format!("{} settled", settlement.total_settled)}</span>
             </div>
             <p class="control-plane-meta">
-                "Every run snapshot this host still keeps, from all days — not what is running now. Open runs are in the buckets above."
+                "All runs kept on this machine, across all days."
             </p>
             <p class="control-plane-meta">
                 <span>{format!("{} finished", settlement.f)}</span>
@@ -929,13 +929,13 @@ pub fn App() -> impl IntoView {
 pub fn UsagePage() -> impl IntoView {
     view! {
         <Title text="Usage - vc-server" />
-        <Meta name="description" content="Provider-neutral Vibecrafted token and cost telemetry." />
+        <Meta name="description" content="Token use, estimated spend and live quota for every agent." />
         <ServerFrame active=ServerSection::Usage status="usage telemetry".to_string()>
             <div class="server-console-shell route-page-shell usage-dashboard" data-usage-dashboard>
                 <header class="usage-toolbar">
                     <div class="usage-toolbar-title">
                         <h1>"Cost & usage"</h1>
-                        <p id="usage-status" role="status">"Loading canonical telemetry…"</p>
+                        <p id="usage-status" role="status">"Loading usage…"</p>
                     </div>
                     <form id="usage-filter-form" class="usage-filter-bar" aria-label="Usage filters">
                         <label><span>"Window"</span><select id="usage-window" name="window">
@@ -974,14 +974,15 @@ pub fn UsagePage() -> impl IntoView {
                     </form>
                 </header>
                 <dl class="usage-summary-grid" aria-label="Usage totals">
-                    <div class="usage-summary-cost"><dt>"Cost by unit"</dt><dd id="usage-total-cost">"—"</dd></div>
+                    <div class="usage-summary-cost"><dt>"Estimated spend"</dt><dd id="usage-total-cost">"—"</dd></div>
                     <div><dt>"Known tokens"</dt><dd id="usage-total-tokens">"—"</dd></div>
                     <div><dt>"Runs"</dt><dd id="usage-total-runs">"—"</dd></div>
                     <div class="usage-attention"><dt>"Failed"</dt><dd id="usage-total-failed">"—"</dd></div>
-                    <div class="usage-attention"><dt>"Cost unknowns"</dt><dd id="usage-total-cost-unknown">"—"</dd></div>
-                    <div class="usage-attention"><dt>"Token unknowns"</dt><dd id="usage-total-token-unknown">"—"</dd></div>
+                    <div class="usage-attention"><dt>"Runs without cost"</dt><dd id="usage-total-cost-unknown">"—"</dd></div>
+                    <div class="usage-attention"><dt>"Runs without tokens"</dt><dd id="usage-total-token-unknown">"—"</dd></div>
                 </dl>
-                <section class="usage-charts" aria-label="Usage over time">
+                <div class="usage-stage">
+                <section class="usage-charts usage-pane" aria-label="Usage over time">
                     <div class="usage-hero">
                         <p class="usage-hero-kicker">"Known tokens"</p>
                         <p class="usage-hero-figure" id="usage-hero-tokens">"—"</p>
@@ -1008,11 +1009,11 @@ pub fn UsagePage() -> impl IntoView {
                         <div class="usage-chart-tooltip" id="usage-chart-cost-tip" hidden></div>
                     </figure>
                 </section>
-                <section class="quota-board" aria-label="Live agent quota" data-quota-board>
+                <section class="quota-board usage-pane" aria-label="Live agent quota" data-quota-board>
                     <div class="control-panel-head">
-                        <h2>"Live quota windows"</h2>
-                        <span id="quota-status" role="status">"Reading provider observations…"</span>
-                        <button type="button" id="quota-refresh" class="server-console-link" title="Read provider-owned quota sources (explicit request)">"Refresh quota"</button>
+                        <h2>"Live quota by agent"</h2>
+                        <span id="quota-status" role="status">"Reading quota…"</span>
+                        <button type="button" id="quota-refresh" class="server-console-link" title="Ask each provider for fresh quota numbers">"Refresh quota"</button>
                     </div>
                     <div id="quota-drain-banner" class="quota-drain-banner" role="alert" hidden></div>
                     <div id="quota-routing-strip" class="quota-routing-strip" aria-label="Quota-aware routing advisor" hidden>
@@ -1027,17 +1028,15 @@ pub fn UsagePage() -> impl IntoView {
                         </div>
                         <div id="quota-routing-body" class="quota-routing-body"></div>
                     </div>
-                    <div id="quota-agents" class="quota-agents" aria-label="Measured quota windows"></div>
-                    <p id="quota-empty" class="quota-empty">"No fresh remaining-limit measurements available. Usage totals are measured separately."</p>
-                    <details class="quota-unavailable">
-                        <summary id="quota-unavailable-summary">"Unavailable or stale sources"</summary>
-                        <div id="quota-unmeasured" class="quota-unmeasured"></div>
-                    </details>
+                    <div id="quota-agents" class="quota-agents" aria-label="Quota for every agent"></div>
+                    <p id="quota-empty" class="quota-empty" hidden>"No agents reported yet. Press Refresh quota to ask your providers."</p>
                     <script inner_html=quota_dashboard_script()></script>
                 </section>
+                <div class="usage-detail usage-pane">
                 <details class="usage-source-details">
-                    <summary>"Measurement sources and collection status"</summary>
+                    <summary>"Where these numbers come from"</summary>
                     <p class="control-plane-meta" id="usage-local-sources" aria-label="Local collection by provider"></p>
+                    <p class="control-plane-meta usage-report-meta"><span id="usage-schema"></span><span id="usage-generated"></span></p>
                 </details>
                 <section class="usage-tokscale" id="usage-tokscale" aria-label="Tokscale telemetry" data-tokscale-panel>
                     <div class="control-panel-head">
@@ -1099,8 +1098,8 @@ pub fn UsagePage() -> impl IntoView {
                             <tbody id="usage-runs-body"></tbody>
                         </table>
                     </div>
-                    <p id="usage-empty" class="control-empty" hidden>"No canonical runtime runs match this window and filter."</p>
-                    <p class="usage-footnote"><span id="usage-schema">"vibecrafted.usage-report.v1"</span><span id="usage-generated"></span><span>"Unknowns stay visible. Currencies are never combined. This projection is not a bill."</span></p>
+                    <p id="usage-empty" class="control-empty" hidden>"No runs in this window yet — start a task from Workspace or the CLI."</p>
+                    <p class="usage-footnote">"Spend is an estimate from list prices, shown per currency."</p>
                 </section>
                 <aside class="overview-inspector doc-pane" id="overview-inspector" aria-label="Run document" hidden>
                     <div class="doc-tabs" role="tablist" aria-label="Document">
@@ -1126,6 +1125,8 @@ pub fn UsagePage() -> impl IntoView {
                     </article>
                 </aside>
                 </div>
+                </div>
+                </div>
                 <script inner_html=usage_dashboard_script()></script>
             </div>
         </ServerFrame>
@@ -1136,7 +1137,6 @@ fn quota_dashboard_script() -> &'static str {
     r#"(() => {
   const root = document.querySelector('[data-quota-board]');
   const host = document.getElementById('quota-agents');
-  const unmeasured = document.getElementById('quota-unmeasured');
   const status = document.getElementById('quota-status');
   if (!root || !host || !status) return;
   const retainedCards = new Map();
@@ -1192,6 +1192,13 @@ fn quota_dashboard_script() -> &'static str {
     const rel = d > 0 ? d + 'd ' + h + 'h' : h > 0 ? h + 'h ' + m + 'm' : Math.max(1, m) + 'm';
     return 'Resets in ' + rel + ' · ' + local;
   };
+  const resetShort = (epochSeconds) => {
+    if (!epochSeconds || !Number.isFinite(Number(epochSeconds))) return '';
+    const delta = Math.round(Number(epochSeconds) - Date.now() / 1000);
+    if (delta <= 0) return 'reset due';
+    const d = Math.floor(delta / 86400), h = Math.floor((delta % 86400) / 3600), m = Math.floor((delta % 3600) / 60);
+    return 'resets ' + (d > 0 ? d + 'd ' + h + 'h' : h > 0 ? h + 'h ' + m + 'm' : Math.max(1, m) + 'm');
+  };
   const drainSummary = (agent) => {
     const drain = agent.drain || {};
     const state = String(drain.state || drain.level || drain.severity || '').toLowerCase();
@@ -1216,10 +1223,34 @@ fn quota_dashboard_script() -> &'static str {
     return { state, score, action, routable: drain.routable, reason: drain.reason || '', text: parts.join(' · ') };
   };
   const money = (value) => value === null || value === undefined ? '' : '≈$' + Number(value).toFixed(3) + ' api-equiv';
-  const card = (agent, compact = false) => {
+  const spendText = (value) => value === null || value === undefined || !Number.isFinite(Number(value)) ? '' : '≈$' + Number(value).toFixed(2);
+  // Plain words for every observation state; the raw state stays in data-state.
+  const STATE_WORDS = { ok: 'Healthy', low: 'Running low', exhausted: 'Limit reached', stale: 'Out of date', absent: 'Not connected', malformed: 'Unreadable', unknown: 'No reading yet', unavailable: 'Unavailable' };
+  const stateWords = (agent) => {
+    if (agent.stale) return 'Out of date';
+    const key = String(agent.state || agent.status || 'unknown').toLowerCase();
+    return STATE_WORDS[key] || key.replace(/[_-]+/g, ' ');
+  };
+  const WINDOW_WORDS = { five_hour: '5h', '5h': '5h', primary: '5h', session: 'Session', weekly: 'Weekly', seven_day: 'Weekly', secondary: 'Weekly', daily: 'Daily', monthly: 'Monthly', limit: 'Limit' };
+  const windowWords = (bar) => bar.label || WINDOW_WORDS[String(bar.id || '').toLowerCase()] || String(bar.id || 'Window').replace(/[_-]+/g, ' ');
+  const measuredWindow = (agent) => (agent.bars || []).some((bar) => Number.isFinite(bar.ratio));
+  const isMeasured = (agent) => !agent.stale && ['ok', 'low', 'exhausted'].includes(agent.state) && (measuredWindow(agent) || agent.state === 'exhausted');
+  // What a person needs to know when no live window is on screen.
+  const plainHint = (agent) => {
+    const key = agent.stale ? 'stale' : String(agent.state || 'unknown').toLowerCase();
+    const age = ageText(agent.age_s);
+    if (key === 'exhausted') return 'Limit reached' + (age ? ' · checked ' + age : '');
+    if (key === 'stale') return 'Last reading is out of date' + (age ? ' · ' + age : '');
+    if (key === 'absent') return 'No quota reading collected yet';
+    if (key === 'malformed') return 'The last quota reading could not be read';
+    return 'This agent does not report quota windows' + (age ? ' · checked ' + age : '');
+  };
+  const card = (agent) => {
+    const measured = isMeasured(agent);
     const article = document.createElement('article');
-    article.className = compact ? 'quota-card quota-card-compact' : 'quota-card';
+    article.className = measured ? 'quota-card' : 'quota-card quota-card-quiet';
     article.dataset.status = agent.status || 'unknown';
+    article.dataset.state = agent.stale ? 'stale' : (agent.state || 'unknown');
     const head = document.createElement('div');
     head.className = 'quota-card-head';
     const name = document.createElement('h3');
@@ -1228,63 +1259,90 @@ fn quota_dashboard_script() -> &'static str {
     pill.className = 'quota-pill';
     pill.dataset.status = agent.status || 'unknown';
     pill.dataset.state = agent.state || 'unknown';
-    pill.textContent = agent.state || agent.status || 'unknown';
+    pill.textContent = stateWords(agent);
     head.append(name, pill);
     const headline = document.createElement('p');
     headline.className = 'quota-headline';
-    headline.textContent = agent.headline || '—';
     const detail = document.createElement('p');
     detail.className = 'quota-detail';
     const drain = drainSummary(agent);
-    if (compact) {
-      const compactBits = [
-        agent.detail || '',
-        agent.tokens !== null && agent.tokens !== undefined && !String(agent.detail || '').includes('tok') ? compactTok(agent.tokens) : '',
-        agent.age_s !== null && agent.age_s !== undefined && !String(agent.detail || '').includes('ago') ? ageText(agent.age_s) : '',
-        drain.text
-      ].filter(Boolean);
-      detail.textContent = compactBits.join(' · ');
+    if (measured) {
+      headline.textContent = agent.state === 'exhausted' ? 'Limit reached' : (agent.headline || '—');
+      detail.textContent = drain.text;
     } else {
-      detail.textContent = [agent.detail || '', drain.text].filter(Boolean).join(' · ');
+      headline.textContent = stateWords(agent);
+      detail.textContent = [plainHint(agent), drain.text].filter(Boolean).join(' · ');
     }
-    headline.hidden = compact;
+    headline.hidden = !measured;
+    if (headline.textContent) headline.setAttribute('title', headline.textContent);
+    detail.hidden = !detail.textContent;
+    if (detail.textContent) detail.setAttribute('title', detail.textContent);
+    else detail.removeAttribute('title');
     article.append(head, headline, detail);
     const bars = document.createElement('div');
     bars.className = 'quota-bars';
     for (const bar of agent.bars || []) {
       const row = document.createElement('div');
       row.className = 'quota-bar';
+      const known = typeof bar.ratio === 'number' && Number.isFinite(bar.ratio);
+      const ratio = known ? Math.max(0, Math.min(1, bar.ratio)) : 0;
+      const line = document.createElement('div');
+      line.className = 'quota-bar-head';
       const label = document.createElement('span');
-      label.textContent = bar.label || bar.id;
+      label.className = 'quota-bar-label';
+      label.textContent = windowWords(bar);
+      const reset = document.createElement('small');
+      reset.className = 'quota-reset';
+      reset.hidden = !bar.resets_at;
+      reset.textContent = bar.resets_at ? resetShort(bar.resets_at) : '';
+      if (bar.resets_at) reset.setAttribute('title', countdownText(bar.resets_at));
+      else reset.removeAttribute('title');
+      const value = document.createElement('span');
+      value.className = 'quota-bar-value';
+      value.textContent = known ? Math.round(ratio * 100) + '% used' + (bar.stale ? ' · old' : '') : 'No reading';
+      line.append(label, reset, value);
       const track = document.createElement('div');
-      track.className = 'quota-track';
-      const ratio = typeof bar.ratio === 'number' ? Math.max(0, Math.min(1, bar.ratio)) : 0;
-      const derivedLevel = bar.level || (typeof bar.ratio === 'number' ? (ratio >= 0.9 ? 'blocked' : ratio >= 0.75 ? 'warn' : 'ok') : 'unknown');
-      track.dataset.level = derivedLevel;
+      // An unknown window is not an empty one: it gets its own track, no fill.
+      track.className = known ? 'quota-track' : 'quota-track quota-track-unknown';
+      track.dataset.level = known ? (bar.level || (ratio >= 0.9 ? 'blocked' : ratio >= 0.75 ? 'warn' : 'ok')) : 'unknown';
+      track.setAttribute('role', 'meter');
+      track.setAttribute('aria-label', windowWords(bar) + ' quota used');
+      track.setAttribute('aria-valuemin', '0');
+      track.setAttribute('aria-valuemax', '100');
+      if (known) track.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+      else track.removeAttribute('aria-valuenow');
       const fill = document.createElement('div');
       fill.className = 'quota-fill';
       fill.style.setProperty('--ratio', String(ratio));
+      fill.hidden = !known;
       track.append(fill);
-      const text = document.createElement('span');
-      const remPct = typeof bar.remaining_ratio === 'number' ? Math.round(bar.remaining_ratio * 100) + '% left' : '';
-      text.textContent = (bar.text || remPct) + (bar.stale ? ' · stale' : '');
-      row.append(label, track, text);
+      row.append(line, track);
       bars.append(row);
-      {
-        const reset = document.createElement('small');
-        reset.className = 'quota-reset';
-        reset.hidden = !bar.resets_at;
-        reset.textContent = bar.resets_at ? countdownText(bar.resets_at) : '';
-        bars.append(reset);
-      }
     }
-    bars.hidden = compact || !(agent.bars || []).length;
+    bars.hidden = !(agent.bars || []).length;
     article.append(bars);
+    const stats = document.createElement('dl');
+    stats.className = 'quota-stats';
+    const stat = (term, valueText) => {
+      const wrap = document.createElement('div');
+      const dt = document.createElement('dt');
+      dt.textContent = term;
+      const dd = document.createElement('dd');
+      dd.textContent = valueText || '—';
+      wrap.append(dt, dd);
+      return wrap;
+    };
+    stats.append(
+      stat('Tokens', compactTok(agent.tokens).replace(' tok', '')),
+      stat('Spend', spendText(agent.cost_usd)),
+      stat('Seen', ageText(agent.age_s).replace(' ago', ''))
+    );
+    article.append(stats);
     const meta = document.createElement('p');
     meta.className = 'quota-meta';
     const scope = agent.scope || {};
     const scoped = [scope.pool && 'pool ' + scope.pool, scope.account && 'account ' + scope.account, scope.model && 'model ' + scope.model, scope.limit_id && 'limit ' + scope.limit_id, scope.plan_type && 'plan ' + scope.plan_type].filter(Boolean).join(' ');
-    const bits = [scoped, agent.model, agent.tokens !== null && agent.tokens !== undefined ? compactTok(agent.tokens) : '', money(agent.cost_usd), ageText(agent.age_s), agent.source].filter(Boolean);
+    const bits = [scoped, agent.model, agent.tokens !== null && agent.tokens !== undefined ? compactTok(agent.tokens) : '', money(agent.cost_usd), ageText(agent.age_s), agent.source, agent.detail].filter(Boolean);
     meta.textContent = bits.join(' · ');
     const diagnostics = document.createElement('details');
     diagnostics.className = 'quota-source-details';
@@ -1306,8 +1364,8 @@ fn quota_dashboard_script() -> &'static str {
   };
   const render = (payload) => {
     const focused = document.activeElement;
-    const measuredCards = [], missingCards = [], alerts = [], seen = new Set();
-    let measured = 0, missing = 0, stale = 0;
+    const cards = [], alerts = [], seen = new Set();
+    let measured = 0, quiet = 0;
     const serverAlerts = Array.isArray(payload.draining_alerts) ? payload.draining_alerts : [];
     for (const alert of serverAlerts) {
       const summary = alert.reason
@@ -1320,20 +1378,21 @@ fn quota_dashboard_script() -> &'static str {
           ].filter(Boolean).join(' · ');
       alerts.push((alert.agent || 'provider') + ': ' + summary);
     }
+    // Every agent family stays on screen side by side, in payload order.
+    // Native token counters are usage; a live window needs a real ratio or an
+    // authoritative fresh exhausted observation.
     for (const agent of payload.agents || []) {
-      // Native token counters are usage. A remaining limit needs an actual
-      // window ratio, or an authoritative fresh exhausted observation.
-      const window = (agent.bars || []).some((bar) => Number.isFinite(bar.ratio));
-      const available = !agent.stale && ['ok', 'low', 'exhausted'].includes(agent.state) && (window || agent.state === 'exhausted');
+      const available = isMeasured(agent);
       const key = agent.id;
       seen.add(key);
       let article = retainedCards.get(key);
-      const next = card(agent, !available);
+      const next = card(agent);
       if (!article) { article = next; retainedCards.set(key, article); }
       else patch(article, next);
+      cards.push(article);
       const drain = drainSummary(agent);
       if (available) {
-        measuredCards.push(article); measured++;
+        measured++;
         if (!serverAlerts.length) {
           const lowBar = (agent.bars || []).find((bar) => Number.isFinite(bar.ratio) && bar.ratio >= 0.75);
           if (agent.state === 'exhausted' || ['elevated', 'draining', 'critical', 'exhausted', 'warn', 'high'].includes(drain.state) || lowBar) {
@@ -1342,33 +1401,27 @@ fn quota_dashboard_script() -> &'static str {
           }
         }
       } else {
-        // Keep an explicitly opened source visible when its provider moves
-        // from measured to stale/unavailable; later manual closing is kept.
-        if (article.parentElement === host && article.querySelector('details[open]') && unmeasured) {
-          const group = unmeasured.closest('details'); if (group) group.open = true;
-        }
-        missingCards.push(article); missing++; if (agent.stale) stale++;
+        quiet++;
         if (!serverAlerts.length && ['draining', 'critical', 'exhausted', 'high'].includes(drain.state)) {
           alerts.push((agent.name || agent.id) + ': ' + drain.text);
         }
       }
     }
-    synchronize(host, measuredCards); synchronize(unmeasured, missingCards);
+    synchronize(host, cards);
     if (focused && focused !== document.activeElement && root.contains(focused)) focused.focus({ preventScroll: true });
     for (const key of retainedCards.keys()) if (!seen.has(key)) retainedCards.delete(key);
     const banner = document.getElementById('quota-drain-banner');
     if (banner) {
       const hasAlerts = alerts.length > 0;
       banner.hidden = !hasAlerts;
-      if (hasAlerts) text(banner, 'Quota / drain attention — ' + alerts.join('  |  '));
+      if (hasAlerts) text(banner, 'Running low — ' + alerts.join('  |  '));
     }
     const empty = document.getElementById('quota-empty');
-    if (empty) empty.hidden = measured !== 0;
-    host.hidden = measured === 0;
-    const summary = document.getElementById('quota-unavailable-summary');
-    text(summary, missing + ' source(s) without fresh quota windows' + (stale ? ' · ' + stale + ' stale' : ''));
-    const stamp = payload.generated_at ? 'Updated ' + payload.generated_at : 'local monitors';
-    text(status, [measured + ' measured window source(s)', stamp, refreshText(payload.refresh)].filter(Boolean).join(' · '));
+    if (empty) empty.hidden = cards.length !== 0;
+    host.hidden = cards.length === 0;
+    const stamp = payload.generated_at ? 'updated ' + new Date(payload.generated_at).toLocaleTimeString() : '';
+    const counts = measured + ' live' + (quiet ? ' · ' + quiet + ' without a live reading' : '');
+    text(status, [counts, stamp, refreshText(payload.refresh)].filter(Boolean).join(' · '));
   };
   const routingStrip = document.getElementById('quota-routing-strip');
   const routingBody = document.getElementById('quota-routing-body');
@@ -1390,6 +1443,7 @@ fn quota_dashboard_script() -> &'static str {
         top.reason || ''
       ].filter(Boolean).join(' · ') : '';
       text(routingBody, 'Recommended: ' + data.recommended_agent + (meta ? ' (' + meta + ')' : '') + (chain ? '  |  Fallback: ' + chain : ''));
+      routingBody.setAttribute('title', routingBody.textContent);
       routingStrip.hidden = false;
     } catch (_) {
       routingStrip.hidden = true;
@@ -1415,13 +1469,13 @@ fn quota_dashboard_script() -> &'static str {
       render(payload);
       loadRouting();
     } catch (error) {
-      status.textContent = 'Live quota unavailable: ' + error.message;
+      status.textContent = 'Could not load quota: ' + error.message;
     }
   };
   const refresh = document.getElementById('quota-refresh');
   if (refresh) refresh.addEventListener('click', async () => {
     // Explicit operator request: the only UI path that may reach a provider.
-    status.textContent = 'Asking provider quota sources…';
+    status.textContent = 'Asking providers for fresh quota…';
     try {
       const response = await fetch('/api/usage/quota?refresh=network', { credentials: 'same-origin', cache: 'no-store' });
       const payload = await response.json();
@@ -1819,9 +1873,9 @@ fn usage_dashboard_script() -> &'static str {
     }
     set('usage-schema', report.schema || 'unknown schema');
     set('usage-generated', retained ? 'Measurements as of ' + report.generated_at + ' · checked ' + incoming.generated_at : report.generated_at ? 'Generated ' + report.generated_at : '');
-    const bits = [retained ? 'Previous available measurements · ' + runs.length + ' matching run(s)' : runs.length ? 'Live read-only projection · ' + runs.length + ' matching run(s)' : 'Live read-only projection · empty window'];
+    const bits = [retained ? 'Showing the last good numbers · ' + runs.length + ' run(s)' : runs.length ? runs.length + ' run(s) in this window' : 'No runs in this window yet'];
     const recovery = incoming.recovery || {}, localSources = incoming.local_sources || [];
-    if (retained) bits.push('recorded and local rows retained together while the local projection updates');
+    if (retained) bits.push('refreshing local numbers');
     if (localSources.some((source) => source.refreshing)) bits.push('local provider measurements updating');
     if (localSources.some((source) => source.stale)) bits.push('previous local measurements retained');
     if (recovery.pending_runs) bits.push(recovery.pending_runs + ' transcript(s) updating');
@@ -2450,7 +2504,7 @@ fn usage_dashboard_script() -> &'static str {
     } catch (error) {
       if (version !== requestVersion) return;
       text(status, 'Usage telemetry unavailable: ' + error.message + (hasMeasurements ? ' · showing previous measurements' : ''));
-      if (!hasMeasurements) { empty.hidden = false; empty.textContent = 'The usage projection could not be read. Retry with Apply.'; }
+      if (!hasMeasurements) { empty.hidden = false; empty.textContent = 'Usage could not be loaded. Press Apply to try again.'; }
     } finally {
       clearTimeout(timeout);
       if (version === requestVersion) { activeRequest = null; activeExplicit = false; }
@@ -2809,22 +2863,22 @@ fn console_dashboard(dashboard: DashboardData) -> impl IntoView {
         (
             "Live runs",
             count(&dashboard.control_status, runs_live),
-            "Active runs in the current projection",
+            "Agents working right now",
         ),
         (
             "Live workspaces",
             count(&dashboard.workspace_status, live_workspace_count),
-            "Frame sessions running at the last reading",
+            "Workspaces open right now",
         ),
         (
             "Retained projects",
             count(&dashboard.workspace_status, projects_count),
-            "Projects in the retained workspace catalog",
+            "Projects you have opened before",
         ),
         (
             "Recent run records",
             count(&dashboard.control_status, recent_count),
-            "Records in the bounded recent-run projection, not a lifetime total",
+            "Latest runs, newest first",
         ),
     ];
     let routes = [
@@ -2833,7 +2887,7 @@ fn console_dashboard(dashboard: DashboardData) -> impl IntoView {
         (
             "/usage",
             "Costs & usage",
-            "Known readings · missing usage stays unknown",
+            "Tokens, estimated spend and live quota",
         ),
         ("/skills", "Skills", "Browse and edit your tools"),
         ("/artifacts", "Artifacts", "Plans, briefs and checkpoints"),
@@ -3127,7 +3181,7 @@ fn session_cards(sessions: Vec<DashboardSession>) -> impl IntoView {
                     </div>
                     <div class="session-run-links" aria-label="Canonical run transcripts">
                         {if session.runs.is_empty() {
-                            view! { <span class="control-empty">"No canonical run transcript is linked to this session."</span> }.into_any()
+                            view! { <span class="control-empty">"No run transcript is linked to this session yet."</span> }.into_any()
                         } else {
                             session.runs.into_iter().map(|run| {
                                 let href = format!("/run/{}", run.run_id);
@@ -3242,7 +3296,7 @@ pub fn TranscriptsPage() -> impl IntoView {
         <Meta name="description" content="Every human transcript on this host, searchable in the browser." />
         <ServerFrame active=ServerSection::Transcripts status="transcripts".to_string()>
             <div class="server-console-shell route-page-shell">
-                {route_header("Runtime", "Transcripts", "Every canonical transcript.human.log on this host. Search streams each log from the start; pages of 50 keep the whole corpus reachable.")}
+                {route_header("Runtime", "Transcripts", "Every agent transcript on this machine. Search reads each log from the start, 50 per page.")}
                 <section class="control-panel control-panel-wide transcript-list" aria-label="Transcript search">
                     <form id="transcript-search-form" class="server-console-links">
                         <input id="transcript-search-query" name="q" type="search" maxlength="512" placeholder="Search transcripts" />
@@ -3350,7 +3404,7 @@ fn workspaces_dashboard(dashboard: DashboardData) -> impl IntoView {
                     })}
                     {(count == 0 && !not_initialized && !unavailable).then(|| view! {
                         <p class="control-empty">
-                            "The canonical catalog is healthy and contains no workspaces."
+                            "No workspaces yet — create one from the CLI or the app."
                         </p>
                     })}
                     <details class="workspace-history">
@@ -3381,14 +3435,14 @@ fn sessions_dashboard(dashboard: DashboardData) -> impl IntoView {
     view! {
         <ServerFrame active=ServerSection::Sessions status=format!("{count} sessions")>
             <div class="server-console-shell route-page-shell">
-                {route_header("Workspace", "Sessions", "Logical workspace sessions and their real runtime attachments from canonical session records.")}
+                {route_header("Workspace", "Sessions", "Workspace sessions and where each one is running.")}
                 <section class="control-panel control-panel-wide" aria-label="Canonical sessions" data-source-status=source_status>
                     <div class="control-panel-head"><h2>"Session attachments"</h2><span>{count}</span></div>
                     <p class="control-empty control-error" hidden={!unavailable}>
                         {format!("Session data is unavailable: {error}")}
                     </p>
                     <p class="control-empty" hidden={count != 0 || unavailable}>
-                        "No canonical workspace sessions are recorded."
+                        "No workspace sessions yet."
                     </p>
                     <div class="workspace-card-list">{session_cards(sessions)}</div>
                 </section>
@@ -3401,10 +3455,10 @@ fn sessions_dashboard(dashboard: DashboardData) -> impl IntoView {
 pub fn AgentManagerPage() -> impl IntoView {
     view! {
         <Title text="agent manager - vc-server" />
-        <Meta name="description" content="Supported agent providers, models, and canonical launchers." />
+        <Meta name="description" content="Supported agent providers, models and how to launch them." />
         <ServerFrame active=ServerSection::Agents status="catalog".to_string()>
             <div class="server-console-shell route-page-shell">
-                {route_header("Catalog", "Agent Manager", "Supported providers, models, and canonical launch paths. Live work and history stay in Sessions and Live runs.")}
+                {route_header("Catalog", "Agent Manager", "Supported providers, models and how to launch them. Live and past work is under Runs.")}
                 <section class="control-panel control-panel-wide" aria-label="Supported agent launchers">
                     <div class="control-panel-head"><h2>"Supported launchers"</h2><span>"catalog"</span></div>
                     <ul class="operator-guide-list">
@@ -3413,7 +3467,7 @@ pub fn AgentManagerPage() -> impl IntoView {
                         <li><strong>"Gemini"</strong><span>"Use the supported Vibecrafted worker launcher when the configured provider is available."</span></li>
                         <li><strong>"AICX / Loctree"</strong><span>"Foundation tools: AICX retrieves intent; Loctree produces structural evidence. They are not agent-run records."</span></li>
                     </ul>
-                    <p class="control-plane-meta">"Configuration and provider availability are read from the selected runtime at launch. This catalog does not fabricate a launch button or live state."</p>
+                    <p class="control-plane-meta">"Availability is checked when an agent launches."</p>
                 </section>
                 <p class="server-console-links"><a class="server-console-link server-console-link-primary" href="/runs">"Open live runs"</a><a class="server-console-link" href="/sessions">"Open sessions"</a><a class="server-console-link" href="/aicx">"Search intent (AICX)"</a></p>
             </div>
@@ -3630,19 +3684,22 @@ fn runs_dashboard(dashboard: DashboardData) -> impl IntoView {
 
     view! {
         <ServerFrame active=ServerSection::Runs status=format!("{current_count} current")>
-            <div class="server-console-shell route-page-shell">
+            <div class="server-console-shell route-page-shell runs-page">
                 {route_header(
                     "Work",
                     "Runs",
-                    "Finalized runs sit in Success, Needs Attention, and Failures. Current and Queued have not settled. Open the plan when one was recorded, open transcript.human.log when that log is on disk, or dock the row.",
+                    "Finished runs are grouped by outcome. Current and Queued are still going. Pick a row to read its transcript, report or plan.",
                 )}
-                <p class="control-plane-meta"><span>{control_plane}</span><span>{generated_at}</span><span>{control_status}</span></p>
                 {not_initialized.then(|| view! {
-                    <p class="control-empty">"The server is healthy, but the control plane is not initialized yet."</p>
+                    <p class="control-empty">"No runs yet — start a task from Workspace or the CLI."</p>
                 })}
                 {unavailable.then(|| view! {
-                    <p class="control-empty control-error">{format!("Control-plane data is unavailable: {control_error}")}</p>
+                    <p class="control-empty control-error">"Runs could not be loaded right now. Details are below."</p>
                 })}
+                <details class="control-plane-details">
+                    <summary>"Technical details"</summary>
+                    <p class="control-plane-meta"><span>{control_plane}</span><span>{generated_at}</span><span>{control_status}</span><span>{control_error}</span></p>
+                </details>
                 <div class="overview-desk-body">
                     <div class="overview-desk-main">
                         {run_bucket("Success", "success", success)}
@@ -3711,7 +3768,7 @@ fn lifecycle_dashboard(dashboard: DashboardData) -> impl IntoView {
 pub fn ActivityPage() -> impl IntoView {
     view! {
         <Title text="activity - vc-server" />
-        <Meta name="description" content="Warnings and current control-plane event tail." />
+        <Meta name="description" content="Warnings and the latest events on this machine." />
         {control_dashboard(|dashboard| activity_dashboard(dashboard).into_any())}
     }
 }
@@ -3953,13 +4010,13 @@ pub fn GuidePage() -> impl IntoView {
         <Meta name="description" content="Operator paths for Vibecrafted server." />
         <ServerFrame active=ServerSection::Guide status="operator guide".to_string()>
             <div class="server-console-shell route-page-shell">
-                {route_header("Guide", "From workspace to delivery", "The server is a projection of canonical state. It does not create a second scheduler or claim actions that have no server transition.")}
+                {route_header("Guide", "From workspace to delivery", "How a task moves from a workspace to a delivered result.")}
                 <section class="control-panel control-panel-wide" aria-label="Operator path">
-                    <div class="control-panel-head"><h2>"Product path"</h2><span>"canonical"</span></div>
+                    <div class="control-panel-head"><h2>"Product path"</h2><span>"five steps"</span></div>
                     <ol class="operator-guide-list">
                         <li><strong>"Workspace"</strong><span>"Create or select durable identity with the Vibecrafted workspace command, then verify it under Workspaces."</span></li>
                         <li><strong>"Sessions"</strong><span>"Inspect the logical session and its real runtime attachment."</span></li>
-                        <li><strong>"Agent Manager"</strong><span>"Open live and historical runs from the control-plane projection."</span></li>
+                        <li><strong>"Agent Manager"</strong><span>"Open live and past runs."</span></li>
                         <li><strong>"Plans"</strong><span>"Review exactly one active Scaffold document in the studio shell."</span></li>
                         <li><strong>"Dispatch"</strong><span>"Open a `.dispatch.toml` artifact in Plans and use Dispatch. The server runs `vibecrafted dispatch` on that file."</span></li>
                     </ol>
@@ -5870,7 +5927,7 @@ pub fn SettingsPage() -> impl IntoView {
                     </section>
                     <section class="control-panel control-panel-wide" aria-label="Artifacts location">
                         <div class="control-panel-head"><h2 id="settings-artifacts">"Artifacts location"</h2></div>
-                        <p class="control-plane-meta">"Canonical artifacts root."</p>
+                        <p class="control-plane-meta">"Where plans, reports and artifacts are stored."</p>
                         <p><code id="artifacts-location">{artifacts_root}</code></p>
                     </section>
                     <section class="control-panel control-panel-wide" aria-label="Git">
@@ -5902,7 +5959,7 @@ pub(crate) fn diagnostics_room() -> impl IntoView {
             <section class="control-panel control-panel-wide" id="diagnostics-logs" aria-label="Logs">
                 <div class="control-panel-head"><h2>"Logs"</h2><span>"transcripts"</span></div>
                 <p class="route-page-description">
-                    "Human logs stay on the transcript surface. The mobile nav already calls that door Logs. This room does not copy them into a second list."
+                    "Readable logs from every agent run."
                 </p>
                 <p class="server-console-links">
                     <a class="server-console-link server-console-link-primary" href="/transcripts">"Open logs"</a>
@@ -5912,7 +5969,7 @@ pub(crate) fn diagnostics_room() -> impl IntoView {
             <section class="control-panel control-panel-wide" id="diagnostics-events" aria-label="Events">
                 <div class="control-panel-head"><h2>"Events"</h2><span>"tail"</span></div>
                 <p class="route-page-description">
-                    "Control-plane events stay on the activity tail and the cursorable events feed."
+                    "Everything that happened on this machine, newest first."
                 </p>
                 <p class="server-console-links">
                     <a class="server-console-link server-console-link-primary" href="/activity">"Open events"</a>
@@ -6783,7 +6840,9 @@ pub(crate) mod tests {
         assert!(runs.contains(">Failures<"));
         assert!(runs.contains(">Current<"));
         assert!(runs.contains(">Queued<"));
-        assert!(runs.contains("transcript.human.log"));
+        assert!(runs.contains("transcript, report or plan"));
+        assert!(!runs.contains("Current and Queued have not settled"));
+        assert!(!runs.contains("control plane is not initialized"));
         assert!(!runs.contains("Current agents"));
         assert!(!runs.contains("<h2>Stalled</h2>"));
         assert!(lifecycle.contains("Action plan"));
@@ -6954,12 +7013,14 @@ pub(crate) mod tests {
         assert!(usage.contains("/api/usage/quota"));
         assert!(usage.contains("Live quota"));
         assert!(usage.contains("api-equiv"));
-        assert!(usage.contains("vibecrafted.usage-report.v1"));
-        assert!(usage.contains("No canonical runtime runs match this window and filter."));
+        assert!(usage.contains("id=\"usage-schema\""));
+        assert!(!usage.contains("vibecrafted.usage-report.v1"));
+        assert!(usage.contains("No runs in this window yet"));
         assert!(usage.contains("token totals not recorded"));
         assert!(usage.contains("return 'missing'"));
         assert!(!usage.contains("tokens_total_known || 0"));
-        assert!(usage.contains("This projection is not a bill."));
+        assert!(usage.contains("Spend is an estimate from list prices"));
+        assert!(!usage.contains("This projection is not a bill."));
         assert!(usage.contains("id=\"usage-chart-cost\""));
         assert!(usage.contains("recorded_at"));
         assert!(!usage.contains("innerHTML"));

@@ -232,7 +232,9 @@ const splitScripts = (doc) => {
   const bodies = [];
   let markup = "",
     last = 0;
-  for (const m of doc.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/gi)) {
+  for (const m of doc.matchAll(
+    /<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/gi,
+  )) {
     bodies.push(m[1]);
     markup += doc.slice(last, m.index);
     last = m.index + m[0].length;
@@ -550,7 +552,7 @@ try {
   check(
     "temporary_partial_keeps_coherent_snapshot",
     await evaluate(
-      "document.getElementById('usage-run-count').textContent==='17223'&&document.querySelector('[data-usage-dashboard]').dataset.measurements==='previous'&&!document.querySelector('[data-run-id=\"new-vc-twin\"]')&&document.getElementById('usage-status').textContent.includes('Previous available')&&document.getElementById('usage-generated').textContent.includes('as of')",
+      "document.getElementById('usage-run-count').textContent==='17223'&&document.querySelector('[data-usage-dashboard]').dataset.measurements==='previous'&&!document.querySelector('[data-run-id=\"new-vc-twin\"]')&&document.getElementById('usage-status').textContent.includes('last good numbers')&&document.getElementById('usage-generated').textContent.includes('as of')",
     ),
   );
   state.phase = "reconciled";
@@ -583,7 +585,7 @@ try {
   check(
     "changed_filter_does_not_reuse_other_scope",
     await evaluate(
-      "Number(document.getElementById('usage-run-count').textContent)<2001&&!document.getElementById('usage-status').textContent.includes('Previous available')",
+      "Number(document.getElementById('usage-run-count').textContent)<2001&&!document.getElementById('usage-status').textContent.includes('last good numbers')",
     ),
   );
   state.phase = "full";
@@ -643,20 +645,16 @@ try {
   );
   await quotaTick();
   check(
-    "quota_move_retains_disclosure_focus_and_semantics",
+    "quota_stale_card_stays_in_the_one_grid_with_disclosure_focus_and_semantics",
     await evaluate(
-      "refs.source.isConnected&&document.getElementById('quota-unmeasured').contains(refs.source)&&refs.source.open&&document.activeElement===refs.summary&&refs.source.closest('article').querySelector('.quota-headline').hidden&&document.getElementById('quota-unmeasured').closest('details').open",
+      "refs.source.isConnected&&document.getElementById('quota-agents').contains(refs.source)&&!document.getElementById('quota-unmeasured')&&refs.source.open&&document.activeElement===refs.summary&&refs.source.closest('article').querySelector('.quota-headline').hidden&&refs.source.closest('article').dataset.state==='stale'&&refs.source.closest('article').querySelector('.quota-pill').textContent==='Out of date'",
     ),
   );
-  await evaluate(
-    "document.getElementById('quota-unmeasured').closest('details').open=false",
-  );
+  await evaluate("refs.source.open=false");
   await quotaTick();
   check(
     "manual_disclosure_close_survives_poll",
-    await evaluate(
-      "!document.getElementById('quota-unmeasured').closest('details').open",
-    ),
+    await evaluate("refs.source.isConnected&&!refs.source.open"),
   );
   state.pending = false;
   await tick();

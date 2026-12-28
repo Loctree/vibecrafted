@@ -12,11 +12,8 @@
 //! 2. `format_preview` turns the plan into human-readable text the wizard
 //!    shows before any disk write.
 //! 3. `execute_plan` is the only function that touches disk: it requires
-//!    `confirmed = true`, copies each target file to a timestamped
-//!    `<file>.<unix_seconds>.bak`, then writes the rewritten content. If
-//!    the timestamped backup already exists it falls back to a
-//!    `<file>.<unix_seconds>-<n>.bak` form so two runs in the same second
-//!    never collide.
+//!    `confirmed = true`, replaces each target's single `<file>.bak` slot
+//!    with its current bytes, then writes the rewritten content.
 //!
 //! JSON rules: only the `mcpServers` (or `servers`) entries we actually
 //! discovered are replaced. All other top-level keys are preserved exactly.
@@ -29,7 +26,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
@@ -316,7 +312,7 @@ pub fn format_preview(plan: &DangerPlan) -> String {
             out.push_str(&format!("      - {change}\n"));
         }
         out.push_str(&format!(
-            "      backup target: {}.<unix_seconds>.bak\n",
+            "      backup target: {}.bak\n",
             action.source.path.display()
         ));
     }
@@ -335,7 +331,7 @@ pub fn format_preview(plan: &DangerPlan) -> String {
     }
 
     out.push_str("\nNotes:\n");
-    out.push_str("  - Every modified file gets a timestamped .bak next to it before mutation.\n");
+    out.push_str("  - Every modified file replaces its single .bak before mutation.\n");
     out.push_str("  - TOML rewrites lose comments and key order; .bak preserves the original.\n");
     out.push_str("  - Files with parse errors are NEVER modified.\n");
     out.push_str("  - Unrelated config keys/tables are preserved.\n");
@@ -368,7 +364,7 @@ pub fn execute_plan(plan: &DangerPlan, confirmed: bool) -> Result<Vec<DangerExec
     for action in &plan.actions {
         match (&action.status, action.new_contents.as_deref()) {
             (DangerStatus::Planned, Some(new_contents)) => {
-                let res = write_with_timestamped_backup(&action.source.path, new_contents);
+                let res = write_with_backup(&action.source.path, new_contents);
                 match res {
                     Ok(backup) => outcomes.push(DangerExecutionOutcome {
                         path: action.source.path.clone(),
@@ -424,50 +420,56 @@ fn shell_quote(p: &Path) -> String {
     }
 }
 
-fn write_with_timestamped_backup(path: &Path, contents: &str) -> Result<PathBuf> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let mut backup = backup_path(path, secs, None);
-    let mut counter = 1u32;
-    while backup.exists() {
-        backup = backup_path(path, secs, Some(counter));
-        counter += 1;
-        if counter > 1000 {
-            return Err(anyhow!(
-                "could not find unique backup path for {}",
-                path.display()
-            ));
-        }
-    }
-
+fn write_with_backup(path: &Path, contents: &str) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut backup_name = path
+        .file_name()
+        .context("client configuration path has no file name")?
+        .to_os_string();
+    backup_name.push(".bak");
+    let backup = parent.join(backup_name);
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
     if path.exists() {
-        safe_copy_file(path, &backup)
+        let staged = tempfile::NamedTempFile::new_in(parent)?;
+        safe_copy_file(path, staged.path())
             .with_context(|| format!("failed to create backup {}", backup.display()))?;
+        staged.as_file().sync_all()?;
+        staged
+            .persist(&backup)
+            .with_context(|| format!("failed to publish backup {}", backup.display()))?;
     }
     fs::write(path, contents).with_context(|| format!("failed to write {}", path.display()))?;
+    if let Err(error) = remove_legacy_backups(path, parent) {
+        tracing::warn!(%error, "could not remove an obsolete client configuration backup");
+    }
     Ok(backup)
 }
 
-fn backup_path(path: &Path, secs: u64, suffix: Option<u32>) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "danger".to_string());
-    match suffix {
-        Some(n) => name.push_str(&format!(".{secs}-{n}.bak")),
-        None => name.push_str(&format!(".{secs}.bak")),
+fn remove_legacy_backups(path: &Path, parent: &Path) -> std::io::Result<()> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let prefix = format!("{name}.");
+    let directory = parent.canonicalize()?;
+    for entry in directory.read_dir()? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(stamp) = file_name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(".bak"))
+        else {
+            continue;
+        };
+        let (seconds, counter) = stamp.split_once('-').unwrap_or((stamp, "0"));
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if digits(seconds) && digits(counter) && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
     }
-    let mut p = path.to_path_buf();
-    p.set_file_name(name);
-    p
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -699,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn json_rewrite_creates_timestamped_backup_and_keeps_other_keys() {
+    fn json_rewrite_creates_backup_and_keeps_other_keys() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("claude.json");
         write_text(
@@ -755,6 +757,30 @@ mod tests {
             mem.get("command").and_then(|v| v.as_str()),
             Some("rmcp-mux-proxy")
         );
+    }
+
+    #[test]
+    fn rewrites_rotate_one_backup_and_remove_only_matching_legacy_files() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("client.json");
+        let retired = dir.path().join("client.json.123.bak");
+        let collision = dir.path().join("client.json.123-2.bak");
+        let unrelated = dir.path().join("other.json.123.bak");
+        let manual = dir.path().join("client.json.manual.bak");
+        let legacy_directory = dir.path().join("client.json.456.bak");
+        fs::create_dir(&legacy_directory).expect("fixture directory");
+        for file in [&path, &retired, &collision, &unrelated, &manual] {
+            write_text(file, "original");
+        }
+
+        let first = write_with_backup(&path, "first").expect("first rewrite");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "original");
+        let second = write_with_backup(&path, "second").expect("second rewrite");
+        assert_eq!(first, second);
+        assert_eq!(fs::read_to_string(&second).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        assert!(!retired.exists() && !collision.exists());
+        assert!(unrelated.is_file() && manual.is_file() && legacy_directory.is_dir());
     }
 
     #[test]

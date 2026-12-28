@@ -1511,4 +1511,5 @@ def test_launch_tools_document_agy_models_and_follow_commands(tool_name: str) ->
     assert "vc-await" in description
     assert "agy models" in description
     assert "flash_lite" in description
+    assert "gemini-helium-*" in description
     assert "gemini-4-hydrogen-*" in description

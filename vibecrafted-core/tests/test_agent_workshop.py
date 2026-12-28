@@ -2174,7 +2174,7 @@ def test_public_reason_strips_policy_jargon() -> None:
     )
     assert (
         workshop.public_reason(
-            "workspace does not exist: /workspace/some/long/project/path/x"
+            "workspace does not exist: /Volumes/work/some/long/project/path/x"
         )
         == "That project folder does not exist"
     )

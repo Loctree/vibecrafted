@@ -115,8 +115,10 @@ def test_npm_launcher_forwards_argv_and_exit_or_reports_missing_runtime(
         check=False,
     )
     assert missing.returncode == 127
-    assert "Vibecrafted was not found on PATH" in missing.stderr
-    assert "https://vibecrafted.io" in missing.stderr
+    assert missing.stderr == (
+        "vibecrafted-npm: Vibecrafted was not found on PATH. "
+        "Install it from https://vibecrafted.io and open a new terminal.\n"
+    )
 
     launcher = tmp_path / "vibecrafted"
     launcher.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n")

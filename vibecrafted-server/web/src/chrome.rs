@@ -928,6 +928,29 @@ mod tests {
         assert!(css.contains("outline: 2px solid var(--focus-ring);"));
     }
 
+    /// One screen on desktop: the document never scrolls, every route gets
+    /// exactly one bounded pane under the tab row, primary routes split into
+    /// inner panes, and a hidden inspector is gone rather than an empty pane.
+    #[test]
+    fn desktop_console_is_one_screen_with_bounded_panes() {
+        let css = console_css();
+        let at = css
+            .find("@media (min-width: 721px) {\n  html,\n  body {\n    height: 100%;\n    overflow: hidden;")
+            .expect("one-screen desktop block locks the document");
+        let block = &css[at..];
+        assert!(
+            block.contains(".server-route-main {\n    grid-column: 1;\n    grid-row: 3;\n    display: flex;\n    flex-direction: column;\n    overflow: hidden;"),
+            "main never scrolls on desktop"
+        );
+        assert!(
+            block.contains(".server-route-main > * {\n    flex: 1 1 auto;\n    min-height: 0;\n    overflow-y: auto;"),
+            "every route keeps one bounded fallback pane"
+        );
+        assert!(block.contains("flex-wrap: wrap;\n    overflow: hidden;"));
+        assert!(block.contains(".usage-pane {"));
+        assert!(css.contains(".overview-inspector[hidden] {\n  display: none;\n}"));
+    }
+
     /// The deck honours reduced motion and thickens its stroke at increased
     /// contrast. The console shipped neither before this pass.
     #[test]

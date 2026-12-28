@@ -30,7 +30,7 @@ workspace: repo  |  active 0  stalled 0  |  scope: live  |  Mission Control
 │✗ tailscale host-a  dispatch target of…││no failures in window                ││nothing to press                      │
 │! tailscale host-b  peer offline (100.…││                                     ││                                      │
 │? tailscale status  tailscaled is not …││                                     ││                                      │
-│✓ tailscale host-b  online (100.64.0.1…││                                     ││                                      │
+│✓ tailscale spare   online (100.64.0.1…││                                     ││                                      │
 │                                       ││                                     ││                                      │
 └───────────────────────────────────────┘└─────────────────────────────────────┘└──────────────────────────────────────┘
 ┌ Mission Control receipt ─────────────────────────────────────────────────────────────────────────────────────────────┐

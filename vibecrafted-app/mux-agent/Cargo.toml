@@ -57,8 +57,6 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"], option
 tray-icon = { version = "0.21.2", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 libc = "0.2.186"
-
-[dev-dependencies]
 tempfile = "3"
 
 [package.metadata.docs.rs]
