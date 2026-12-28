@@ -443,6 +443,95 @@ def test_locale_renders_review_ledger_and_queue_without_translating_evidence(
     assert checked.returncode == 0, checked.stderr
 
 
+def test_review_page_uses_neutral_host_keys_end_to_end(work: Path) -> None:
+    """Producer rows, viewer logic and re-import agree on the neutral keys."""
+
+    def item(number: int, primary: str, secondary: str | None) -> dict:
+        effective = {"host-a": primary}
+        if secondary:
+            effective["host-b"] = secondary
+        return {
+            "id": f"s01-00{number}",
+            "date": "2026-11-03",
+            "source": "source.txt",
+            "quote": "boil the pasta",
+            "topic": "Synthetic source",
+            "kind": "decision",
+            "strength": 5,
+            "subject": "inne",
+            "disposition": primary,
+            "verdicts": {h: {"disposition": d} for h, d in effective.items()},
+            "effective_by_host": effective,
+            "overrides": [],
+        }
+
+    (work / "LEDGER.json").write_text(
+        json.dumps(
+            {
+                "intents": [
+                    item(1, "absent", "absent"),
+                    item(2, "absent", "landed"),
+                    item(3, "partial", None),
+                ],
+                "hosts": ["host-a", "host-b"],
+                "primary": "host-a",
+                "project": "synthetic/project",
+                "updated": "2026-11-03",
+            }
+        )
+    )
+    result = cli(work, "render", "--html")
+    assert result.returncode == 0, result.stderr
+    blocks = _script_blocks((work / "intents.html").read_text())
+    data = next(body for attrs, body in blocks if attrs.get("id") == "data")
+    script = next(body for attrs, body in blocks if not attrs)
+    rows = json.loads(data)
+    assert [(r["primary_host"], r["secondary_host"]) for r in rows] == [
+        ("absent", "absent"),
+        ("absent", "landed"),
+        ("partial", None),
+    ]
+
+    # Run the page's own functions on the page's own rows.
+    functions = "\n".join(
+        line
+        for line in script.splitlines()
+        if line.startswith(
+            ("function effective(", "function agree(", "function exportLines(")
+        )
+    )
+    record = re.search(r"const rec=(\{.*\});", script)
+    assert record
+    probe = (
+        f"const DATA={data};let decisions={{}};\n{functions}\n"
+        "const d=DATA[1],verdict='wrong',disp='landed',note='n';\n"
+        "const shown=DATA.map(r=>[agree(r),effective(r)]);\n"
+        f"decisions[d.id]={record[1]};\n"
+        "console.log(JSON.stringify({shown,record:decisions[d.id],lines:exportLines()}));"
+    )
+    node = shutil.which("node")
+    assert node, "Node is required to validate the generated shared review script"
+    ran = subprocess.run(
+        [node, "-"], input=probe, capture_output=True, text=True, check=False
+    )
+    assert ran.returncode == 0, ran.stderr
+    output = json.loads(ran.stdout)
+    assert output["shown"] == [
+        ["same", "absent"],
+        ["diff", "absent"],
+        ["no_second_host", "partial"],
+    ]
+    assert json.loads(output["lines"][0])["from"] == "absent"
+
+    # A raw record, as the page stores it, keeps its origin on import.
+    imported = work / "decisions.json"
+    imported.write_text(json.dumps({"s01-002": output["record"]}))
+    result = cli(work, "decide", "--import-file", str(imported))
+    assert result.returncode == 0, result.stderr
+    row = json.loads((work / "overrides.jsonl").read_text().splitlines()[-1])
+    assert (row["from"], row["to"]) == ("absent", "landed")
+
+
 def test_locale_resources_resolve_from_packaged_skill_layout(
     work: Path, tmp_path: Path
 ) -> None:
@@ -1819,3 +1908,185 @@ def test_verify_quotes_disambiguates_same_basename_file_sources(
     assert {
         row["id"] for row in json.loads((w_noshard / "intents.json").read_text())
     } == {"exp_a", "exp_b", "rel_b"}
+
+
+def test_render_context_preserves_shard_local_source_identity(
+    tmp_path: Path,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    file_a = dir_a / "BACKLOG.md"
+    file_b = dir_b / "BACKLOG.md"
+    file_a.write_text("Alpha context body: enforce strict isolation.\n")
+    file_b.write_text("Beta context body: preserve quote provenance.\n")
+
+    w_sharded = tmp_path / "sharded_render"
+    assert (
+        cli(
+            w_sharded,
+            "sweep",
+            "--source",
+            f"file:{file_a}",
+            "--source",
+            f"file:{file_b}",
+            "--shard-size",
+            "10",
+        ).returncode
+        == 0
+    )
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "a1",
+                    "source": "BACKLOG.md",
+                    "quote": "enforce strict isolation.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    (ext / "s02.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "b1",
+                    "source": "BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                }
+            ]
+        )
+    )
+    assert (
+        cli(
+            w_sharded, "verify-quotes", "--extractions", str(ext), "--strict"
+        ).returncode
+        == 0
+    )
+    verdicts = tmp_path / "verdicts"
+    verdicts.mkdir()
+    (verdicts / "all.verdicts.json").write_text(
+        json.dumps(
+            [
+                {"id": "a1", "disposition": "present", "evidence": "alpha"},
+                {"id": "b1", "disposition": "present", "evidence": "beta"},
+            ]
+        )
+    )
+    assert (
+        cli(
+            w_sharded,
+            "merge",
+            "--verdicts",
+            f"host-a={verdicts}",
+            "--primary",
+            "host-a",
+        ).returncode
+        == 0
+    )
+    render_res = cli(w_sharded, "render", "--html")
+    assert render_res.returncode == 0, render_res.stderr + render_res.stdout
+    html = (w_sharded / "intents.html").read_text()
+    m = re.search(
+        r'<script id="data" type="application/json">(.*?)</script>', html, re.DOTALL
+    )
+    assert m is not None, "embedded DATA payload missing from intents.html"
+    rendered = {row["id"]: row for row in json.loads(m.group(1))}
+    assert "Alpha context body" in rendered["a1"]["ctx"]
+    assert "Beta context body" not in rendered["a1"]["ctx"]
+    assert "Beta context body" in rendered["b1"]["ctx"]
+    assert "Alpha context body" not in rendered["b1"]["ctx"]
+
+    # Direct context_for() calls must also respect _shard and refuse ambiguous bare names.
+    spec = importlib.util.spec_from_file_location("intents_ctx_shard_test", CLI)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    shard_roots = [w_sharded / "shards/s01", w_sharded / "shards/s02"]
+    b1 = {
+        "source": "BACKLOG.md",
+        "quote": "preserve quote provenance.",
+        "_shard": "s02",
+    }
+    assert "Beta context body" in module.context_for(b1, shard_roots)
+    assert "Alpha context body" not in module.context_for(b1, shard_roots)
+    ambiguous = {"source": "BACKLOG.md", "quote": "preserve quote provenance."}
+    assert module.context_for(ambiguous, shard_roots) == ""
+
+    # Non-sharded file: sweeps resolve explicit relative/absolute paths via sweep.json.
+    w_noshard = tmp_path / "noshard_render"
+    assert (
+        cli(
+            w_noshard,
+            "sweep",
+            "--source",
+            f"file:{file_a}",
+            "--source",
+            f"file:{file_b}",
+            "--shard-size",
+            "0",
+        ).returncode
+        == 0
+    )
+    ext_ns = tmp_path / "ext_ns"
+    ext_ns.mkdir()
+    (ext_ns / "s01.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "na1",
+                    "source": str(file_a),
+                    "quote": "enforce strict isolation.",
+                    "kind": "constraint",
+                },
+                {
+                    "id": "nb1",
+                    "source": "b/BACKLOG.md",
+                    "quote": "preserve quote provenance.",
+                    "kind": "constraint",
+                },
+            ]
+        )
+    )
+    assert (
+        cli(
+            w_noshard, "verify-quotes", "--extractions", str(ext_ns), "--strict"
+        ).returncode
+        == 0
+    )
+    verdicts_ns = tmp_path / "verdicts_ns"
+    verdicts_ns.mkdir()
+    (verdicts_ns / "all.verdicts.json").write_text(
+        json.dumps(
+            [
+                {"id": "na1", "disposition": "present", "evidence": "alpha"},
+                {"id": "nb1", "disposition": "present", "evidence": "beta"},
+            ]
+        )
+    )
+    assert (
+        cli(
+            w_noshard,
+            "merge",
+            "--verdicts",
+            f"host-a={verdicts_ns}",
+            "--primary",
+            "host-a",
+        ).returncode
+        == 0
+    )
+    render_ns = cli(w_noshard, "render", "--html")
+    assert render_ns.returncode == 0, render_ns.stderr + render_ns.stdout
+    m_ns = re.search(
+        r'<script id="data" type="application/json">(.*?)</script>',
+        (w_noshard / "intents.html").read_text(),
+        re.DOTALL,
+    )
+    assert m_ns is not None
+    rendered_ns = {row["id"]: row for row in json.loads(m_ns.group(1))}
+    assert "Alpha context body" in rendered_ns["na1"]["ctx"]
+    assert "Beta context body" in rendered_ns["nb1"]["ctx"]

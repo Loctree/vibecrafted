@@ -899,6 +899,29 @@ def cmd_append(a: argparse.Namespace) -> None:
 # ----------------------------------------------------------------------------
 
 
+def _sweep_file_roots(work: Path) -> list[Path]:
+    """Return existing `file:` source paths recorded in `sweep.json`."""
+    sweep_file = work / "sweep.json"
+    if not sweep_file.is_file():
+        return []
+    try:
+        sweep_data = read_json(sweep_file)
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(sweep_data, dict):
+        return []
+    out: list[Path] = []
+    for entry in sweep_data.get("sources", []):
+        if not isinstance(entry, dict):
+            continue
+        spec = str(entry.get("source", ""))
+        if spec.startswith("file:"):
+            p = Path(spec[5:]).expanduser()
+            if p.is_file() and p not in out:
+                out.append(p)
+    return out
+
+
 def cmd_verify_quotes(a: argparse.Namespace) -> None:
     work: Path = a.workdir
     roots = [Path(r).expanduser() for r in a.transcripts] or [work / "shards"]
@@ -910,21 +933,9 @@ def cmd_verify_quotes(a: argparse.Namespace) -> None:
         if (work / "shards").exists()
         else []
     )
-    sweep_file = work / "sweep.json"
-    if sweep_file.is_file():
-        try:
-            sweep_data = read_json(sweep_file)
-        except (OSError, json.JSONDecodeError):
-            sweep_data = {}
-        if isinstance(sweep_data, dict):
-            for entry in sweep_data.get("sources", []):
-                if not isinstance(entry, dict):
-                    continue
-                spec = str(entry.get("source", ""))
-                if spec.startswith("file:"):
-                    p = Path(spec[5:]).expanduser()
-                    if p.is_file() and p not in roots:
-                        roots.append(p)
+    for p in _sweep_file_roots(work):
+        if p not in roots:
+            roots.append(p)
 
     rows = read_json(work / "intents.json") if (work / "intents.json").exists() else []
     problems = []
@@ -1609,7 +1620,7 @@ def cmd_decide(a: argparse.Namespace) -> None:
                 {
                     "id": r["id"],
                     "host": "*",
-                    "from": r.get("from") or r.get("from_div0"),
+                    "from": r.get("from") or r.get("from_primary"),
                     "to": to,
                     "by": r.get("by") or a.by,
                     "reason": r.get("reason") or r.get("note") or "",
@@ -1771,8 +1782,44 @@ def cmd_queue(a: argparse.Namespace) -> None:
 # ----------------------------------------------------------------------------
 
 
-def context_for(it: dict, roots: list[Path], width: int = 1800) -> str:
-    p = source_path(roots, it["source"])
+def _resolve_context_source(
+    it: dict, roots: list[Path], shards_dir: Path | None = None
+) -> Path | None:
+    """Resolve the source file for a ledger item without crossing shard collisions."""
+    name = it.get("source")
+    if not isinstance(name, str) or not name:
+        return None
+    shard = it.get("_shard")
+    shard_name = shard if isinstance(shard, str) and shard else ""
+    if shards_dir is not None and shard_name:
+        src, _ = _resolve_verify_source(roots, shards_dir, shard_name, name)
+        return src
+    if shard_name and not _is_explicit_source_path(name):
+        shard_roots = [r for r in roots if r.is_dir() and r.name == shard_name]
+        if shard_roots:
+            local = _source_matches(shard_roots, name)
+            if len(local) == 1:
+                return local[0]
+            if len(local) > 1:
+                return None
+    matches = _source_matches(roots, name)
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    if len({_digest(p) for p in matches}) == 1:
+        return matches[0]
+    return None
+
+
+def context_for(
+    it: dict,
+    roots: list[Path],
+    width: int = 1800,
+    *,
+    shards_dir: Path | None = None,
+) -> str:
+    p = _resolve_context_source(it, roots, shards_dir=shards_dir)
     if not p:
         return ""
     t = p.read_text(errors="ignore").replace("�", "").strip()
@@ -1843,11 +1890,14 @@ def cmd_render(a: argparse.Namespace) -> None:
         if not tpl.exists():
             die(f"template missing: {tpl}")
         roots = [Path(r).expanduser() for r in a.transcripts]
-        roots += (
-            [p for p in (work / "shards").glob("s*") if p.is_dir()]
-            if (work / "shards").exists()
-            else []
-        )
+        shards_dir = work / "shards"
+        if shards_dir.exists():
+            roots += sorted(
+                (p for p in shards_dir.glob("s*") if p.is_dir()), key=_shard_key
+            )
+        for p in _sweep_file_roots(work):
+            if p not in roots:
+                roots.append(p)
         h0 = ledger["primary"]
         h1 = next((h for h in hosts if h != h0), None)
         data = []
@@ -1863,13 +1913,21 @@ def cmd_render(a: argparse.Namespace) -> None:
                     "date": it["date"],
                     "src": it["source"],
                     "quote": it["quote"],
-                    "ctx": context_for(it, roots) if roots else "",
+                    "ctx": (
+                        context_for(
+                            it,
+                            roots,
+                            shards_dir=shards_dir if shards_dir.exists() else None,
+                        )
+                        if roots
+                        else ""
+                    ),
                     "topic": it["topic"],
                     "kind": it["kind"],
                     "subject": it["subject"],
                     "strength": it["strength"],
-                    "div0": e.get(h0) or v0.get("disposition"),
-                    "dragon": e.get(h1) if h1 else None,
+                    "primary_host": e.get(h0) or v0.get("disposition"),
+                    "secondary_host": e.get(h1) if h1 else None,
                     "stable": it.get("stable", False),
                     "ev0": v0.get("evidence", ""),
                     "ev1": v1.get("evidence", ""),

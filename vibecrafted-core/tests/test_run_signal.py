@@ -35,6 +35,21 @@ def _wait_for(path: Path, *, present: bool = True, timeout: float = 5.0) -> None
     assert path.exists() is present
 
 
+def _connect_unix_socket(
+    sock: socket.socket, socket_path: Path, *, timeout: float = 2.0
+) -> None:
+    # bind() makes the path visible before listen() makes it connectable.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            sock.connect(str(socket_path))
+            return
+        except (ConnectionRefusedError, FileNotFoundError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def _dispatcher(
     tmp_path: Path,
     run_id: str,
@@ -411,7 +426,7 @@ def test_real_dispatcher_drops_backpressured_client_without_stalling_terminal(
     slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
     try:
         _wait_for(socket_path)
-        slow.connect(str(socket_path))
+        _connect_unix_socket(slow, socket_path)
         result = control_plane.await_run(run_id, hard_cap_seconds=5)
         returned_at = dt.datetime.now(dt.UTC)
         stdout, stderr = process.communicate(timeout=5)

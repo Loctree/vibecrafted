@@ -268,21 +268,13 @@ mod tests {
             Some(addr("100.64.0.10:1234")),
             tailnet_bind,
             &Method::POST,
-            &headers(
-                "100.64.0.10:3024",
-                Some("http://100.64.0.10:3024"),
-                None
-            )
+            &headers("100.64.0.10:3024", Some("http://100.64.0.10:3024"), None)
         ));
         assert!(!permits(
             Some(addr("100.64.0.11:1234")),
             tailnet_bind,
             &Method::POST,
-            &headers(
-                "100.64.0.10:3024",
-                Some("http://100.64.0.10:3024"),
-                None
-            )
+            &headers("100.64.0.10:3024", Some("http://100.64.0.10:3024"), None)
         ));
         assert!(!is_skills_path("/settings"));
     }

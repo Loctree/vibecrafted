@@ -172,20 +172,22 @@ function load(k,def){try{const v=localStorage.getItem('ic.'+k);return v?JSON.par
 function save(k,v){try{localStorage.setItem('ic.'+k,JSON.stringify(v))}catch(e){}}
 function esc(s){return (s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 
-function effective(d){const dec=decisions[d.id];return (dec&&dec.disposition)||d.div0}
-function status(d){const dec=decisions[d.id];if(!dec)return 'todo';if(dec.verdict==='drop')return 'drop';if(dec.disposition&&dec.disposition!==d.div0)return 'chg';if(dec.verdict==='ok')return 'ok';if(dec.note)return 'note';return 'todo'}
-function agree(d){if(!d.dragon)return 'nodragon';return d.div0===d.dragon?'same':'diff'}
+function effective(d){const dec=decisions[d.id];return (dec&&dec.disposition)||d.primary_host}
+function status(d){const dec=decisions[d.id];if(!dec)return 'todo';if(dec.verdict==='drop')return 'drop';if(dec.disposition&&dec.disposition!==d.primary_host)return 'chg';if(dec.verdict==='ok')return 'ok';if(dec.note)return 'note';return 'todo'}
+function agree(d){if(!d.secondary_host)return 'no_second_host';return d.primary_host===d.secondary_host?'same':'diff'}
 
 // ---- filters UI ----
 function chips(el,items,key,fmt){
   el.innerHTML=items.map(v=>`<button class="chip${F[key].includes(v)?' on':''}" data-v="${esc(v)}">${fmt(v)}</button>`).join('');
   el.onclick=e=>{const b=e.target.closest('.chip');if(!b)return;const v=b.dataset.v;const i=F[key].indexOf(v);i<0?F[key].push(v):F[key].splice(i,1);apply()}
 }
+const AGREE=['same','diff','no_second_host'];
+F.agree=F.agree.filter(v=>AGREE.includes(v));  // a stored filter without a chip could not be switched off
 const uniq=(k)=>[...new Set(DATA.map(d=>d[k]))].sort();
 function buildFilters(){
   chips(document.getElementById('f-status'),Object.keys(STATUS),'status',v=>STATUS[v]);
   chips(document.getElementById('f-disp'),Object.keys(DISP),'disp',v=>`<span class="dot" style="background:var(--${DISP[v][1]})"></span> ${DISP[v][0]}`);
-  chips(document.getElementById('f-agree'),['same','diff','nodragon'],'agree',v=>({same:UI.agree,diff:UI.disagree,nodragon:UI.no_second_host})[v]);
+  chips(document.getElementById('f-agree'),AGREE,'agree',v=>({same:UI.agree,diff:UI.disagree,no_second_host:UI.no_second_host})[v]);
   chips(document.getElementById('f-str'),['5','4','3','2','1'],'str',v=>UI.strength+' '+v);
   chips(document.getElementById('f-kind'),Object.keys(KIND),'kind',v=>KIND[v]);
   chips(document.getElementById('f-subj'),uniq('subject'),'subj',v=>v);
@@ -231,7 +233,7 @@ function rowNode(d){
   const small=document.createElement('small');small.textContent=`${d.subject} · ${KIND[d.kind]||d.kind}`;topic.appendChild(small);
   const hosts=document.createElement('span');hosts.className='hosts';
   const addPip=v=>{const p=document.createElement('span');p.className='pip';p.title=v?DISP[v][0]:UI.no_verdict;p.style.background=`var(--${v?DISP[v][1]:'c-none'})`;hosts.appendChild(p)};
-  addPip(d.div0);addPip(d.dragon);if(decisions[d.id]&&decisions[d.id].disposition){hosts.append(' → ');addPip(decisions[d.id].disposition)}
+  addPip(d.primary_host);addPip(d.secondary_host);if(decisions[d.id]&&decisions[d.id].disposition){hosts.append(' → ');addPip(decisions[d.id].disposition)}
   const strength=document.createElement('span');strength.className='str';strength.title=`${esc(UI.strength)} ${d.strength}/5`;
   for(const i of [1,2,3,4,5]){const mark=document.createElement('i');if(i<=d.strength)mark.className='f';strength.appendChild(mark)}
   const state=document.createElement('span');state.className=`st ${s}`;state.title=STATUS[s];state.textContent=stIcon(s);
@@ -277,7 +279,7 @@ function select(id){
   const r=document.querySelector(`.row[data-id="${id}"]`);if(r){r.classList.add('sel');r.scrollIntoView({block:'nearest'})}
   c.classList.add('open');el.classList.add('has');
   const dec=decisions[id]||{};
-  const cur=dec.disposition||d.div0;
+  const cur=dec.disposition||d.primary_host;
   el.innerHTML=`<div class="dwrap">
     <div class="dtop"><div><h2>${esc(d.topic)}</h2>
       <div class="meta"><span class="mono">${d.id}</span><span>${d.date}</span><span>${esc(d.subject)}</span><span>${KIND[d.kind]||d.kind}</span><span>${esc(UI.strength)} ${d.strength}/5</span>${d.stable?`<span title="${esc(UI.stable_hint)}">${esc(UI.stable)}</span>`:''}</div></div>
@@ -286,8 +288,8 @@ function select(id){
     <blockquote>${esc(d.quote)}</blockquote>
     <details><summary data-expand="${esc(UI.expand)}" data-collapse="${esc(UI.collapse)}">${esc(UI.wider_source_excerpt)} · <span class="mono">${esc(d.src)}</span></summary><div class="ctx">${ctxHtml(d)}</div></details>
     <div class="hostcards">
-      <div class="hc"><h3>${HOST0} <span class="dsp"><span class="dot" style="background:var(--${DISP[d.div0]?DISP[d.div0][1]:'c-none'})"></span>${d.div0?DISP[d.div0][0]:'—'}</span></h3><div class="ev">${evLinks(d.ev0)}</div>${d.gap0?`<div class="gap">${esc(d.gap0)}</div>`:''}</div>
-      <div class="hc"><h3>${HOST1} <span class="dsp"><span class="dot" style="background:var(--${d.dragon&&DISP[d.dragon]?DISP[d.dragon][1]:'c-none'})"></span>${d.dragon?DISP[d.dragon][0]:UI.no_verdict_from_this_host}</span></h3><div class="ev">${d.dragon?evLinks(d.ev1):''}</div>${d.gap1?`<div class="gap">${esc(d.gap1)}</div>`:''}</div>
+      <div class="hc"><h3>${HOST0} <span class="dsp"><span class="dot" style="background:var(--${DISP[d.primary_host]?DISP[d.primary_host][1]:'c-none'})"></span>${d.primary_host?DISP[d.primary_host][0]:'—'}</span></h3><div class="ev">${evLinks(d.ev0)}</div>${d.gap0?`<div class="gap">${esc(d.gap0)}</div>`:''}</div>
+      <div class="hc"><h3>${HOST1} <span class="dsp"><span class="dot" style="background:var(--${d.secondary_host&&DISP[d.secondary_host]?DISP[d.secondary_host][1]:'c-none'})"></span>${d.secondary_host?DISP[d.secondary_host][0]:UI.no_verdict_from_this_host}</span></h3><div class="ev">${d.secondary_host?evLinks(d.ev1):''}</div>${d.gap1?`<div class="gap">${esc(d.gap1)}</div>`:''}</div>
     </div>
     ${d.ov.length?`<div class="ov"><b>${esc(UI.mechanical_reclassification)}</b>${d.ov.map(o=>`<span>${o.host}: ${DISP[o.from]?DISP[o.from][0]:o.from} → ${DISP[o.to]?DISP[o.to][0]:o.to} <span class="mono">(${esc(o.rule||o.by)})</span> — ${esc(o.reason||'')}</span>`).join('')}</div>`:''}
     <div class="form" id="form">
@@ -296,18 +298,18 @@ function select(id){
         <button data-v="ok" class="ok${dec.verdict==='ok'?' on':''}">✓ ${esc(UI.agree_label)}</button>
         <button data-v="wrong" class="${dec.verdict==='wrong'?' on':''}">↺ ${esc(UI.change_disposition)}</button>
         <button data-v="drop" class="drop${dec.verdict==='drop'?' on':''}">✕ ${esc(UI.drop_false_lead_label)}</button></div></label>
-      <label>${esc(UI.disposition)}<select id="disp">${Object.keys(DISP).filter(k=>k!=='drop').map(k=>`<option value="${k}"${k===cur?' selected':''}>${DISP[k][0]}${k===d.div0?` (${esc(UI.fleet)} ${HOST0})`:''}</option>`).join('')}</select></label>
+      <label>${esc(UI.disposition)}<select id="disp">${Object.keys(DISP).filter(k=>k!=='drop').map(k=>`<option value="${k}"${k===cur?' selected':''}>${DISP[k][0]}${k===d.primary_host?` (${esc(UI.fleet)} ${HOST0})`:''}</option>`).join('')}</select></label>
       <label>${esc(UI.comment)}<textarea id="note" placeholder="${esc(UI.comment_placeholder)}">${esc(dec.note||'')}</textarea></label>
       <div class="actions"><button class="primary" id="saveBtn"${canWrite?'':' disabled'}>${esc(UI.save)}</button>${dec.at?`<button class="ghost" id="delBtn">${esc(UI.undo_review)}</button>`:''}<span class="saved" id="savemsg">${canWrite?'':UI.read_only}</span></div>
     </div></div>`;
   el.querySelector('[data-close]').onclick=()=>select(null);
   const seg=el.querySelector('#verdict');let verdict=dec.verdict||'';
-  seg.onclick=e=>{const b=e.target.closest('button');if(!b)return;verdict=verdict===b.dataset.v?'':b.dataset.v;seg.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x.dataset.v===verdict));if(verdict==='ok')el.querySelector('#disp').value=d.div0};
-  el.querySelector('#disp').onchange=e=>{if(e.target.value!==d.div0&&verdict!=='drop'){verdict='wrong';seg.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x.dataset.v===verdict))}};
+  seg.onclick=e=>{const b=e.target.closest('button');if(!b)return;verdict=verdict===b.dataset.v?'':b.dataset.v;seg.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x.dataset.v===verdict));if(verdict==='ok')el.querySelector('#disp').value=d.primary_host};
+  el.querySelector('#disp').onchange=e=>{if(e.target.value!==d.primary_host&&verdict!=='drop'){verdict='wrong';seg.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x.dataset.v===verdict))}};
   el.querySelector('#saveBtn').onclick=async()=>{
     const disp=el.querySelector('#disp').value,note=el.querySelector('#note').value.trim();
-    if(!verdict&&disp!==d.div0)verdict='wrong';
-    const rec={disposition:verdict==='drop'?'drop':disp,verdict,note,from_div0:d.div0,from_dragon:d.dragon||null,at:new Date().toISOString()};
+    if(!verdict&&disp!==d.primary_host)verdict='wrong';
+    const rec={disposition:verdict==='drop'?'drop':disp,verdict,note,from_primary:d.primary_host,from_secondary:d.secondary_host||null,at:new Date().toISOString()};
     await writeDecision(id,rec,el.querySelector('#savemsg'));
   };
   const del=el.querySelector('#delBtn');if(del)del.onclick=async()=>{await deleteDecision(id,el.querySelector('#savemsg'))};
@@ -324,7 +326,7 @@ async function deleteDecision(id,msg){
   if(!db){delete decisions[id];apply();select(id);return}
   try{await db.doc('decisions/'+id).delete();msg.textContent=UI.undone}catch(e){msg.textContent=UI.failed+(e&&e.code||e)}
 }
-function exportLines(){return Object.entries(decisions).map(([id,r])=>JSON.stringify({id,host:'*',from:r.from_div0||r.from||null,to:r.disposition,verdict:r.verdict||null,by:'manual-review',reason:r.note||'',at:r.at||new Date().toISOString()}))}
+function exportLines(){return Object.entries(decisions).map(([id,r])=>JSON.stringify({id,host:'*',from:r.from_primary||r.from||null,to:r.disposition,verdict:r.verdict||null,by:'manual-review',reason:r.note||'',at:r.at||new Date().toISOString()}))}
 function exportLocal(){const el=document.getElementById('detail');const c=document.getElementById('content');c.classList.add('open');el.classList.add('has');const txt=exportLines().join('\n');el.innerHTML=`<div class="dwrap"><div class="dtop"><h2>${esc(UI.export_decisions)}</h2><button class="x" data-close>×</button></div><p class="saved">${Object.keys(decisions).length} ${esc(UI.decisions_copy_to_file)} <span class="mono">decisions.jsonl</span> ${esc(UI.and_import)} <span class="mono">intents_cli.py &lt;workdir&gt;${LANG==='pl'?' --lang pl':''} decide --import-file decisions.jsonl --by manual-review</span></p><textarea id="exp" style="min-height:320px" readonly>${esc(txt)}</textarea><div class="actions"><button class="primary" id="cp">${esc(UI.copy)}</button><span class="saved" id="cpmsg"></span></div></div>`;el.querySelector('[data-close]').onclick=()=>select(null);el.querySelector('#cp').onclick=async()=>{try{await navigator.clipboard.writeText(txt);el.querySelector('#cpmsg').textContent=UI.copied}catch(e){el.querySelector('#exp').select();el.querySelector('#cpmsg').textContent=UI.selected_cmd_c}}}
 function setDbState(t){document.getElementById('dbstate').textContent=t}
 async function boot(){

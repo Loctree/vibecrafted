@@ -1003,7 +1003,7 @@ def render_start_here_guide(
         "- `vc-observe <agent> --run-id <id> --tail 25` — bounded one-shot transcript tail (omit `--tail` to stream live)",
         "- `vc-await <agent> --run-id <id>` — join the canonical monitor until settlement (run in background; never use ad-hoc sleep/schedule pollers)",
         "- `vc-stop <agent> --run-id <id>` — stop an active run by launcher process group",
-        '- `agy models` — check live `agy` model IDs before pinning; native `invoke_subagent(Model="flash_lite")` resolves to `gemini-3.5-flash-lite`, NOT `gemini-4-hydrogen-*`',
+        '- `agy models` — check live `agy` model IDs before pinning; native `invoke_subagent(Model="flash_lite")` resolves to `gemini-3.5-flash-lite`, NOT `gemini-helium-*` / `gemini-4-hydrogen-*`',
         "",
         "## Ship-ready path",
         '1. `vibecrafted dou claude --prompt "Audit launch readiness"`',

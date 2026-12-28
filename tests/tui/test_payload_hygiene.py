@@ -168,8 +168,7 @@ def test_no_tracked_file_names_this_checkout() -> None:
 
     The portable channel ships a projection of the repository, so an absolute
     path pasted into a doc, a wireframe or a test fixture reaches customers
-    verbatim. Measured 2026-08-18: `docs/design/agents-workshop/{Layout-2.md,
-    Layout-5.md,preview.html,_render.py}` and
+    verbatim. Measured 2026-08-18: four design documents (since removed) and
     `vibecrafted-app/tui-agent/src/observe.rs` each carried the operator's real
     checkout root. This assertion is host-independent: it asks the repository
     about its own location, whatever that is.
@@ -430,7 +429,7 @@ def test_the_ancestor_walk_stops_before_generic_system_roots() -> None:
 _UNSHIPPED_COMPONENTS = frozenset({"tests", "test", "__tests__", ".github", ".loctree"})
 
 # One tracked shipping file still names the workshop, and it is NOT an oversight:
-# docs/adr/ownership-matrix.json declares `/workspace` as a
+# docs/adr/ownership-matrix.json uses `**/vc-workspace/**` (e.g. under `/Volumes/work`) as a
 # forbidden_path_patterns entry for the `checkout-free-install` rule, pinned by
 # tests/test_ownership_contract.py. Two correct rules collide on one string —
 # "installed artifacts must never resolve into a checkout" needs to name the
@@ -534,6 +533,117 @@ def test_host_paths_mode_skips_binaries(tmp_path: Path) -> None:
     blob.write_bytes(b"\x00/Users/alice\x00")
     result = run_scanner("--host-paths", "--no-skip-unshipped", str(blob))
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# Assembled at runtime: this file is tracked, so the gate reads it too.
+def _shared_range_address(*tail: int) -> str:
+    return ".".join(str(octet) for octet in (100, *tail))
+
+
+@pytest.mark.parametrize(
+    "tail", [(64, 1, 0), (90, 1, 2), (127, 255, 254)], ids=["low", "middle", "high"]
+)
+@pytest.mark.parametrize("template", ["http://{}:3025/x\n", "It ran on {}.\n"])
+def test_host_paths_mode_refuses_private_tailnet_addresses(
+    tmp_path: Path, tail: tuple[int, int, int], template: str
+) -> None:
+    """Fixtures count: the tests tree is public and is where addresses leaked."""
+    address = _shared_range_address(*tail)
+    planted = tmp_path / "tests" / "test_server.py"
+    planted.parent.mkdir()
+    planted.write_text("first line\n" + template.format(address), encoding="utf-8")
+
+    result = run_scanner("--host-paths", "--repo-root", str(tmp_path), str(planted))
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"tests/test_server.py:2  ->  {address}" in result.stderr
+    assert "1 tailnet-ip hit(s)" in result.stdout
+
+
+def test_host_paths_mode_accepts_documentation_and_unrelated_addresses(
+    tmp_path: Path,
+) -> None:
+    clean = tmp_path / "clean.md"
+    clean.write_text(
+        "\n".join(
+            [
+                "synthetic 100.64.0.10, 100.64.0.11 and 100.64.0.255",
+                "the range itself is 100.64.0.0/10",
+                "outside it: 100.63.255.255 100.128.0.1 192.168.1.10 127.0.0.1",
+                # Not addresses: a longer dotted number and an invalid octet.
+                "build " + _shared_range_address(90, 1, 2) + ".7",
+                "build 7." + _shared_range_address(90, 1, 2),
+                "octet " + _shared_range_address(90, 1, 256),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    result = run_scanner("--host-paths", str(clean))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_host_paths_mode_refuses_python_bytecode_but_not_source(
+    tmp_path: Path,
+) -> None:
+    cache = tmp_path / "tests" / "__pycache__"
+    cache.mkdir(parents=True)
+    compiled = [cache / "module.cpython-313.pyc", cache / "module.pyo"]
+    for path in compiled:
+        # A NUL makes it binary, which the text rules skip.
+        path.write_bytes(b"\x00\x00bytecode")
+    source = tmp_path / "module.py"
+    source.write_text("VALUE = 1  # mentions module.pyc\n", encoding="utf-8")
+
+    clean = run_scanner("--host-paths", str(source))
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+
+    refused = run_scanner("--host-paths", str(source), *map(str, compiled))
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    assert "2 bytecode hit(s)" in refused.stdout
+    assert "module.cpython-313.pyc" in refused.stderr
+    assert "module.pyo" in refused.stderr
+
+
+def _identity_step(hook: str) -> str:
+    """The hook's own `if ! ... payload_hygiene.py ...; then ... fi` block."""
+    lines = (REPO_ROOT / "scripts/hooks" / hook).read_text("utf-8").splitlines()
+    call = next(i for i, line in enumerate(lines) if "payload_hygiene.py" in line)
+    start = max(i for i in range(call) if lines[i].startswith("if ! git "))
+    end = next(i for i in range(call, len(lines)) if lines[i] == "fi")
+    return "\n".join(lines[start : end + 1])
+
+
+@pytest.mark.parametrize("hook", ["pre-commit", "pre-push"])
+def test_hooks_refuse_tailnet_addresses_and_bytecode(tmp_path: Path, hook: str) -> None:
+    """Run each hook's real gate step against a repository with staged files."""
+    repo = tmp_path / "repo"
+    scripts = repo / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("payload_hygiene.py", "project-python"):
+        shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    step = "set -e\n" + _identity_step(hook)
+
+    def gate(name: str, content: bytes) -> subprocess.CompletedProcess[str]:
+        (repo / name).write_bytes(content)
+        subprocess.run(["git", "add", "-f", name], cwd=repo, check=True)
+        result = subprocess.run(
+            ["bash", "-c", step], cwd=repo, capture_output=True, text=True, check=False
+        )
+        subprocess.run(["git", "rm", "-qf", name], cwd=repo, check=True)
+        return result
+
+    clean = gate("clean.py", b'HOST = "100.64.0.10"\n')
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+
+    address = _shared_range_address(90, 1, 2)
+    leaked = gate("leak.py", f'HOST = "{address}"\n'.encode())
+    assert leaked.returncode == 1, leaked.stdout + leaked.stderr
+    assert "FATAL: text names a private tailnet address" in leaked.stderr
+
+    compiled = gate("leak.pyc", b"\x00")
+    assert compiled.returncode == 1, compiled.stdout + compiled.stderr
+    assert "FATAL: compiled Python bytecode" in compiled.stderr
 
 
 def test_pre_commit_hook_runs_the_host_path_gate() -> None:

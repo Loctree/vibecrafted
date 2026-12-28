@@ -13,7 +13,8 @@ description: >
   `vc-followup`. Trigger phrases: "review PR", "analyze branch",
   "run prview", "sprawdź PR", "zrób review", "daj findings",
   "zbadaj branch", "artifact pack", "PR quality check", "merge gate",
-  "findings-max", "deep review".
+  "findings-max", "deep review". For "Prokurator od nadgorliwości", use the
+  standalone restriction check only.
 default: vc-review
 aliases:
   - vc-pr
@@ -65,6 +66,24 @@ dogfooding: "required for repo-impacting work"
 > touches the code"**.
 
 ---
+
+## Prokurator od nadgorliwości
+
+Use this standalone read-only task only when explicitly requested. It has its own
+output and ends before the standard PR review below. It gives no merge verdict.
+
+In a fresh session, read the original user request and the code under review before
+seeing the author's receipt. Do not perform a security review or propose additional
+safeguards, limits or checks. Find every unrequested refusal, truncation, omission,
+redaction, replacement, overly broad match, validation and suppressed error.
+Trace inherited behavior newly applied by the change. Treat each unrequested
+restriction as a critical finding. Describe a concrete effect on ordinary use.
+
+Return only this plain-language table and two or three sentences on how faithfully
+the code implements the request. Use the user's language. In Polish, use TAK / NIE and WYWALIĆ / POLUZOWAĆ / ZOSTAWIĆ.
+
+| What the code blocks, cuts or hides | Requested? (YES / NO) | How does this affect normal use? | Verdict (REMOVE / RELAX / KEEP) |
+| ----------------------------------- | --------------------- | -------------------------------- | ------------------------------- |
 
 ## Operator Entry
 

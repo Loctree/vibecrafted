@@ -751,7 +751,7 @@ def build_server() -> Any:
         ``model`` optionally pins a provider model; empty keeps core selection.
         For ``agy``, verify live IDs via ``agy models`` (native
         ``invoke_subagent(Model="flash_lite")`` resolves to
-        ``gemini-3.5-flash-lite``, not ``gemini-4-hydrogen-*``).
+        ``gemini-3.5-flash-lite``, not ``gemini-helium-*`` / ``gemini-4-hydrogen-*``).
         ``worktree`` selects execution isolation; None keeps core defaults.
         ``mode`` remains a workflow label, independent of both controls.
 
@@ -807,7 +807,7 @@ def build_server() -> Any:
 
         For ``agy`` model pins, check ``agy models`` first (native
         ``invoke_subagent(Model="flash_lite")`` resolves to
-        ``gemini-3.5-flash-lite``, not ``gemini-4-hydrogen-*``).
+        ``gemini-3.5-flash-lite``, not ``gemini-helium-*`` / ``gemini-4-hydrogen-*``).
 
         This spawns an agent process and writes control-plane artifacts.
         """

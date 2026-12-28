@@ -2564,11 +2564,13 @@ mod unix_probe {
         let mut stats = MaybeUninit::<libc::statvfs>::uninit();
         // SAFETY: `raw_path` is a nul-terminated C string and `stats` points to
         // writable memory for the kernel to initialize.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- statvfs fills the buffer passed to it
         let code = unsafe { libc::statvfs(raw_path.as_ptr(), stats.as_mut_ptr()) };
         if code != 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
         // SAFETY: `statvfs` returned success, so the struct has been filled.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- initialized by the successful call above
         let stats = unsafe { stats.assume_init() };
         let block_size = if stats.f_frsize > 0 {
             stats.f_frsize
@@ -2585,11 +2587,13 @@ mod unix_probe {
         let mut limit = MaybeUninit::<libc::rlimit>::uninit();
         // SAFETY: `limit` points to writable memory and RLIMIT_FSIZE is the
         // platform resource id for the inherited file-size soft cap.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- getrlimit fills the buffer passed to it
         let code = unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, limit.as_mut_ptr()) };
         if code != 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
         // SAFETY: `getrlimit` returned success, so the struct has been filled.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- initialized by the successful call above
         let limit = unsafe { limit.assume_init() };
         if limit.rlim_cur == libc::RLIM_INFINITY {
             Ok(None)
@@ -3387,7 +3391,7 @@ mod tests {
 
     #[test]
     fn tailscale_probe_maps_reported_peers_and_missing_dispatch_targets() {
-        let targets = vec!["host-a".to_string(), "host-b".to_string()];
+        let targets = vec!["host-a".to_string(), "unlisted".to_string()];
         let signals = tailscale_health_signals_from_status(
             Ok(r#"{
                 "Peer": {
@@ -3421,18 +3425,18 @@ mod tests {
         assert_eq!(host_a.status, FleetHealthStatus::Blocked);
         assert!(host_a.detail.contains("dispatch target offline"));
 
-        let host-b = signals
-            .iter()
-            .find(|signal| signal.label == "tailscale host-b")
-            .expect("host-b signal");
-        assert_eq!(host-b.status, FleetHealthStatus::Warn);
-
         let host_b = signals
             .iter()
             .find(|signal| signal.label == "tailscale host-b")
-            .expect("missing host-b signal");
-        assert_eq!(host_b.status, FleetHealthStatus::Blocked);
-        assert!(host_b.detail.contains("missing from tailscale status"));
+            .expect("host-b signal");
+        assert_eq!(host_b.status, FleetHealthStatus::Warn);
+
+        let unlisted = signals
+            .iter()
+            .find(|signal| signal.label == "tailscale unlisted")
+            .expect("missing unlisted signal");
+        assert_eq!(unlisted.status, FleetHealthStatus::Blocked);
+        assert!(unlisted.detail.contains("missing from tailscale status"));
         assert!(
             !signals
                 .iter()

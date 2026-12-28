@@ -51,12 +51,13 @@ fi
 
 echo "▸ host-paths"
 # Same account-home family as payload-hygiene: /Users/<account> and
-# /home/<account>. Generic roots (/Users, /home) are not identity. Fail-closed
+# /home/<account>. Generic roots (/Users, /home) are not identity. The same
+# call refuses private tailnet addresses and compiled Python files. Fail-closed
 # — a missing scanner or a hit refuses the commit, not the release.
 if ! git diff --cached --name-only --diff-filter=ACMR -z \
     | env -u PYTHONPATH -u PYTHONHOME \
       scripts/project-python scripts/payload_hygiene.py --host-paths --null; then
-    echo "FATAL: staged text names a host account path; refuse the commit" >&2
+    echo "FATAL: the staged files failed the identity gate; refuse the commit" >&2
     exit 1
 fi
 
