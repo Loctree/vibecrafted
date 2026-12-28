@@ -536,11 +536,11 @@ dependencies = [
 [[package]]
 name = "ccusage-adapter-antigravity"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 dependencies = [
  "ccusage-adapter-common",
  "ccusage-core",
  "jiff",
+ "serde",
  "serde_json",
  "sqlite",
 ]
@@ -548,7 +548,6 @@ dependencies = [
 [[package]]
 name = "ccusage-adapter-claude"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 dependencies = [
  "ccusage-adapter-common",
  "ccusage-core",
@@ -563,7 +562,6 @@ dependencies = [
 [[package]]
 name = "ccusage-adapter-codex"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 dependencies = [
  "ccusage-adapter-common",
  "ccusage-core",
@@ -580,7 +578,6 @@ dependencies = [
 [[package]]
 name = "ccusage-adapter-common"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 dependencies = [
  "ccusage-core",
  "serde",
@@ -590,7 +587,6 @@ dependencies = [
 [[package]]
 name = "ccusage-adapter-copilot"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 dependencies = [
  "ccusage-adapter-common",
  "ccusage-core",
@@ -602,7 +598,6 @@ dependencies = [
 [[package]]
 name = "ccusage-adapter-grok"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 dependencies = [
  "ccusage-adapter-common",
  "ccusage-core",
@@ -614,7 +609,6 @@ dependencies = [
 [[package]]
 name = "ccusage-adapter-kimi"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 dependencies = [
  "ccusage-adapter-common",
  "ccusage-core",
@@ -626,12 +620,10 @@ dependencies = [
 [[package]]
 name = "ccusage-cli"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 
 [[package]]
 name = "ccusage-core"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 dependencies = [
  "ccusage-cli",
  "ccusage-terminal",
@@ -647,7 +639,6 @@ dependencies = [
 [[package]]
 name = "ccusage-terminal"
 version = "0.0.0"
-source = "git+https://github.com/ccusage/ccusage?rev=c4177eeb6f037bcfcdfe948c78699fb437399b41#c4177eeb6f037bcfcdfe948c78699fb437399b41"
 dependencies = [
  "terminal_size",
  "unicode-width",
@@ -823,6 +814,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "zstd",
 ]
 
 [[package]]
