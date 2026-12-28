@@ -13,7 +13,8 @@ description: >
   `vc-followup`. Trigger phrases: "review PR", "analyze branch",
   "run prview", "sprawdź PR", "zrób review", "daj findings",
   "zbadaj branch", "artifact pack", "PR quality check", "merge gate",
-  "findings-max", "deep review".
+  "findings-max", "deep review". For "Prokurator od nadgorliwości", use the
+  standalone restriction check only.
 default: vc-review
 aliases:
   - vc-pr
@@ -65,6 +66,23 @@ dogfooding: "required for repo-impacting work"
 > dotyka kodu"**.
 
 ---
+
+## Prokurator od nadgorliwości
+
+To osobne zadanie wyłącznie na wyraźną prośbę. Pracuj tylko do odczytu.
+Zakończ po poniższej odpowiedzi, przed zwykłym przeglądem PR. Nie oceniaj gotowości do scalenia.
+
+W świeżej sesji przeczytaj pierwotne polecenie i sprawdzany kod bez paragonu autora.
+Nie rób przeglądu bezpieczeństwa. Nie proponuj nowych zabezpieczeń, limitów ani kontroli.
+Znajdź każdą niezamówioną odmowę, skrócenie, pominięcie, ukrycie danych, zamianę,
+zbyt szerokie dopasowanie, nadmiarowe sprawdzanie i przemilczany błąd. Sprawdź również
+wcześniejsze reguły, które zmiana uruchamia w nowym miejscu. Każde niezamówione
+ograniczenie traktuj jak błąd krytyczny. Podaj konkretny skutek w codziennej pracy.
+
+Oddaj tylko tabelę prostym językiem i 2–3 zdania o wierności poleceniu.
+
+| Co kod blokuje / ucina / ukrywa | Czy o to prosiłam? (TAK / NIE) | Jak to psuje normalną pracę? | Werdykt (WYWALIĆ / POLUZOWAĆ / ZOSTAWIĆ) |
+| ------------------------------- | ------------------------------ | ---------------------------- | ---------------------------------------- |
 
 ## Wejście operatora
 
