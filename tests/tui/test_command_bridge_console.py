@@ -16,6 +16,7 @@ import select
 import signal
 import struct
 import subprocess
+import sys
 import termios
 import time
 from datetime import UTC, datetime, timedelta
@@ -161,6 +162,7 @@ def _strip(raw: bytes) -> str:
 class VocPty:
     def __init__(self, binary: Path, env: dict[str, str], rows: int, cols: int) -> None:
         self.buf = bytearray()
+        self._closed = False
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(env["HOME"])
@@ -210,23 +212,54 @@ class VocPty:
         _set_winsize(self.fd, rows, cols)
         os.kill(self.pid, signal.SIGWINCH)
 
-    def close(self) -> None:
+    def _signal(self, sig: int) -> None:
+        try:
+            os.killpg(self.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                os.kill(self.pid, sig)
+            except (ProcessLookupError, OSError):
+                pass
+
+    def _wait_for_exit(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                waited_pid, _ = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                return True
+            if waited_pid == self.pid:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.02, remaining))
+
+    def close(
+        self,
+        *,
+        term_timeout: float = 2.0,
+        kill_timeout: float = 2.0,
+    ) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             os.write(self.fd, b"q")
         except OSError:
             pass
-        try:
-            os.kill(self.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            os.waitpid(self.pid, 0)
-        except ChildProcessError:
-            pass
+        # Close master PTY before reaping so a full output buffer cannot
+        # deadlock the child while waiting for exit.
         try:
             os.close(self.fd)
         except OSError:
             pass
+        if self._wait_for_exit(0.0):
+            return
+        self._signal(signal.SIGTERM)
+        if not self._wait_for_exit(term_timeout):
+            self._signal(signal.SIGKILL)
+            self._wait_for_exit(kill_timeout)
 
 
 @pytest.fixture(scope="module")
@@ -235,6 +268,8 @@ def voc_binary() -> Path:
 
 
 class _LoopbackTranscriptServer(ThreadingHTTPServer):
+    daemon_threads = True
+
     def server_bind(self) -> None:
         # The numeric transcript endpoint does not need a DNS-derived name.
         TCPServer.server_bind(self)
@@ -263,13 +298,18 @@ def transcript_server(tmp_path: Path):
             pass
 
     server = _LoopbackTranscriptServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    )
     try:
         yield server, thread
     finally:
         if thread.ident is not None:
-            server.shutdown()
-            thread.join()
+            if thread.is_alive():
+                server.shutdown()
+            thread.join(timeout=2.0)
         server.server_close()
 
 
@@ -290,6 +330,61 @@ def test_transcript_server_does_not_resolve_loopback(
     assert server.socket.getsockname() == server.server_address
     assert server.daemon_threads and thread.daemon
     assert thread.ident is None
+
+
+def test_transcript_server_started_thread_is_daemon_and_shuts_down_bounded(
+    transcript_server: tuple[ThreadingHTTPServer, Thread],
+) -> None:
+    server, thread = transcript_server
+    assert server.daemon_threads is True
+    assert thread.daemon is True
+    thread.start()
+    assert thread.is_alive()
+    started = time.monotonic()
+    server.shutdown()
+    thread.join(timeout=2.0)
+    elapsed = time.monotonic() - started
+    assert not thread.is_alive()
+    assert elapsed < 1.5
+
+
+def test_voc_pty_close_escalates_to_sigkill_and_reaps_stubborn_child(
+    tmp_path: Path,
+) -> None:
+    env = _prepare(tmp_path)
+    stubborn = tmp_path / "stubborn_pty_child.py"
+    stubborn.write_text(
+        f"#!{sys.executable}\n"
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+        "sys.stdout.write('READY\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    stubborn.chmod(0o755)
+    session = VocPty(stubborn, env, 24, 80)
+    try:
+        ready = ""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "READY" not in ready:
+            ready += session.drain(0.05)
+        assert "READY" in ready, ready
+
+        started = time.monotonic()
+        session.close(term_timeout=0.15, kill_timeout=1.0)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1.5, f"VocPty.close() hung for {elapsed:.2f}s"
+        with pytest.raises(ChildProcessError):
+            os.waitpid(session.pid, os.WNOHANG)
+        with pytest.raises(ProcessLookupError):
+            os.kill(session.pid, 0)
+        # Repeated close must be an idempotent no-op.
+        session.close(term_timeout=0.05, kill_timeout=0.05)
+    finally:
+        session.close(term_timeout=0.05, kill_timeout=0.5)
 
 
 def _prepare(tmp_path: Path) -> dict[str, str]:

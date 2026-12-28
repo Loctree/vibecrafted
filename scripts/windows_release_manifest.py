@@ -46,7 +46,10 @@ def _checksummed(path: Path) -> dict:
     _regular(sidecar)
     if sidecar.stat().st_size > 4096:
         raise ValueError(f"oversized checksum: {sidecar.name}")
-    line = sidecar.read_text(encoding="ascii").strip().split()
+    raw = sidecar.read_bytes()
+    if b"\r" in raw:
+        raise ValueError(f"checksum contains CRLF line endings: {sidecar.name}")
+    line = raw.decode("ascii").strip().split()
     if line != [record["sha256"], path.name]:
         raise ValueError(f"checksum mismatch: {path.name}")
     return record
@@ -181,8 +184,15 @@ def build_manifest(
     if not match or match[3] != source_sha[:8]:
         raise ValueError("Windows Runtime Pack name disagrees with product source")
     version = match[1]
-    msi = _one(directory, f"Vibecrafted_{version}-*-{source_sha[:8]}-windows-x64.msi")
-    exe = _one(directory, f"Vibecrafted_{version}-*-{source_sha[:8]}-windows-x64.exe")
+    release_date = match[2]
+    msi = _one(
+        directory,
+        f"Vibecrafted_{version}-{release_date}-{source_sha[:8]}-windows-x64.msi",
+    )
+    exe = _one(
+        directory,
+        f"Vibecrafted_{version}-{release_date}-{source_sha[:8]}-windows-x64.exe",
+    )
     records = {
         name: _checksummed(path)
         for name, path in (("runtime_pack", pack), ("msi", msi), ("exe", exe))
