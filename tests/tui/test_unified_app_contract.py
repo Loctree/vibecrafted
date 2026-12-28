@@ -1655,6 +1655,33 @@ expect(runtimeCarrierRelation(active: "", carrier: "unknown") == .unordered, "un
 expect(runtimeCarrierRelation(active: "+", carrier: "5.0.0") == .unordered, "malformed stays quiet")
 expect(runtimeCarrierRelation(active: "unknown", carrier: "5.0.0") == .unordered, "unknown installed stays quiet")
 
+let nightly = "4.7.2-dev"
+func bootstrap(_ label: String, _ app: String) -> RuntimeResolverBootstrap {
+  let home = URL(fileURLWithPath: "/fixture")
+  let data = try! JSONSerialization.data(withJSONObject: ["runtime_root": "/fixture/releases/" + label])
+  let probe = RuntimeIdentityProbe(exists: { _ in true }, read: { _ in data },
+    realPath: { $0 }, isExecutable: { _ in true })
+  return runtimeResolverBootstrap(runtimeHome: home, carrierGeneration: app, probe: probe)
+}
+for label in ["4.7.1+g15dce95c", "4.7.1", "4.7.2+gdeadbeef", "4.8.0+g00000000", "5.0.0"] {
+  guard case .ask(let python, _) = bootstrap(label, nightly) else { fatalError(label) }
+  expect(python.path == "/fixture/releases/" + label + "/bin/python3", "ask installed owner")
+  expect(!shouldOfferRuntimeCarrier(resolution: .ready(label), signedSourceRevision: fullSha,
+    carrierGeneration: nightly), "no nightly carrier prompt")
+  let state = deriveRuntimePackMenuState(generation: label, signedSourceRevision: nil,
+    runtimeReady: true, carrierGeneration: nightly)
+  expect(state.health == .healthy && state.header.contains(label), "verified runtime identity")
+}
+for app in [nightly, nightly + "+g12345678", "4.7.1+g15dce95c"] {
+  for label in ["4.7.0+g25b4e04d", "4.6.3+gdeadbeef"] {
+    guard case .outdated(let old) = bootstrap(label, app), old == label else { fatalError(label) }
+  }
+}
+guard case .ask = bootstrap("4.7.1", "4.7.1") else { fatalError("stable parity") }
+guard case .outdated = bootstrap("4.7.1", "4.7.2") else { fatalError("strict stable upgrade") }
+expect(shouldOfferRuntimeCarrier(resolution: .ready("4.7.1+g15dce95c"),
+  signedSourceRevision: fullSha, carrierGeneration: "4.7.1"), "stable drift offer")
+
 let waiting = deriveRuntimePackMenuState(
   generation: nil, signedSourceRevision: nil, runtimeReady: false)
 expect(waiting.header == "Runtime Pack: WAITING FOR RUNTIME", "waiting header")

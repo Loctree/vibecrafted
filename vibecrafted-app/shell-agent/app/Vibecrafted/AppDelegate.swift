@@ -219,13 +219,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         else { return nil }
         return url
       }
+      mainWindow?.nativeFrameSpec = { [weak self] in
+        self?.buildNativeFrameLaunchSpec()
+      }
     }
     mainWindow?.showWindow(nil)
     mainWindow?.window?.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
   }
 
+  private func buildNativeFrameLaunchSpec() -> NativeFrameLaunchSpec? {
+    guard let install = canonicalInstall, let environment = canonicalRuntimeEnvironment else {
+      return nil
+    }
+    let session = environment["VC_FRAME_SESSION_NAME"]
+      .flatMap(NativeFrameLaunchSpec.sanitizeSessionName) ?? "vibecrafted"
+    return try? NativeFrameLaunchSpec(
+      frameExecutable: install.frame,
+      workingDirectory: install.craftedHome,
+      environment: environment,
+      defaultSessionName: session,
+      chromeless: true
+    )
+  }
+
+  private var isNightly: Bool { nightlyRuntimeFloor(carrierGeneration()) != nil }
+
+  private func launchNightlyCommandDeck() {
+    showMainWindowIfNeeded()
+    connectCommandDeck()
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
+    if isNightly && AppInstanceOwnership.isSpecialLaunch(arguments: ProcessInfo.processInfo.arguments) {
+      fputs("Nightly uses an installed runtime. Use the stable installer for runtime changes.\n", stderr)
+      exit(EXIT_FAILURE)
+    }
     if ProcessInfo.processInfo.arguments.contains("--uninstall") {
       do {
         try uninstallCanonicalRuntime()
@@ -261,10 +290,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     // tray-only accessory and left the window without app identity.
     // LSUIElement in Info.plist is false for the same reason.
     NSApp.setActivationPolicy(.regular)
-    observeTerminalOwnerRequests()
+    if !isNightly { observeTerminalOwnerRequests() }
     configureCommandDeck()
     buildMainMenu()
     buildStatusItem()
+    // Stable owns the notification heartbeat, update handoffs and external
+    // terminal registration. Nightly only attaches to the installed runtime.
+    if isNightly {
+      launchNightlyCommandDeck()
+      return
+    }
     startNativeNotifications()
 
     let socketPath = "/tmp/vibecrafted-mux.sock"
@@ -297,7 +332,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
     lifecycleLog("window.restore reason=application-reopen hadVisibleWindows=\(hasVisibleWindows)")
-    launchWorkspaceTerminal(createIfAbsent: false)
+    if isNightly { showMainWindowIfNeeded() }
+    else { launchWorkspaceTerminal(createIfAbsent: false) }
     return true
   }
 
@@ -380,7 +416,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     statusRefreshTimer?.invalidate()
     tray?.uninstall()
     terminalRegistrationTimer?.invalidate()
-    NotificationManager.shared.clearHeartbeat(craftedHome: craftedHomeURL())
+    #if canImport(GhosttyKit)
+    NativeFrameGhosttyRuntime.shared.shutdown()
+    #endif
+    if !isNightly { NotificationManager.shared.clearHeartbeat(craftedHome: craftedHomeURL()) }
   }
 
   private func startNativeNotifications() {
@@ -440,6 +479,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     model.beginConnecting()
     resolveInstalledRuntime { [weak self] resolution in
       guard let self else { return }
+      if self.isNightly {
+        self.applyResolution(resolution)
+        self.renderServerStatus()
+        if self.canonicalInstall != nil { self.refreshServerStatus() }
+        return
+      }
       // First onboarding and explicit repair remain in the existing installer.
       if case .absent = resolution {
         self.installCanonicalRuntime { [weak self] result in
@@ -478,6 +523,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
           shouldOfferRuntimeCarrier(
             resolution: .ready(current.root.lastPathComponent),
             signedSourceRevision: self.signedCarrierRevisions?.source,
+            carrierGeneration: self.carrierGeneration(),
             alreadyOffered: self.startupCarrierChoiceOffered)
         else { return }
         let serviceFailure: String?
@@ -598,7 +644,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       openTerminal: { [unowned self] directory in
         guard self.canonicalInstall != nil else { throw NativeCommandError.pathNotAllowed }
         self.terminalWorkingDirectory = directory
-        self.launchWorkspaceTerminal()
+        if NativeFrameRuntimeCapability.hasGhosttyKit {
+          self.showMainWindowIfNeeded()
+          NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: nil)
+        } else {
+          self.launchWorkspaceTerminal()
+        }
       },
       openExternalURL: { url in NSWorkspace.shared.open(url) },
       revealPath: { url in NSWorkspace.shared.activateFileViewerSelecting([url]) },
@@ -635,6 +686,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   }
 
   @objc private func goHome() { selectedNavigationHandler()?.navigate(.home) }
+  @objc private func toggleCommandDeckTerminal() {
+    showMainWindowIfNeeded()
+    NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: nil)
+  }
   @objc private func toggleCommandDeckSidebar() {
     NotificationCenter.default.post(name: .commandDeckToggleSidebar, object: nil)
   }
@@ -666,6 +721,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     case #selector(goBack): return selectedSession()?.navigation.canGoBack ?? false
     case #selector(goForward): return selectedSession()?.navigation.canGoForward ?? false
     case #selector(goHome): return selectedSession() != nil
+    case #selector(toggleCommandDeckTerminal): return canonicalInstall != nil
     case #selector(openSelectedPageInBrowser):
       guard let url = selectedSession()?.navigation.currentURL else { return false }
       return url.scheme == "http" || url.scheme == "https"
@@ -1320,7 +1376,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       return install
     case .absent(let reason):
       outdatedRuntimeGeneration = nil
-      discardRuntimeTruth(failure: nil, log: "no installed runtime (\(reason))")
+      let missing = nightlyRuntimeFloor(carrierGeneration()).map {
+        "Install Vibecrafted runtime \($0) or newer using the stable installer."
+      }
+      discardRuntimeTruth(failure: missing, log: "no installed runtime (\(reason))")
       return nil
     case .unusable(let reason):
       outdatedRuntimeGeneration = nil
@@ -1775,9 +1834,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   }
 
   private func mainInstancePeer(_ app: NSRunningApplication, identifier: String) -> AppInstancePeer? {
+    // A direct executable launch has no LaunchServices date. Our own PID
+    // cannot be reused while we are running. Keep the date check for peers.
+    let launchDate = app.launchDate
     guard !app.isTerminated, app.bundleIdentifier == identifier,
+      app.processIdentifier == getpid() || launchDate != nil,
       let url = app.bundleURL, let executable = app.executableURL,
-      let launchDate = app.launchDate,
       let main = AppInstanceOwnership.signedMainExecutableURL(
         bundleURL: url, bundleIdentifier: identifier)
     else { return nil }
@@ -1909,8 +1971,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       // An owed upgrade is not a failed inspection and will not fix itself.
       model.block(reason: outdatedRuntimeGeneration != nil ? reason
         : "Runtime inspection unavailable: \(reason). VC Server availability is unknown; inspection will retry automatically.",
-        upgrade: outdatedRuntimeGeneration.map {
-          CommandDeckUpgrade(installed: $0, target: runtimeGenerationVersion(carrierGeneration()))
+        upgrade: outdatedRuntimeGeneration.flatMap {
+          CommandDeckUpgrade.offer(installed: $0, carrier: carrierGeneration())
         })
     } else {
       model.refreshEndpoint(caretakerData: lastCaretakerData, runtimeReady: canonicalInstall != nil)
@@ -1924,7 +1986,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     let state = deriveServerMenuState(caretakerData: lastCaretakerData,
       actionInFlight: serverActionInFlight, runtimeReady: canonicalInstall != nil)
     var actions: Set<CommandDeckChromeAction> = [.showDiagnostics]
-    if !repairInFlight { actions.insert(.repairRuntime) }
+    if !isNightly && !repairInFlight { actions.insert(.repairRuntime) }
     if runtimeActionPreflight == nil && serverActionInFlight == nil && !repairInFlight {
       actions.insert(.retryConnection)
     }
@@ -1944,7 +2006,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       outdatedGeneration: outdatedRuntimeGeneration,
       carrierGeneration: carrier)
     upgradeMenuItem?.title = "Upgrade to Vibecrafted \(runtimeGenerationVersion(carrier))…"
-    upgradeMenuItem?.isHidden = outdatedRuntimeGeneration == nil
+    upgradeMenuItem?.isHidden = isNightly || outdatedRuntimeGeneration == nil
     let upgrading = presentation.pendingUpgrade != nil && presentation.runtimeWork == .installing
     let detail: String
     switch model.state {
@@ -1959,8 +2021,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     case .online: statusLine = "Status: Ready"
     case .recovering: statusLine = "Status: Recovering…"
     case .blocked:
-      if outdatedRuntimeGeneration != nil {
+      if presentation.pendingUpgrade != nil {
         statusLine = upgrading ? "Status: Upgrading…" : "Status: Upgrade available"
+      } else if outdatedRuntimeGeneration != nil {
+        statusLine = "Status: Runtime too old"
       } else {
         statusLine = runtimeResolutionFailure == nil
           ? "Status: Unavailable" : "Status: Runtime inspection unavailable"
@@ -1983,10 +2047,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       ? presentation.phase.rawValue : (upgrading ? "upgrading" : "upgrade available")
     tray?.update(StatusItemPresentation(
       health: health,
-      statusLine: statusLine, detailLine: detail,
+      statusLine: isNightly
+        ? "Vibecrafted Nightly \(carrier) · Runtime \(canonicalInstall?.root.lastPathComponent ?? outdatedRuntimeGeneration ?? "—") · \(statusLine)"
+        : statusLine, detailLine: detail,
       availability: StatusItemAvailability(canShowCommandDeck: true,
         canOpenTerminal: actions.contains(.openTerminal),
-        canCheckForUpdates: productUpdate?.isBusy != true,
+        canCheckForUpdates: !isNightly && productUpdate?.isBusy != true,
         canRetryConnection: actions.contains(.retryConnection),
         canRepairRuntime: actions.contains(.repairRuntime),
         canStopRuntime: actions.contains(.requestStopRuntime),
@@ -3494,6 +3560,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       action: #selector(showRuntimeAbout), keyEquivalent: "")
     let republish = appMenu.addItem(withTitle: "Republish anyway…", action: #selector(republishRuntimeAnyway), keyEquivalent: "")
     republish.target = self
+    republish.isHidden = isNightly
     // Hidden until the installed generation is older than this App;
     // `updateDeckPresentation` names the version and reveals it.
     let upgrade = appMenu.addItem(
@@ -3505,6 +3572,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     let checkUpdates = appMenu.addItem(
       withTitle: "Check for Updates…", action: #selector(checkForUpdatesFromMenu), keyEquivalent: "")
     checkUpdates.target = self
+    checkUpdates.isHidden = isNightly
     checkUpdates.toolTip = "Sprawdź aktualizacje"
     appMenu.addItem(.separator())
     appMenu.addItem(
@@ -3544,6 +3612,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       item.target = self
     }
     viewMenu.addItem(.separator())
+    if NativeFrameRuntimeCapability.hasGhosttyKit {
+      let terminal = viewMenu.addItem(withTitle: "Toggle Dashboard and Terminal",
+        action: #selector(toggleCommandDeckTerminal), keyEquivalent: "j")
+      terminal.keyEquivalentModifierMask = [.control, .command]
+      terminal.target = self
+    }
     let toggleSidebar = viewMenu.addItem(
       withTitle: "Toggle Sidebar", action: #selector(toggleCommandDeckSidebar), keyEquivalent: "s")
     toggleSidebar.keyEquivalentModifierMask = [.command, .control]

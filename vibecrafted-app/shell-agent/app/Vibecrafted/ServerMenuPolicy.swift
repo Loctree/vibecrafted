@@ -444,6 +444,15 @@ func runtimeGenerationVersion(_ generation: String) -> String {
     .first.map(String.init) ?? generation
 }
 
+/// Nightly consumes an installed release. Its own marketing version is
+/// neither a carrier nor evidence that an installed runtime needs replacing.
+func nightlyRuntimeFloor(_ appGeneration: String?) -> String? {
+  guard let appGeneration, runtimeGenerationVersion(appGeneration).hasSuffix("-dev") else {
+    return nil
+  }
+  return "4.7.1"
+}
+
 /// Order the active generation against this App's carrier.
 ///
 /// Only a strictly newer release is an upgrade and only a strictly older one a
@@ -469,7 +478,10 @@ func runtimeDowngradeRefusal(installed: String, carrier: String) -> String {
 
 /// Why an outdated installation is not usable from this App, in one line.
 func runtimeOutdatedReason(installed: String, carrier: String) -> String {
-  "Upgrade to Vibecrafted \(runtimeGenerationVersion(carrier)) is required: the installed "
+  if let floor = nightlyRuntimeFloor(carrier) {
+    return "Vibecrafted Nightly requires runtime \(floor) or newer. Installed: \(installed). Update with the stable installer."
+  }
+  return "Upgrade to Vibecrafted \(runtimeGenerationVersion(carrier)) is required: the installed "
     + "runtime \(installed) is older than this App. Choose Upgrade Runtime to review the update."
 }
 
@@ -949,8 +961,12 @@ func runtimeResolverBootstrap(
 
   // An older runtime never adjudicates a newer App. Decided here, before the
   // interpreter and installer of that generation are even located.
-  if let carrier = carrierGeneration,
-    runtimeCarrierRelation(active: generation.lastPathComponent, carrier: carrier) == .upgrade
+  let floor = nightlyRuntimeFloor(carrierGeneration)
+  if floor != nil, runtimeGenerationRelease(generation.lastPathComponent) == nil {
+    return .unusable("Cannot establish the installed runtime release for Nightly.")
+  }
+  if let required = floor ?? carrierGeneration,
+    runtimeCarrierRelation(active: generation.lastPathComponent, carrier: required) == .upgrade
   {
     return .outdated(generation.lastPathComponent)
   }

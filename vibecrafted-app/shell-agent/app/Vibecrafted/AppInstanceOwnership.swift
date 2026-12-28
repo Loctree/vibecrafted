@@ -122,6 +122,7 @@ enum AppInstanceOwnership {
     let standardized = (path as NSString).standardizingPath
     return standardized == "/Applications/Vibecrafted.app"
       || standardized == "/Applications/VibecraftedDev.app"
+      || standardized == "/Applications/Vibecrafted Nightly.app"
   }
 
   static func decide(_ context: AppInstanceContext) -> AppInstanceDecision {

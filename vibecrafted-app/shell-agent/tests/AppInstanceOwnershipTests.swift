@@ -17,6 +17,13 @@ struct AppInstanceOwnershipTests {
     try missingAndForeignRoleEvidenceFailsClosed()
     try reusedLockPidCannotConferMainRole()
     try devIdentityKeepsCanonicalPreference()
+    let home = URL(fileURLWithPath: "/fixture")
+    let stable = AppInstanceOwnership.productBundleIdentifier
+    try require(AppInstanceOwnership.lockFileURL(bundleIdentifier: stable, home: home)
+      != AppInstanceOwnership.lockFileURL(bundleIdentifier: stable + ".nightly", home: home),
+      "Nightly must not compete for the stable lock")
+    try require(AppInstanceOwnership.isCanonicalApplicationsPath("/Applications/Vibecrafted Nightly.app"),
+      "Nightly installed path must outrank displaced copies")
     try displacedCaptureIsNeverPreferredOverApplications()
     try concurrentEqualPathsPreferLiveLockThenLowestPid()
     try staleLockOwnerIsIgnored()

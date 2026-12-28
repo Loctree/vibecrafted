@@ -1072,7 +1072,7 @@ build_product() {
   if git -C "$SOURCE_ROOT" ls-files --error-unmatch "$generated_project" >/dev/null 2>&1; then
     die "generated Xcode project must not be tracked; project.yml is the source of truth"
   fi
-  make -C "$SOURCE_ROOT/vibecrafted-app/shell-agent" bindings xcode
+  VC_DISABLE_GHOSTTY_KIT=1 make -C "$SOURCE_ROOT/vibecrafted-app/shell-agent" bindings xcode
   rm -rf "$BUILD_DIR/DerivedData" "$APP"
   mkdir -p "$BUILD_DIR" "$DIST_DIR"
   # `$(inherited)` is xcodebuild's own build-setting syntax, not a shell
