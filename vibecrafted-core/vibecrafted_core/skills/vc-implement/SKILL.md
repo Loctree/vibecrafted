@@ -147,6 +147,22 @@ when the stakes of being wrong are high.
 
 Parallelize via `vc-agents` only for independent work streams and use `vc-delegate` for quick in-session review; handle sequential or <200 LOC cuts directly. Never skip followup/marbles, spawn agents for small sequential edits, or ignore gates. Full agent matrix and anti-pattern catalogue: [references/agent-usage-and-anti-patterns.md](references/agent-usage-and-anti-patterns.md).
 
+## Restriction receipt
+
+End every implementation handoff, even a small fix, with **Paragon z ograniczeń**.
+Compare the original request with the actual change and the behavior it activates.
+In plain language, list each refusal, limit, omission, truncation, filter, replacement,
+redaction or hidden error cause. Give one observable effect per bullet. No justifications.
+
+- `[NA MOJĄ PROŚBĘ]` requires the user's exact sentence requesting that constraint.
+- `[DODAŁEM SAM]` covers every other restriction you introduced or newly applied,
+  including defaults from a reused component. Identify the inherited rule in the bullet.
+
+Separate unchanged prior behavior from this receipt. State explicitly when you added
+no restrictions of your own. A missing restriction is a critical finding.
+For an independent check, give a fresh reviewer the original request and changed
+code before showing the receipt. Compare the lists afterwards.
+
 ## The Contract
 
 The user trusted you with an implementation cut and walked away. Build it right.

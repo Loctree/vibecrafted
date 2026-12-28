@@ -141,6 +141,22 @@ gdy stawka pomyłki jest wysoka.
 
 Paralelizuj przez `vc-agents` wyłącznie dla niezależnych strumieni pracy i używaj `vc-delegate` do szybkiego review; sekwencyjne cięcia <200 LOC rób sam. Nigdy nie pomijaj followup/marbles ani bramek jakości. Tabela użycia agentów i pełna lista antywzorców: [references/agent-usage-and-anti-patterns.md](references/agent-usage-and-anti-patterns.md).
 
+## Paragon z ograniczeń
+
+Kończ nim każde przekazanie kodu, nawet drobną poprawkę. Porównaj pierwotne
+polecenie z faktyczną zmianą i zachowaniem, które uruchamia. Wypisz po ludzku
+każdą odmowę, limit, pominięcie, skrócenie, filtrowanie, zamianę, ukrycie danych
+lub przyczyny błędu. Jeden widoczny skutek na punkt. Bez uzasadniania.
+
+- `[NA MOJĄ PROŚBĘ]` wymaga dokładnego zdania użytkownika z prośbą o to ograniczenie.
+- `[DODAŁEM SAM]` obejmuje każde pozostałe ograniczenie, które wprowadzasz lub
+  rozszerzasz na nową sytuację. Zaznacz, jeśli pochodzi z użytego komponentu.
+
+Oddziel wcześniejsze zachowanie, którego zmiana nie dotyka. Jeśli nie dodajesz
+własnych ograniczeń, napisz to wprost. Pominięcie ograniczenia jest błędem krytycznym.
+Przy niezależnej kontroli przekaż świeżemu recenzentowi pierwotne polecenie i zmieniony
+kod. Pokaż paragon dopiero po jego ocenie i porównaj obie listy.
+
 ## Kontrakt
 
 Użytkownik powierzył ci zadanie i odszedł. Zbuduj to dobrze. Sprawdź własną

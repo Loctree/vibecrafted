@@ -71,19 +71,19 @@ def _default_options() -> ClassicOptions:
         o_agent=env.get("O", "codex"),
         g_agent=env.get("G", "agy"),
         c_models=[
-            env.get("C1", "claude-opus-5-5"),
-            env.get("C2", "claude-sonnet-5-5"),
+            env.get("C1", "claude-opus-5-6"),
+            env.get("C2", "claude-sonnet-5-6"),
             env.get("C3", "claude-haiku-5-5"),
         ],
         o_models=[
             env.get("O1", "gpt-6.2-sol"),
             env.get("O2", "gpt-6.1-terra"),
-            env.get("O3", "gpt-6.2-astra"),
+            env.get("O3", "gpt-6.3-astra"),
         ],
         g_models=[
             env.get("G1", "gemini-4-neon-high"),
             env.get("G2", "gemini-4-carbon-high"),
-            env.get("G3", "gemini-4-hydrogen-high"),
+            env.get("G3", "gemini-helium-high"),
         ],
         skill=env.get("SKILL", "workflow"),
         repo=env.get("REPO", ""),

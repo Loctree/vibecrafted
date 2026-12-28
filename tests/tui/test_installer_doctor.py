@@ -2290,4 +2290,5 @@ def test_write_start_here_guide_reports_cli_wrappers_and_run_follow_hints(
     assert "vc-await <agent> --run-id <id>" in guide_text
     assert "agy models" in guide_text
     assert "gemini-3.5-flash-lite" in guide_text
+    assert "gemini-helium-*" in guide_text
     assert "gemini-4-hydrogen-*" in guide_text

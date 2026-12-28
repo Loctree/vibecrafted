@@ -173,6 +173,26 @@ def test_receipt_rejects_changed_carrier_bytes(carriers):
         receipt(carriers)
 
 
+def test_receipt_rejects_crlf_checksum_sidecar(carriers):
+    msi = carriers[3]
+    digest = hashlib.sha256(msi.read_bytes()).hexdigest()
+    Path(f"{msi}.sha256").write_bytes(f"{digest}  {msi.name}\r\n".encode("ascii"))
+    with pytest.raises(ValueError, match="CRLF"):
+        receipt(carriers)
+
+
+def test_receipt_rejects_utc_midnight_date_split_between_pack_and_installers(
+    carriers,
+):
+    msi = carriers[3]
+    next_day = msi.with_name(msi.name.replace("-20261029-", "-20261030-"))
+    msi.rename(next_day)
+    Path(f"{msi}.sha256").unlink()
+    checksum(next_day)
+    with pytest.raises(ValueError, match="expected exactly one"):
+        receipt(carriers)
+
+
 @pytest.mark.parametrize("role", ("msi", "exe"))
 def test_checksum_does_not_turn_a_source_archive_into_a_native_installer(
     carriers, role
