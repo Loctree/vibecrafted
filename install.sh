@@ -375,13 +375,26 @@ import re
 import sys
 
 prefix = "[" + sys.argv[2] + "] "
+error_pattern = re.compile(
+    r"error|fail|refus|missing|cannot|permission|mismatch|invalid|unsafe|integrity|unavailable|denied|corrupt|ambiguous",
+    re.I,
+)
+exc_prefix = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|SystemExit):\s+"
+)
 last = ""
+collecting = False
 with open(sys.argv[1], encoding="utf-8", errors="replace") as stream:
     for line in stream:
         if not line.startswith(prefix):
             continue
-        text = line[len(prefix):].strip()
+        raw = line[len(prefix):].rstrip("\r\n")
+        text = raw.strip()
+        if not text:
+            collecting = False
+            continue
         if text.startswith("{"):
+            collecting = False
             try:
                 record = json.loads(text)
             except ValueError:
@@ -400,8 +413,15 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as stream:
                     reason = record.get("reason") or record.get("message")
                     if isinstance(reason, str) and reason:
                         last = reason
-        elif re.search(r"error|fail|refus|missing|cannot|permission|mismatch|invalid|unsafe|integrity|unavailable|denied|corrupt|ambiguous", text, re.I):
-            last = text
+        elif collecting and raw[:1] in (" ", "\t"):
+            if not re.match(r'^File "', text) and not re.fullmatch(r"[\^~]+", text):
+                if len(last) < 600:
+                    last = f"{last.rstrip(':').rstrip()} · {text}"
+        elif error_pattern.search(text) and not re.match(r'^File "', text):
+            last = exc_prefix.sub("", text)
+            collecting = True
+        else:
+            collecting = False
 if last:
     print(last[:600])
 PY_INSTALL_DIAGNOSTIC
@@ -469,6 +489,8 @@ on_bootstrap_exit() {
           printf '  Next: %s\n' "$installer_next_hint"
         elif [[ "$status" == "130" || "$status" == "143" ]]; then
           printf '  Next: rerun the installer when ready; completed steps may remain.\n'
+        elif [[ "$detail" == *"refusing to replace a newer active runtime"* || "$cause" == *"refusing to replace a newer active runtime"* ]]; then
+          printf '  Next: nothing was changed because your active runtime is already newer than this release. Install a newer Vibecrafted release or wait for this channel to publish a newer version.\n'
         else
           printf '  Next: correct the reported issue, then retry the same installer.\n'
         fi

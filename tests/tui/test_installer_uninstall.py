@@ -3672,8 +3672,12 @@ def test_runtime_install_always_refuses_older_pack(
 
     with pytest.raises(
         RuntimeError, match="refusing to replace a newer active runtime"
-    ):
+    ) as exc_info:
         installer._refuse_runtime_pack_downgrade(candidate, runtime_home)
+    message = str(exc_info.value)
+    assert "Founder's" not in message
+    assert "\n" not in message
+    assert " · candidate Runtime Pack 4.3.0+ga64dd3e4 was built 20260826" in message
 
     newer = tmp_path / "newer"
     newer.mkdir()

@@ -30092,17 +30092,17 @@ def _refuse_runtime_pack_downgrade(
     )
     if not reasons:
         return
-    detail = "\n  ".join(reasons)
+    detail = " · ".join(reasons)
     if allow_older:
         print(
-            "allowing explicit Runtime Pack downgrade (--allow-older-runtime):\n  "
+            "allowing explicit Runtime Pack downgrade (--allow-older-runtime) · "
             + detail,
             file=sys.stderr,
         )
         return
     raise RuntimeError(
         "refusing to replace a newer active runtime with an older Runtime Pack "
-        "(an upgrade never takes the Founder's tools backwards):\n  " + detail
+        "(never downgrades installed tools) · " + detail
     )
 
 

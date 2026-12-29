@@ -213,6 +213,16 @@ case "downgrade-refusal":
   let other = runtimeReinstallFailurePresentation("the Runtime Pack installer exited 1: disk full")
   emit(other.title)
   emit(other.critical ? "critical" : "calm")
+case "downgrade-refusal-stdin":
+  let raw = FileHandle.standardInput.readDataToEndOfFile()
+  let failure = runtimePackInstallerFailureDetail(
+    stdout: Data(), stderr: raw, terminationStatus: 1, clean: true,
+    timedOut: false)
+  emit(failure)
+  let refused = runtimeReinstallFailurePresentation(failure)
+  emit(refused.title)
+  emit(refused.critical ? "critical" : "calm")
+  emit(refused.detail.replacingOccurrences(of: "\n", with: " | "))
 case "written-refusal":
   let written = """
 Checking the Runtime Pack signature
@@ -399,6 +409,68 @@ def test_an_older_carrier_refusal_reads_as_a_fact_not_as_a_crash(
     assert "Install a newer Vibecrafted App" in detail
     assert other_title == "Vibecrafted could not reinstall its runtime"
     assert other_tone == "critical"
+
+
+def test_python_downgrade_refusal_matches_swift_policy_contract(
+    policy_binary: Path, tmp_path: Path
+) -> None:
+    from scripts import vetcoders_install as installer
+
+    runtime_home = tmp_path / "runtime"
+    active_root = runtime_home / "releases" / "4.5.2+g22a646b9"
+    active_root.mkdir(parents=True)
+    (active_root / installer.RUNTIME_PACK_PROVENANCE_NAME).write_text(
+        json.dumps(
+            {
+                "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
+                "version": "4.5.2+g22a646b9",
+                "carrier_basename": "Vibecrafted_RuntimePack_4.5.2-20261114-22a646b9-darwin-arm64.tar.gz",
+                "source_revisions": {"vibecrafted": "22a646b9" * 5},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (runtime_home / "active.json").write_text(
+        json.dumps({"runtime_root": str(active_root), "version": "4.5.2+g22a646b9"}),
+        encoding="utf-8",
+    )
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / installer.RUNTIME_PACK_PROVENANCE_NAME).write_text(
+        json.dumps(
+            {
+                "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
+                "version": "4.5.2+g62253a16",
+                "carrier_basename": "Vibecrafted_RuntimePack_4.5.2-20261108-62253a16-darwin-arm64.tar.gz",
+                "source_revisions": {"vibecrafted": "62253a16" * 5},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        installer._refuse_runtime_pack_downgrade(candidate, runtime_home)
+    message = str(exc_info.value)
+    assert "Founder's" not in message
+    assert "\n" not in message
+    assert (
+        "refusing to replace a newer active runtime with an older Runtime Pack"
+        in message
+    )
+    stderr_payload = f"RuntimeError: {message}\n"
+    proc = subprocess.run(
+        [str(policy_binary), "downgrade-refusal-stdin"],
+        input=stderr_payload,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    excerpt, title, tone, detail = proc.stdout.splitlines()
+    assert "Founder's" not in excerpt
+    assert "4.5.2+g62253a16 was built 20261108" in detail
+    assert "4.5.2+g22a646b9 was built 20261114" in detail
+    assert title == "This App is older than the installed runtime"
+    assert tone == "calm"
+    assert "Nothing was changed" in detail
 
 
 def test_a_refusal_the_installer_writes_is_shown_as_written(
