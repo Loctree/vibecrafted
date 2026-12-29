@@ -2611,15 +2611,16 @@ def _run_preflight_wrapper(
         }
     )
     cmd = ["bash", str(INSTALLER), "--pack", str(archive), *(extra_args or [])]
-    return subprocess.run(
-        cmd,
-        cwd=cwd or REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-        env=env,
-        timeout=30,
-    )
+    with tempfile.TemporaryDirectory(prefix="vc-runtime-pack-host-") as tools_dir:
+        return subprocess.run(
+            cmd,
+            cwd=cwd or REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+            env=_darwin_host_env(Path(tools_dir), env),
+            timeout=30,
+        )
 
 
 def test_wrapper_preflight_blocks_same_day_downgrade_before_old_pack_installer_runs(

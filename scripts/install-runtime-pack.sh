@@ -994,7 +994,8 @@ preflight_refuse_runtime_pack_downgrade() {
   # downgrade, while leaving --allow-older-runtime, --rescue, and uninstall
   # untouched.
   [[ "$operation" == "install" && "$verify_only" != "1" && "$allow_older_runtime" != "1" && "$rescue" != "1" ]] || return 0
-  PYTHONPATH="$payload_root/vibecrafted-core" "$pack_python" -P -c '
+  export PYTHONPATH="$payload_root/vibecrafted-core"
+  exec "$pack_python" -P -c '
 import json
 import os
 import re
@@ -1198,7 +1199,14 @@ exec(compile(body, source, "exec"), scope)
 ' "$installer_entry" "$bootstrap_installer_sha256" "$archive_sha256" "${arguments[@]}"
 }
 
-preflight_refuse_runtime_pack_downgrade || exit $?
+# Tracked like the installer itself: a TERM during the check must settle this
+# child at once instead of waiting for it to finish.
+preflight_refuse_runtime_pack_downgrade &
+installer_child_pid="$!"
+preflight_status=0
+wait "$installer_child_pid" || preflight_status=$?
+installer_child_pid=""
+[[ "$preflight_status" -eq 0 ]] || exit "$preflight_status"
 
 if [[ -n "$temporary" || -n "$rescue_staging" ]]; then
   run_selected_installer &
