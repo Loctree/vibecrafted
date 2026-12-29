@@ -1306,7 +1306,7 @@ _FALLBACK_CATALOG: dict[str, Any] = {
             "models": [
                 "gemini-4-neon-high",
                 "gemini-4-carbon-high",
-                "gemini-helium-high",
+                "gemini-helium-xhigh",
             ]
         },
     },
@@ -1314,29 +1314,29 @@ _FALLBACK_CATALOG: dict[str, Any] = {
         "student": {
             "slots": [
                 "claude:claude-haiku-5-5",
-                "codex:gpt-6.1-terra",
+                "codex:gpt-6-luna",
                 "agy:gemini-helium-high",
             ]
         },
         "absolwent": {
             "slots": [
                 "claude:claude-sonnet-5-6",
-                "codex:gpt-6.2-sol",
-                "agy:gemini-4-carbon-high",
+                "codex:gpt-6.1-terra",
+                "agy:gemini-helium-high",
             ]
         },
         "magister": {
             "slots": [
-                "claude:claude-sonnet-5-6:high",
-                "codex:gpt-6.2-sol:high",
-                "agy:gemini-4-neon-high",
+                "claude:claude-sonnet-5-6:xhigh",
+                "codex:gpt-6.2-sol:medium",
+                "agy:gemini-helium-xhigh",
             ]
         },
         "doktor": {
             "slots": [
                 "claude:claude-opus-5-6",
                 "codex:gpt-6.3-astra:high",
-                "agy:gemini-4-neon-high",
+                "agy:gemini-4-carbon-high",
                 "grok:grok-4.7:high",
             ]
         },
@@ -1350,19 +1350,19 @@ _FALLBACK_CATALOG: dict[str, Any] = {
         },
         "x3": {
             "slots": [
-                "claude:claude-opus-5-6:high",
-                "codex:gpt-6.3-astra:high",
-                "agy:gemini-4-neon-high",
+                "claude:claude-sonnet-5-6:xhigh",
+                "codex:gpt-6.2-sol:medium",
+                "agy:gemini-helium-xhigh",
             ]
         },
         "x6": {
             "slots": [
-                "claude:claude-opus-5-6",
-                "claude:claude-sonnet-5-6",
-                "codex:gpt-6.3-astra",
-                "codex:gpt-6.2-sol",
+                "claude:claude-opus-5-6:high",
+                "claude:claude-sonnet-5-6:xhigh",
+                "codex:gpt-6.3-astra:high",
+                "codex:gpt-6.2-sol:medium",
                 "agy:gemini-4-neon-high",
-                "agy:gemini-4-carbon-high",
+                "agy:gemini-helium-xhigh",
             ]
         },
         "x9": {"slots": ["claude", "codex", "agy"]},

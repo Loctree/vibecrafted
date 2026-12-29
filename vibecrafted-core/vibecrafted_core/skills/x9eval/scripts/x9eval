@@ -34,6 +34,7 @@ from itertools import pairwise
 from pathlib import Path
 
 RUN_ID_RE = re.compile(r"\b[a-z]{3,8}-\d{6}-\d{6}-\d{5}\b")
+INVALID_AGY_HELIUM_RE = re.compile(r"^gemini-4-helium-([a-z0-9-]+)$", re.IGNORECASE)
 
 
 @dataclass
@@ -83,7 +84,7 @@ def _default_options() -> ClassicOptions:
         g_models=[
             env.get("G1", "gemini-4-neon-high"),
             env.get("G2", "gemini-4-carbon-high"),
-            env.get("G3", "gemini-helium-high"),
+            env.get("G3", "gemini-helium-xhigh"),
         ],
         skill=env.get("SKILL", "workflow"),
         repo=env.get("REPO", ""),
@@ -444,6 +445,15 @@ def resolve_fleets(opts: ClassicOptions) -> list[tuple[str, str, list[str]]]:
             )
     if not groups:
         raise ValueError("No fleets selected (use claude,codex,agy)")
+    for agent, _, models in groups:
+        if agent.strip().lower() == "agy":
+            for model in models:
+                if match := INVALID_AGY_HELIUM_RE.fullmatch(model.strip()):
+                    suggested = f"gemini-helium-{match.group(1)}"
+                    raise ValueError(
+                        f"Invalid AGY model '{model}': AGY CLI uses '{suggested}' "
+                        f"(without '-4-'). Check 'agy models'."
+                    )
     return groups
 
 

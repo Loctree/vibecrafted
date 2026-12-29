@@ -30,6 +30,7 @@ from pathlib import Path
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.default.toml"
 RUN_CONFIG_NAME = "x9run.toml"
 RUN_ID = re.compile(r"\b[a-z]{3,8}-\d{6}-\d{6}-\d{5}\b")
+INVALID_AGY_HELIUM_RE = re.compile(r"^gemini-4-helium-([a-z0-9-]+)$", re.IGNORECASE)
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 RETIRED_FLAGS = {
     "--only",
@@ -171,6 +172,14 @@ def parse_slot(entry: str, source: str) -> Slot:
         )
     ):
         raise WaveError(f"Expected agent:model[:effort] at {source}")
+    if parts[0].lower() == "agy" and (
+        match := INVALID_AGY_HELIUM_RE.fullmatch(parts[1])
+    ):
+        suggested = f"gemini-helium-{match.group(1)}"
+        raise WaveError(
+            f"Invalid AGY model '{parts[1]}': AGY CLI uses '{suggested}' "
+            f"(without '-4-'). Check 'agy models'."
+        )
     return Slot(parts[0], parts[1], parts[2] if len(parts) == 3 else "", source)
 
 

@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-28",
+  "generated_at": "2026-12-29",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5525,12 +5525,14 @@
         "scripts/x9eval": [
           "7f38c4c675b7361b6b3a739b662a49bf7c997818",
           "9dc37d18416fda03af691e037092bd469b14fc5c",
+          "b45d9207548620261171d2773d8139d7a5a92237",
           "bb0a25aef47cfe4c4afb554d91fd377b361cc469",
           "d78ef3df06db2936d05fe08988f12c0aa34c22b7"
         ],
         "scripts/x9eval_ops.py": [
           "021cef9c59cdea9df0d110d84f74b4a6fc25c7dc",
           "42c52198cd66c6178889bf9cd91ad07e639c3e6e",
+          "8c54175676e75e29db676104593559cf4be65747",
           "95355356800c2ce25ce8f5fe5ced111f076411ee",
           "a6e4f44b74638fcdfa74e5f5fe76a2f72693e0d8",
           "eae39879d25e50f9ab7578221782f542f0721453"
@@ -5538,6 +5540,7 @@
         "tests/test_x9eval.py": [
           "1a9a5b4e03d75744499be898df036f399a7eac09",
           "40a6d2ac8e67890898fa80b940cce6cf4cdfcd6b",
+          "7308559ea01435c80fe0765b4c9c7337667516ad",
           "ed5783db1a0b1b34506231fd5bc646bec348a84c"
         ],
         "tests/test_x9eval_ops.py": [
@@ -5606,7 +5609,8 @@
         "config.default.toml": [
           "303ecbc92ae1ad1d20db5970bf9bfe1e07dd28e8",
           "71360a5060efaf884c9087995f0e01283d52a21d",
-          "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e"
+          "90e11c71f9dc2afc3a3ec7bf180d61ce05d7612e",
+          "926e1b54d01d4fbde96d63476599954cb2260504"
         ],
         "examples/sample-atlas.json": [
           "4ab919555c9bf97b6aaeeee0350ee00daafde50d",
@@ -5694,12 +5698,14 @@
           "3cdab21241d9d685f3cb9a29ef4111b078c2a327",
           "42c52198cd66c6178889bf9cd91ad07e639c3e6e",
           "45422287e79e0cefcb7eeec7d5f94f6bc7c571d0",
+          "76997678f66a0ffb7a3f2dbdd7d0230980d1aee3",
           "95355356800c2ce25ce8f5fe5ced111f076411ee",
           "d62a68e82f274336bb09c77a2c2cac48f8893948",
           "eae39879d25e50f9ab7578221782f542f0721453",
           "f0ff02a8c5647e9372324a586f49463b3d4cd7f1"
         ],
         "scripts/x9run_wave.py": [
+          "66637557efcb2990a15448b559944762b06e6486",
           "7f44845cf51e178ad54875db558fa35fa9d47ead",
           "f30ff37755b07a11b74d873150e1004f43c03bd1",
           "f6d67ac2384af8af129a45dfd69e7174759beb8b"
@@ -5745,6 +5751,7 @@
         "tests/test_x9run_wave.py": [
           "22e1869236eca2f900963cbe8d24a4222293e42c",
           "27976f7fc44ad7b321a8aa7252f795e77feb83d6",
+          "2fea80dd2e26e5492f3615adcfd4e57873a1c602",
           "785425b35d93113300049a667f42168164778f8c",
           "a8319dfd0896ba63601176e3dfdc8d43d7a34eb7"
         ]

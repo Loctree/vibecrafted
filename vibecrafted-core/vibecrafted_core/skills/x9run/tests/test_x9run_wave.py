@@ -526,3 +526,101 @@ def test_wave_blocks_quota_exhausted_slot_and_auto_reroute_substitutes_peer(
     assert payload["telemetry_policy"]["auto_reroute"] is True
     assert payload["slots"][0]["agent"] == "claude"
     assert payload["slots"][0]["model"] != "claude-fable-5-2"
+
+
+def test_modern_default_fleet_catalog_and_x3_x9_resolution(wave, tmp_path):
+    """x3/x9 resolve to the live-verified modern catalog with zero gemini-4-helium-* IDs."""
+    import importlib.util
+    import tomllib
+
+    run, calls, manifest, _ = wave
+    default_cfg = SKILL / "config.default.toml"
+    parsed = tomllib.loads(default_cfg.read_text(encoding="utf-8"))
+
+    # Verify shipped catalog matches both embedded fallback catalogs.
+    ops_paths = (
+        SKILL / "scripts/x9run_ops.py",
+        SKILL.parent / "x9eval/scripts/x9eval_ops.py",
+    )
+    for ops_path in ops_paths:
+        mod_name = f"_test_{ops_path.stem}_catalog"
+        spec = importlib.util.spec_from_file_location(mod_name, ops_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(mod_name, None)
+        fallback = mod._FALLBACK_CATALOG
+        assert fallback["agents"] == parsed["agents"], ops_path
+        assert fallback["fleets"] == parsed["fleets"], ops_path
+
+    # No invalid gemini-4-helium-* ID anywhere in config.default.toml.
+    raw_cfg = default_cfg.read_text(encoding="utf-8")
+    assert "gemini-4-helium-" not in raw_cfg
+
+    # Resolve x3.
+    x3_manifest = tmp_path / "x3.json"
+    res_x3 = run(
+        "x3",
+        "--config",
+        str(default_cfg),
+        "--prompt",
+        "check",
+        "--dry-run",
+        "--manifest",
+        str(x3_manifest),
+    )
+    assert res_x3.returncode == 0, res_x3.stderr
+    x3_slots = json.loads(x3_manifest.read_text(encoding="utf-8"))["slots"]
+    assert x3_slots == [
+        {"agent": "claude", "model": "claude-sonnet-5-6", "effort": "xhigh"},
+        {"agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+        {"agent": "agy", "model": "gemini-helium-xhigh", "effort": ""},
+    ]
+    assert all(not s["model"].startswith("gemini-4-helium-") for s in x3_slots)
+
+    # Resolve x9.
+    res_x9 = run(
+        "x9",
+        "--config",
+        str(default_cfg),
+        "--prompt",
+        "check",
+        "--dry-run",
+        "--manifest",
+        str(manifest),
+    )
+    assert res_x9.returncode == 0, res_x9.stderr
+    x9_slots = json.loads(manifest.read_text(encoding="utf-8"))["slots"]
+    assert x9_slots == [
+        {"agent": "claude", "model": "claude-opus-5-6", "effort": ""},
+        {"agent": "claude", "model": "claude-sonnet-5-6", "effort": ""},
+        {"agent": "claude", "model": "claude-haiku-5-5", "effort": ""},
+        {"agent": "codex", "model": "gpt-6.2-sol", "effort": ""},
+        {"agent": "codex", "model": "gpt-6.1-terra", "effort": ""},
+        {"agent": "codex", "model": "gpt-6.3-astra", "effort": ""},
+        {"agent": "agy", "model": "gemini-4-neon-high", "effort": ""},
+        {"agent": "agy", "model": "gemini-4-carbon-high", "effort": ""},
+        {"agent": "agy", "model": "gemini-helium-xhigh", "effort": ""},
+    ]
+    assert all(not s["model"].startswith("gemini-4-helium-") for s in x9_slots)
+    assert not calls.exists()
+
+
+def test_invalid_agy_gemini_4_helium_typo_fails_before_launch(wave):
+    run, calls, manifest, _ = wave
+    result = run(
+        "agy:gemini-4-helium-xhigh",
+        "-p",
+        "check",
+        "--dry-run",
+        "--manifest",
+        str(manifest),
+    )
+    assert result.returncode == 2
+    assert "gemini-helium-xhigh" in result.stderr
+    assert "without '-4-'" in result.stderr
+    assert not calls.exists()
+    assert not manifest.exists()

@@ -116,6 +116,18 @@ def test_classic_default_launches_nine_models_in_dry_run(classic_wave) -> None:
     assert [r["agent"] for r in payload["runs"]] == (
         ["claude"] * 3 + ["codex"] * 3 + ["agy"] * 3
     )
+    assert [r["model"] for r in payload["runs"]] == [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6.3-astra",
+        "gemini-4-neon-high",
+        "gemini-4-carbon-high",
+        "gemini-helium-xhigh",
+    ]
+    assert all(not r["model"].startswith("gemini-4-helium-") for r in payload["runs"])
 
 
 def test_classic_only_and_model_override_flags_work(classic_wave) -> None:
@@ -287,3 +299,23 @@ def test_classic_telemetry_block_auto_reroute_and_route_subcommand(
     route_payload = json.loads(route_cp.stdout)
     assert route_payload["schema"] == "vibecrafted.model-routing.v1"
     assert len(route_payload["slots"]) == 9
+
+
+def test_classic_invalid_agy_gemini_4_helium_typo_fails_before_launch(
+    classic_wave,
+) -> None:
+    run, calls, manifest = classic_wave
+    res = run(
+        "--agy-only",
+        "--g3",
+        "gemini-4-helium-xhigh",
+        "-p",
+        "check",
+        "--manifest",
+        str(manifest),
+    )
+    assert res.returncode == 2
+    assert "gemini-helium-xhigh" in res.stderr
+    assert "without '-4-'" in res.stderr
+    assert not calls.exists()
+    assert not manifest.exists()
