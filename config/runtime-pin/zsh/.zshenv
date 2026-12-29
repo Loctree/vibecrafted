@@ -18,4 +18,8 @@ if [[ "$_vc_user_zdotdir" != "$_vc_guest_zdotdir" && -r "$_vc_user_zdotdir/.zshe
   export VIBECRAFTED_USER_ZDOTDIR="$_vc_user_zdotdir"
   ZDOTDIR="$_vc_guest_zdotdir"
 fi
+# Keep completion dumps (e.g. Oh My Zsh) out of the immutable guest ZDOTDIR.
+if [[ -z "${ZSH_COMPDUMP:-}" ]]; then
+  export ZSH_COMPDUMP="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump"
+fi
 [[ ! -r "${_vc_guest_zdotdir:h}/pin.zsh" ]] || builtin source "${_vc_guest_zdotdir:h}/pin.zsh"

@@ -2610,7 +2610,7 @@ pub fn AicxPage() -> impl IntoView {
     view! {
         <Title text="AICX search - vc-server" />
         <Meta name="description" content="Search the local AICX intent corpus through the installed CLI." />
-        <ServerFrame active=ServerSection::Structure status="intent search".to_string()>
+        <ServerFrame active=ServerSection::History status="intent search".to_string()>
             <div class="server-console-shell route-page-shell">
                 {route_header("Intent", "AICX search", "Search runs the installed AICX CLI on this host. The corpus is private: results are served to local peers only, and every hit opens through a server-owned reference route.")}
                 {aicx_search_panel()}
@@ -2763,7 +2763,7 @@ fn history_view(hits: Vec<HistoryMemory>) -> impl IntoView {
     view! {
         <Title text="History & context - vc-server" />
         <Meta name="description" content="Sessions and intents this host remembers, from the local AICX corpus." />
-        <ServerFrame active=ServerSection::Structure status=format!("{count} remembered")>
+        <ServerFrame active=ServerSection::History status=format!("{count} remembered")>
             <div class="server-console-shell route-page-shell" data-history-room>
                 {route_header(
                     "Trace",
@@ -4240,7 +4240,7 @@ fn project_rows(projects: Vec<ProjectShelfView>) -> impl IntoView {
                         <span class="project-org">{org}</span>
                         <span class="project-activity">{activity}</span>
                         <span class="project-attention">{attention}</span>
-                        <span>{format!("{plan_count} plans")}</span>
+                        <span>{format!("{plan_count} {}", if plan_count == 1 { "plan" } else { "plans" })}</span>
                     </div>
                 </a>
             }
@@ -4279,9 +4279,19 @@ fn projects_frame(snapshot: ProjectsSnapshot) -> impl IntoView {
     let plan_count = snapshot.plans.len();
     let project_count = snapshot.projects.len();
     let status = if project_page {
-        format!("{plan_count} plans")
+        format!(
+            "{plan_count} {}",
+            if plan_count == 1 { "plan" } else { "plans" }
+        )
     } else {
-        format!("{project_count} repositories")
+        format!(
+            "{project_count} {}",
+            if project_count == 1 {
+                "repository"
+            } else {
+                "repositories"
+            }
+        )
     };
     let header = if project_page {
         let title = if snapshot.repo.is_empty() {
@@ -4338,7 +4348,7 @@ fn projects_frame(snapshot: ProjectsSnapshot) -> impl IntoView {
         .into_any()
     };
     view! {
-        <ServerFrame active=ServerSection::Overview status=status>
+        <ServerFrame active=ServerSection::Projects status=status>
             <div class="server-console-shell route-page-shell">
                 {header}
                 {body}
@@ -5882,7 +5892,7 @@ pub fn SettingsPage() -> impl IntoView {
     view! {
         <Title text="Settings & config - vc-server" />
         <Meta name="description" content="Paths, MCP, agents, defaults, artifacts, and git in the existing Vibecrafted config file." />
-        <ServerFrame active=ServerSection::Overview status="settings".to_string()>
+        <ServerFrame active=ServerSection::Settings status="settings".to_string()>
             <div
                 class="server-console-shell route-page-shell"
                 data-settings-room="/settings"
@@ -5894,29 +5904,29 @@ pub fn SettingsPage() -> impl IntoView {
                     "One room for the config file this product already reads and writes.",
                 )}
                 <p id="settings-read-error" class="control-plane-meta">{read_error}</p>
-                <form method="post" action="/api/settings">
+                <form class="settings-form" method="post" action="/api/settings">
                     <section class="control-panel control-panel-wide" aria-label="Paths">
                         <div class="control-panel-head"><h2 id="settings-paths">"Paths"</h2></div>
-                        <p><span>"Config file"</span>" "<code>{config_path}</code></p>
-                        <p><span>"State home"</span>" "<code>{state_home}</code></p>
-                        <p><span>"Runtime home"</span>" "<code>{runtime_home}</code></p>
+                        <p class="settings-fact"><span>"Config file"</span>" "<code>{config_path}</code></p>
+                        <p class="settings-fact"><span>"State home"</span>" "<code>{state_home}</code></p>
+                        <p class="settings-fact"><span>"Runtime home"</span>" "<code>{runtime_home}</code></p>
                     </section>
                     <section class="control-panel control-panel-wide" aria-label="MCP">
                         <div class="control-panel-head"><h2 id="settings-mcp">"MCP"</h2></div>
                         <p class="control-plane-meta">"Served tool origins already stored in the [tools] table."</p>
-                        <label><span>"vc-frame"</span><input name="vc_frame_url" value=frame_url maxlength="2048" /></label>
-                        <label><span>"slack-console"</span><input name="slack_console_url" value=slack_url maxlength="2048" /></label>
+                        <label class="settings-row"><span>"vc-frame"</span><input name="vc_frame_url" value=frame_url maxlength="2048" /></label>
+                        <label class="settings-row"><span>"slack-console"</span><input name="slack_console_url" value=slack_url maxlength="2048" /></label>
                     </section>
                     <section class="control-panel control-panel-wide" aria-label="Agents">
                         <div class="control-panel-head"><h2 id="settings-agents">"Agents"</h2></div>
                         <p class="control-plane-meta">"Default research agents. Stored as runtime.picking.research.default_agents."</p>
-                        <label><span>"Default agents"</span><input name="agents" value=agents maxlength="400" /></label>
+                        <label class="settings-row"><span>"Default agents"</span><input name="agents" value=agents maxlength="400" /></label>
                     </section>
                     <section class="control-panel control-panel-wide" aria-label="Defaults">
                         <div class="control-panel-head"><h2 id="settings-defaults">"Defaults"</h2></div>
-                        <label><span>"Default permissions"</span><input name="permissions" value=permissions maxlength="64" /></label>
-                        <label><span>"Default runtime"</span><input name="runtime" value=default_runtime maxlength="64" /></label>
-                        <label>
+                        <label class="settings-row"><span>"Default permissions"</span><input name="permissions" value=permissions maxlength="64" /></label>
+                        <label class="settings-row"><span>"Default runtime"</span><input name="runtime" value=default_runtime maxlength="64" /></label>
+                        <label class="settings-row">
                             <span>"Isolation"</span>
                             <select name="isolation">
                                 <option value="Worktrees" selected=isolation_worktrees>"Worktrees"</option>
@@ -5928,14 +5938,14 @@ pub fn SettingsPage() -> impl IntoView {
                     <section class="control-panel control-panel-wide" aria-label="Artifacts location">
                         <div class="control-panel-head"><h2 id="settings-artifacts">"Artifacts location"</h2></div>
                         <p class="control-plane-meta">"Where plans, reports and artifacts are stored."</p>
-                        <p><code id="artifacts-location">{artifacts_root}</code></p>
+                        <p class="settings-fact"><code id="artifacts-location">{artifacts_root}</code></p>
                     </section>
                     <section class="control-panel control-panel-wide" aria-label="Git">
                         <div class="control-panel-head"><h2 id="settings-git">"Git"</h2></div>
                         <p class="control-plane-meta">"Repository remotes already stored as repositories.\"org/name\".remote."</p>
-                        <ul>{settings_git_list(git_repos)}</ul>
-                        <label><span>"org/name"</span><input name="git_identity" value="" maxlength="200" /></label>
-                        <label><span>"remote"</span><input name="git_remote" value="" maxlength="2048" /></label>
+                        <ul class="settings-git-list">{settings_git_list(git_repos)}</ul>
+                        <label class="settings-row"><span>"org/name"</span><input name="git_identity" value="" maxlength="200" /></label>
+                        <label class="settings-row"><span>"remote"</span><input name="git_remote" value="" maxlength="2048" /></label>
                     </section>
                     <p class="server-console-links">
                         <button type="submit" class="server-console-link server-console-link-primary">"Save"</button>
@@ -5946,8 +5956,7 @@ pub fn SettingsPage() -> impl IntoView {
     }
 }
 
-/// Machine room. Run buckets stay on Runs. Nav highlight stays on the
-/// existing Activity rail until the sidebar cut owns the Diagnostics door.
+/// Machine room. Run buckets stay on Runs.
 pub(crate) fn diagnostics_room() -> impl IntoView {
     view! {
         <div id="diagnostics-room" class="server-console-shell route-page-shell">
@@ -6014,7 +6023,7 @@ pub fn DiagnosticsPage() -> impl IntoView {
     view! {
         <Title text="diagnostics - vc-server" />
         <Meta name="description" content="Logs, events, tools, server health, and process stats." />
-        <ServerFrame active=ServerSection::Activity status="diagnostics".to_string()>
+        <ServerFrame active=ServerSection::Diagnostics status="diagnostics".to_string()>
             {diagnostics_room()}
         </ServerFrame>
     }
@@ -7661,6 +7670,29 @@ pub(crate) mod tests {
         );
         assert!(!detail_html.contains("id=\"plan-search\""));
         assert!(index_html.contains("href=\"/projects/vetcoders/vibecrafted\""));
+        assert!(
+            index_html.contains("2 plans"),
+            "vibecrafted has 2 plans: {index_html}"
+        );
+        assert!(
+            index_html.contains("1 plan"),
+            "loctree has 1 plan (singular): {index_html}"
+        );
+        assert!(
+            !index_html.contains("1 plans"),
+            "must never render '1 plans': {index_html}"
+        );
+        let single_repo = snapshot_from_plans(&detailed.plans, None, None, attention);
+        let single_repo_html = owner.with(|| {
+            provide_theme_context();
+            projects_frame(super::ProjectsSnapshot {
+                projects: single_repo.projects.into_iter().take(1).collect(),
+                ..single_repo
+            })
+            .to_html()
+        });
+        assert!(single_repo_html.contains("1 repository"));
+        assert!(!single_repo_html.contains("1 repositories"));
 
         fs::remove_dir_all(home).ok();
     }
@@ -7969,6 +8001,67 @@ pub(crate) mod tests {
         assert!(!empty.contains("plan-card"));
         assert!(!empty.contains("zen-rooms-ia"));
         assert!(!empty.contains("loctree-report"));
+    }
+
+    #[test]
+    fn doors_mark_their_own_nav_link_active() {
+        fn nav_tags<'a>(html: &'a str, href: &str) -> Vec<&'a str> {
+            let needle = format!(r#"href="{href}""#);
+            html.split("<a ")
+                .filter_map(|fragment| fragment.split('>').next())
+                .filter(|tag| tag.contains(&needle) && tag.contains("server-nav-link"))
+                .collect()
+        }
+
+        let owner = Owner::new();
+        let cases = owner.with(|| {
+            leptos_meta::provide_meta_context();
+            provide_theme_context();
+            vec![
+                ("/projects", super::ProjectsPage().to_html()),
+                ("/history", HistoryPage().to_html()),
+                ("/settings", super::SettingsPage().to_html()),
+                ("/diagnostics", super::DiagnosticsPage().to_html()),
+            ]
+        });
+
+        for (href, html) in cases {
+            let own = nav_tags(&html, href);
+            assert_eq!(own.len(), 2, "{href} should appear in sidebar and mobile nav");
+            assert!(
+                own.iter()
+                    .all(|tag| tag.contains(r#"class="server-nav-link is-active""#)),
+                "{href} must mark its own nav link active: {own:?}"
+            );
+            for other in ["/", "/structure"] {
+                if other == href {
+                    continue;
+                }
+                let wrong = nav_tags(&html, other);
+                assert!(
+                    wrong.iter().all(|tag| !tag.contains("is-active")),
+                    "{href} must not mark {other} active: {wrong:?}"
+                );
+            }
+        }
+
+        let aicx_html = owner.with(|| {
+            leptos_meta::provide_meta_context();
+            provide_theme_context();
+            AicxPage().to_html()
+        });
+        let history_on_aicx = nav_tags(&aicx_html, "/history");
+        assert_eq!(history_on_aicx.len(), 2);
+        assert!(
+            history_on_aicx
+                .iter()
+                .all(|tag| tag.contains(r#"class="server-nav-link is-active""#))
+        );
+        assert!(
+            nav_tags(&aicx_html, "/structure")
+                .iter()
+                .all(|tag| !tag.contains("is-active"))
+        );
     }
 }
 
