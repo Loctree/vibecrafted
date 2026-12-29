@@ -8027,7 +8027,11 @@ pub(crate) mod tests {
 
         for (href, html) in cases {
             let own = nav_tags(&html, href);
-            assert_eq!(own.len(), 2, "{href} should appear in sidebar and mobile nav");
+            assert_eq!(
+                own.len(),
+                2,
+                "{href} should appear in sidebar and mobile nav"
+            );
             assert!(
                 own.iter()
                     .all(|tag| tag.contains(r#"class="server-nav-link is-active""#)),
