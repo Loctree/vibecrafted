@@ -1535,12 +1535,24 @@ def test_real_macos_font_catalogue_and_offscreen_direct_chooser(tmp_path: Path) 
     ]
     if len(variants) < 2:
         pytest.skip(
-            "paging acceptance requires at least two installed curated families"
+            "paging acceptance requires at least two installed fixed-width families"
         )
     terminal_height = min(24, len(variants) + 10)
     page_size = terminal_height - 11
-    # The host's other fixed-width families never reach the chooser.
-    assert all(v.family in cbo.CURATED_FONT_FAMILIES for v in variants)
+    curated_prefix = [
+        v.family for v in variants if v.family in cbo.CURATED_FONT_FAMILIES
+    ]
+    other_families = [
+        v.family for v in variants if v.family not in cbo.CURATED_FONT_FAMILIES
+    ]
+    assert [v.family for v in variants[: len(curated_prefix)]] == curated_prefix
+    assert curated_prefix == [
+        name for name in cbo.CURATED_FONT_FAMILIES if name in curated_prefix
+    ]
+    assert other_families == sorted(
+        other_families, key=lambda name: (name.casefold(), name)
+    )
+    assert all(not v.family.startswith(".") for v in variants)
     faces = cbo._native_font_faces()
     fixed = {face.family for face in faces if face.traits & (1 << 10)}
     assert all(v.family in fixed for v in variants)

@@ -284,9 +284,18 @@ def test_coretext_traits_order_dedupe_and_face_policy(
         cbo._FontFace("Monaspace Neon NF", "Regular", mono),
         cbo._FontFace("Monaspace Neon NF", "Proportional Italic", 1),
         cbo._FontFace("Monaspace Xenon NF", "Regular", mono),
-        # Installed and fixed-width, but outside the curated set.
+        # Non-curated installed fixed-width families should follow alphabetically.
         cbo._FontFace("Menlo", "Regular", mono),
+        cbo._FontFace("Menlo", "Bold", mono | 2),
+        cbo._FontFace("Menlo", "Italic", mono | 1),
+        cbo._FontFace("JetBrains Mono", "Regular", mono),
+        cbo._FontFace("JetBrains Mono", "Bold", mono | 2),
+        cbo._FontFace("JetBrains Mono", "Oblique", mono | 1),
+        cbo._FontFace("Geist Mono", "Regular", mono),
+        cbo._FontFace("Fira Code", "Regular", mono),
         cbo._FontFace("Courier", "Regular", mono),
+        # Hidden macOS dot-prefixed internal family must stay out unless configured.
+        cbo._FontFace(".SF NS Mono", "Regular", mono),
     ]
     monkeypatch.setattr(cbo, "_native_font_faces", lambda: list(reversed(faces)))
     policy = tmp_path / "terminal-policy.toml"
@@ -303,12 +312,22 @@ def test_coretext_traits_order_dedupe_and_face_policy(
         "Monaspace Xenon NF",
         "Monaspace Neon NF",
         "Anonymous Pro",
+        "Courier",
+        "Fira Code",
+        "Geist Mono",
+        "JetBrains Mono",
+        "Menlo",
     ]
+    assert all(not v.family.startswith(".") for v in variants)
+    assert (
+        next(v for v in variants if v.family == "JetBrains Mono").description
+        == "Installed fixed-width family"
+    )
     assert variants[-1].family == "Fake Mono" and not variants[-1].selectable
     assert variants[-1].active and policy.read_text() == original
-    for outside in ("Other Mono", "Menlo", "Courier"):
+    for unavailable in ("Other Mono", ".SF NS Mono"):
         with pytest.raises(cbo.FontNotAvailableError):
-            cbo.select_font_family(outside, policy_path=policy)
+            cbo.select_font_family(unavailable, policy_path=policy)
     assert policy.read_text() == original
     cbo.select_font_family("Anonymous Pro", policy_path=policy)
     result = tomllib.loads(policy.read_text())
@@ -320,12 +339,42 @@ def test_coretext_traits_order_dedupe_and_face_policy(
     assert result["font"]["offset"] == {"x": -2, "y": -6}
     assert result["window"]["opacity"] == 0.85
     assert "# retained style comment" in policy.read_text()
+    cbo.select_font_family("JetBrains Mono", policy_path=policy)
+    result = tomllib.loads(policy.read_text())
+    assert [result["font"][key] for key in ("normal", "bold", "italic")] == [
+        {"family": "JetBrains Mono", "style": style}
+        for style in ("Regular", "Bold", "Oblique")
+    ]
+    assert result["font"]["size"] == 17.5
+    assert result["font"]["offset"] == {"x": -2, "y": -6}
+    assert result["window"]["opacity"] == 0.85
+    assert "# retained style comment" in policy.read_text()
     cbo.select_font_family("Monaspace Neon NF", policy_path=policy)
     result = tomllib.loads(policy.read_text())
     assert all(
         result["font"][key]["style"] == "Regular"
         for key in ("normal", "bold", "italic")
     )
+
+
+def test_hidden_dot_prefixed_configured_family_stays_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cbo.sys, "platform", "darwin")
+    mono = 1 << 10
+    faces = [
+        cbo._FontFace("Monaspace Xenon NF", "Regular", mono),
+        cbo._FontFace(".SF NS Mono", "Regular", mono),
+        cbo._FontFace(".AppleSystemUIFontMonospaced", "Regular", mono),
+    ]
+    monkeypatch.setattr(cbo, "_native_font_faces", lambda: faces)
+    policy = tmp_path / "terminal-policy.toml"
+    policy.write_text('[font.normal]\nfamily = ".sf ns mono"\n')
+    variants = cbo.inspect_font_variants(policy_path=policy)
+    assert [v.family for v in variants] == ["Monaspace Xenon NF", ".SF NS Mono"]
+    assert variants[1].active and variants[1].selectable
+    with pytest.raises(cbo.FontNotAvailableError):
+        cbo.select_font_family(".AppleSystemUIFontMonospaced", policy_path=policy)
 
 
 def test_native_catalogue_failure_refuses_write(
@@ -613,7 +662,6 @@ def test_genuine_quoted_family_and_style_comment_survive_policy_write(
         cbo, "_native_font_faces", lambda: [cbo._FontFace(family, "Book", 1 << 10)]
     )
     policy = tmp_path / "policy.toml"
-    # Outside the curated set, so only reachable as the current family.
     policy.write_text(
         '[font.normal]\nfamily = "Founder\'s \\"Fixed\\""\n'
         'style = "Old # Face" # keep this\n'

@@ -351,7 +351,9 @@ MONASPACE_FONT_VARIANTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ),
 )
 MONASPACE_FAMILIES: tuple[str, ...] = tuple(item[0] for item in MONASPACE_FONT_VARIANTS)
-# Offer curated families and retain a previously configured font as the current entry.
+# Curated families appear first in the chooser; on macOS, all other installed
+# CoreText fixed-width families follow alphabetically (excluding hidden
+# dot-prefixed families unless already configured in policy).
 CURATED_FONT_VARIANTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     *MONASPACE_FONT_VARIANTS,
     (
@@ -685,13 +687,15 @@ def inspect_font_variants(
     env: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> list[FontVariantStatus]:
-    """Installed curated families, in curated order, without writes.
+    """Installed fixed-width families, curated first, without writes.
 
-    Only CURATED_FONT_FAMILIES are offered; the configured family is the one
-    exception and stays visible as current (selectable when it is an installed
-    fixed-width family). Explicit font_dirs and non-macOS retain curated file
-    diagnostics only; filenames cannot prove fixed width or provide genuine
-    face styles. A configured ineligible family stays current, never eligible.
+    On macOS without explicit font_dirs, every CoreText fixed-width family is
+    offered except hidden dot-prefixed families (unless already configured in
+    policy). Installed CURATED_FONT_FAMILIES appear first in curated order,
+    followed by all other fixed-width families sorted case-insensitively.
+    Explicit font_dirs and non-macOS retain curated file diagnostics only;
+    filenames cannot prove fixed width or provide genuine face styles.
+    A configured ineligible family remains visible as current, never eligible.
     """
     configured = read_configured_font_family(policy_path, env=env, home=home)
     native = sys.platform == "darwin" and font_dirs is None
@@ -700,15 +704,16 @@ def inspect_font_variants(
         if native
         else "font files; fixed-width metadata unavailable"
     )
-    offered = {family.casefold() for family in CURATED_FONT_FAMILIES}
-    if configured:
-        offered.add(configured.casefold())
+    configured_key = configured.casefold() if configured else None
     families: dict[str, list[_FontFace]] = {}
     paths: dict[str, str] = {}
     if native:
         for face in _native_font_faces():
-            if face.traits & _FONT_MONOSPACE and face.family.casefold() in offered:
-                families.setdefault(face.family, []).append(face)
+            if not (face.traits & _FONT_MONOSPACE):
+                continue
+            if face.family.startswith(".") and face.family.casefold() != configured_key:
+                continue
+            families.setdefault(face.family, []).append(face)
     else:
         dirs = (
             tuple(Path(d) for d in font_dirs)
@@ -747,7 +752,7 @@ def inspect_font_variants(
                 family=family,
                 label=family,
                 description=(
-                    descriptions.get(family, "Current policy; outside the curated set")
+                    descriptions.get(family, "Installed fixed-width family")
                     if verified
                     else "Font file found; fixed-width metadata unavailable"
                 ),
