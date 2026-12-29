@@ -994,7 +994,7 @@ preflight_refuse_runtime_pack_downgrade() {
   # downgrade, while leaving --allow-older-runtime, --rescue, and uninstall
   # untouched.
   [[ "$operation" == "install" && "$verify_only" != "1" && "$allow_older_runtime" != "1" && "$rescue" != "1" ]] || return 0
-  PYTHONPATH="$payload_root/vibecrafted-core" "$pack_python" -c '
+  PYTHONPATH="$payload_root/vibecrafted-core" "$pack_python" -P -c '
 import json
 import os
 import re
@@ -1013,9 +1013,10 @@ BUILD_DATE_RE = re.compile(r"-(\d{8})-[0-9a-f]{7,40}-")
 
 
 def resolve_runtime_home():
-    explicit = os.environ.get("VIBECRAFTED_RUNTIME_HOME", "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
+    for env_name in ("X9RUN_RUNTIME_HOME", "VIBECRAFTED_RUNTIME_HOME"):
+        explicit = os.environ.get(env_name, "").strip()
+        if explicit:
+            return Path(explicit).expanduser()
     try:
         from vibecrafted_core.runtime_paths import vibecrafted_runtime_home
     except Exception:
@@ -1170,7 +1171,7 @@ run_selected_installer() {
   fi
   # Read, bind and compile the exact source bytes once. __file__ retains the
   # explicitly selected owner's path for its existing relative dependencies.
-  exec "$pack_python" -c '
+  exec "$pack_python" -P -c '
 import hashlib, os, pathlib, stat, sys
 source, expected, archive = sys.argv[1:4]
 path = pathlib.Path(source)
@@ -1188,7 +1189,7 @@ except (OSError, ValueError) as exc:
     print("Runtime Pack install failed: " + str(exc), file=sys.stderr)
     sys.exit(2)
 sys.argv = [source, *sys.argv[4:]]
-sys.path[0] = str(path.parent)
+sys.path.insert(0, str(path.parent))
 scope = globals()
 scope.update({"__name__": "__main__", "__file__": source,
          "INSTALLER_BOOTSTRAP_PROVENANCE": {"mode": "explicit-bootstrap", "path": source, "sha256": expected,

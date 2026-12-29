@@ -2591,6 +2591,7 @@ def _run_preflight_wrapper(
     *,
     extra_args: list[str] | None = None,
     env_overrides: dict[str, str],
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = {
         k: v
@@ -2612,7 +2613,7 @@ def _run_preflight_wrapper(
     cmd = ["bash", str(INSTALLER), "--pack", str(archive), *(extra_args or [])]
     return subprocess.run(
         cmd,
-        cwd=REPO_ROOT,
+        cwd=cwd or REPO_ROOT,
         text=True,
         capture_output=True,
         check=False,
@@ -2841,3 +2842,287 @@ def test_wrapper_preflight_parity_edge_cases_build_meta_huge_prerelease_and_bad_
         )
         assert res_i.returncode == 0, f"case {idx}: {res_i.stderr}"
         assert canary_i.is_file(), f"case {idx}: installer did not run"
+
+
+def test_wrapper_preflight_ignores_cwd_json_py_shadow_and_refuses_downgrade(
+    tmp_path: Path,
+) -> None:
+    """Running install-runtime-pack.sh from a directory containing hostile
+    stdlib-shadowing files (e.g. ~/Downloads/json.py or hashlib.py) must not
+    bypass downgrade refusal or hijack --bootstrap-installer."""
+    hostile_cwd = tmp_path / "hostile-downloads"
+    hostile_cwd.mkdir()
+    (hostile_cwd / "json.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+    (hostile_cwd / "hashlib.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+
+    runtime_home = tmp_path / "runtime-home"
+    _seed_active_generation(
+        runtime_home,
+        version="4.7.1+g22222222",
+        carrier_basename="Vibecrafted_RuntimePack_4.7.1-20261229-22222222-darwin-arm64.tar.gz",
+    )
+    old_pack, public_key = _sealed_real_python_pack(
+        tmp_path,
+        label="old-470-cwd",
+        version="4.7.0+g11111111",
+        carrier_basename="Vibecrafted_RuntimePack_4.7.0-20261229-11111111-darwin-arm64.tar.gz",
+        include_runtime_paths=False,
+    )
+
+    canary = tmp_path / "canary-cwd.json"
+    result = _run_preflight_wrapper(
+        old_pack,
+        public_key,
+        env_overrides={
+            "VIBECRAFTED_RUNTIME_HOME": str(runtime_home),
+            "OLD_PACK_CANARY": str(canary),
+        },
+        cwd=hostile_cwd,
+    )
+    assert result.returncode == 1, f"stderr={result.stderr!r} stdout={result.stdout!r}"
+    assert "refusing to replace a newer active runtime" in result.stderr
+    assert not canary.exists()
+
+    # Also prove run_selected_installer (--bootstrap-installer) ignores hostile
+    # CWD hashlib.py and still preserves stdlib + installer directory imports.
+    upgrade_pack, public_key = _sealed_real_python_pack(
+        tmp_path,
+        label="up-472-cwd",
+        version="4.7.2+g33333333",
+        carrier_basename="Vibecrafted_RuntimePack_4.7.2-20261229-33333333-darwin-arm64.tar.gz",
+        include_runtime_paths=True,
+    )
+    bootstrap_dir = (tmp_path / "bootstrap").resolve()
+    bootstrap_dir.mkdir()
+    (bootstrap_dir / "helper_marker.py").write_text(
+        'TAG = "bootstrap-ok"\n', encoding="utf-8"
+    )
+    bootstrap_script = bootstrap_dir / "vetcoders_install.py"
+    bootstrap_body = (
+        "import hashlib, json, os, pathlib, sys\n"
+        "import helper_marker\n"
+        "canary = os.environ.get('BOOTSTRAP_CANARY', '')\n"
+        "if canary:\n"
+        "    pathlib.Path(canary).write_text(\n"
+        "        json.dumps({'tag': helper_marker.TAG, 'sha': hashlib.sha256(b'x').hexdigest()[:8]}),\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+    )
+    bootstrap_script.write_text(bootstrap_body, encoding="utf-8")
+    bootstrap_sha = hashlib.sha256(bootstrap_body.encode("utf-8")).hexdigest()
+    bootstrap_canary = tmp_path / "bootstrap-canary.json"
+    boot_res = _run_preflight_wrapper(
+        upgrade_pack,
+        public_key,
+        extra_args=[
+            "--bootstrap-installer",
+            str(bootstrap_script),
+            "--bootstrap-installer-sha256",
+            bootstrap_sha,
+        ],
+        env_overrides={
+            "VIBECRAFTED_RUNTIME_HOME": str(runtime_home),
+            "BOOTSTRAP_CANARY": str(bootstrap_canary),
+        },
+        cwd=hostile_cwd,
+    )
+    assert boot_res.returncode == 0, boot_res.stderr
+    assert bootstrap_canary.is_file(), (
+        "bootstrap installer did not run (hostile CWD hashlib.py hijacked it!)"
+    )
+    assert json.loads(bootstrap_canary.read_text(encoding="utf-8"))["tag"] == (
+        "bootstrap-ok"
+    )
+
+
+def test_wrapper_preflight_prefers_x9run_runtime_home_over_vibecrafted_runtime_home(
+    tmp_path: Path,
+) -> None:
+    """When both X9RUN_RUNTIME_HOME and VIBECRAFTED_RUNTIME_HOME are set,
+    preflight must follow runtime_paths.vibecrafted_runtime_home() precedence
+    (X9RUN_RUNTIME_HOME wins)."""
+    x9run_home = tmp_path / "x9run-home-newer"
+    vc_home = tmp_path / "vc-home-older"
+    _seed_active_generation(
+        x9run_home,
+        version="4.7.1+g22222222",
+        carrier_basename="Vibecrafted_RuntimePack_4.7.1-20261229-22222222-darwin-arm64.tar.gz",
+    )
+    _seed_active_generation(
+        vc_home,
+        version="4.6.0+g00000001",
+        carrier_basename="Vibecrafted_RuntimePack_4.6.0-20261220-00000001-darwin-arm64.tar.gz",
+    )
+    old_pack, public_key = _sealed_real_python_pack(
+        tmp_path,
+        label="old-470-env",
+        version="4.7.0+g11111111",
+        carrier_basename="Vibecrafted_RuntimePack_4.7.0-20261229-11111111-darwin-arm64.tar.gz",
+        include_runtime_paths=False,
+    )
+    canary = tmp_path / "canary-x9run-prec.json"
+    result = _run_preflight_wrapper(
+        old_pack,
+        public_key,
+        env_overrides={
+            "X9RUN_RUNTIME_HOME": str(x9run_home),
+            "VIBECRAFTED_RUNTIME_HOME": str(vc_home),
+            "OLD_PACK_CANARY": str(canary),
+        },
+    )
+    assert result.returncode == 1, result.stderr
+    assert "refusing to replace a newer active runtime" in result.stderr
+    assert "4.7.1+g22222222" in result.stderr
+    assert not canary.exists()
+
+
+def test_wrapper_preflight_and_vetcoders_install_version_comparison_parity(
+    tmp_path: Path,
+) -> None:
+    """The inline SemVer/date downgrade comparator in install-runtime-pack.sh
+    must produce identical allow/refuse verdicts and headlines as
+    scripts/vetcoders_install.py::_runtime_pack_downgrade across edge cases."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "vetcoders_install_parity", REPO_ROOT / "scripts" / "vetcoders_install.py"
+    )
+    assert spec is not None and spec.loader is not None
+    installer_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = installer_mod
+    try:
+        spec.loader.exec_module(installer_mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    script_text = INSTALLER.read_text(encoding="utf-8")
+    m = re.search(
+        r"preflight_refuse_runtime_pack_downgrade\(\) \{.*?-c '(?P<body>.*?)' \"\$payload_root\"",
+        script_text,
+        re.DOTALL,
+    )
+    assert m is not None, "could not locate preflight python body"
+    # Truncate right before top-level script execution (`payload_root = Path(sys.argv[1])`)
+    body = m.group("body")
+    defs_only, sep, _ = body.partition("\npayload_root = Path(sys.argv[1])")
+    assert sep, "expected payload_root entry marker in preflight body"
+    wrapper_mod_path = tmp_path / "wrapper_preflight_defs.py"
+    wrapper_mod_path.write_text(defs_only, encoding="utf-8")
+    wrapper_spec = importlib.util.spec_from_file_location(
+        "wrapper_preflight_parity", wrapper_mod_path
+    )
+    assert wrapper_spec is not None and wrapper_spec.loader is not None
+    wrapper_mod = importlib.util.module_from_spec(wrapper_spec)
+    sys.modules[wrapper_spec.name] = wrapper_mod
+    try:
+        wrapper_spec.loader.exec_module(wrapper_mod)
+    finally:
+        sys.modules.pop(wrapper_spec.name, None)
+    wrapper_downgrade = wrapper_mod.downgrade_reasons
+    assert callable(wrapper_downgrade)
+
+    cases = [
+        # (candidate, active)
+        (
+            {
+                "version": "4.7.0+g1111",
+                "carrier_basename": "RP_4.7.0-20261229-11111111-darwin-arm64.tar.gz",
+            },
+            {
+                "version": "4.7.1+g2222",
+                "carrier_basename": "RP_4.7.1-20261229-22222222-darwin-arm64.tar.gz",
+            },
+        ),
+        (
+            {
+                "version": "4.7.2+g3333",
+                "carrier_basename": "RP_4.7.2-20261228-33333333-darwin-arm64.tar.gz",
+            },
+            {
+                "version": "4.7.1+g2222",
+                "carrier_basename": "RP_4.7.1-20261229-22222222-darwin-arm64.tar.gz",
+            },
+        ),
+        (
+            {
+                "version": "4.7.1+g1111",
+                "carrier_basename": "RP_4.7.1-20261228-11111111-darwin-arm64.tar.gz",
+            },
+            {
+                "version": "4.7.1+g2222",
+                "carrier_basename": "RP_4.7.1-20261229-22222222-darwin-arm64.tar.gz",
+            },
+        ),
+        (
+            {
+                "version": "4.7.1+g1111",
+                "carrier_basename": "RP_4.7.1-20261229-11111111-darwin-arm64.tar.gz",
+            },
+            {
+                "version": "4.7.1+g2222",
+                "carrier_basename": "RP_4.7.1-20261229-22222222-darwin-arm64.tar.gz",
+            },
+        ),
+        (
+            {
+                "version": "4.7.1-rc.1",
+                "carrier_basename": "RP-20261229-11111111-darwin-arm64.tar.gz",
+            },
+            {
+                "version": "4.7.1",
+                "carrier_basename": "RP-20261229-22222222-darwin-arm64.tar.gz",
+            },
+        ),
+        (
+            {
+                "version": "4.7.1-alpha.2",
+                "carrier_basename": "RP-20261229-11111111-darwin-arm64.tar.gz",
+            },
+            {
+                "version": "4.7.1-alpha.10",
+                "carrier_basename": "RP-20261229-22222222-darwin-arm64.tar.gz",
+            },
+        ),
+        (
+            {
+                "version": "4.7.1-01",
+                "carrier_basename": "RP-20261228-11111111-darwin-arm64.tar.gz",
+            },
+            {
+                "version": "4.7.1",
+                "carrier_basename": "RP-20261229-22222222-darwin-arm64.tar.gz",
+            },
+        ),
+        (
+            {
+                "version": "4.7.2+..",
+                "carrier_basename": "RP-20261228-11111111-darwin-arm64.tar.gz",
+            },
+            {
+                "version": "4.7.1",
+                "carrier_basename": "RP-20261229-22222222-darwin-arm64.tar.gz",
+            },
+        ),
+        (
+            {
+                "version": "4.7.2-" + ("9" * 4999),
+                "carrier_basename": "RP-20261229-11111111-darwin-arm64.tar.gz",
+            },
+            {
+                "version": "4.7.2-" + ("9" * 5000),
+                "carrier_basename": "RP-20261229-22222222-darwin-arm64.tar.gz",
+            },
+        ),
+        (
+            {"version": "v4.7.0", "carrier_basename": ""},
+            {"version": "4.7.1", "carrier_basename": ""},
+        ),
+        (
+            {"version": "4.7.1", "carrier_basename": ""},
+            {"version": "4.7.1", "carrier_basename": ""},
+        ),
+    ]
+    for cand, act in cases:
+        assert wrapper_downgrade(cand, act) == installer_mod._runtime_pack_downgrade(
+            cand, act
+        ), f"parity mismatch for {cand} vs {act}"
