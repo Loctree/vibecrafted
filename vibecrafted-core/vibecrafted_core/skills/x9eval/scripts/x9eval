@@ -34,7 +34,24 @@ from itertools import pairwise
 from pathlib import Path
 
 RUN_ID_RE = re.compile(r"\b[a-z]{3,8}-\d{6}-\d{6}-\d{5}\b")
-INVALID_AGY_HELIUM_RE = re.compile(r"^gemini-4-helium-([a-z0-9-]+)$", re.IGNORECASE)
+INVALID_AGY_HELIUM_RE = re.compile(r"^gemini-4-helium", re.IGNORECASE)
+
+
+def _invalid_agy_helium_error(model: str) -> str | None:
+    stripped = model.strip()
+    if not INVALID_AGY_HELIUM_RE.match(stripped):
+        return None
+    suffix = stripped[len("gemini-4-helium") :]
+    if suffix.startswith("-") and len(suffix) > 1:
+        suggested = f"gemini-helium{suffix}"
+    elif clean_suffix := suffix.lstrip("-._:/"):
+        suggested = f"gemini-helium-{clean_suffix}"
+    else:
+        suggested = "gemini-helium-<tier>"
+    return (
+        f"Invalid AGY model '{stripped}': AGY CLI uses '{suggested}' "
+        f"(without '-4-'). Check 'agy models'."
+    )
 
 
 @dataclass
@@ -295,6 +312,12 @@ def parse_args(argv: Sequence[str]) -> tuple[ClassicOptions, bool]:
         else:
             opts.extra_args.append(tok)
             idx += 1
+    for token in opts.extra_args:
+        if token.split("=", 1)[0] == "--model":
+            raise ValueError(
+                "--model is not allowed in extra runner arguments; "
+                "use --c1..--c3, --o1..--o3, or --g1..--g3"
+            )
     return opts, False
 
 
@@ -448,12 +471,8 @@ def resolve_fleets(opts: ClassicOptions) -> list[tuple[str, str, list[str]]]:
     for agent, _, models in groups:
         if agent.strip().lower() == "agy":
             for model in models:
-                if match := INVALID_AGY_HELIUM_RE.fullmatch(model.strip()):
-                    suggested = f"gemini-helium-{match.group(1)}"
-                    raise ValueError(
-                        f"Invalid AGY model '{model}': AGY CLI uses '{suggested}' "
-                        f"(without '-4-'). Check 'agy models'."
-                    )
+                if err := _invalid_agy_helium_error(model):
+                    raise ValueError(err)
     return groups
 
 
@@ -501,6 +520,10 @@ def _apply_classic_telemetry_policy(
                     and repl
                     and repl["agent"] == agent.strip().lower()
                 ):
+                    if repl["agent"].strip().lower() == "agy" and (
+                        err := _invalid_agy_helium_error(repl["model"])
+                    ):
+                        raise ValueError(err)
                     print(
                         f"[telemetry] Rerouted {row['slot']} ({row['status']}: {'; '.join(row['reasons'])}) -> {repl['slot']}",
                         file=sys.stderr,
@@ -517,6 +540,12 @@ def _apply_classic_telemetry_policy(
                 (agent, f"{prefix} ({' / '.join(new_models)})", new_models)
             )
         groups = updated_groups
+
+    for agent, _, models in groups:
+        if agent.strip().lower() == "agy":
+            for model in models:
+                if err := _invalid_agy_helium_error(model):
+                    raise ValueError(err)
 
     blocked_msgs: list[str] = []
     for agent, _, models in groups:

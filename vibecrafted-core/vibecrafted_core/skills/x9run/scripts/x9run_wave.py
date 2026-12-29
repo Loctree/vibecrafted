@@ -30,7 +30,26 @@ from pathlib import Path
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.default.toml"
 RUN_CONFIG_NAME = "x9run.toml"
 RUN_ID = re.compile(r"\b[a-z]{3,8}-\d{6}-\d{6}-\d{5}\b")
-INVALID_AGY_HELIUM_RE = re.compile(r"^gemini-4-helium-([a-z0-9-]+)$", re.IGNORECASE)
+INVALID_AGY_HELIUM_RE = re.compile(r"^gemini-4-helium", re.IGNORECASE)
+
+
+def _invalid_agy_helium_error(model: str) -> str | None:
+    stripped = model.strip()
+    if not INVALID_AGY_HELIUM_RE.match(stripped):
+        return None
+    suffix = stripped[len("gemini-4-helium") :]
+    if suffix.startswith("-") and len(suffix) > 1:
+        suggested = f"gemini-helium{suffix}"
+    elif clean_suffix := suffix.lstrip("-._:/"):
+        suggested = f"gemini-helium-{clean_suffix}"
+    else:
+        suggested = "gemini-helium-<tier>"
+    return (
+        f"Invalid AGY model '{stripped}': AGY CLI uses '{suggested}' "
+        f"(without '-4-'). Check 'agy models'."
+    )
+
+
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 RETIRED_FLAGS = {
     "--only",
@@ -172,14 +191,8 @@ def parse_slot(entry: str, source: str) -> Slot:
         )
     ):
         raise WaveError(f"Expected agent:model[:effort] at {source}")
-    if parts[0].lower() == "agy" and (
-        match := INVALID_AGY_HELIUM_RE.fullmatch(parts[1])
-    ):
-        suggested = f"gemini-helium-{match.group(1)}"
-        raise WaveError(
-            f"Invalid AGY model '{parts[1]}': AGY CLI uses '{suggested}' "
-            f"(without '-4-'). Check 'agy models'."
-        )
+    if parts[0].lower() == "agy" and (err := _invalid_agy_helium_error(parts[1])):
+        raise WaveError(err)
     return Slot(parts[0], parts[1], parts[2] if len(parts) == 3 else "", source)
 
 
@@ -652,6 +665,10 @@ def apply_telemetry_policy(
                 row = by_key.get((slot.agent, slot.model, slot.effort))
                 repl = row.get("replacement") if row else None
                 if row and row["status"] in {"blocked", "demoted"} and repl:
+                    if repl["agent"].strip().lower() == "agy" and (
+                        err := _invalid_agy_helium_error(repl["model"])
+                    ):
+                        raise WaveError(err)
                     new_slot = Slot(
                         repl["agent"],
                         repl["model"],
@@ -673,6 +690,13 @@ def apply_telemetry_policy(
             rerouted_groups.append(new_group)
         groups = rerouted_groups
         verify_agents(groups)
+
+    for group in groups:
+        for slot in group:
+            if slot.agent.strip().lower() == "agy" and (
+                err := _invalid_agy_helium_error(slot.model)
+            ):
+                raise WaveError(err)
 
     remaining_blocked: list[str] = []
     for group in groups:

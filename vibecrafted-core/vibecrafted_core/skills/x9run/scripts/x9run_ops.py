@@ -1402,6 +1402,26 @@ def _is_aux_credit_window(win: dict[str, Any]) -> bool:
     return (win.get("window_minutes") or 0) <= 0 and win.get("resets_at") is None
 
 
+INVALID_AGY_HELIUM_RE = re.compile(r"^gemini-4-helium", re.IGNORECASE)
+
+
+def _invalid_agy_helium_error(model: str) -> str | None:
+    stripped = model.strip()
+    if not INVALID_AGY_HELIUM_RE.match(stripped):
+        return None
+    suffix = stripped[len("gemini-4-helium") :]
+    if suffix.startswith("-") and len(suffix) > 1:
+        suggested = f"gemini-helium{suffix}"
+    elif clean_suffix := suffix.lstrip("-._:/"):
+        suggested = f"gemini-helium-{clean_suffix}"
+    else:
+        suggested = "gemini-helium-<tier>"
+    return (
+        f"Invalid AGY model '{stripped}': AGY CLI uses '{suggested}' "
+        f"(without '-4-'). Check 'agy models'."
+    )
+
+
 def _slot_string(agent: str, model: str, effort: str = "") -> str:
     return f"{agent}:{model}:{effort}" if effort else f"{agent}:{model}"
 
@@ -1509,6 +1529,10 @@ def _collect_all_catalog_candidates(cfg: dict[str, Any]) -> list[dict[str, str]]
         try:
             parsed = _parse_slot_spec(spec, src)
         except ValueError:
+            return
+        if parsed["agent"].strip().lower() == "agy" and _invalid_agy_helium_error(
+            parsed["model"]
+        ):
             return
         key = (parsed["agent"], parsed["model"], parsed["effort"])
         if key not in seen:
@@ -2417,6 +2441,8 @@ def evaluate_model_routing(
         if cap_info is not None and cap_info.get("available") is not True:
             reason_txt = str(cap_info.get("reason") or "unavailable")
             blocked_reasons.append(f"provider_unavailable:{agent}:{reason_txt}")
+        if agent == "agy" and (err := _invalid_agy_helium_error(model)):
+            blocked_reasons.append(f"invalid_agy_model:{err}")
 
         # Resolve most-specific quota window (model -> omp sub-provider -> agent)
         q_info: dict[str, Any] | None = None

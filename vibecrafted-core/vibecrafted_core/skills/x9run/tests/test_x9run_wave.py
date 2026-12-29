@@ -624,3 +624,295 @@ def test_invalid_agy_gemini_4_helium_typo_fails_before_launch(wave):
     assert "without '-4-'" in result.stderr
     assert not calls.exists()
     assert not manifest.exists()
+
+
+@pytest.mark.parametrize(
+    ("invalid_model", "expected_hint"),
+    [
+        ("gemini-4-helium-xhigh.preview", "gemini-helium-xhigh.preview"),
+        ("gemini-4-helium", "gemini-helium-<tier>"),
+        ("gemini-4-helium.preview", "gemini-helium-preview"),
+        ("GEMINI-4-HELIUM-HIGH", "gemini-helium-HIGH"),
+        ("gemini-4-helium_xhigh", "gemini-helium-xhigh"),
+    ],
+)
+def test_invalid_agy_gemini_4_helium_variants_fail_closed_everywhere(
+    wave, tmp_path, invalid_model, expected_hint
+):
+    run, calls, manifest, _ = wave
+    # Direct selection (even with --ignore-telemetry-blocks) must fail closed.
+    direct = run(
+        f"agy:{invalid_model}",
+        "-p",
+        "check",
+        "--ignore-telemetry-blocks",
+        "--dry-run",
+        "--manifest",
+        str(manifest),
+    )
+    assert direct.returncode == 2
+    assert expected_hint in direct.stderr
+    assert "without '-4-'" in direct.stderr
+
+    # Config [agents.agy] and [fleets.bad] must also fail closed.
+    cfg = tmp_path / "bad_agy.toml"
+    cfg.write_text(
+        f'[agents.agy]\nmodels = ["{invalid_model}"]\n'
+        f'[fleets.bad]\nslots = ["agy:{invalid_model}"]\n',
+        encoding="utf-8",
+    )
+    for sel in ("agy", "bad"):
+        res = run(
+            sel,
+            "--config",
+            str(cfg),
+            "-p",
+            "check",
+            "--dry-run",
+            "--manifest",
+            str(manifest),
+        )
+        assert res.returncode == 2, (sel, invalid_model, res.stdout, res.stderr)
+        assert "without '-4-'" in res.stderr
+
+    assert not calls.exists()
+    assert not manifest.exists()
+
+
+@pytest.mark.parametrize(
+    "valid_model",
+    [
+        "gemini-helium-xhigh",
+        "gemini-helium-high",
+        "gemini-4-neon-high",
+        "gemini-4-carbon-high",
+    ],
+)
+def test_valid_agy_models_remain_accepted(wave, valid_model):
+    run, calls, manifest, _ = wave
+    result = run(
+        f"agy:{valid_model}",
+        "-p",
+        "check",
+        "--dry-run",
+        "--manifest",
+        str(manifest),
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    assert payload["slots"] == [{"agent": "agy", "model": valid_model, "effort": ""}]
+    assert not calls.exists()
+
+
+def test_auto_reroute_never_substitutes_invalid_agy_helium_from_config_or_history(
+    wave, tmp_path, monkeypatch
+):
+    run, calls, manifest, _ = wave
+    state_home = tmp_path / "state"
+    # Seed glowing completion history for invalid gemini-4-helium* variants.
+    invalid_models = (
+        "gemini-4-helium-xhigh.preview",
+        "gemini-4-helium",
+        "gemini-4-helium.preview",
+        "GEMINI-4-HELIUM-HIGH",
+        "gemini-4-helium_xhigh",
+    )
+    for idx, model_id in enumerate(invalid_models):
+        rdir = state_home / "runs" / f"work-261229-120000-0000{idx}"
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": f"work-261229-120000-0000{idx}",
+                    "agent": "agy",
+                    "model_effective": model_id,
+                    "status": "completed",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # User config includes invalid gemini-4-helium* alongside valid neon-high.
+    poisoned_cfg = tmp_path / "poisoned.toml"
+    poisoned_cfg.write_text(
+        "[agents.agy]\n"
+        'models = ["gemini-4-neon-high", "gemini-4-helium-xhigh.preview", '
+        '"gemini-4-helium", "GEMINI-4-HELIUM-HIGH", "gemini-4-helium_xhigh"]\n',
+        encoding="utf-8",
+    )
+
+    # Case 1: neon-high exhausted, helium-xhigh eligible -> reroutes to valid helium-xhigh.
+    snap_with_valid = tmp_path / "snap_valid.json"
+    snap_with_valid.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "agy": {
+                        "remaining_ratio": 0.95,
+                        "stale": False,
+                        "window_id": "agy:w",
+                    },
+                    "claude": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "c:w",
+                    },
+                    "codex": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "o:w",
+                    },
+                    "grok": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "g:w",
+                    },
+                    "cursor": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "u:w",
+                    },
+                    "omp": {"remaining_ratio": 0.0, "stale": False, "window_id": "m:w"},
+                },
+                "models": {
+                    "agy:gemini-4-neon-high": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "n",
+                    },
+                    "agy:gemini-4-carbon-high": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "c",
+                    },
+                    "agy:gemini-helium-high": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "hh",
+                    },
+                    "agy:gemini-helium-xhigh": {
+                        "remaining_ratio": 0.60,
+                        "stale": False,
+                        "window_id": "hx",
+                    },
+                    "agy:gemini-4-helium-xhigh.preview": {
+                        "remaining_ratio": 1.0,
+                        "stale": False,
+                        "window_id": "bad",
+                    },
+                },
+                "runs": [
+                    {"agent": "agy", "model": m, "status": "completed"}
+                    for m in invalid_models
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("X9RUN_TELEMETRY_FILE", str(snap_with_valid))
+    rerouted = run(
+        "agy:gemini-4-neon-high",
+        "--config",
+        str(poisoned_cfg),
+        "-p",
+        "check",
+        "--auto-reroute",
+        "--manifest",
+        str(manifest),
+    )
+    assert rerouted.returncode == 0, rerouted.stderr
+    launched = read_calls(calls)
+    assert len(launched) == 1
+    assert launched[0]["argv"][:4] == [
+        "workflow",
+        "agy",
+        "--model",
+        "gemini-helium-xhigh",
+    ]
+    assert "gemini-4-helium" not in json.dumps(launched).lower()
+
+    # Case 2: EVERY valid AGY/peer model exhausted, ONLY invalid gemini-4-helium* has headroom -> fails closed!
+    calls.unlink()
+    manifest_fail = tmp_path / "wave_fail.json"
+    snap_all_valid_exhausted = tmp_path / "snap_all_exhausted.json"
+    snap_all_valid_exhausted.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "agy": {
+                        "remaining_ratio": 0.99,
+                        "stale": False,
+                        "window_id": "agy:w",
+                    },
+                    "claude": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "c:w",
+                    },
+                    "codex": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "o:w",
+                    },
+                    "grok": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "g:w",
+                    },
+                    "cursor": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "u:w",
+                    },
+                    "omp": {"remaining_ratio": 0.0, "stale": False, "window_id": "m:w"},
+                },
+                "models": {
+                    "agy:gemini-4-neon-high": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "n",
+                    },
+                    "agy:gemini-4-carbon-high": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "c",
+                    },
+                    "agy:gemini-helium-high": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "hh",
+                    },
+                    "agy:gemini-helium-xhigh": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "hx",
+                    },
+                    "agy:gemini-4-helium-xhigh.preview": {
+                        "remaining_ratio": 1.0,
+                        "stale": False,
+                        "window_id": "bad",
+                    },
+                },
+                "runs": [
+                    {"agent": "agy", "model": m, "status": "completed"}
+                    for m in invalid_models
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("X9RUN_TELEMETRY_FILE", str(snap_all_valid_exhausted))
+    blocked = run(
+        "agy:gemini-4-neon-high",
+        "--config",
+        str(poisoned_cfg),
+        "-p",
+        "check",
+        "--auto-reroute",
+        "--manifest",
+        str(manifest_fail),
+    )
+    assert blocked.returncode == 2
+    assert "Telemetry policy blocked slot(s)" in blocked.stderr
+    assert not calls.exists()
+    assert not manifest_fail.exists()
