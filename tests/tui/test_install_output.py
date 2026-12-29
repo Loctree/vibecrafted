@@ -541,3 +541,63 @@ def test_preference_conflict_interactive_tty_prompt_resolves_conflicts(tmp_path)
     assert "/tmp/fake-config/terminal-policy.toml" in output
     assert (tmp_path / "resolved-1").read_text() == "keep-current"
     assert (tmp_path / "resolved-2").read_text() == "keep-current"
+
+
+def test_multiline_runtime_error_preserves_continuation_without_prefix(tmp_path):
+    fixture, env, command = _fixture(tmp_path, status=1)
+    source = tmp_path / "source"
+    _write_executable(
+        source / "scripts/install-runtime-pack.sh",
+        "#!/bin/bash\n"
+        "printf 'RuntimeError: publication stopped:\\n' >&2\n"
+        "printf '  first detail line\\n' >&2\n"
+        "printf '  second detail line\\n' >&2\n"
+        "exit 1\n",
+    )
+    _write_distribution_manifest_stub(source)
+    _write_v2_archive(source, fixture["archive"], "vibecrafted-main")
+    result = _run(command, env, capture_output=True)
+    assert result.returncode == 1
+    assert "RuntimeError:" not in result.stderr
+    assert (
+        "publication stopped · first detail line · second detail line" in result.stderr
+    )
+    log = (fixture["home"] / ".vibecrafted/install.log").read_text()
+    assert "RuntimeError: publication stopped:" in log
+    assert "  first detail line" in log
+
+
+def test_downgrade_refusal_reports_facts_neutral_wording_and_next_hint(tmp_path):
+    fixture, env, command = _fixture(tmp_path, status=1)
+    source = tmp_path / "source"
+    _write_executable(
+        source / "scripts/install-runtime-pack.sh",
+        "#!/bin/bash\n"
+        "printf 'RuntimeError: refusing to replace a newer active runtime with an older Runtime Pack (never downgrades installed tools):\\n' >&2\n"
+        "printf '  candidate Runtime Pack 4.7.0+g11111111 was built 20261201, active generation 4.7.0+g22222222 was built 20261220\\n' >&2\n"
+        "printf '  vc-frame: 22222222 -> 11111111\\n' >&2\n"
+        "exit 1\n",
+    )
+    _write_distribution_manifest_stub(source)
+    _write_v2_archive(source, fixture["archive"], "vibecrafted-main")
+    result = _run(command, env, capture_output=True)
+    assert result.returncode == 1
+    assert "RuntimeError:" not in result.stderr
+    assert "Founder's" not in result.stderr
+    assert (
+        "refusing to replace a newer active runtime with an older Runtime Pack"
+        in result.stderr
+    )
+    assert (
+        "candidate Runtime Pack 4.7.0+g11111111 was built 20261201, "
+        "active generation 4.7.0+g22222222 was built 20261220" in result.stderr
+    )
+    assert "vc-frame: 22222222 -> 11111111" in result.stderr
+    assert (
+        "nothing was changed because your active runtime is already newer"
+        in result.stderr
+    )
+    assert (
+        "correct the reported issue, then retry the same installer."
+        not in result.stderr
+    )
