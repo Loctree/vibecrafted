@@ -869,3 +869,285 @@ def test_macos_channel_downgrade_refusal_without_prior_app_warns_app_updated(
     )
     log = (Path(env["VIBECRAFTED_HOME"]) / "install.log").read_text(encoding="utf-8")
     assert "app-restore · status=unavailable · reason=prior-app-missing" in log
+
+
+def _run_macos_restore_outcome_from_state(
+    tx_dir: Path,
+    tx_id: str,
+    paired_app: Path,
+    *,
+    python_usable: str = "1",
+    python_bin: str = sys.executable,
+) -> tuple[int, str]:
+    source = BOOTSTRAP.read_text(encoding="utf-8")
+    match = re.search(
+        r"^macos_restore_outcome_from_state\(\)\s*\{.*?^PY_RESTORE_STATE\n\}",
+        source,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, "macos_restore_outcome_from_state not found in install.sh"
+    script = (
+        "set -euo pipefail\n"
+        f"bootstrap_python_usable={python_usable!r}\n"
+        f"bootstrap_python={python_bin!r}\n"
+        f"app_tx_dir={str(tx_dir)!r}\n"
+        f"app_tx_id={tx_id!r}\n"
+        f"PAIRED_APP_ROOT={str(paired_app)!r}\n"
+        + match.group(0)
+        + "\nmacos_restore_outcome_from_state\n"
+    )
+    proc = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    return proc.returncode, proc.stdout.strip()
+
+
+def test_macos_restore_outcome_from_state_handles_all_outcomes_and_defensive_edges(
+    tmp_path: Path,
+) -> None:
+    app = tmp_path / "Applications/Vibecrafted.app"
+    app.mkdir(parents=True)
+    tx_dir = tmp_path / "tx"
+    tx_dir.mkdir()
+    tx_id = "install-app-tx-123"
+
+    # 1. Valid restore-receipt.json with replaced=True -> restored.
+    (tx_dir / "restore-receipt.json").write_text(
+        json.dumps(
+            {
+                "schema": "io.vetcoders.vibecrafted.app-replacement.v1",
+                "transaction": tx_id,
+                "mode": "restore",
+                "destination": str(app),
+                "phase": "receipt_written",
+                "replaced": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _run_macos_restore_outcome_from_state(tx_dir, tx_id, app) == (0, "restored")
+    (tx_dir / "restore-receipt.json").unlink()
+
+    # 2. Restore journal phases: adopted/receipt_written/relaunching/relaunched -> restored;
+    #    displacing/displaced/preparing/prepared/adopting -> partial.
+    for phase in ("adopted", "receipt_written", "relaunching", "relaunched"):
+        (tx_dir / "journal.json").write_text(
+            json.dumps(
+                {
+                    "schema": "io.vetcoders.vibecrafted.app-update-journal.v1",
+                    "transaction": tx_id,
+                    "mode": "restore",
+                    "destination": str(app),
+                    "phase": phase,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert _run_macos_restore_outcome_from_state(tx_dir, tx_id, app) == (
+            0,
+            "restored",
+        ), phase
+
+    for phase in ("displacing", "displaced", "preparing", "prepared", "adopting"):
+        (tx_dir / "journal.json").write_text(
+            json.dumps(
+                {
+                    "schema": "io.vetcoders.vibecrafted.app-update-journal.v1",
+                    "transaction": tx_id,
+                    "mode": "restore",
+                    "destination": str(app),
+                    "phase": phase,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert _run_macos_restore_outcome_from_state(tx_dir, tx_id, app) == (
+            0,
+            "partial",
+        ), phase
+
+    # 3. Prior replace-mode journal, mismatched tx_id, mismatched destination -> failed.
+    for bad_doc in (
+        {
+            "schema": "io.vetcoders.vibecrafted.app-update-journal.v1",
+            "transaction": tx_id,
+            "mode": "replace",
+            "destination": str(app),
+            "phase": "receipt_written",
+        },
+        {
+            "schema": "io.vetcoders.vibecrafted.app-update-journal.v1",
+            "transaction": "other-tx",
+            "mode": "restore",
+            "destination": str(app),
+            "phase": "adopted",
+        },
+        {
+            "schema": "io.vetcoders.vibecrafted.app-update-journal.v1",
+            "transaction": tx_id,
+            "mode": "restore",
+            "destination": str(tmp_path / "Other.app"),
+            "phase": "adopted",
+        },
+    ):
+        (tx_dir / "journal.json").write_text(json.dumps(bad_doc), encoding="utf-8")
+        assert _run_macos_restore_outcome_from_state(tx_dir, tx_id, app) == (
+            0,
+            "failed",
+        )
+
+    # 4. Malformed JSON, missing python3, and symlinked/loop PAIRED_APP_ROOT never crash under set -euo pipefail.
+    (tx_dir / "restore-receipt.json").write_text("{corrupt", encoding="utf-8")
+    (tx_dir / "journal.json").write_text("[]", encoding="utf-8")
+    assert _run_macos_restore_outcome_from_state(tx_dir, tx_id, app) == (0, "failed")
+    assert _run_macos_restore_outcome_from_state(
+        tx_dir, tx_id, app, python_usable="0"
+    ) == (0, "failed")
+    assert _run_macos_restore_outcome_from_state(
+        tx_dir, tx_id, app, python_usable="1", python_bin="/nonexistent/python3"
+    ) == (0, "failed")
+
+    other_app = tmp_path / "Other.app"
+    other_app.mkdir()
+    symlink_app = tmp_path / "Symlink.app"
+    symlink_app.symlink_to(other_app)
+    loop_a = tmp_path / "LoopA.app"
+    loop_b = tmp_path / "LoopB.app"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    (tx_dir / "restore-receipt.json").write_text(
+        json.dumps(
+            {
+                "schema": "io.vetcoders.vibecrafted.app-replacement.v1",
+                "transaction": tx_id,
+                "mode": "restore",
+                "destination": str(app),
+                "phase": "receipt_written",
+                "replaced": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _run_macos_restore_outcome_from_state(tx_dir, tx_id, symlink_app) == (
+        0,
+        "failed",
+    )
+    assert _run_macos_restore_outcome_from_state(tx_dir, tx_id, loop_a) == (0, "failed")
+
+
+def _inject_restore_exit_with_state(
+    helper_path: Path, *, phase: str, exit_code: int, write_receipt: bool = False
+) -> None:
+    """Wrap vc-app-update.sh so --mode restore writes restore state and exits non-zero."""
+    helper_body = helper_path.read_text(encoding="utf-8")
+    receipt_block = (
+        '    cat > "$_receipt" <<EOF_RECEIPT\n'
+        '{"schema":"io.vetcoders.vibecrafted.app-replacement.v1","transaction":"$_tx","mode":"restore","destination":"$_dest","phase":"receipt_written","replaced":true}\n'
+        "EOF_RECEIPT\n"
+        if write_receipt
+        else ""
+    )
+    inject = (
+        '_is_restore=0 _dest="" _journal="" _receipt="" _tx="" _prev=""\n'
+        'for _arg in "$@"; do\n'
+        '  case "$_prev" in\n'
+        '    --destination) _dest="$_arg" ;;\n'
+        '    --journal) _journal="$_arg" ;;\n'
+        '    --receipt) _receipt="$_arg" ;;\n'
+        '    --transaction) _tx="$_arg" ;;\n'
+        '    --mode) [[ "$_arg" == "restore" ]] && _is_restore=1 ;;\n'
+        "  esac\n"
+        '  _prev="$_arg"\n'
+        "done\n"
+        'if [[ "$_is_restore" == "1" ]]; then\n'
+        '  cat > "$_journal" <<EOF_JOURNAL\n'
+        f'{{"schema":"io.vetcoders.vibecrafted.app-update-journal.v1","transaction":"$_tx","mode":"restore","destination":"$_dest","phase":"{phase}"}}\n'
+        "EOF_JOURNAL\n"
+        + receipt_block
+        + f'  printf "Error: simulated restore exit {exit_code} at phase {phase}\\n" >&2\n'
+        f"  exit {exit_code}\n"
+        "fi\n"
+    )
+    helper_path.write_text(
+        helper_body.replace("\nset -", "\n" + inject + "set -", 1),
+        encoding="utf-8",
+    )
+    helper_path.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("phase", "write_receipt"),
+    [("adopted", False), ("receipt_written", True)],
+)
+def test_macos_channel_downgrade_refusal_nonzero_restore_after_adoption_reports_restored_with_warning(
+    tmp_path: Path, phase: str, write_receipt: bool
+) -> None:
+    install, destination, env = _cold_fixture(tmp_path)
+    shutil.copytree(env["DMG_APP"], destination)
+    (destination / "Contents/Resources/fixture-cdhash").write_text("app-prior-4.7.1\n")
+    (destination / "prior-state").write_bytes(b"prior App")
+    source = tmp_path / "source"
+    _write_executable(
+        source / "scripts/install-runtime-pack.sh",
+        "#!/bin/bash\n"
+        "printf 'RuntimeError: refusing to replace a newer active runtime with an older Runtime Pack (never downgrades installed tools) · candidate Runtime Pack 4.7.0 was built 20261229, older than active generation 4.7.1 was built 20261229\\n' >&2\n"
+        "exit 1\n",
+    )
+    _inject_restore_exit_with_state(
+        source / "scripts/vc-app-update.sh",
+        phase=phase,
+        exit_code=17,
+        write_receipt=write_receipt,
+    )
+    _resign_cold_archive(tmp_path, source)
+
+    result = _run_cold(install, env)
+    assert result.returncode == 1
+    assert "refusing to replace a newer active runtime" in result.stderr
+    assert "simulated restore exit" not in result.stderr
+    assert "nothing was changed" not in result.stderr
+    assert "could not be automatically restored" not in result.stderr
+    assert (
+        "was restored, although a post-restore bookkeeping step failed (exit 17)"
+        in result.stderr
+    )
+    log = (Path(env["VIBECRAFTED_HOME"]) / "install.log").read_text(encoding="utf-8")
+    assert "app-restore · status=restored-with-warning · exit=17" in log
+
+
+@pytest.mark.parametrize("phase", ["displaced", "adopting"])
+def test_macos_channel_downgrade_refusal_nonzero_restore_midway_reports_partial(
+    tmp_path: Path, phase: str
+) -> None:
+    install, destination, env = _cold_fixture(tmp_path)
+    shutil.copytree(env["DMG_APP"], destination)
+    (destination / "Contents/Resources/fixture-cdhash").write_text("app-prior-4.7.1\n")
+    (destination / "prior-state").write_bytes(b"prior App")
+    source = tmp_path / "source"
+    _write_executable(
+        source / "scripts/install-runtime-pack.sh",
+        "#!/bin/bash\n"
+        "printf 'RuntimeError: refusing to replace a newer active runtime with an older Runtime Pack (never downgrades installed tools) · candidate Runtime Pack 4.7.0 was built 20261229, older than active generation 4.7.1 was built 20261229\\n' >&2\n"
+        "exit 1\n",
+    )
+    _inject_restore_exit_with_state(
+        source / "scripts/vc-app-update.sh",
+        phase=phase,
+        exit_code=11,
+        write_receipt=False,
+    )
+    _resign_cold_archive(tmp_path, source)
+
+    result = _run_cold(install, env)
+    assert result.returncode == 1
+    assert "refusing to replace a newer active runtime" in result.stderr
+    assert "simulated restore exit" not in result.stderr
+    assert "nothing was changed" not in result.stderr
+    assert "was restored" not in result.stderr
+    assert "was interrupted mid-way (exit 11)" in result.stderr
+    log = (Path(env["VIBECRAFTED_HOME"]) / "install.log").read_text(encoding="utf-8")
+    assert "app-restore · status=partial · exit=11" in log

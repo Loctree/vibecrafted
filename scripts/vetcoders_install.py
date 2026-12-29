@@ -30035,39 +30035,53 @@ def pack_install_identity(generation: Path) -> tuple[str, str, str]:
 
 _RUNTIME_PACK_SEMVER = re.compile(
     r"^[vV]?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$",
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
     re.ASCII,
 )
 
 
 def _parse_runtime_pack_semver(
     raw: Any,
-) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]] | None:
+) -> (
+    tuple[
+        tuple[int, str],
+        tuple[int, str],
+        tuple[int, str],
+        int,
+        tuple[tuple[int, int, str], ...],
+    ]
+    | None
+):
     """Parse a Runtime Pack SemVer string into an orderable tuple.
 
     Accepts optional leading ``v``/``V``, ``major.minor.patch``, optional
     pre-release identifiers (ordered below final releases per SemVer 2.0.0),
-    and ignores ``+build`` metadata.
+    and strictly validates optional ``+build`` metadata before ignoring it.
+    Compares canonical decimal integers via ``(len, str)`` so arbitrarily long
+    numeric identifiers never hit Python's integer string conversion limit.
     """
     if not isinstance(raw, str):
         return None
     match = _RUNTIME_PACK_SEMVER.fullmatch(raw.strip())
     if match is None:
         return None
-    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    major = (len(match.group(1)), match.group(1))
+    minor = (len(match.group(2)), match.group(2))
+    patch = (len(match.group(3)), match.group(3))
     prerelease_raw = match.group(4)
     if prerelease_raw is None:
         return (major, minor, patch, 1, ())
-    identifiers: list[tuple[int, int | str]] = []
+    identifiers: list[tuple[int, int, str]] = []
     for ident in prerelease_raw.split("."):
         if not ident:
             return None
         if ident.isascii() and ident.isdigit():
             if len(ident) > 1 and ident[0] == "0":
                 return None
-            identifiers.append((0, int(ident)))
+            identifiers.append((0, len(ident), ident))
         else:
-            identifiers.append((1, ident))
+            identifiers.append((1, 0, ident))
     return (major, minor, patch, 0, tuple(identifiers))
 
 

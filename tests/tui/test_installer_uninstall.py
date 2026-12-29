@@ -3864,6 +3864,11 @@ def test_runtime_pack_downgrade_non_string_source_revision_values_do_not_crash()
         "4.7.1-.rc",
         "4.7.1-rc.",
         "4.7.1+",
+        "4.7.2+",
+        "4.7.2+..",
+        "4.7.2+a.",
+        "4.7.2+.a",
+        "4.7.2+a..b",
         "4.7.01",
         "04.7.1",
         "4.7.1-01",
@@ -3875,6 +3880,65 @@ def test_parse_runtime_pack_semver_rejects_malformed_and_non_semver(
     malformed: object,
 ) -> None:
     assert installer._parse_runtime_pack_semver(malformed) is None
+
+
+def test_parse_runtime_pack_semver_valid_build_metadata_fallback_and_huge_numeric_ids() -> (
+    None
+):
+    # Valid build metadata parses and is ignored in precedence.
+    valid_build = installer._parse_runtime_pack_semver("4.7.2+valid.1-a")
+    plain = installer._parse_runtime_pack_semver("4.7.2")
+    assert valid_build is not None and valid_build == plain
+
+    # Malformed build metadata ("4.7.2+..") returns None and falls back to build-date check.
+    older_bad_meta = {
+        "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
+        "version": "4.7.2+..",
+        "carrier_basename": "Vibecrafted_RuntimePack_4.7.2-20261228-aaaaaaaa-darwin-arm64.tar.gz",
+        "source_revisions": {},
+    }
+    newer_active = {
+        "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
+        "version": "4.7.1+valid.1-a",
+        "carrier_basename": "Vibecrafted_RuntimePack_4.7.1-20261229-bbbbbbbb-darwin-arm64.tar.gz",
+        "source_revisions": {},
+    }
+    reasons = installer._runtime_pack_downgrade(older_bad_meta, newer_active)
+    assert reasons and "was built 20261228" in reasons[0]
+
+    # Arbitrary-length (5000-digit) numeric identifiers must not raise ValueError
+    # (Python's 4300-digit int() string conversion limit) and must order numerically.
+    v_small = installer._parse_runtime_pack_semver("4.7.2-2")
+    v_ten = installer._parse_runtime_pack_semver("4.7.2-10")
+    assert v_small is not None and v_ten is not None and v_small < v_ten
+
+    pre_4999 = "4.7.2-" + ("9" * 4999)
+    pre_5000 = "4.7.2-" + ("9" * 5000)
+    parsed_4999 = installer._parse_runtime_pack_semver(pre_4999)
+    parsed_5000 = installer._parse_runtime_pack_semver(pre_5000)
+    assert parsed_4999 is not None and parsed_5000 is not None
+    assert parsed_4999 < parsed_5000
+    assert installer._runtime_pack_downgrade(
+        _provenance(pre_4999, "20261229"),
+        _provenance(pre_5000, "20261229"),
+    )
+    assert (
+        installer._runtime_pack_downgrade(
+            _provenance(pre_5000, "20261228"),
+            _provenance(pre_4999, "20261229"),
+        )
+        == []
+    )
+
+    # 5000-digit major, minor, and patch identifiers also order cleanly without int().
+    for lower, higher in (
+        ("9" * 4999 + ".0.0", "9" * 5000 + ".0.0"),
+        ("1." + "9" * 4999 + ".0", "1." + "9" * 5000 + ".0"),
+        ("1.0." + "9" * 4999, "1.0." + "9" * 5000),
+    ):
+        lo_parsed = installer._parse_runtime_pack_semver(lower)
+        hi_parsed = installer._parse_runtime_pack_semver(higher)
+        assert lo_parsed is not None and hi_parsed is not None and lo_parsed < hi_parsed
 
 
 def _write_run_meta(shared_home: Path, run_id: str, **meta) -> None:

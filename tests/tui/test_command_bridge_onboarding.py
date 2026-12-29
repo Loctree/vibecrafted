@@ -857,3 +857,162 @@ def test_rewrite_font_sections_quoted_family_with_hash_and_trailing_spaces_never
     assert family_lines[0] == 'family = "Menlo"', (
         f"trailing spaces after quoted family containing '#' corrupted line: {family_lines[0]!r}"
     )
+
+
+@pytest.mark.parametrize(
+    ("first_family", "second_family"),
+    [
+        ("Mono\u2028LineSep", "Mono\u2029ParaSep"),
+        ("Mono\u2029ParaSep", "JetBrains Mono"),
+        ("Mono\x85Nel", "Biały\u2028Mono"),
+        ("Mono\x0bVtab", "Mono\u2028LineSep"),
+    ],
+)
+def test_rewrite_font_sections_unicode_line_separators_survive_two_consecutive_rewrites(
+    first_family: str, second_family: str
+) -> None:
+    seed = '[font.normal]\nfamily = "Initial Mono"\nstyle = "Regular"\n'
+    first_out = cbo._rewrite_font_sections(
+        seed,
+        first_family,
+        ("Reg\u2028One", "Bold\u2029Two", "Ital\x85Three"),
+    )
+    first_parsed = tomllib.loads(first_out)
+    assert first_parsed["font"]["normal"] == {
+        "family": first_family,
+        "style": "Reg\u2028One",
+    }
+    assert first_parsed["font"]["bold"]["style"] == "Bold\u2029Two"
+    assert first_parsed["font"]["italic"]["style"] == "Ital\x85Three"
+    assert cbo._extract_family_from_toml_text(first_out) == first_family
+
+    # Second consecutive rewrite on the emitted TOML text must parse and rewrite cleanly.
+    second_out = cbo._rewrite_font_sections(
+        first_out, second_family, ("Regular", "Bold", "Italic")
+    )
+    second_parsed = tomllib.loads(second_out)
+    assert second_parsed["font"]["normal"] == {
+        "family": second_family,
+        "style": "Regular",
+    }
+    assert second_parsed["font"]["bold"] == {
+        "family": second_family,
+        "style": "Bold",
+    }
+    assert second_parsed["font"]["italic"] == {
+        "family": second_family,
+        "style": "Italic",
+    }
+    assert cbo._extract_family_from_toml_text(second_out) == second_family
+    assert second_out.count("[font.normal]") == 1
+
+
+def test_select_font_family_two_consecutive_edits_with_unicode_line_separators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cbo.sys, "platform", "darwin")
+    fam_ls = "Mono\u2028One"
+    fam_ps = "Mono\u2029Two"
+    monkeypatch.setattr(
+        cbo,
+        "_native_font_faces",
+        lambda: [
+            cbo._FontFace(fam_ls, "Regular", 1 << 10),
+            cbo._FontFace(fam_ps, "Book", 1 << 10),
+        ],
+    )
+    policy = tmp_path / "terminal-policy.toml"
+    policy.write_text(
+        '[font.normal]\nfamily = "Old Mono"\nstyle = "Regular"\n',
+        encoding="utf-8",
+    )
+
+    cbo.select_font_family(fam_ls, policy_path=policy)
+    first_raw = policy.read_text(encoding="utf-8")
+    assert tomllib.loads(first_raw)["font"]["normal"]["family"] == fam_ls
+    assert cbo.read_configured_font_family(policy) == fam_ls
+    # Fallback line scanner (when unrelated trailing TOML is broken) must not split U+2028.
+    assert cbo._extract_family_from_toml_text(first_raw + "\n[broken =\n") == fam_ls
+
+    cbo.select_font_family(fam_ps, policy_path=policy)
+    second_raw = policy.read_text(encoding="utf-8")
+    assert tomllib.loads(second_raw)["font"]["normal"] == {
+        "family": fam_ps,
+        "style": "Book",
+    }
+    assert cbo.read_configured_font_family(policy) == fam_ps
+
+
+def test_rewrite_font_sections_preserves_array_of_tables_and_quoted_headers_after_font_normal() -> (
+    None
+):
+    raw = (
+        "[font.normal] # keep normal header comment\n"
+        'family = "Old Mono" # keep fam comment\n'
+        'style = "Old Style" # keep style comment\n'
+        "\n"
+        "[[profiles]] # array-of-tables header\n"
+        'family = "Profile Family"\n'
+        'style = "Profile Style"\n'
+        "\n"
+        '["font.normal"] # quoted single key containing dot\n'
+        'family = "Quoted Dotted Key Family"\n'
+        'style = "Quoted Dotted Key Style"\n'
+        "\n"
+        '["a]b"] # quoted key containing closing bracket\n'
+        'family = "Bracket Key Family"\n'
+        'style = "Bracket Key Style"\n'
+    )
+    rewritten = cbo._rewrite_font_sections(
+        raw, "New Mono", ("Regular", "Bold", "Italic")
+    )
+    parsed = tomllib.loads(rewritten)
+    assert parsed["font"]["normal"] == {"family": "New Mono", "style": "Regular"}
+    assert parsed["font"]["bold"] == {"family": "New Mono", "style": "Bold"}
+    assert parsed["font"]["italic"] == {"family": "New Mono", "style": "Italic"}
+    assert parsed["profiles"] == [
+        {"family": "Profile Family", "style": "Profile Style"}
+    ]
+    assert parsed["font.normal"] == {
+        "family": "Quoted Dotted Key Family",
+        "style": "Quoted Dotted Key Style",
+    }
+    assert parsed["a]b"] == {
+        "family": "Bracket Key Family",
+        "style": "Bracket Key Style",
+    }
+    assert "# keep normal header comment" in rewritten
+    assert "# keep fam comment" in rewritten
+    assert "# keep style comment" in rewritten
+
+    # Also verify single-quoted dotted key header ['font.normal'] is untouched.
+    single_quoted_raw = (
+        "[font.normal]\n"
+        'family = "Old Mono"\n'
+        'style = "Old Style"\n'
+        "\n"
+        "['font.normal']\n"
+        'family = "Single Quoted Dotted"\n'
+        'style = "Single Style"\n'
+    )
+    single_parsed = tomllib.loads(
+        cbo._rewrite_font_sections(
+            single_quoted_raw, "New Mono", ("Regular", "Bold", "Italic")
+        )
+    )
+    assert single_parsed["font"]["normal"] == {"family": "New Mono", "style": "Regular"}
+    assert single_parsed["font.normal"] == {
+        "family": "Single Quoted Dotted",
+        "style": "Single Style",
+    }
+
+    # Direct header parser / normalizer edge cases.
+    assert cbo._parse_toml_table_header("[[font.normal]]") == (True, ["font", "normal"])
+    assert cbo._normalize_toml_section("[[font.normal]]") is None
+    assert cbo._normalize_toml_section("[font.normal] # comment") == "[font.normal]"
+    assert cbo._normalize_toml_section('["font"."normal"] # c') == "[font.normal]"
+    assert cbo._normalize_toml_section('["font.normal"]') == '["font.normal"]'
+    assert cbo._normalize_toml_section("['font.normal']") == '["font.normal"]'
+    assert cbo._parse_toml_table_header('["a]b"] # c') == (False, ["a]b"])
+    assert cbo._parse_toml_table_header("[font.normal]]") is None
+    assert cbo._parse_toml_table_header("[[font.normal]") is None
