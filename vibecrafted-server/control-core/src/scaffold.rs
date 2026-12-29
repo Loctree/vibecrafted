@@ -2927,27 +2927,144 @@ fn is_fence_close(line: &[u8], fence_char: u8, fence_len: usize) -> bool {
     line[i + count..].iter().all(|&b| b == b' ' || b == b'\t')
 }
 
-fn find_closing_backticks(bytes: &[u8], from: usize, run_len: usize) -> Option<usize> {
+fn find_closing_backticks(bytes: &[u8], from: usize, end: usize, run_len: usize) -> Option<usize> {
     let mut k = from;
-    while k < bytes.len() {
+    while k < end {
         let b = bytes[k];
         if b == b'\n' {
             return None;
         }
         if b == b'`' {
-            let mut end = k;
-            while end < bytes.len() && bytes[end] == b'`' {
-                end += 1;
+            let mut close_end = k;
+            while close_end < end && bytes[close_end] == b'`' {
+                close_end += 1;
             }
-            if end - k == run_len {
+            if close_end - k == run_len {
                 return Some(k);
             }
-            k = end;
+            k = close_end;
             continue;
         }
         k += 1;
     }
     None
+}
+
+fn is_link_whitespace_at(bytes: &[u8], pos: usize) -> bool {
+    let b = bytes[pos];
+    if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        return true;
+    }
+    if b == 0xc2 && pos + 1 < bytes.len() && bytes[pos + 1] == 0xa0 {
+        return true;
+    }
+    if b == 0xe2
+        && pos + 2 < bytes.len()
+        && bytes[pos + 1] == 0x80
+        && (bytes[pos + 2] == 0xa8 || bytes[pos + 2] == 0xa9)
+    {
+        return true;
+    }
+    false
+}
+
+fn match_safe_href_prefix(bytes: &[u8], pos: usize, end: usize) -> usize {
+    let slice = &bytes[pos..end];
+    if slice.starts_with(b"https://") {
+        8
+    } else if slice.starts_with(b"http://") {
+        7
+    } else if slice.starts_with(b"mailto:") {
+        7
+    } else if slice.starts_with(b"../") {
+        3
+    } else if slice.starts_with(b"./") {
+        2
+    } else if slice.starts_with(b"/") || slice.starts_with(b"#") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Deterministic inline Markdown link matcher mirrored byte-for-byte with JS
+/// `matchInlineLink`: `[label](href)` on one line with non-empty label
+/// (allowing inline backtick code spans and skipping escaped characters) and a
+/// safe href prefix without whitespace or `)`.
+fn match_inline_link(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    if start >= end || bytes[start] != b'[' {
+        return None;
+    }
+    let mut k = start + 1;
+    let mut depth = 1usize;
+    let mut label_end = None;
+    while k < end {
+        let b = bytes[k];
+        if b == b'\n' {
+            return None;
+        }
+        if b == b'\\' && k + 1 < end && bytes[k + 1] != b'\n' {
+            k += 2;
+            continue;
+        }
+        if b == b'`' {
+            let mut j = k;
+            while j < end && bytes[j] == b'`' {
+                j += 1;
+            }
+            let run_len = j - k;
+            k = find_closing_backticks(bytes, j, end, run_len).map_or(j, |close| close + run_len);
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+            k += 1;
+            continue;
+        }
+        if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                label_end = Some(k);
+                break;
+            }
+            k += 1;
+            continue;
+        }
+        k += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let label_end = label_end?;
+    if label_end == start + 1 || label_end + 1 >= end || bytes[label_end + 1] != b'(' {
+        return None;
+    }
+    let href_start = label_end + 2;
+    let prefix_len = match_safe_href_prefix(bytes, href_start, end);
+    if prefix_len == 0 {
+        return None;
+    }
+    let allow_bare =
+        (prefix_len == 1 && bytes[href_start] == b'/') || prefix_len == 2 || prefix_len == 3;
+    let min_href_len = if allow_bare {
+        prefix_len
+    } else {
+        prefix_len + 1
+    };
+    let mut p = href_start;
+    while p < end {
+        if bytes[p] == b')' {
+            break;
+        }
+        if is_link_whitespace_at(bytes, p) {
+            return None;
+        }
+        p += 1;
+    }
+    if p >= end || bytes[p] != b')' || p - href_start < min_href_len {
+        return None;
+    }
+    Some(p + 1)
 }
 
 fn scan_markdown_status_tokens(content: &str) -> Vec<MarkdownStatusToken> {
@@ -2957,96 +3074,97 @@ fn scan_markdown_status_tokens(content: &str) -> Vec<MarkdownStatusToken> {
         .map(|idx| idx + 1)
         .unwrap_or(0);
 
-    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    let mut tokens = Vec::new();
     let mut open_fence: Option<(u8, usize)> = None;
-    let mut chunk_range: Option<(usize, usize)> = None;
-    for &(start, content_end, end) in &spans[body_start_line..] {
-        let line = &bytes[start..content_end];
+    let mut in_comment = false;
+    let mut no_more_comment_close = false;
+
+    for &(line_start, line_content_end, _end) in &spans[body_start_line..] {
+        let line = &bytes[line_start..line_content_end];
         if let Some((fc, fl)) = open_fence {
             if is_fence_close(line, fc, fl) {
                 open_fence = None;
             }
             continue;
         }
-        if let Some(opened) = match_fence_open(line) {
-            if let Some(range) = chunk_range.take() {
-                chunks.push(range);
-            }
+
+        let mut col = 0;
+        let line_len = line.len();
+        if in_comment {
+            let Some(rel_end) = line.windows(3).position(|w| w == b"-->") else {
+                continue;
+            };
+            in_comment = false;
+            col = rel_end + 3;
+        } else if let Some(opened) = match_fence_open(line) {
             open_fence = Some(opened);
             continue;
         }
-        match &mut chunk_range {
-            Some((_, range_end)) => *range_end = end,
-            None => chunk_range = Some((start, end)),
-        }
-    }
-    if let Some(range) = chunk_range {
-        chunks.push(range);
-    }
 
-    let mut tokens = Vec::new();
-    let mut line_cursor = body_start_line;
-    for (chunk_start, chunk_end) in chunks {
-        let chunk = &bytes[chunk_start..chunk_end];
-        let mut i = 0;
-        while i < chunk.len() {
-            let b = chunk[i];
+        while col < line_len {
+            let b = line[col];
             if b == b'`' {
-                let mut j = i;
-                while j < chunk.len() && chunk[j] == b'`' {
+                let mut j = col;
+                while j < line_len && line[j] == b'`' {
                     j += 1;
                 }
-                let run_len = j - i;
-                if let Some(close) = find_closing_backticks(chunk, j, run_len) {
-                    let inner = &chunk[j..close];
+                let run_len = j - col;
+                if let Some(close) = find_closing_backticks(line, j, line_len, run_len) {
+                    let inner = &line[j..close];
                     if run_len == 1
                         && inner.len() == 3
                         && inner[0] == b'['
                         && is_status_mark(inner[1])
                         && inner[2] == b']'
                     {
-                        let abs_offset = chunk_start + j + 1;
-                        while line_cursor + 1 < spans.len() && abs_offset >= spans[line_cursor].2 {
-                            line_cursor += 1;
-                        }
                         tokens.push(MarkdownStatusToken {
-                            line_start: spans[line_cursor].0,
-                            line_content_end: spans[line_cursor].1,
-                            mark_offset: abs_offset,
+                            line_start,
+                            line_content_end,
+                            mark_offset: line_start + j + 1,
                         });
                     }
-                    i = close + run_len;
+                    col = close + run_len;
                 } else {
-                    i = j;
+                    col = j;
                 }
                 continue;
             }
-            if b == b'<' && chunk[i..].starts_with(b"<!--") {
-                if let Some(rel_end) = chunk[i + 4..].windows(3).position(|w| w == b"-->") {
-                    i = i + 4 + rel_end + 3;
+            if b == b'<' && line[col..].starts_with(b"<!--") {
+                if no_more_comment_close {
+                    col += 4;
                     continue;
                 }
-                i += 4;
-                continue;
-            }
-            if b == b'['
-                && i + 2 < chunk.len()
-                && is_status_mark(chunk[i + 1])
-                && chunk[i + 2] == b']'
-            {
-                let abs_offset = chunk_start + i + 1;
-                while line_cursor + 1 < spans.len() && abs_offset >= spans[line_cursor].2 {
-                    line_cursor += 1;
+                let abs_pos = line_start + col;
+                let Some(rel_end) = bytes[abs_pos + 4..].windows(3).position(|w| w == b"-->")
+                else {
+                    no_more_comment_close = true;
+                    col += 4;
+                    continue;
+                };
+                let comment_end_abs = abs_pos + 4 + rel_end;
+                if comment_end_abs + 3 <= line_content_end {
+                    col = comment_end_abs + 3 - line_start;
+                    continue;
                 }
-                tokens.push(MarkdownStatusToken {
-                    line_start: spans[line_cursor].0,
-                    line_content_end: spans[line_cursor].1,
-                    mark_offset: abs_offset,
-                });
-                i += 3;
-                continue;
+                in_comment = true;
+                break;
             }
-            i += 1;
+            if b == b'[' {
+                if let Some(link_end) = match_inline_link(line, col, line_len) {
+                    col = link_end;
+                    continue;
+                }
+                if col + 2 < line_len && is_status_mark(line[col + 1]) && line[col + 2] == b']' {
+                    tokens.push(MarkdownStatusToken {
+                        line_start,
+                        line_content_end,
+                        mark_offset: line_start + col + 1,
+                    });
+                    col += 3;
+                    continue;
+                }
+            }
+            col += 1;
         }
     }
     tokens
@@ -3058,17 +3176,18 @@ fn update_markdown_status(
     item_index: Option<usize>,
     status: &str,
 ) -> String {
-    let new_symbol = match status.trim() {
+    let trimmed = status.trim();
+    let new_symbol = match trimmed {
         "done" | "completed" | "checked" | "x" | "X" | "[x]" | "[X]" | "true" => "x",
         "running" | "in_progress" | "in-progress" | "~" | "[~]" => "~",
         "unverified" | "done-unverified" | "?" | "[?]" => "?",
         "blocked" | "!" | "[!]" => "!",
-        "todo" | "pending" | "unchecked" | " " | "[ ]" | "false" => " ",
+        "" | "todo" | "pending" | "unchecked" | "[ ]" | "false" => " ",
         custom if custom.starts_with('[') && custom.ends_with(']') && custom.len() == 3 => {
             &custom[1..2]
         }
         custom if custom.len() == 1 => custom,
-        _ => status.trim(),
+        _ => trimmed,
     };
 
     let tokens = scan_markdown_status_tokens(content);
@@ -3319,6 +3438,200 @@ mod tests {
         assert_eq!(
             update_markdown_status(src, None, Some(1), "x"),
             "Use `foo\n[x] bar`\n- [x] visible\n"
+        );
+    }
+
+    #[test]
+    fn blocker1_gfm_table_escaped_pipe_in_code_span_keeps_index_parity() {
+        let src =
+            "| Col | Notes |\n| --- | --- |\n| `a \\| [x]` | ok |\n\n- [ ] First\n- [ ] Second\n";
+        assert_eq!(scan_markdown_status_tokens(src).len(), 2);
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "x"),
+            "| Col | Notes |\n| --- | --- |\n| `a \\| [x]` | ok |\n\n- [x] First\n- [ ] Second\n"
+        );
+
+        let with_cell_status = "| Status | Code |\n| --- | --- |\n| [x] | `a \\| [x]` |\n\n- [ ] First\n- [ ] Second\n";
+        assert_eq!(scan_markdown_status_tokens(with_cell_status).len(), 3);
+        assert_eq!(
+            update_markdown_status(with_cell_status, None, Some(1), "x"),
+            "| Status | Code |\n| --- | --- |\n| [x] | `a \\| [x]` |\n\n- [x] First\n- [ ] Second\n"
+        );
+    }
+
+    #[test]
+    fn blocker2_done_to_todo_space_never_collapses_brackets_or_shifts_index() {
+        let start = "- [x] First\n- [ ] Second\n";
+        for todo_payload in [" ", "   ", "", "todo", "[ ]"] {
+            let toggled = update_markdown_status(start, None, Some(0), todo_payload);
+            assert_eq!(
+                toggled, "- [ ] First\n- [ ] Second\n",
+                "payload {todo_payload:?} must produce [ ] not []"
+            );
+            let next = update_markdown_status(&toggled, None, Some(0), "~");
+            assert_eq!(
+                next, "- [~] First\n- [ ] Second\n",
+                "second toggle after {todo_payload:?} must still target First"
+            );
+        }
+    }
+
+    #[test]
+    fn blocker3_html_comment_split_inside_status_brackets_is_not_a_token() {
+        let src = "[<!-- e -->x]\n- [ ] Real\n";
+        assert_eq!(scan_markdown_status_tokens(src).len(), 1);
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "x"),
+            "[<!-- e -->x]\n- [x] Real\n"
+        );
+
+        let list_split = "- [<!-- e --> ] Fake\n- [ ] Real\n";
+        assert_eq!(scan_markdown_status_tokens(list_split).len(), 1);
+        assert_eq!(
+            update_markdown_status(list_split, None, Some(0), "x"),
+            "- [<!-- e --> ] Fake\n- [x] Real\n"
+        );
+    }
+
+    #[test]
+    fn blocker4_u2028_and_u2029_in_fence_opening_skip_fenced_tokens() {
+        for fence in ["~~~", "```"] {
+            for sep in ['\u{2028}', '\u{2029}'] {
+                let src = format!(
+                    "{fence}txt{sep}info\n- [x] Inside fence\n{fence}\n- [ ] After fence\n"
+                );
+                assert_eq!(
+                    scan_markdown_status_tokens(&src).len(),
+                    1,
+                    "fence={fence} sep={sep:?}"
+                );
+                let expected = format!(
+                    "{fence}txt{sep}info\n- [x] Inside fence\n{fence}\n- [x] After fence\n"
+                );
+                assert_eq!(
+                    update_markdown_status(&src, None, Some(0), "x"),
+                    expected,
+                    "fence={fence} sep={sep:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blocker5_link_with_status_in_href_and_simple_edges_are_skipped() {
+        for src in [
+            "[Docs](/docs/[x])\n- [ ] Next\n",
+            "[broken [Docs](/docs/[x])\n- [ ] Next\n",
+            "[x](/docs)\n- [ ] Next\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            let updated = update_markdown_status(src, None, Some(0), "x");
+            assert!(
+                updated.ends_with("\n- [x] Next\n"),
+                "src={src:?} updated={updated:?}"
+            );
+        }
+        assert_eq!(scan_markdown_status_tokens("[Home](/)\n").len(), 0);
+    }
+
+    #[test]
+    fn blocker5_nested_brackets_in_link_label_with_status_in_href() {
+        let src = "[see [x]](/docs/[x])\n- [ ] Next\n";
+        assert_eq!(
+            scan_markdown_status_tokens(src).len(),
+            1,
+            "[see [x]](/docs/[x]) is a single link; neither label [x] nor href [x] is a task token"
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "x"),
+            "[see [x]](/docs/[x])\n- [x] Next\n"
+        );
+    }
+
+    #[test]
+    fn blocker5_root_slash_link_with_status_like_label_is_skipped() {
+        let src = "[x](/)\n- [ ] Next\n";
+        assert_eq!(
+            scan_markdown_status_tokens(src).len(),
+            1,
+            "[x](/) is a valid root link and must not be treated as a status token"
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "x"),
+            "[x](/)\n- [x] Next\n"
+        );
+    }
+
+    #[test]
+    fn blocker5_unbalanced_prefix_before_status_and_link() {
+        let src = "[broken [x] [Docs](/docs/[x])\n- [ ] Next\n";
+        assert_eq!(scan_markdown_status_tokens(src).len(), 2);
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "~"),
+            "[broken [~] [Docs](/docs/[x])\n- [ ] Next\n"
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(1), "x"),
+            "[broken [x] [Docs](/docs/[x])\n- [x] Next\n"
+        );
+    }
+
+    #[test]
+    fn blocker6_u2028_heading_and_fence_inside_closed_html_comment() {
+        for src in [
+            "# Title\u{2028}sub\n- [ ] Task\n",
+            "#\u{2028}sub\n- [ ] Task\n",
+            "# Title\u{2029}sub\n- [ ] Task\n",
+            "#\u{2029}sub\n- [ ] Task\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            assert!(
+                update_markdown_status(src, None, Some(0), "x").ends_with("\n- [x] Task\n"),
+                "src={src:?}"
+            );
+        }
+
+        for src in [
+            "<!--\n~~~\n-->\n- [ ] Next task\n",
+            "<!--\n```\n-->\n- [ ] Next task\n",
+            "<!-- inline ~~~ -->\n- [ ] Next task\n",
+            "<!-- inline ``` -->\n- [ ] Next task\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            assert!(
+                update_markdown_status(src, None, Some(0), "x").ends_with("\n- [x] Next task\n"),
+                "src={src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round2_link_corner_cases_match_js_scanner_lockstep() {
+        for src in [
+            "[a \\] b](/docs/[x])\n- [ ] Next\n",
+            "[a \\[ b](/docs/[x])\n- [ ] Next\n",
+            "[see [a \\] b]](/docs/[x])\n- [ ] Next\n",
+            "[code `](` here](/docs/[x])\n- [ ] Next\n",
+            "[code `[x]` here](/docs/[x])\n- [ ] Next\n",
+            "![[x]](/img/[x].png)\n- [ ] Next\n",
+            "[Docs <!-- [x] -->](/docs/[x])\n- [ ] Next\n",
+            "[outer [inner](/a)](/b/[x])\n- [ ] Next\n",
+            "[Here](./)\n[Up](../)\n[x](./)\n[x](../)\n- [ ] Next\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            assert!(
+                update_markdown_status(src, None, Some(0), "x").ends_with("\n- [x] Next\n"),
+                "src={src:?}"
+            );
+        }
+
+        // Multiline comment splitting a link yields 2 tokens ([x] after --> and Next)
+        // in exact lockstep with JS scanStatusMatches.
+        let split_src = "[Docs <!--\n-->](/docs/[x])\n- [ ] Next\n";
+        assert_eq!(scan_markdown_status_tokens(split_src).len(), 2);
+        assert_eq!(
+            update_markdown_status(split_src, None, Some(1), "x"),
+            "[Docs <!--\n-->](/docs/[x])\n- [x] Next\n"
         );
     }
 }

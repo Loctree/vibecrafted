@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as html_mod
 import json
 import re
 import shutil
@@ -67,10 +68,12 @@ const code = `
 const api = new Function(code)();
 const mode = payload.mode;
 if (mode === "render_and_scan") {
+  const t0 = performance.now();
   const html = api.mdToHtml(payload.src);
+  const durationMs = performance.now() - t0;
   const matches = api.findStatusMatches(payload.src);
   const replaced = typeof payload.occ === "number" ? api.replaceStatusOcc(payload.src, payload.occ, payload.newMark || "x") : null;
-  process.stdout.write(JSON.stringify({ html, matches, replaced }));
+  process.stdout.write(JSON.stringify({ html, matches, replaced, durationMs }));
 } else if (mode === "yaml_block") {
   const res = api.parseYamlBlockScalar(
     payload.lines,
@@ -298,3 +301,368 @@ def test_multiline_unclosed_backtick_keeps_renderer_and_scanner_parity() -> None
         {"mode": "render_and_scan", "src": src, "occ": 1, "newMark": "x"}
     )
     assert res_second["replaced"] == "Use `foo\n[x] bar`\n- [x] visible\n"
+
+
+def _assert_clean_links_and_occ_parity(res: dict) -> None:
+    rendered_html = res["html"]
+    matches = res["matches"]
+    occs = _rendered_occs(rendered_html)
+
+    assert "\u0001" not in rendered_html, (
+        f"internal status sentinel leaked into HTML: {rendered_html!r}"
+    )
+    for href in re.findall(r'href="([^"]*)"', rendered_html):
+        assert "<button" not in href, f"<button leaked into href: {href!r}"
+        assert "\u0001" not in href, f"sentinel leaked into href: {href!r}"
+    for anchor_body in re.findall(r"<a\b[^>]*>([\s\S]*?)</a>", rendered_html):
+        assert "<button" not in anchor_body, (
+            f"<button nested inside <a>...</a>: {anchor_body!r}"
+        )
+    assert [occ for occ, _ in occs] == list(range(len(matches))), (
+        f"rendered data-task-occ sequence {[o for o, _ in occs]} != "
+        f"0..{len(matches) - 1} (matches={matches!r}, html={rendered_html!r})"
+    )
+
+
+def _extract_fm_values(rendered_html: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    pattern = re.compile(
+        r'<span class="md-fm-key">([^<]*)</span><span class="md-fm-val">([\s\S]*?)</span>'
+    )
+    for key, raw_val in pattern.findall(rendered_html):
+        text = raw_val.replace("<br>", "\n")
+        values[html_mod.unescape(key)] = html_mod.unescape(text)
+    return values
+
+
+def test_blocker1_gfm_table_escaped_pipe_in_code_span() -> None:
+    src = "| Col | Notes |\n| --- | --- |\n| `a \\| [x]` | ok |\n\n- [ ] First\n- [ ] Second\n"
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    assert "<code>a | [x]</code>" in res["html"]
+    assert "<code>" in res["html"] and "<button" not in re.search(
+        r"<code>([\s\S]*?)</code>", res["html"]
+    ).group(1)
+    assert _rendered_occs(res["html"]) == [(0, " "), (1, " ")]
+    assert len(res["matches"]) == 2
+    assert (
+        res["replaced"]
+        == "| Col | Notes |\n| --- | --- |\n| `a \\| [x]` | ok |\n\n- [x] First\n- [ ] Second\n"
+    )
+
+    src_with_cell_chip = (
+        "| Status | Code |\n"
+        "| --- | --- |\n"
+        "| [x] | `a \\| [x]` |\n\n"
+        "- [ ] First\n"
+        "- [ ] Second\n"
+    )
+    res2 = _run_node(
+        {"mode": "render_and_scan", "src": src_with_cell_chip, "occ": 1, "newMark": "x"}
+    )
+    assert "<code>a | [x]</code>" in res2["html"]
+    assert _rendered_occs(res2["html"]) == [(0, "x"), (1, " "), (2, " ")]
+    assert len(res2["matches"]) == 3
+    assert res2["replaced"] == (
+        "| Status | Code |\n"
+        "| --- | --- |\n"
+        "| [x] | `a \\| [x]` |\n\n"
+        "- [x] First\n"
+        "- [ ] Second\n"
+    )
+
+    src_multi = (
+        "| Code | Ok |\n| --- | --- |\n| ``a \\| b \\| [x]`` | ok |\n| [ ] | ok |\n"
+    )
+    res3 = _run_node(
+        {"mode": "render_and_scan", "src": src_multi, "occ": 0, "newMark": "~"}
+    )
+    assert "<code>a | b | [x]</code>" in res3["html"]
+    assert _rendered_occs(res3["html"]) == [(0, " ")]
+    assert len(res3["matches"]) == 1
+    assert "| [~] | ok |" in res3["replaced"]
+
+
+def test_blocker3_html_comment_split_inside_status_brackets() -> None:
+    src = "[<!-- e -->x]\n- [ ] Real\n"
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert len(res["matches"]) == 1
+    assert res["html"].count("md-status") == 1
+    assert res["replaced"] == "[<!-- e -->x]\n- [x] Real\n"
+
+    src_list = "- [<!-- e --> ] Fake\n- [ ] Real\n"
+    res_list = _run_node(
+        {"mode": "render_and_scan", "src": src_list, "occ": 0, "newMark": "x"}
+    )
+    assert _rendered_occs(res_list["html"]) == [(0, " ")]
+    assert len(res_list["matches"]) == 1
+    assert res_list["replaced"] == "- [<!-- e --> ] Fake\n- [x] Real\n"
+
+
+@pytest.mark.parametrize("fence", ["~~~", "```"])
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029"])
+def test_blocker4_line_separators_in_fence_opening(fence: str, sep: str) -> None:
+    src = f"{fence}txt{sep}info\n- [x] Inside fence\n{fence}\n- [ ] After fence\n"
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert len(res["matches"]) == 1
+    assert (
+        res["replaced"]
+        == f"{fence}txt{sep}info\n- [x] Inside fence\n{fence}\n- [x] After fence\n"
+    )
+
+    info_token = f"{fence}txt{sep}[x]\n- [!] Inside\n{fence}\n- [ ] After\n"
+    res_info = _run_node(
+        {"mode": "render_and_scan", "src": info_token, "occ": 0, "newMark": "~"}
+    )
+    assert _rendered_occs(res_info["html"]) == [(0, " ")]
+    assert len(res_info["matches"]) == 1
+    assert res_info["replaced"].endswith("- [~] After\n")
+
+
+def test_blocker5_link_with_status_in_href() -> None:
+    src = "[Docs](/docs/[x])\n- [ ] Next\n"
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res)
+    assert '<a href="/docs/[x]">Docs</a>' in res["html"]
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert res["replaced"] == "[Docs](/docs/[x])\n- [x] Next\n"
+
+
+def test_blocker5_broken_outer_bracket_before_link_with_status_in_href() -> None:
+    src = "[broken [Docs](/docs/[x])\n- [ ] Next\n"
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res)
+    assert 'href="/docs/[x]"' in res["html"]
+    assert '[broken <a href="/docs/[x]">Docs</a>' in res["html"]
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert res["replaced"] == "[broken [Docs](/docs/[x])\n- [x] Next\n"
+
+
+def test_blocker5_broken_outer_bracket_with_preceding_status_before_link() -> None:
+    src = "[broken [x] [Docs](/docs/[x])\n- [ ] Next\n"
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 1, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res)
+    assert '<a href="/docs/[x]">Docs</a>' in res["html"]
+    assert _rendered_occs(res["html"]) == [(0, "x"), (1, " ")]
+    assert res["replaced"] == "[broken [x] [Docs](/docs/[x])\n- [x] Next\n"
+
+
+def test_blocker5_nested_status_in_link_label_and_href() -> None:
+    src = "[see [x]](/docs/[x])\n- [ ] Next\n"
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res)
+    assert '<a href="/docs/[x]">see [x]</a>' in res["html"]
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert res["replaced"] == "[see [x]](/docs/[x])\n- [x] Next\n"
+
+
+def test_blocker5_status_like_label_with_href() -> None:
+    src = "[x](/docs)\n- [ ] Next\n"
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res)
+    assert '<a href="/docs">x</a>' in res["html"]
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert res["replaced"] == "[x](/docs)\n- [x] Next\n"
+
+
+def test_blocker5_root_slash_links() -> None:
+    res_home = _run_node({"mode": "render_and_scan", "src": "[Home](/)\n"})
+    _assert_clean_links_and_occ_parity(res_home)
+    assert '<a href="/">Home</a>' in res_home["html"]
+    assert _rendered_occs(res_home["html"]) == []
+
+    src_x = "[x](/)\n- [ ] Next\n"
+    res_x = _run_node(
+        {"mode": "render_and_scan", "src": src_x, "occ": 0, "newMark": "x"}
+    )
+    _assert_clean_links_and_occ_parity(res_x)
+    assert '<a href="/">x</a>' in res_x["html"]
+    assert _rendered_occs(res_x["html"]) == [(0, " ")]
+    assert res_x["replaced"] == "[x](/)\n- [x] Next\n"
+
+
+def test_blocker5_comment_inside_href_cannot_leak_sentinel() -> None:
+    src = "[Docs](/docs/<!-- c -->[x])\n- [ ] Next\n"
+    res = _run_node({"mode": "render_and_scan", "src": src})
+    _assert_clean_links_and_occ_parity(res)
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "# Title\u2028sub\n- [ ] Task\n",
+        "# Title\u2029sub\n- [ ] Task\n",
+        "#\u2028sub\n- [ ] Task\n",
+        "#\u2029sub\n- [ ] Task\n",
+    ],
+)
+def test_blocker6_line_separators_in_heading_do_not_hang(src: str) -> None:
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    assert res["durationMs"] < 50.0, f"mdToHtml took {res['durationMs']:.2f}ms"
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert len(res["matches"]) == 1
+    assert res["replaced"].endswith("- [x] Task\n")
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "<!--\n~~~\n-->\n- [ ] Next task\n",
+        "<!--\n```\n-->\n- [ ] Next task\n",
+        "<!-- inline ~~~ -->\n- [ ] Next task\n",
+        "<!-- inline ``` -->\n- [ ] Next task\n",
+    ],
+)
+def test_blocker6_fence_inside_closed_html_comment_does_not_swallow_task(
+    src: str,
+) -> None:
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    assert "<pre" not in res["html"]
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert len(res["matches"]) == 1
+    assert res["replaced"].endswith("- [x] Next task\n")
+
+
+@pytest.mark.parametrize(
+    ("name", "yaml_body"),
+    [
+        ("literal_2_strip_trailing_tab", "note: |2-\n  hello\n  \t\n"),
+        ("literal_2_strip_only_tab", "note: |2-\n  \t\n"),
+        ("literal_2_keep_trailing_tab", "note: |2+\n  hello\n  \t\n\n"),
+        ("folded_2_strip_trailing_tab", "note: >2-\n  hello\n  \t\n"),
+        ("literal_clip_trailing_tab", "note: |\n  hello\n  \t\n"),
+    ],
+)
+def test_blocker7_yaml_trailing_tab_matches_pyyaml_in_md_to_html(
+    name: str, yaml_body: str
+) -> None:
+    expected = yaml.safe_load(yaml_body)["note"]
+    src = f"---\n{yaml_body}---\n"
+    res = _run_node({"mode": "render_and_scan", "src": src})
+    fm_vals = _extract_fm_values(res["html"])
+    assert fm_vals.get("note") == expected, (
+        f"{name}: rendered .md-fm-val={fm_vals.get('note')!r}, expected PyYAML={expected!r}"
+    )
+
+
+def test_blocker7_yaml_explicit_indent_extra_trailing_space_matches_pyyaml() -> None:
+    yaml_body = "note: |2-\n  hello\n   \n"
+    expected = yaml.safe_load(yaml_body)["note"]
+    assert expected == "hello\n "
+    src = f"---\n{yaml_body}---\n"
+    res = _run_node({"mode": "render_and_scan", "src": src})
+    fm_vals = _extract_fm_values(res["html"])
+    assert fm_vals.get("note") == expected, (
+        f"rendered .md-fm-val={fm_vals.get('note')!r}, expected PyYAML={expected!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "src", "expected_anchor", "expected_occs"),
+    [
+        (
+            "escaped_rbracket_in_label",
+            "[a \\] b](/docs/[x])\n- [ ] Next\n",
+            '<a href="/docs/[x]">a \\] b</a>',
+            [(0, " ")],
+        ),
+        (
+            "escaped_lbracket_in_label",
+            "[a \\[ b](/docs/[x])\n- [ ] Next\n",
+            '<a href="/docs/[x]">a \\[ b</a>',
+            [(0, " ")],
+        ),
+        (
+            "nested_brackets_with_escaped_rbracket",
+            "[see [a \\] b]](/docs/[x])\n- [ ] Next\n",
+            '<a href="/docs/[x]">see [a \\] b]</a>',
+            [(0, " ")],
+        ),
+        (
+            "backtick_close_paren_in_label",
+            "[code `](` here](/docs/[x])\n- [ ] Next\n",
+            '<a href="/docs/[x]">code <code>](</code> here</a>',
+            [(0, " ")],
+        ),
+        (
+            "backtick_status_in_label",
+            "[code `[x]` here](/docs/[x])\n- [ ] Next\n",
+            '<a href="/docs/[x]">code <code>[x]</code> here</a>',
+            [(0, " ")],
+        ),
+        (
+            "image_link_with_status_alt_and_href",
+            "![[x]](/img/[x].png)\n- [ ] Next\n",
+            '!<a href="/img/[x].png">[x]</a>',
+            [(0, " ")],
+        ),
+        (
+            "comment_inside_link_label",
+            "[Docs <!-- [x] -->](/docs/[x])\n- [ ] Next\n",
+            '<a href="/docs/[x]">Docs &lt;!-- [x] --&gt;</a>',
+            [(0, " ")],
+        ),
+        (
+            "nested_link_inside_label",
+            "[outer [inner](/a)](/b/[x])\n- [ ] Next\n",
+            '<a href="/b/[x]">outer [inner](/a)</a>',
+            [(0, " ")],
+        ),
+        (
+            "bare_dot_and_parent_dir_links",
+            "[Here](./)\n[Up](../)\n[x](./)\n[x](../)\n- [ ] Next\n",
+            '<a href="../">x</a>',
+            [(0, " ")],
+        ),
+    ],
+)
+def test_round2_link_corner_cases(
+    name: str,
+    src: str,
+    expected_anchor: str,
+    expected_occs: list[tuple[int, str]],
+) -> None:
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res)
+    assert expected_anchor in res["html"], f"{name}: html={res['html']!r}"
+    assert _rendered_occs(res["html"]) == expected_occs
+    assert res["replaced"].endswith("- [x] Next\n")
+
+
+def test_round2_multiline_comment_split_link_and_rejected_bare_prefixes() -> None:
+    split_src = "[Docs <!--\n-->](/docs/[x])\n- [ ] Next\n"
+    res_split = _run_node({"mode": "render_and_scan", "src": split_src})
+    _assert_clean_links_and_occ_parity(res_split)
+
+    bad_bare = "[Empty](#)\n[Bad](https://)\n[Bad](mailto:)\n"
+    res_bare = _run_node({"mode": "render_and_scan", "src": bad_bare})
+    _assert_clean_links_and_occ_parity(res_bare)
+    assert "<a " not in res_bare["html"]
+
+
+@pytest.mark.parametrize(
+    ("name", "yaml_body"),
+    [
+        ("crlf_literal_2_tab", "note: |2-\r\n  hello\r\n  \t\r\n"),
+        ("crlf_literal_2_extra_space", "note: |2-\r\n  hello\r\n   \r\n"),
+        ("explicit_indent_only_extra_space", "note: |2-\n   \n"),
+        ("explicit_indent_only_extra_space_keep", "note: |2+\n   \n"),
+        ("auto_indent_all_spaces_strip", "note: |-\n   \n"),
+        ("auto_indent_all_spaces_clip", "note: |\n   \n"),
+        ("auto_indent_all_spaces_keep", "note: |+\n   \n"),
+    ],
+)
+def test_round2_yaml_space_only_and_crlf_scalars_match_pyyaml(
+    name: str, yaml_body: str
+) -> None:
+    expected = yaml.safe_load(yaml_body)["note"]
+    eol = "\r\n" if "\r\n" in yaml_body else "\n"
+    src = f"---{eol}{yaml_body}---{eol}- [ ] Task{eol}"
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    fm_vals = _extract_fm_values(res["html"])
+    assert fm_vals.get("note") == expected, (
+        f"{name}: rendered .md-fm-val={fm_vals.get('note')!r}, expected PyYAML={expected!r}"
+    )
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert res["replaced"].endswith(f"- [x] Task{eol}")

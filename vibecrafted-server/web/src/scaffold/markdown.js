@@ -57,14 +57,23 @@
   }
 
   function matchFenceOpen(line) {
-    var m = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/);
-    if (!m) return null;
-    var fence = m[2];
-    var ch = fence.charAt(0);
-    var rest = m[3];
+    var i = 0;
+    var len = line.length;
+    while (i < len && line.charAt(i) === " " && i < 4) {
+      i++;
+    }
+    if (i > 3 || i >= len) return null;
+    var ch = line.charAt(i);
+    if (ch !== "`" && ch !== "~") return null;
+    var count = 0;
+    while (i + count < len && line.charAt(i + count) === ch) {
+      count++;
+    }
+    if (count < 3) return null;
+    var rest = line.slice(i + count);
     // CommonMark §4.5: backtick fence info string cannot contain backticks.
     if (ch === "`" && rest.indexOf("`") >= 0) return null;
-    return { char: ch, len: fence.length, lang: rest.trim() };
+    return { char: ch, len: count, lang: rest.trim() };
   }
 
   function isFenceClose(line, open) {
@@ -90,10 +99,10 @@
   }
 
   // Find a closing backtick run of exact length `n` (not adjacent to "`") on
-  // the same line so mdToHtml (line-scoped inline()), stripCommentsOutsideCode,
-  // scanStatusMatches, and Rust stay in exact parity.
-  function findClosingBackticks(str, from, n) {
-    var len = str.length;
+  // the same line so mdToHtml (line-scoped inline()), scanStatusMatches, and
+  // Rust stay in exact parity.
+  function findClosingBackticks(str, from, n, limit) {
+    var len = limit !== undefined ? limit : str.length;
     var k = from;
     while (k < len) {
       var ch = str.charAt(k);
@@ -110,155 +119,249 @@
     return -1;
   }
 
-  // Strip HTML comments outside inline code spans (single and multi-backtick).
-  function stripCommentsOutsideCode(str) {
-    var out = [];
-    var i = 0;
-    var len = str.length;
-    var plainStart = 0;
-    while (i < len) {
-      var ch = str.charAt(i);
-      if (ch === "`") {
-        var j = i;
-        while (j < len && str.charAt(j) === "`") j++;
-        var n = j - i;
-        var close = findClosingBackticks(str, j, n);
-        if (close >= 0) {
-          i = close + n;
-        } else {
-          i = j;
-        }
-        continue;
-      }
-      if (
-        ch === "<" &&
-        i + 3 < len &&
-        str.slice(i, i + 4) === "<!--"
-      ) {
-        var commentEnd = str.indexOf("-->", i + 4);
-        if (commentEnd >= 0) {
-          if (i > plainStart) out.push(str.slice(plainStart, i));
-          i = commentEnd + 3;
-          plainStart = i;
-          continue;
-        }
-        i += 4;
-        continue;
-      }
-      i++;
-    }
-    if (len > plainStart) out.push(str.slice(plainStart));
-    return out.join("");
+  function isLinkWhitespaceAt(str, pos) {
+    var code = str.charCodeAt(pos);
+    return (
+      code === 0x20 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0b ||
+      code === 0x0c ||
+      code === 0x0d ||
+      code === 0x00a0 ||
+      code === 0x2028 ||
+      code === 0x2029
+    );
   }
 
-  // Unified status token scanner shared by findStatusMatches/replaceStatusOcc.
+  function matchSafeHrefPrefix(str, pos, end) {
+    var rem = end - pos;
+    if (rem >= 8 && str.slice(pos, pos + 8) === "https://") return 8;
+    if (rem >= 7 && str.slice(pos, pos + 7) === "http://") return 7;
+    if (rem >= 7 && str.slice(pos, pos + 7) === "mailto:") return 7;
+    if (rem >= 3 && str.slice(pos, pos + 3) === "../") return 3;
+    if (rem >= 2 && str.slice(pos, pos + 2) === "./") return 2;
+    if (rem >= 1) {
+      var c = str.charAt(pos);
+      if (c === "/" || c === "#") return 1;
+    }
+    return 0;
+  }
+
+  // Deterministic inline Markdown link matcher shared with Rust:
+  // [label](href) on one line with non-empty label (allowing inline backtick
+  // code spans and skipping escaped characters) and safe href prefix without
+  // whitespace or ")".
+  function matchInlineLink(str, start, end) {
+    if (start >= end || str.charAt(start) !== "[") return null;
+    var k = start + 1;
+    var depth = 1;
+    var labelEnd = -1;
+    while (k < end) {
+      var ch = str.charAt(k);
+      if (ch === "\n") return null;
+      if (ch === "\\" && k + 1 < end && str.charAt(k + 1) !== "\n") {
+        k += 2;
+        continue;
+      }
+      if (ch === "`") {
+        var j = k;
+        while (j < end && str.charAt(j) === "`") j++;
+        var n = j - k;
+        var close = findClosingBackticks(str, j, n, end);
+        k = close >= 0 ? close + n : j;
+        continue;
+      }
+      if (ch === "[") {
+        depth += 1;
+        k++;
+        continue;
+      }
+      if (ch === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          labelEnd = k;
+          break;
+        }
+        k++;
+        continue;
+      }
+      k++;
+    }
+    if (depth !== 0 || labelEnd < 0 || labelEnd === start + 1) return null;
+    if (labelEnd + 1 >= end || str.charAt(labelEnd + 1) !== "(") return null;
+    var hrefStart = labelEnd + 2;
+    var prefixLen = matchSafeHrefPrefix(str, hrefStart, end);
+    if (prefixLen === 0) return null;
+    var allowBare =
+      (prefixLen === 1 && str.charAt(hrefStart) === "/") ||
+      prefixLen === 2 ||
+      prefixLen === 3;
+    var minHrefLen = allowBare ? prefixLen : prefixLen + 1;
+    var p = hrefStart;
+    while (p < end) {
+      if (str.charAt(p) === ")") break;
+      if (isLinkWhitespaceAt(str, p)) return null;
+      p++;
+    }
+    if (p >= end || str.charAt(p) !== ")" || p - hrefStart < minHrefLen) {
+      return null;
+    }
+    return {
+      labelStart: start + 1,
+      labelEnd: labelEnd,
+      hrefStart: hrefStart,
+      hrefEnd: p,
+      end: p + 1,
+    };
+  }
+
+  function parseSentinelAt(str, pos, prefix, endChar) {
+    if (pos >= str.length || str.charCodeAt(pos) !== prefix.charCodeAt(0)) {
+      return null;
+    }
+    if (str.slice(pos, pos + prefix.length) !== prefix) return null;
+    var colonPos = pos + prefix.length;
+    if (colonPos >= str.length || str.charAt(colonPos) !== ":") return null;
+    var end = str.indexOf(endChar, colonPos + 1);
+    if (end < 0) return null;
+    var parts = str.slice(colonPos + 1, end).split(":");
+    if (parts.length !== 3) return null;
+    if (!/^\d+$/.test(parts[0])) return null;
+    if (parts[1].length !== 1 || !isStatusMark(parts[1])) return null;
+    if (parts[2] !== "0" && parts[2] !== "1") return null;
+    return {
+      occ: Number(parts[0]),
+      mark: parts[1],
+      backticked: parts[2] === "1",
+      end: end + 1,
+    };
+  }
+
+  // Unified single-pass status token scanner shared by findStatusMatches,
+  // replaceStatusOcc, mdToHtml, and Rust scan_markdown_status_tokens.
   // Skips closed leading YAML frontmatter, fenced code blocks, opaque inline
-  // code spans, and HTML comments outside code.
+  // code spans, closed HTML comments outside code, and safe inline links.
   function scanStatusMatches(src) {
     var text = String(src || "");
     var spans = getLineSpans(text);
     var fmClose = findFrontmatterSpanEnd(text, spans);
     var bodyStartIdx = fmClose >= 0 ? fmClose + 1 : 0;
 
-    var chunks = [];
-    var open = null;
-    var chunkStart = -1;
-    var chunkEnd = -1;
+    var hits = [];
+    var openFence = null;
+    var inComment = false;
+    var noMoreCommentClose = false;
+
     for (var li = bodyStartIdx; li < spans.length; li++) {
       var sp = spans[li];
-      var lineStr = text.slice(sp.start, sp.contentEnd);
-      if (open !== null) {
-        if (isFenceClose(lineStr, open)) open = null;
+      var line = text.slice(sp.start, sp.contentEnd);
+      if (openFence !== null) {
+        if (isFenceClose(line, openFence)) openFence = null;
         continue;
       }
-      var maybeOpen = matchFenceOpen(lineStr);
-      if (maybeOpen !== null) {
-        if (chunkStart >= 0) {
-          chunks.push([chunkStart, chunkEnd]);
-          chunkStart = -1;
-        }
-        open = maybeOpen;
-        continue;
-      }
-      if (chunkStart < 0) chunkStart = sp.start;
-      chunkEnd = sp.end;
-    }
-    if (chunkStart >= 0) chunks.push([chunkStart, chunkEnd]);
 
-    var hits = [];
-    for (var ci = 0; ci < chunks.length; ci++) {
-      var base = chunks[ci][0];
-      var chunk = text.slice(base, chunks[ci][1]);
-      var i = 0;
-      var len = chunk.length;
-      while (i < len) {
-        var ch = chunk.charAt(i);
+      var col = 0;
+      var lineLen = line.length;
+      if (inComment) {
+        var endOnLine = line.indexOf("-->", 0);
+        if (endOnLine < 0) continue;
+        inComment = false;
+        col = endOnLine + 3;
+      } else {
+        var maybeOpen = matchFenceOpen(line);
+        if (maybeOpen !== null) {
+          openFence = maybeOpen;
+          continue;
+        }
+      }
+
+      while (col < lineLen) {
+        var ch = line.charAt(col);
         if (ch === "`") {
-          var j = i;
-          while (j < len && chunk.charAt(j) === "`") j++;
-          var n = j - i;
-          var close = findClosingBackticks(chunk, j, n);
+          var j = col;
+          while (j < lineLen && line.charAt(j) === "`") j++;
+          var n = j - col;
+          var close = findClosingBackticks(line, j, n, lineLen);
           if (close >= 0) {
-            var inner = chunk.slice(j, close);
+            var inner = line.slice(j, close);
             if (n === 1 && isStandaloneStatusToken(inner)) {
               hits.push({
-                index: base + i,
-                length: close + 1 - i,
+                index: sp.start + col,
+                length: close + 1 - col,
                 mark: normalizeMark(inner.charAt(1)),
-                raw: chunk.slice(i, close + 1),
+                raw: line.slice(col, close + 1),
                 backticked: true,
               });
             }
-            i = close + n;
+            col = close + n;
           } else {
-            i = j;
+            col = j;
           }
           continue;
         }
-        if (ch === "<" && i + 3 < len && chunk.slice(i, i + 4) === "<!--") {
-          var commentEnd = chunk.indexOf("-->", i + 4);
-          if (commentEnd >= 0) {
-            i = commentEnd + 3;
+        if (ch === "<" && col + 3 < lineLen && line.slice(col, col + 4) === "<!--") {
+          if (noMoreCommentClose) {
+            col += 4;
             continue;
           }
-          i += 4;
-          continue;
+          var absPos = sp.start + col;
+          var commentEndAbs = text.indexOf("-->", absPos + 4);
+          if (commentEndAbs < 0) {
+            noMoreCommentClose = true;
+            col += 4;
+            continue;
+          }
+          if (commentEndAbs + 3 <= sp.contentEnd) {
+            col = commentEndAbs + 3 - sp.start;
+            continue;
+          }
+          inComment = true;
+          break;
         }
-        if (
-          ch === "[" &&
-          i + 2 < len &&
-          isStatusMark(chunk.charAt(i + 1)) &&
-          chunk.charAt(i + 2) === "]"
-        ) {
-          hits.push({
-            index: base + i,
-            length: 3,
-            mark: normalizeMark(chunk.charAt(i + 1)),
-            raw: chunk.slice(i, i + 3),
-            backticked: false,
-          });
-          i += 3;
-          continue;
+        if (ch === "[") {
+          var link = matchInlineLink(line, col, lineLen);
+          if (link !== null) {
+            col = link.end;
+            continue;
+          }
+          if (
+            col + 2 < lineLen &&
+            isStatusMark(line.charAt(col + 1)) &&
+            line.charAt(col + 2) === "]"
+          ) {
+            hits.push({
+              index: sp.start + col,
+              length: 3,
+              mark: normalizeMark(line.charAt(col + 1)),
+              raw: line.slice(col, col + 3),
+              backticked: false,
+            });
+            col += 3;
+            continue;
+          }
         }
-        i++;
+        col++;
       }
     }
     return hits;
   }
 
   // Exact YAML 1.2 §8.1.2/§8.1.3 block scalar collection, folding, and chomping.
+  // Per YAML 1.2 §6.1 / §8.1.1.1, indentation and empty-line separators are
+  // ASCII spaces (' ') only — never tabs ('\t').
   function parseYamlBlockScalar(fm, startIdx, keyIndent, style, chomp, indentHint) {
     var rawLines = [];
     var fi = startIdx;
     var explicitIndent = indentHint > 0 ? keyIndent + indentHint : 0;
     while (fi < fm.length) {
       var nextLine = fm[fi];
-      if (/^[ \t]*$/.test(nextLine)) {
+      if (/^ *$/.test(nextLine)) {
         rawLines.push(nextLine);
         fi++;
         continue;
       }
-      var lead = nextLine.match(/^[ \t]*/)[0].length;
+      var lead = nextLine.match(/^ */)[0].length;
       if (explicitIndent > 0 ? lead < explicitIndent : lead <= keyIndent) {
         break;
       }
@@ -269,24 +372,24 @@
     var baseIndent = explicitIndent;
     if (!baseIndent) {
       for (var bi = 0; bi < rawLines.length; bi++) {
-        if (!/^[ \t]*$/.test(rawLines[bi])) {
-          baseIndent = rawLines[bi].match(/^[ \t]*/)[0].length;
+        if (!/^ *$/.test(rawLines[bi])) {
+          baseIndent = rawLines[bi].match(/^ */)[0].length;
           break;
         }
       }
     }
 
     var stripped = rawLines.map(function (bl) {
-      if (/^[ \t]*$/.test(bl)) {
-        return bl.length > baseIndent ? bl.slice(baseIndent) : "";
+      if (/^ *$/.test(bl)) {
+        return baseIndent > 0 && bl.length > baseIndent ? bl.slice(baseIndent) : "";
       }
-      var leadLen = bl.match(/^[ \t]*/)[0].length;
+      var leadLen = bl.match(/^ */)[0].length;
       return bl.slice(Math.min(baseIndent, leadLen));
     });
 
     var lastNonEmpty = -1;
     for (var li = stripped.length - 1; li >= 0; li--) {
-      if (!/^[ \t]*$/.test(stripped[li])) {
+      if (stripped[li].length > 0) {
         lastNonEmpty = li;
         break;
       }
@@ -361,8 +464,36 @@
 
   function mdToHtml(src) {
     var text = String(src || "").replace(/\r\n/g, "\n");
-    var occCounter = { n: 0 };
-    var allLines = text.split("\n");
+    // Single source of truth for status token indexing: derive every button
+    // index strictly from scanStatusMatches(text) source spans so screen and
+    // disk writes can never diverge.
+    var hits = scanStatusMatches(text);
+    var sentinelPrefix = "\u0001VCS";
+    while (text.indexOf(sentinelPrefix) >= 0) {
+      sentinelPrefix += "X";
+    }
+    var sentinelEnd = "\u0002";
+    var splicedParts = [];
+    var spliceCursor = 0;
+    for (var hi = 0; hi < hits.length; hi++) {
+      var hit = hits[hi];
+      splicedParts.push(text.slice(spliceCursor, hit.index));
+      splicedParts.push(
+        sentinelPrefix +
+          ":" +
+          hi +
+          ":" +
+          hit.mark +
+          ":" +
+          (hit.backticked ? "1" : "0") +
+          sentinelEnd
+      );
+      spliceCursor = hit.index + hit.length;
+    }
+    splicedParts.push(text.slice(spliceCursor));
+    var spliced = splicedParts.join("");
+
+    var allLines = spliced.split("\n");
     var out = [];
     var bodyStartLine = 0;
 
@@ -376,7 +507,7 @@
       var fi = 0;
       while (fi < fm.length) {
         var fl = fm[fi];
-        if (!fl.trim().length || /^\s*#/.test(fl)) {
+        if (!fl.trim().length || /^[ \t]*#/.test(fl)) {
           fi++;
           continue;
         }
@@ -386,11 +517,11 @@
           fi++;
           continue;
         }
-        var keyIndent = fl.match(/^[ \t]*/)[0].length;
+        var keyIndent = fl.match(/^ */)[0].length;
         var key = fl.slice(0, colon).trim();
         var rawVal = fl.slice(colon + 1).trim();
         var blockMatch = rawVal.match(
-          /^([>|])(?:([+-])([1-9])?|([1-9])([+-])?)?(?:[ \t]+#.*)?[ \t]*$/
+          /^([>|])(?:([+-])([1-9])?|([1-9])([+-])?)?(?:[ \t]+#[\s\S]*)?[ \t]*$/
         );
         if (blockMatch) {
           var style = blockMatch[1];
@@ -431,7 +562,7 @@
           var valHtml = entry.value
             .split("\n")
             .map(function (vl) {
-              return inline(vl, null);
+              return inline(vl, true);
             })
             .join("<br>");
           if (entry.key === null) {
@@ -453,14 +584,19 @@
       out.push('<section class="md-frontmatter">' + rows + "</section>");
     }
 
-    // Partition body lines into fenced code blocks vs contiguous text chunks.
-    var bodyLines = allLines.slice(bodyStartLine);
+    // Partition body lines using the exact same unified single-pass fence +
+    // HTML comment state machine as scanStatusMatches and Rust.
+    var bodySpans = getLineSpans(spliced);
     var chunks = [];
-    var textBuf = [];
+    var textLines = [];
+    var curLineOut = "";
     var openFence = null;
     var fenceBody = [];
-    for (var bi = 0; bi < bodyLines.length; bi++) {
-      var curLine = bodyLines[bi];
+    var inComment = false;
+    var noMoreCommentClose = false;
+    for (var bi = bodyStartLine; bi < bodySpans.length; bi++) {
+      var bsp = bodySpans[bi];
+      var curLine = spliced.slice(bsp.start, bsp.contentEnd);
       if (openFence !== null) {
         if (isFenceClose(curLine, openFence)) {
           chunks.push({
@@ -475,17 +611,87 @@
         }
         continue;
       }
-      var opened = matchFenceOpen(curLine);
-      if (opened !== null) {
-        if (textBuf.length) {
-          chunks.push({ type: "text", raw: textBuf.join("\n") });
-          textBuf = [];
+
+      var col = 0;
+      var lineLen = curLine.length;
+      if (inComment) {
+        var endOnLine = curLine.indexOf("-->", 0);
+        if (endOnLine < 0) continue;
+        inComment = false;
+        col = endOnLine + 3;
+      } else {
+        var opened = matchFenceOpen(curLine);
+        if (opened !== null) {
+          if (curLineOut.length) {
+            textLines.push(curLineOut);
+            curLineOut = "";
+          }
+          if (textLines.length) {
+            chunks.push({ type: "text", lines: textLines });
+            textLines = [];
+          }
+          openFence = opened;
+          fenceBody = [];
+          continue;
         }
-        openFence = opened;
-        fenceBody = [];
-        continue;
       }
-      textBuf.push(curLine);
+
+      var segStart = col;
+      while (col < lineLen) {
+        var cch = curLine.charAt(col);
+        if (cch === "`") {
+          var cj = col;
+          while (cj < lineLen && curLine.charAt(cj) === "`") cj++;
+          var cn = cj - col;
+          var cclose = findClosingBackticks(curLine, cj, cn, lineLen);
+          col = cclose >= 0 ? cclose + cn : cj;
+          continue;
+        }
+        if (
+          cch === "<" &&
+          col + 3 < lineLen &&
+          curLine.slice(col, col + 4) === "<!--"
+        ) {
+          if (noMoreCommentClose) {
+            col += 4;
+            continue;
+          }
+          var absPos = bsp.start + col;
+          var commentEndAbs = spliced.indexOf("-->", absPos + 4);
+          if (commentEndAbs < 0) {
+            noMoreCommentClose = true;
+            col += 4;
+            continue;
+          }
+          if (col > segStart) {
+            curLineOut += curLine.slice(segStart, col);
+          }
+          if (commentEndAbs + 3 <= bsp.contentEnd) {
+            col = commentEndAbs + 3 - bsp.start;
+            segStart = col;
+            continue;
+          }
+          inComment = true;
+          segStart = lineLen;
+          col = lineLen;
+          break;
+        }
+        if (cch === "[") {
+          var linkSkip = matchInlineLink(curLine, col, lineLen);
+          if (linkSkip !== null) {
+            col = linkSkip.end;
+            continue;
+          }
+        }
+        col++;
+      }
+      if (col > segStart) {
+        curLineOut += curLine.slice(segStart, col);
+      }
+      if (!inComment) {
+        textLines.push(curLineOut);
+        curLineOut = "";
+      }
     }
     if (openFence !== null) {
       chunks.push({
@@ -493,13 +699,14 @@
         lang: openFence.lang,
         body: fenceBody.join("\n"),
       });
-    } else if (textBuf.length) {
-      chunks.push({ type: "text", raw: textBuf.join("\n") });
+    } else {
+      if (curLineOut.length) textLines.push(curLineOut);
+      if (textLines.length) chunks.push({ type: "text", lines: textLines });
     }
 
     function isTableSep(line) {
       return (
-        /^\s*\|?[\s:|-]+\|[\s|:|-]+\|?\s*$/.test(line) &&
+        /^[ \t]*\|?[ \t:|-]+\|[ \t|:|-]+\|?[ \t]*$/.test(line) &&
         /\|/.test(line) &&
         /-/.test(line)
       );
@@ -507,13 +714,88 @@
     function isTableRow(line) {
       return /\|/.test(line) && !isTableSep(line);
     }
+    // GFM §4.10 table row splitter: respects inline backtick code spans (with
+    // exact run length on the same line), unescapes \| -> | inside and outside
+    // code spans, and strips only an unescaped trailing pipe.
     function splitRow(line) {
       var s = line.trim();
-      if (s.charAt(0) === "|") s = s.slice(1);
-      if (s.charAt(s.length - 1) === "|") s = s.slice(0, -1);
-      return s.split("|").map(function (c) {
-        return c.trim();
-      });
+      var start = s.charAt(0) === "|" ? 1 : 0;
+      var end = s.length;
+      if (end > start && s.charAt(end - 1) === "|") {
+        var bs = 0;
+        var p = end - 2;
+        while (p >= start && s.charAt(p) === "\\") {
+          bs++;
+          p--;
+        }
+        if (bs % 2 === 0) {
+          end--;
+        }
+      }
+      var cells = [];
+      var cur = "";
+      var ri = start;
+      while (ri < end) {
+        var rch = s.charAt(ri);
+        if (rch === "`") {
+          var rj = ri;
+          while (rj < end && s.charAt(rj) === "`") rj++;
+          var rn = rj - ri;
+          var rclose = findClosingBackticks(s, rj, rn, end);
+          if (rclose >= 0) {
+            cur += s.slice(ri, rj);
+            var rk = rj;
+            while (rk < rclose) {
+              if (
+                s.charAt(rk) === "\\" &&
+                rk + 1 < rclose &&
+                s.charAt(rk + 1) === "|"
+              ) {
+                cur += "|";
+                rk += 2;
+              } else {
+                cur += s.charAt(rk);
+                rk++;
+              }
+            }
+            cur += s.slice(rclose, rclose + rn);
+            ri = rclose + rn;
+            continue;
+          }
+          cur += s.slice(ri, rj);
+          ri = rj;
+          continue;
+        }
+        if (rch === "\\" && ri + 1 < end && s.charAt(ri + 1) === "|") {
+          cur += "|";
+          ri += 2;
+          continue;
+        }
+        if (rch === "|") {
+          cells.push(cur.trim());
+          cur = "";
+          ri++;
+          continue;
+        }
+        cur += rch;
+        ri++;
+      }
+      cells.push(cur.trim());
+      return cells;
+    }
+
+    function isBlockStart(allChunkLines, idx) {
+      var l = allChunkLines[idx];
+      return (
+        /^[ \t]*$/.test(l) ||
+        /^(#{1,6})[ \t]+([\s\S]*)$/.test(l) ||
+        /^>[ \t]?/.test(l) ||
+        /^[ \t]*([-*+]|\d+\.)[ \t]+/.test(l) ||
+        /^(-{3,}|\*{3,}|_{3,})[ \t]*$/.test(l) ||
+        (isTableRow(l) &&
+          idx + 1 < allChunkLines.length &&
+          isTableSep(allChunkLines[idx + 1]))
+      );
     }
 
     for (var ci = 0; ci < chunks.length; ci++) {
@@ -529,24 +811,24 @@
         continue;
       }
 
-      var lines = stripCommentsOutsideCode(chunk.raw).split("\n");
+      var lines = chunk.lines;
       var i = 0;
       while (i < lines.length) {
         var line = lines[i];
-        if (/^\s*$/.test(line)) {
+        if (/^[ \t]*$/.test(line)) {
           i++;
           continue;
         }
-        var h = line.match(/^(#{1,6})\s+(.*)$/);
+        var h = line.match(/^(#{1,6})[ \t]+([\s\S]*)$/);
         if (h) {
           var lvl = h[1].length;
           out.push(
-            "<h" + lvl + ">" + inline(h[2], occCounter) + "</h" + lvl + ">"
+            "<h" + lvl + ">" + inline(h[2], true) + "</h" + lvl + ">"
           );
           i++;
           continue;
         }
-        if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+        if (/^(-{3,}|\*{3,}|_{3,})[ \t]*$/.test(line)) {
           out.push("<hr>");
           i++;
           continue;
@@ -568,7 +850,7 @@
             "<thead><tr>" +
             header
               .map(function (c) {
-                return "<th>" + inline(c, occCounter) + "</th>";
+                return "<th>" + inline(c, true) + "</th>";
               })
               .join("") +
             "</tr></thead>";
@@ -580,7 +862,7 @@
                   "<tr>" +
                   row
                     .map(function (c) {
-                      return "<td>" + inline(c, occCounter) + "</td>";
+                      return "<td>" + inline(c, true) + "</td>";
                     })
                     .join("") +
                   "</tr>"
@@ -596,10 +878,10 @@
           );
           continue;
         }
-        if (/^>\s?/.test(line)) {
+        if (/^>[ \t]?/.test(line)) {
           var q = [];
-          while (i < lines.length && /^>\s?/.test(lines[i])) {
-            q.push(lines[i].replace(/^>\s?/, ""));
+          while (i < lines.length && /^>[ \t]?/.test(lines[i])) {
+            q.push(lines[i].replace(/^>[ \t]?/, ""));
             i++;
           }
           // Preserve newlines inside quotes as <br>, never flatten to one line.
@@ -607,46 +889,72 @@
             "<blockquote>" +
               q
                 .map(function (ql) {
-                  return inline(ql, occCounter);
+                  return inline(ql, true);
                 })
                 .join("<br>") +
               "</blockquote>"
           );
           continue;
         }
-        if (/^\s*([-*+]|\d+\.)\s+/.test(line)) {
-          var ordered = /^\s*\d+\.\s+/.test(line);
+        if (/^[ \t]*([-*+]|\d+\.)[ \t]+/.test(line)) {
+          var ordered = /^[ \t]*\d+\.[ \t]+/.test(line);
           var tag = ordered ? "ol" : "ul";
           var items = [];
-          while (i < lines.length && /^\s*([-*+]|\d+\.)\s+/.test(lines[i])) {
+          while (i < lines.length && /^[ \t]*([-*+]|\d+\.)[ \t]+/.test(lines[i])) {
             var rawItem = lines[i];
-            var task = rawItem.match(/^(\s*[-*+]\s+)\[([ xX~!?])\]\s+(.*)$/);
-            if (task) {
-              var mark = normalizeMark(task[2]);
-              var chip = statusChip(mark, occCounter.n++);
-              items.push(
-                '<li class="md-task md-task-' +
-                  (mark === " "
-                    ? "todo"
-                    : mark === "?"
-                      ? "maybe"
-                      : mark === "!"
-                        ? "blocked"
-                        : mark === "~"
-                          ? "run"
-                          : "done") +
-                  '">' +
-                  chip +
-                  " " +
-                  inline(task[3], occCounter) +
-                  "</li>"
+            var bulletMatch = rawItem.match(/^[ \t]*[-*+][ \t]+/);
+            var matchedTask = false;
+            if (bulletMatch) {
+              var afterBullet = rawItem.slice(bulletMatch[0].length);
+              var parsedSent = parseSentinelAt(
+                afterBullet,
+                0,
+                sentinelPrefix,
+                sentinelEnd
               );
-            } else {
+              if (
+                parsedSent !== null &&
+                !parsedSent.backticked &&
+                parsedSent.end < afterBullet.length &&
+                (afterBullet.charAt(parsedSent.end) === " " ||
+                  afterBullet.charAt(parsedSent.end) === "\t")
+              ) {
+                var restStart = parsedSent.end;
+                while (
+                  restStart < afterBullet.length &&
+                  (afterBullet.charAt(restStart) === " " ||
+                    afterBullet.charAt(restStart) === "\t")
+                ) {
+                  restStart++;
+                }
+                var mark = parsedSent.mark;
+                var chip = statusChip(mark, parsedSent.occ);
+                items.push(
+                  '<li class="md-task md-task-' +
+                    (mark === " "
+                      ? "todo"
+                      : mark === "?"
+                        ? "maybe"
+                        : mark === "!"
+                          ? "blocked"
+                          : mark === "~"
+                            ? "run"
+                            : "done") +
+                    '">' +
+                    chip +
+                    " " +
+                    inline(afterBullet.slice(restStart), true) +
+                    "</li>"
+                );
+                matchedTask = true;
+              }
+            }
+            if (!matchedTask) {
               items.push(
                 "<li>" +
                   inline(
-                    rawItem.replace(/^\s*([-*+]|\d+\.)\s+/, ""),
-                    occCounter
+                    rawItem.replace(/^[ \t]*([-*+]|\d+\.)[ \t]+/, ""),
+                    true
                   ) +
                   "</li>"
               );
@@ -658,20 +966,11 @@
           );
           continue;
         }
-        // Paragraph: keep line breaks as <br>.
+        // Paragraph: keep line breaks as <br>; para.length === 0 guarantees progress.
         var para = [];
         while (
           i < lines.length &&
-          !/^\s*$/.test(lines[i]) &&
-          !/^(#{1,6})\s+/.test(lines[i]) &&
-          !/^>\s?/.test(lines[i]) &&
-          !/^\s*([-*+]|\d+\.)\s+/.test(lines[i]) &&
-          !/^(-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i]) &&
-          !(
-            isTableRow(lines[i]) &&
-            i + 1 < lines.length &&
-            isTableSep(lines[i + 1])
-          )
+          (para.length === 0 || !isBlockStart(lines, i))
         ) {
           para.push(lines[i]);
           i++;
@@ -680,7 +979,7 @@
           "<p>" +
             para
               .map(function (pl) {
-                return inline(pl, occCounter);
+                return inline(pl, true);
               })
               .join("<br>") +
             "</p>"
@@ -689,43 +988,46 @@
     }
     return out.join("\n");
 
-    function inline(s, counter) {
+    function inline(s, allowLinks) {
       var str = String(s);
-      var allowStatus = counter !== null && counter !== undefined;
+      var canLink = allowLinks !== false;
       var codes = [];
       var chips = [];
+      var links = [];
       var buf = "";
       var i = 0;
       var len = str.length;
       while (i < len) {
+        var sent = parseSentinelAt(str, i, sentinelPrefix, sentinelEnd);
+        if (sent !== null) {
+          var chipIdx = chips.length;
+          chips.push(statusChip(sent.mark, sent.occ));
+          buf += "\u0000CHIP" + chipIdx + "\u0000";
+          i = sent.end;
+          continue;
+        }
         var ch = str.charAt(i);
         if (ch === "`") {
           var j = i;
           while (j < len && str.charAt(j) === "`") j++;
           var n = j - i;
-          var close = findClosingBackticks(str, j, n);
+          var close = findClosingBackticks(str, j, n, len);
           if (close >= 0) {
             var inner = str.slice(j, close);
-            if (allowStatus && n === 1 && isStandaloneStatusToken(inner)) {
-              var chipIdx = chips.length;
-              chips.push(statusChip(normalizeMark(inner.charAt(1)), counter.n++));
-              buf += "\u0000CHIP" + chipIdx + "\u0000";
-            } else {
-              // CommonMark §6.1: strip one matching leading/trailing space
-              // if the content is not solely spaces.
-              var codeContent = inner;
-              if (
-                codeContent.length >= 2 &&
-                codeContent.charAt(0) === " " &&
-                codeContent.charAt(codeContent.length - 1) === " " &&
-                /[^ ]/.test(codeContent)
-              ) {
-                codeContent = codeContent.slice(1, -1);
-              }
-              var codeIdx = codes.length;
-              codes.push("<code>" + esc(codeContent) + "</code>");
-              buf += "\u0000CODE" + codeIdx + "\u0000";
+            // CommonMark §6.1: strip one matching leading/trailing space
+            // if the content is not solely spaces.
+            var codeContent = inner;
+            if (
+              codeContent.length >= 2 &&
+              codeContent.charAt(0) === " " &&
+              codeContent.charAt(codeContent.length - 1) === " " &&
+              /[^ ]/.test(codeContent)
+            ) {
+              codeContent = codeContent.slice(1, -1);
             }
+            var codeIdx = codes.length;
+            codes.push("<code>" + esc(codeContent) + "</code>");
+            buf += "\u0000CODE" + codeIdx + "\u0000";
             i = close + n;
           } else {
             buf += esc(str.slice(i, j));
@@ -733,37 +1035,39 @@
           }
           continue;
         }
-        if (
-          allowStatus &&
-          ch === "[" &&
-          i + 2 < len &&
-          isStatusMark(str.charAt(i + 1)) &&
-          str.charAt(i + 2) === "]"
-        ) {
-          var plainChipIdx = chips.length;
-          chips.push(statusChip(normalizeMark(str.charAt(i + 1)), counter.n++));
-          buf += "\u0000CHIP" + plainChipIdx + "\u0000";
-          i += 3;
-          continue;
+        if (canLink && ch === "[") {
+          var link = matchInlineLink(str, i, len);
+          if (
+            link !== null &&
+            (!sentinelPrefix ||
+              str.slice(link.labelStart, link.end).indexOf(sentinelPrefix) < 0)
+          ) {
+            var labelRaw = str.slice(link.labelStart, link.labelEnd);
+            var hrefRaw = str.slice(link.hrefStart, link.hrefEnd);
+            var ext =
+              hrefRaw.indexOf("https://") === 0 ||
+              hrefRaw.indexOf("http://") === 0
+                ? ' rel="noopener noreferrer" target="_blank"'
+                : "";
+            var linkIdx = links.length;
+            links.push(
+              '<a href="' +
+                esc(hrefRaw) +
+                '"' +
+                ext +
+                ">" +
+                inline(labelRaw, false) +
+                "</a>"
+            );
+            buf += "\u0000LINK" + linkIdx + "\u0000";
+            i = link.end;
+            continue;
+          }
         }
         buf += esc(ch);
         i++;
       }
 
-      var links = [];
-      buf = buf.replace(
-        /\[([^\]]+)\]\(((?:https?:\/\/|mailto:|\/|\.\.?\/|#)[^)\s]+)\)/g,
-        function (_, label, href) {
-          var idx = links.length;
-          var ext = /^https?:\/\//.test(href)
-            ? ' rel="noopener noreferrer" target="_blank"'
-            : "";
-          links.push(
-            '<a href="' + href + '"' + ext + ">" + formatEmphasis(label) + "</a>"
-          );
-          return "\u0000LINK" + idx + "\u0000";
-        }
-      );
       buf = formatEmphasis(buf);
       buf = buf.replace(/\u0000LINK(\d+)\u0000/g, function (_, idx) {
         return links[Number(idx)];

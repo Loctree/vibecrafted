@@ -963,3 +963,304 @@ fn doctor_r12_ignores_checked_founder_explanation_outside_table() {
     );
     fs::remove_dir_all(home).ok();
 }
+
+#[test]
+fn write_status_gfm_table_escaped_pipe_mutates_first_task() {
+    use control_core::ScaffoldStatusPatch;
+
+    let home = temp_home("status-gfm-table-pipe");
+    let plan_id = "plan-gfm-table-pipe";
+    let root = write_plan(
+        &home,
+        plan_id,
+        json!([
+            {"id":"tracker","role":"tracker","path":"tracker.md","editable":true,"required":true}
+        ]),
+    );
+    let initial = concat!(
+        "| Col | Notes |\n",
+        "| --- | --- |\n",
+        "| `a \\| [x]` | ok |\n\n",
+        "- [ ] First\n",
+        "- [ ] Second\n",
+    );
+    let expected = concat!(
+        "| Col | Notes |\n",
+        "| --- | --- |\n",
+        "| `a \\| [x]` | ok |\n\n",
+        "- [x] First\n",
+        "- [ ] Second\n",
+    );
+    fs::write(root.join("tracker.md"), initial).expect("tracker");
+
+    let store = ScaffoldArtifactStore::new(&home);
+    let updated = store
+        .write_status(
+            "vetcoders",
+            "vibecrafted",
+            "2026_0720",
+            plan_id,
+            ScaffoldStatusPatch {
+                artifact_id: "tracker".into(),
+                item_id: None,
+                item_index: Some(0),
+                status: "x".into(),
+                note: None,
+            },
+        )
+        .expect("write status");
+    assert_eq!(updated.content, expected);
+
+    // Table row with [x] in cell 1 + `a \| [x]` in cell 2 -> First is item_index=1.
+    let with_cell_status = concat!(
+        "| Status | Code |\n",
+        "| --- | --- |\n",
+        "| [x] | `a \\| [x]` |\n\n",
+        "- [ ] First\n",
+        "- [ ] Second\n",
+    );
+    let expected_second = concat!(
+        "| Status | Code |\n",
+        "| --- | --- |\n",
+        "| [x] | `a \\| [x]` |\n\n",
+        "- [x] First\n",
+        "- [ ] Second\n",
+    );
+    fs::write(root.join("tracker.md"), with_cell_status).expect("tracker rewrite");
+    let updated2 = store
+        .write_status(
+            "vetcoders",
+            "vibecrafted",
+            "2026_0720",
+            plan_id,
+            ScaffoldStatusPatch {
+                artifact_id: "tracker".into(),
+                item_id: None,
+                item_index: Some(1),
+                status: "x".into(),
+                note: None,
+            },
+        )
+        .expect("write status");
+    assert_eq!(updated2.content, expected_second);
+
+    fs::remove_dir_all(home).ok();
+}
+
+#[test]
+fn write_status_done_to_todo_space_preserves_brackets_and_index() {
+    use control_core::ScaffoldStatusPatch;
+
+    let home = temp_home("status-done-to-todo");
+    let plan_id = "plan-done-to-todo";
+    let root = write_plan(
+        &home,
+        plan_id,
+        json!([
+            {"id":"tracker","role":"tracker","path":"tracker.md","editable":true,"required":true}
+        ]),
+    );
+    let store = ScaffoldArtifactStore::new(&home);
+
+    for todo_payload in [" ", "   ", "", "todo", "[ ]"] {
+        fs::write(root.join("tracker.md"), "- [x] First\n- [ ] Second\n").expect("tracker");
+
+        let to_todo = store
+            .write_status(
+                "vetcoders",
+                "vibecrafted",
+                "2026_0720",
+                plan_id,
+                ScaffoldStatusPatch {
+                    artifact_id: "tracker".into(),
+                    item_id: None,
+                    item_index: Some(0),
+                    status: todo_payload.into(),
+                    note: None,
+                },
+            )
+            .expect("toggle to todo");
+        assert_eq!(
+            to_todo.content, "- [ ] First\n- [ ] Second\n",
+            "payload {todo_payload:?} must not corrupt [x] into []"
+        );
+
+        let to_running = store
+            .write_status(
+                "vetcoders",
+                "vibecrafted",
+                "2026_0720",
+                plan_id,
+                ScaffoldStatusPatch {
+                    artifact_id: "tracker".into(),
+                    item_id: None,
+                    item_index: Some(0),
+                    status: "~".into(),
+                    note: None,
+                },
+            )
+            .expect("toggle to running");
+        assert_eq!(
+            to_running.content, "- [~] First\n- [ ] Second\n",
+            "second toggle after {todo_payload:?} must still mutate First, not shift to Second"
+        );
+    }
+
+    fs::remove_dir_all(home).ok();
+}
+
+#[test]
+fn write_status_handles_comment_split_u2028_fences_and_commented_fences() {
+    use control_core::ScaffoldStatusPatch;
+
+    let home = temp_home("status-adv-syntax");
+    let plan_id = "plan-adv-syntax";
+    let root = write_plan(
+        &home,
+        plan_id,
+        json!([
+            {"id":"tracker","role":"tracker","path":"tracker.md","editable":true,"required":true}
+        ]),
+    );
+    let store = ScaffoldArtifactStore::new(&home);
+
+    let fixtures = [
+        ("[<!-- e -->x]\n- [ ] Real\n", "[<!-- e -->x]\n- [x] Real\n"),
+        (
+            "~~~txt\u{2028}info\n- [x] Inside fence\n~~~\n- [ ] After fence\n",
+            "~~~txt\u{2028}info\n- [x] Inside fence\n~~~\n- [x] After fence\n",
+        ),
+        (
+            "~~~txt\u{2029}info\n- [x] Inside fence\n~~~\n- [ ] After fence\n",
+            "~~~txt\u{2029}info\n- [x] Inside fence\n~~~\n- [x] After fence\n",
+        ),
+        (
+            "```txt\u{2028}info\n- [x] Inside fence\n```\n- [ ] After fence\n",
+            "```txt\u{2028}info\n- [x] Inside fence\n```\n- [x] After fence\n",
+        ),
+        (
+            "# Title\u{2028}sub\n- [ ] Task\n",
+            "# Title\u{2028}sub\n- [x] Task\n",
+        ),
+        ("#\u{2028}sub\n- [ ] Task\n", "#\u{2028}sub\n- [x] Task\n"),
+        (
+            "<!--\n~~~\n-->\n- [ ] Next task\n",
+            "<!--\n~~~\n-->\n- [x] Next task\n",
+        ),
+        (
+            "<!--\n```\n-->\n- [ ] Next task\n",
+            "<!--\n```\n-->\n- [x] Next task\n",
+        ),
+        (
+            "<!-- inline ~~~ -->\n- [ ] Next task\n",
+            "<!-- inline ~~~ -->\n- [x] Next task\n",
+        ),
+        (
+            "[Docs](/docs/[x])\n- [ ] Next\n",
+            "[Docs](/docs/[x])\n- [x] Next\n",
+        ),
+        (
+            "[broken [Docs](/docs/[x])\n- [ ] Next\n",
+            "[broken [Docs](/docs/[x])\n- [x] Next\n",
+        ),
+        ("[x](/docs)\n- [ ] Next\n", "[x](/docs)\n- [x] Next\n"),
+    ];
+
+    for (initial, expected) in fixtures {
+        fs::write(root.join("tracker.md"), initial).expect("tracker");
+        let updated = store
+            .write_status(
+                "vetcoders",
+                "vibecrafted",
+                "2026_0720",
+                plan_id,
+                ScaffoldStatusPatch {
+                    artifact_id: "tracker".into(),
+                    item_id: None,
+                    item_index: Some(0),
+                    status: "x".into(),
+                    note: None,
+                },
+            )
+            .expect("write status");
+        assert_eq!(updated.content, expected, "initial={initial:?}");
+    }
+
+    fs::remove_dir_all(home).ok();
+}
+
+#[test]
+fn write_status_preserves_nested_bracket_link_label_and_href() {
+    use control_core::ScaffoldStatusPatch;
+
+    let home = temp_home("status-nested-link");
+    let plan_id = "plan-nested-link";
+    let root = write_plan(
+        &home,
+        plan_id,
+        json!([
+            {"id":"tracker","role":"tracker","path":"tracker.md","editable":true,"required":true}
+        ]),
+    );
+    fs::write(
+        root.join("tracker.md"),
+        "[see [x]](/docs/[x])\n- [ ] Next\n",
+    )
+    .expect("tracker");
+
+    let store = ScaffoldArtifactStore::new(&home);
+    let updated = store
+        .write_status(
+            "vetcoders",
+            "vibecrafted",
+            "2026_0720",
+            plan_id,
+            ScaffoldStatusPatch {
+                artifact_id: "tracker".into(),
+                item_id: None,
+                item_index: Some(0),
+                status: "x".into(),
+                note: None,
+            },
+        )
+        .expect("write status");
+    assert_eq!(updated.content, "[see [x]](/docs/[x])\n- [x] Next\n");
+
+    fs::remove_dir_all(home).ok();
+}
+
+#[test]
+fn write_status_preserves_root_slash_link_with_status_label() {
+    use control_core::ScaffoldStatusPatch;
+
+    let home = temp_home("status-root-link");
+    let plan_id = "plan-root-link";
+    let root = write_plan(
+        &home,
+        plan_id,
+        json!([
+            {"id":"tracker","role":"tracker","path":"tracker.md","editable":true,"required":true}
+        ]),
+    );
+    fs::write(root.join("tracker.md"), "[x](/)\n- [ ] Next\n").expect("tracker");
+
+    let store = ScaffoldArtifactStore::new(&home);
+    let updated = store
+        .write_status(
+            "vetcoders",
+            "vibecrafted",
+            "2026_0720",
+            plan_id,
+            ScaffoldStatusPatch {
+                artifact_id: "tracker".into(),
+                item_id: None,
+                item_index: Some(0),
+                status: "x".into(),
+                note: None,
+            },
+        )
+        .expect("write status");
+    assert_eq!(updated.content, "[x](/)\n- [x] Next\n");
+
+    fs::remove_dir_all(home).ok();
+}
