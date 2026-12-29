@@ -666,3 +666,218 @@ def test_round2_yaml_space_only_and_crlf_scalars_match_pyyaml(
     )
     assert _rendered_occs(res["html"]) == [(0, " ")]
     assert res["replaced"].endswith(f"- [x] Task{eol}")
+
+
+@pytest.mark.parametrize(
+    ("name", "src", "expected_occs"),
+    [
+        ("triple_backtick_status", "``` `[x]`\n- [ ] Task\n", [(0, "x"), (1, " ")]),
+        (
+            "triple_backtick_two_tokens",
+            "``` `[x]` [~]\n- [ ] Task\n",
+            [(0, "x"), (1, "~"), (2, " ")],
+        ),
+        (
+            "triple_backtick_text_prefix",
+            "``` text `[x]`\n- [ ] Task\n",
+            [(0, "x"), (1, " ")],
+        ),
+        ("quad_backtick_status", "```` `[x]`\n- [ ] Task\n", [(0, "x"), (1, " ")]),
+    ],
+)
+def test_codex_reg1_backtick_info_string_not_fence_keeps_buttons_and_parity(
+    name: str, src: str, expected_occs: list[tuple[int, str]]
+) -> None:
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "~"})
+    _assert_clean_links_and_occ_parity(res)
+    assert "<pre" not in res["html"], f"{name}: must not open fence"
+    assert _rendered_occs(res["html"]) == expected_occs
+    assert res["replaced"].startswith(src.split("`[x]`")[0] + "`[~]`")
+
+
+def test_codex_reg2_control_bytes_and_comment_split_cannot_forge_sentinels() -> None:
+    for src in [
+        "- \u0001VC<!--c-->S:7: :0\u0002 Sample\n- [ ] Real\n",
+        "- \u0001VCS:7: :0\u0002 Sample\n- [ ] Real\n",
+        "---\ntitle: \u0001VCS:7: :0\u0002\n---\n- [ ] Real\n",
+    ]:
+        res = _run_node(
+            {"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"}
+        )
+        _assert_clean_links_and_occ_parity(res)
+        assert "\u0002" not in res["html"]
+        assert 'data-task-occ="7"' not in res["html"]
+        assert _rendered_occs(res["html"]) == [(0, " ")]
+        assert res["replaced"].endswith("- [x] Real\n")
+
+    # Literal control bytes inside a fenced code block must never forge a button.
+    fenced = "```\n\u0001VCS:0:x:0\u0002\n```\n- [ ] Real\n"
+    res_fenced = _run_node(
+        {"mode": "render_and_scan", "src": fenced, "occ": 0, "newMark": "x"}
+    )
+    assert "<pre" in res_fenced["html"]
+    assert _rendered_occs(res_fenced["html"]) == [(0, " ")]
+    assert len(res_fenced["matches"]) == 1
+    assert res_fenced["replaced"].endswith("- [x] Real\n")
+
+    # Literal control bytes directly adjacent to real status tokens must not desync hitCursor.
+    adjacent = "\u0001[ ]\u0002\n- [ ] Real\n"
+    res_adj = _run_node(
+        {"mode": "render_and_scan", "src": adjacent, "occ": 0, "newMark": "x"}
+    )
+    _assert_clean_links_and_occ_parity(res_adj)
+    assert "\u0002" not in res_adj["html"]
+    assert _rendered_occs(res_adj["html"]) == [(0, " "), (1, " ")]
+    assert res_adj["replaced"] == "\u0001[x]\u0002\n- [ ] Real\n"
+
+
+def test_codex_hit_cursor_boundaries_crlf_and_comments() -> None:
+    crlf_eol = "Task [ ]\r\n- [ ] Second\r\n"
+    res_crlf = _run_node(
+        {"mode": "render_and_scan", "src": crlf_eol, "occ": 0, "newMark": "x"}
+    )
+    _assert_clean_links_and_occ_parity(res_crlf)
+    assert _rendered_occs(res_crlf["html"]) == [(0, " "), (1, " ")]
+    assert res_crlf["replaced"] == "Task [x]\r\n- [ ] Second\r\n"
+
+    multi_inline = "[ ] <!-- c --> [x] <!-- d --> [~]\n"
+    res_inline = _run_node(
+        {"mode": "render_and_scan", "src": multi_inline, "occ": 1, "newMark": "!"}
+    )
+    _assert_clean_links_and_occ_parity(res_inline)
+    assert _rendered_occs(res_inline["html"]) == [(0, " "), (1, "x"), (2, "~")]
+    assert res_inline["replaced"] == "[ ] <!-- c --> [!] <!-- d --> [~]\n"
+
+    multiline_adj = "[ ] <!--\n[x]\n--> [~]\n"
+    res_multi = _run_node(
+        {"mode": "render_and_scan", "src": multiline_adj, "occ": 1, "newMark": "x"}
+    )
+    _assert_clean_links_and_occ_parity(res_multi)
+    assert _rendered_occs(res_multi["html"]) == [(0, " "), (1, "~")]
+    assert res_multi["replaced"] == "[ ] <!--\n[x]\n--> [x]\n"
+
+
+def test_codex_comment_backtick_between_unclosed_bracket_and_link() -> None:
+    src1 = "[unclosed <!-- ` --> [Docs](/docs/[x])\n- [ ] Real\n"
+    res1 = _run_node({"mode": "render_and_scan", "src": src1, "occ": 0, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res1)
+    assert '<a href="/docs/[x]">Docs</a>' in res1["html"]
+    assert _rendered_occs(res1["html"]) == [(0, " ")]
+    assert res1["replaced"].endswith("- [x] Real\n")
+
+    src2 = "[unclosed <!-- ` --> [a `b`](/docs/[x])\n- [ ] Real\n"
+    res2 = _run_node({"mode": "render_and_scan", "src": src2, "occ": 0, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res2)
+    assert '<a href="/docs/[x]">a <code>b</code></a>' in res2["html"]
+    assert _rendered_occs(res2["html"]) == [(0, " ")]
+    assert res2["replaced"].endswith("- [x] Real\n")
+
+    src3 = "[a <!-- ] --> b](/docs/[x])\n- [ ] Real\n"
+    res3 = _run_node({"mode": "render_and_scan", "src": src3, "occ": 0, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res3)
+    assert '<a href="/docs/[x]">a &lt;!-- ] --&gt; b</a>' in res3["html"]
+    assert _rendered_occs(res3["html"]) == [(0, " ")]
+    assert res3["replaced"].endswith("- [x] Real\n")
+
+
+def test_codex_backtick_cache_not_poisoned_by_trailing_unmatched_backtick() -> None:
+    # Trailing unmatched backtick after opaque inline code must NOT poison `foo [x] bar`.
+    src_opaque = "[ `foo [x] bar` `\n- [ ] Real\n"
+    res_opaque = _run_node(
+        {"mode": "render_and_scan", "src": src_opaque, "occ": 0, "newMark": "x"}
+    )
+    _assert_clean_links_and_occ_parity(res_opaque)
+    assert "<code>foo [x] bar</code>" in res_opaque["html"]
+    assert _rendered_occs(res_opaque["html"]) == [(0, " ")]
+    assert res_opaque["replaced"] == "[ `foo [x] bar` `\n- [x] Real\n"
+
+    # Trailing unmatched backtick after standalone backticked `[x]` must preserve backticked=True.
+    src_chip = "[ `[x]` `trailing\n- [ ] Real\n"
+    res_chip = _run_node(
+        {"mode": "render_and_scan", "src": src_chip, "occ": 0, "newMark": "~"}
+    )
+    _assert_clean_links_and_occ_parity(res_chip)
+    assert len(res_chip["matches"]) == 2
+    assert res_chip["matches"][0]["backticked"] is True
+    assert res_chip["matches"][0]["length"] == 5
+    assert "`<button" not in res_chip["html"]
+    assert res_chip["replaced"] == "[ `[~]` `trailing\n- [ ] Real\n"
+
+    # Comment containing a backtick before standalone `[x]` must NOT poison cache or leak sentinel.
+    src_comment_chip = "[unclosed <!-- ` --> `[x]`\n- [ ] Real\n"
+    res_comment_chip = _run_node(
+        {"mode": "render_and_scan", "src": src_comment_chip, "occ": 0, "newMark": "~"}
+    )
+    _assert_clean_links_and_occ_parity(res_comment_chip)
+    assert len(res_comment_chip["matches"]) == 2
+    assert res_comment_chip["matches"][0]["backticked"] is True
+    assert res_comment_chip["matches"][0]["length"] == 5
+    assert _rendered_occs(res_comment_chip["html"]) == [(0, "x"), (1, " ")]
+    assert res_comment_chip["replaced"] == "[unclosed <!-- ` --> `[~]`\n- [ ] Real\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "src"),
+    [
+        ("50k_open_brackets", "[" * 50_000 + "\n- [ ] Real\n"),
+        (
+            "50k_open_brackets_trailing_link",
+            "[" * 50_000 + "x](/docs/[x])\n- [ ] Real\n",
+        ),
+        ("5k_unclosed_paren", "[a](https://x" * 5_000 + "\n- [ ] Real\n"),
+        ("5k_unmatched_backticks", "` `` " * 5_000 + "\n- [ ] Real\n"),
+        ("5k_open_bracket_comments", "[<!-- c -->" * 5_000 + "\n- [ ] Real\n"),
+    ],
+    ids=[
+        "50k_open_brackets",
+        "50k_open_brackets_trailing_link",
+        "5k_unclosed_paren",
+        "5k_unmatched_backticks",
+        "5k_open_bracket_comments",
+    ],
+)
+def test_codex_dos_linear_time_in_js(name: str, src: str) -> None:
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    assert res["durationMs"] < 500.0, (
+        f"{name}: mdToHtml took {res['durationMs']:.1f}ms (expected <500ms linear)"
+    )
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert len(res["matches"]) == 1
+    assert res["replaced"].endswith("- [x] Real\n")
+
+
+@pytest.mark.parametrize(
+    ("name", "src"),
+    [
+        (
+            "5k_href_space_before_paren",
+            "[a](https://x" * 5_000 + " )\n- [ ] Real\n",
+        ),
+        (
+            "5k_open_bracket_comment_with_backtick",
+            "[<!-- ` -->" * 5_000 + "\n- [ ] Real\n",
+        ),
+        (
+            "5k_unclosed_comment_after_open_bracket",
+            "[<!-- " * 5_000 + "\n- [ ] Real\n",
+        ),
+        (
+            "2k_valid_and_ws_href_alternating",
+            "[a](https://x) [b](https://y " * 2_000 + "\n- [ ] Real\n",
+        ),
+    ],
+    ids=[
+        "5k_href_space_before_paren",
+        "5k_open_bracket_comment_with_backtick",
+        "5k_unclosed_comment_after_open_bracket",
+        "2k_valid_and_ws_href_alternating",
+    ],
+)
+def test_codex_dos_residual_quadratic_variants_in_js(name: str, src: str) -> None:
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    assert res["durationMs"] < 500.0, (
+        f"{name}: mdToHtml took {res['durationMs']:.1f}ms (expected <500ms linear)"
+    )
+    assert _rendered_occs(res["html"]) == [(0, " ")]
+    assert len(res["matches"]) == 1
+    assert res["replaced"].endswith("- [x] Real\n")

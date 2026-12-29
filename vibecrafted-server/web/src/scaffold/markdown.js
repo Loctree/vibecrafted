@@ -98,11 +98,32 @@
     return true;
   }
 
+  function createLineLinkCache(lineLen) {
+    return {
+      limit: lineLen,
+      bracketScanEnd: 0,
+      closeForOpen: Object.create(null),
+      noParenFrom: lineLen + 1,
+      badHrefStart: -1,
+      badHrefEnd: -1,
+      noBacktickFrom: Object.create(null),
+      noInlineCommentCloseFrom: lineLen + 1,
+    };
+  }
+
   // Find a closing backtick run of exact length `n` (not adjacent to "`") on
   // the same line so mdToHtml (line-scoped inline()), scanStatusMatches, and
   // Rust stay in exact parity.
-  function findClosingBackticks(str, from, n, limit) {
+  function findClosingBackticks(str, from, n, limit, cache) {
     var len = limit !== undefined ? limit : str.length;
+    var useCache = cache !== undefined && cache !== null && len === cache.limit;
+    if (
+      useCache &&
+      cache.noBacktickFrom[n] !== undefined &&
+      from >= cache.noBacktickFrom[n]
+    ) {
+      return -1;
+    }
     var k = from;
     while (k < len) {
       var ch = str.charAt(k);
@@ -115,6 +136,12 @@
         continue;
       }
       k++;
+    }
+    if (
+      useCache &&
+      (cache.noBacktickFrom[n] === undefined || from < cache.noBacktickFrom[n])
+    ) {
+      cache.noBacktickFrom[n] = from;
     }
     return -1;
   }
@@ -152,45 +179,140 @@
   // [label](href) on one line with non-empty label (allowing inline backtick
   // code spans and skipping escaped characters) and safe href prefix without
   // whitespace or ")".
-  function matchInlineLink(str, start, end) {
+  function matchInlineLink(str, start, end, cache) {
     if (start >= end || str.charAt(start) !== "[") return null;
-    var k = start + 1;
-    var depth = 1;
+    var useCache = cache !== undefined && cache !== null && end === cache.limit;
     var labelEnd = -1;
-    while (k < end) {
-      var ch = str.charAt(k);
-      if (ch === "\n") return null;
-      if (ch === "\\" && k + 1 < end && str.charAt(k + 1) !== "\n") {
-        k += 2;
-        continue;
-      }
-      if (ch === "`") {
-        var j = k;
-        while (j < end && str.charAt(j) === "`") j++;
-        var n = j - k;
-        var close = findClosingBackticks(str, j, n, end);
-        k = close >= 0 ? close + n : j;
-        continue;
-      }
-      if (ch === "[") {
-        depth += 1;
-        k++;
-        continue;
-      }
-      if (ch === "]") {
-        depth -= 1;
-        if (depth === 0) {
-          labelEnd = k;
-          break;
+    if (useCache) {
+      if (start >= cache.bracketScanEnd) {
+        var stack = [];
+        var k = start;
+        while (k < end) {
+          var ch = str.charAt(k);
+          if (ch === "\n") break;
+          if (ch === "\\" && k + 1 < end && str.charAt(k + 1) !== "\n") {
+            k += 2;
+            continue;
+          }
+          if (ch === "`") {
+            var j = k;
+            while (j < end && str.charAt(j) === "`") j++;
+            var n = j - k;
+            var close = findClosingBackticks(str, j, n, end, cache);
+            k = close >= 0 ? close + n : j;
+            continue;
+          }
+          if (ch === "<" && k + 3 < end && str.slice(k, k + 4) === "<!--") {
+            if (k + 4 >= cache.noInlineCommentCloseFrom) {
+              k += 4;
+              continue;
+            }
+            var cClose = str.indexOf("-->", k + 4);
+            if (cClose >= 0 && cClose + 3 <= end) {
+              if (str.slice(k + 4, cClose).indexOf("\n") < 0) {
+                k = cClose + 3;
+                continue;
+              }
+            } else {
+              var cNl = str.indexOf("\n", k + 4);
+              if (
+                (cNl < 0 || cNl >= end) &&
+                k + 4 < cache.noInlineCommentCloseFrom
+              ) {
+                cache.noInlineCommentCloseFrom = k + 4;
+              }
+            }
+            k += 4;
+            continue;
+          }
+          if (ch === "[") {
+            stack.push(k);
+            k++;
+            continue;
+          }
+          if (ch === "]") {
+            if (stack.length > 0) {
+              var openIdx = stack.pop();
+              cache.closeForOpen[openIdx] = k;
+              if (stack.length === 0) {
+                cache.bracketScanEnd = k + 1;
+                break;
+              }
+            }
+            k++;
+            continue;
+          }
+          k++;
         }
-        k++;
-        continue;
+        if (stack.length > 0 || cache.bracketScanEnd <= start) {
+          cache.bracketScanEnd = end;
+        }
       }
-      k++;
+      var cachedEnd = cache.closeForOpen[start];
+      if (cachedEnd === undefined) return null;
+      labelEnd = cachedEnd;
+    } else {
+      var uk = start + 1;
+      var depth = 1;
+      while (uk < end) {
+        var uch = str.charAt(uk);
+        if (uch === "\n") return null;
+        if (uch === "\\" && uk + 1 < end && str.charAt(uk + 1) !== "\n") {
+          uk += 2;
+          continue;
+        }
+        if (uch === "`") {
+          var uj = uk;
+          while (uj < end && str.charAt(uj) === "`") uj++;
+          var un = uj - uk;
+          var uclose = findClosingBackticks(str, uj, un, end);
+          uk = uclose >= 0 ? uclose + un : uj;
+          continue;
+        }
+        if (uch === "<" && uk + 3 < end && str.slice(uk, uk + 4) === "<!--") {
+          var ucClose = str.indexOf("-->", uk + 4);
+          if (
+            ucClose >= 0 &&
+            ucClose + 3 <= end &&
+            str.slice(uk + 4, ucClose).indexOf("\n") < 0
+          ) {
+            uk = ucClose + 3;
+            continue;
+          }
+          uk += 4;
+          continue;
+        }
+        if (uch === "[") {
+          depth += 1;
+          uk++;
+          continue;
+        }
+        if (uch === "]") {
+          depth -= 1;
+          if (depth === 0) {
+            labelEnd = uk;
+            break;
+          }
+          uk++;
+          continue;
+        }
+        uk++;
+      }
+      if (depth !== 0) return null;
     }
-    if (depth !== 0 || labelEnd < 0 || labelEnd === start + 1) return null;
+    if (labelEnd < 0 || labelEnd === start + 1) return null;
     if (labelEnd + 1 >= end || str.charAt(labelEnd + 1) !== "(") return null;
     var hrefStart = labelEnd + 2;
+    if (useCache) {
+      if (hrefStart >= cache.noParenFrom) return null;
+      if (
+        cache.badHrefStart >= 0 &&
+        hrefStart >= cache.badHrefStart &&
+        hrefStart <= cache.badHrefEnd
+      ) {
+        return null;
+      }
+    }
     var prefixLen = matchSafeHrefPrefix(str, hrefStart, end);
     if (prefixLen === 0) return null;
     var allowBare =
@@ -201,10 +323,22 @@
     var p = hrefStart;
     while (p < end) {
       if (str.charAt(p) === ")") break;
-      if (isLinkWhitespaceAt(str, p)) return null;
+      if (isLinkWhitespaceAt(str, p)) {
+        if (useCache) {
+          cache.badHrefStart = hrefStart;
+          cache.badHrefEnd = p;
+        }
+        return null;
+      }
       p++;
     }
-    if (p >= end || str.charAt(p) !== ")" || p - hrefStart < minHrefLen) {
+    if (p >= end) {
+      if (useCache && hrefStart < cache.noParenFrom) {
+        cache.noParenFrom = hrefStart;
+      }
+      return null;
+    }
+    if (str.charAt(p) !== ")" || p - hrefStart < minHrefLen) {
       return null;
     }
     return {
@@ -276,13 +410,15 @@
         }
       }
 
+      var lineCache = null;
       while (col < lineLen) {
         var ch = line.charAt(col);
         if (ch === "`") {
+          if (lineCache === null) lineCache = createLineLinkCache(lineLen);
           var j = col;
           while (j < lineLen && line.charAt(j) === "`") j++;
           var n = j - col;
-          var close = findClosingBackticks(line, j, n, lineLen);
+          var close = findClosingBackticks(line, j, n, lineLen, lineCache);
           if (close >= 0) {
             var inner = line.slice(j, close);
             if (n === 1 && isStandaloneStatusToken(inner)) {
@@ -320,7 +456,8 @@
           break;
         }
         if (ch === "[") {
-          var link = matchInlineLink(line, col, lineLen);
+          if (lineCache === null) lineCache = createLineLinkCache(lineLen);
+          var link = matchInlineLink(line, col, lineLen, lineCache);
           if (link !== null) {
             col = link.end;
             continue;
@@ -469,31 +606,48 @@
     // disk writes can never diverge.
     var hits = scanStatusMatches(text);
     var sentinelPrefix = "\u0001VCS";
-    while (text.indexOf(sentinelPrefix) >= 0) {
-      sentinelPrefix += "X";
-    }
     var sentinelEnd = "\u0002";
-    var splicedParts = [];
-    var spliceCursor = 0;
-    for (var hi = 0; hi < hits.length; hi++) {
-      var hit = hits[hi];
-      splicedParts.push(text.slice(spliceCursor, hit.index));
-      splicedParts.push(
-        sentinelPrefix +
-          ":" +
-          hi +
-          ":" +
-          hit.mark +
-          ":" +
-          (hit.backticked ? "1" : "0") +
-          sentinelEnd
-      );
-      spliceCursor = hit.index + hit.length;
-    }
-    splicedParts.push(text.slice(spliceCursor));
-    var spliced = splicedParts.join("");
+    var hitCursor = 0;
 
-    var allLines = spliced.split("\n");
+    function stripControlSentinels(s) {
+      return s.indexOf("\u0001") >= 0 || s.indexOf("\u0002") >= 0
+        ? s.replace(/[\u0001\u0002]/g, "")
+        : s;
+    }
+
+    function emitSegmentWithSentinels(absSegStart, absSegEnd) {
+      if (absSegEnd <= absSegStart) return "";
+      var outSeg = "";
+      var cursor = absSegStart;
+      while (hitCursor < hits.length && hits[hitCursor].index < absSegStart) {
+        hitCursor++;
+      }
+      while (hitCursor < hits.length) {
+        var h = hits[hitCursor];
+        var hEnd = h.index + h.length;
+        if (h.index >= absSegEnd || hEnd > absSegEnd) break;
+        if (h.index > cursor) {
+          outSeg += stripControlSentinels(text.slice(cursor, h.index));
+        }
+        outSeg +=
+          sentinelPrefix +
+          ":" +
+          hitCursor +
+          ":" +
+          h.mark +
+          ":" +
+          (h.backticked ? "1" : "0") +
+          sentinelEnd;
+        cursor = hEnd;
+        hitCursor++;
+      }
+      if (absSegEnd > cursor) {
+        outSeg += stripControlSentinels(text.slice(cursor, absSegEnd));
+      }
+      return outSeg;
+    }
+
+    var allLines = text.split("\n");
     var out = [];
     var bodyStartLine = 0;
 
@@ -562,7 +716,7 @@
           var valHtml = entry.value
             .split("\n")
             .map(function (vl) {
-              return inline(vl, true);
+              return inline(stripControlSentinels(vl), true);
             })
             .join("<br>");
           if (entry.key === null) {
@@ -574,7 +728,7 @@
           }
           return (
             '<div class="md-fm-row"><span class="md-fm-key">' +
-            esc(entry.key) +
+            esc(stripControlSentinels(entry.key)) +
             '</span><span class="md-fm-val">' +
             valHtml +
             "</span></div>"
@@ -584,9 +738,12 @@
       out.push('<section class="md-frontmatter">' + rows + "</section>");
     }
 
-    // Partition body lines using the exact same unified single-pass fence +
-    // HTML comment state machine as scanStatusMatches and Rust.
-    var bodySpans = getLineSpans(spliced);
+    // Partition body lines strictly on ORIGINAL `text` using the exact same
+    // unified single-pass fence + HTML comment state machine as
+    // scanStatusMatches and Rust. Sentinels are spliced ONLY when emitting
+    // non-comment plain segments, stripping all literal \u0001/\u0002 so
+    // fences are never altered and comment stripping can never forge a sentinel.
+    var bodySpans = getLineSpans(text);
     var chunks = [];
     var textLines = [];
     var curLineOut = "";
@@ -596,7 +753,7 @@
     var noMoreCommentClose = false;
     for (var bi = bodyStartLine; bi < bodySpans.length; bi++) {
       var bsp = bodySpans[bi];
-      var curLine = spliced.slice(bsp.start, bsp.contentEnd);
+      var curLine = text.slice(bsp.start, bsp.contentEnd);
       if (openFence !== null) {
         if (isFenceClose(curLine, openFence)) {
           chunks.push({
@@ -637,13 +794,23 @@
       }
 
       var segStart = col;
+      var bodyLineCache = null;
       while (col < lineLen) {
         var cch = curLine.charAt(col);
         if (cch === "`") {
+          if (bodyLineCache === null) {
+            bodyLineCache = createLineLinkCache(lineLen);
+          }
           var cj = col;
           while (cj < lineLen && curLine.charAt(cj) === "`") cj++;
           var cn = cj - col;
-          var cclose = findClosingBackticks(curLine, cj, cn, lineLen);
+          var cclose = findClosingBackticks(
+            curLine,
+            cj,
+            cn,
+            lineLen,
+            bodyLineCache
+          );
           col = cclose >= 0 ? cclose + cn : cj;
           continue;
         }
@@ -657,14 +824,17 @@
             continue;
           }
           var absPos = bsp.start + col;
-          var commentEndAbs = spliced.indexOf("-->", absPos + 4);
+          var commentEndAbs = text.indexOf("-->", absPos + 4);
           if (commentEndAbs < 0) {
             noMoreCommentClose = true;
             col += 4;
             continue;
           }
           if (col > segStart) {
-            curLineOut += curLine.slice(segStart, col);
+            curLineOut += emitSegmentWithSentinels(
+              bsp.start + segStart,
+              bsp.start + col
+            );
           }
           if (commentEndAbs + 3 <= bsp.contentEnd) {
             col = commentEndAbs + 3 - bsp.start;
@@ -677,7 +847,10 @@
           break;
         }
         if (cch === "[") {
-          var linkSkip = matchInlineLink(curLine, col, lineLen);
+          if (bodyLineCache === null) {
+            bodyLineCache = createLineLinkCache(lineLen);
+          }
+          var linkSkip = matchInlineLink(curLine, col, lineLen, bodyLineCache);
           if (linkSkip !== null) {
             col = linkSkip.end;
             continue;
@@ -686,7 +859,10 @@
         col++;
       }
       if (col > segStart) {
-        curLineOut += curLine.slice(segStart, col);
+        curLineOut += emitSegmentWithSentinels(
+          bsp.start + segStart,
+          bsp.start + col
+        );
       }
       if (!inComment) {
         textLines.push(curLineOut);
@@ -997,6 +1173,7 @@
       var buf = "";
       var i = 0;
       var len = str.length;
+      var inlineCache = null;
       while (i < len) {
         var sent = parseSentinelAt(str, i, sentinelPrefix, sentinelEnd);
         if (sent !== null) {
@@ -1008,10 +1185,11 @@
         }
         var ch = str.charAt(i);
         if (ch === "`") {
+          if (inlineCache === null) inlineCache = createLineLinkCache(len);
           var j = i;
           while (j < len && str.charAt(j) === "`") j++;
           var n = j - i;
-          var close = findClosingBackticks(str, j, n, len);
+          var close = findClosingBackticks(str, j, n, len, inlineCache);
           if (close >= 0) {
             var inner = str.slice(j, close);
             // CommonMark §6.1: strip one matching leading/trailing space
@@ -1036,7 +1214,8 @@
           continue;
         }
         if (canLink && ch === "[") {
-          var link = matchInlineLink(str, i, len);
+          if (inlineCache === null) inlineCache = createLineLinkCache(len);
+          var link = matchInlineLink(str, i, len, inlineCache);
           if (
             link !== null &&
             (!sentinelPrefix ||
