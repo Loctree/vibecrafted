@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- Restored all installed CoreText fixed-width families in the macOS terminal
+  font chooser while keeping the curated set (the five Monaspace NF families,
+  then Anonymous Pro) first. Hidden macOS dot-prefixed families stay excluded
+  unless already configured in policy.
+
 ## [4.7.1] - 2026-12-22
 
 ### Added
