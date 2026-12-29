@@ -762,3 +762,98 @@ def test_casefolded_family_merges_split_genuine_styles(
         {"family": variants[0].family, "style": style}
         for style in ("Book", "Bold", "Oblique")
     ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Biały Mono",
+        "日本語等幅",
+        "Ελληνικά Mono",
+        "Mono 😀",
+        "𝔐𝔬𝔫𝔬 𝐹𝑜𝑛𝑡",
+        'Quote " and \\ and # comment',
+        "controls\t\n\r\x00\x08\x0c\x1f\x7fend",
+    ],
+)
+def test_toml_basic_string_round_trips_unicode_controls_and_del(value: str) -> None:
+    encoded = cbo._toml_basic_string(value)
+    # BMP and SMP Unicode must stay raw UTF-8 scalars (no \uXXXX or UTF-16 surrogates).
+    if all(ord(ch) >= 32 and ord(ch) != 127 for ch in value):
+        assert "\\u" not in encoded
+    assert "\\ud8" not in encoded.lower()
+    assert "\x7f" not in encoded
+    parsed = tomllib.loads(f"value = {encoded}\n")
+    assert parsed["value"] == value
+
+
+def test_rewrite_font_sections_round_trips_bmp_and_astral_unicode_and_preserves_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Existing family with escaped quotes and '#' plus trailing comment,
+    #    and single-quoted literal string with '#' plus trailing comment.
+    raw = (
+        "[font.normal]\n"
+        'family = "Foo \\"#bar\\" Mono" # keep comment\n'
+        'style = "Old \\"#1\\"" # keep style comment\n'
+        "\n"
+        "[font.bold]\n"
+        "family = 'JetBrains # Mono' # trailing\n"
+        "style = 'Bold #1' # bold trailing\n"
+    )
+    rewritten = cbo._rewrite_font_sections(
+        raw, "Mono 😀", ("Biały Regular", "日本語 Bold", "𝔐𝔬𝔫𝔬 Italic")
+    )
+    assert "\\u" not in rewritten
+    assert "# keep comment" in rewritten
+    assert "# keep style comment" in rewritten
+    assert "# trailing" in rewritten
+    assert "# bold trailing" in rewritten
+    parsed = tomllib.loads(rewritten)
+    assert parsed["font"]["normal"] == {
+        "family": "Mono 😀",
+        "style": "Biały Regular",
+    }
+    assert parsed["font"]["bold"] == {"family": "Mono 😀", "style": "日本語 Bold"}
+    assert parsed["font"]["italic"] == {"family": "Mono 😀", "style": "𝔐𝔬𝔫𝔬 Italic"}
+
+    # 2. End-to-end select_font_family with astral/SMP Unicode family name.
+    monkeypatch.setattr(cbo.sys, "platform", "darwin")
+    astral_family = "𝔐𝔬𝔫𝔬 𝐹𝑜𝑛𝑡 😀"
+    monkeypatch.setattr(
+        cbo,
+        "_native_font_faces",
+        lambda: [
+            cbo._FontFace(astral_family, "Regular", 1 << 10),
+            cbo._FontFace(astral_family, "Bold", (1 << 10) | 2),
+            cbo._FontFace(astral_family, "Italic", (1 << 10) | 1),
+        ],
+    )
+    policy = tmp_path / "terminal-policy.toml"
+    policy.write_text(raw, encoding="utf-8")
+    cbo.select_font_family(astral_family, policy_path=policy)
+    written = policy.read_text(encoding="utf-8")
+    assert "\\u" not in written
+    assert tomllib.loads(written)["font"]["normal"]["family"] == astral_family
+
+
+@pytest.mark.parametrize(
+    "existing_family_line",
+    [
+        'family = "Foo \\"#bar\\" Mono"   ',
+        "family = 'JetBrains # Mono'  ",
+    ],
+)
+def test_rewrite_font_sections_quoted_family_with_hash_and_trailing_spaces_never_fabricates_comment(
+    existing_family_line: str,
+) -> None:
+    raw = f'[font.normal]\n{existing_family_line}\nstyle = "Regular"   \n'
+    rewritten = cbo._rewrite_font_sections(raw, "Menlo", ("Regular", "Bold", "Italic"))
+    parsed = tomllib.loads(rewritten)
+    assert parsed["font"]["normal"] == {"family": "Menlo", "style": "Regular"}
+    family_lines = [
+        line for line in rewritten.splitlines() if line.startswith("family = ")
+    ]
+    assert family_lines[0] == 'family = "Menlo"', (
+        f"trailing spaces after quoted family containing '#' corrupted line: {family_lines[0]!r}"
+    )

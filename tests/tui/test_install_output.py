@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -601,3 +604,268 @@ def test_downgrade_refusal_reports_facts_neutral_wording_and_next_hint(tmp_path)
         "correct the reported issue, then retry the same installer."
         not in result.stderr
     )
+
+
+def _run_installer_last_diagnostic(
+    tmp_path: Path, attempt: str, lines: list[str]
+) -> str:
+    """Execute the real installer_last_diagnostic function extracted from install.sh."""
+    source = BOOTSTRAP.read_text(encoding="utf-8")
+    match = re.search(
+        r"^installer_last_diagnostic\(\)\s*\{.*?^PY_INSTALL_DIAGNOSTIC\n\}",
+        source,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, "installer_last_diagnostic not found in install.sh"
+    log_path = tmp_path / "install.log"
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    script = (
+        "set -euo pipefail\n"
+        "bootstrap_python_usable=1\n"
+        f"bootstrap_python={sys.executable!r}\n"
+        f"installer_log={str(log_path)!r}\n"
+        f"installer_attempt={attempt!r}\n"
+        + match.group(0)
+        + "\ninstaller_last_diagnostic\n"
+    )
+    proc = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    return proc.stdout.strip()
+
+
+def test_installer_last_diagnostic_preserves_refusal_across_restore_and_handles_edge_cases(
+    tmp_path: Path,
+) -> None:
+    attempt = "install-20261229T120000Z-4242"
+    p = f"[{attempt}] "
+
+    # 1. Plain refusal followed by successful restore logs: refusal is preserved.
+    diag = _run_installer_last_diagnostic(
+        tmp_path,
+        attempt,
+        [
+            p
+            + "RuntimeError: refusing to replace a newer active runtime with an older Runtime Pack · candidate Runtime Pack 4.7.0",
+            p
+            + "▸ Restoring previous Vibecrafted.app after failed runtime/foundation update",
+            p + "Warning: restore helper noticed stale lock (error ignored)",
+            p + "app-restore · status=restored",
+        ],
+    )
+    assert diag.startswith(
+        "refusing to replace a newer active runtime with an older Runtime Pack"
+    )
+    assert "restore helper" not in diag
+
+    # 2. Plain refusal followed by FAILED restore: refusal is STILL preserved (not clobbered by ditto error).
+    diag = _run_installer_last_diagnostic(
+        tmp_path,
+        attempt,
+        [
+            p
+            + "Error: refusing to replace a newer active runtime with an older Runtime Pack",
+            p
+            + "▸ Restoring previous Vibecrafted.app after failed runtime/foundation update",
+            p + "Error: ditto failed to restore Vibecrafted.app",
+            p + "app-restore · status=failed · exit=1",
+        ],
+    )
+    assert "refusing to replace a newer active runtime" in diag
+    assert "ditto failed" not in diag
+
+    # 3. JSON refusal followed by FAILED restore: JSON refusal reason is preserved.
+    diag = _run_installer_last_diagnostic(
+        tmp_path,
+        attempt,
+        [
+            p
+            + json.dumps(
+                {
+                    "schema": "vibecrafted.runtime-install-result.v1",
+                    "status": "failed",
+                    "reason": "refusing to replace a newer active runtime with an older Runtime Pack",
+                }
+            ),
+            p
+            + "▸ Restoring previous Vibecrafted.app after failed runtime/foundation update",
+            p + "Error: restore failed with exit 1",
+            p + "app-restore · status=failed · exit=1",
+        ],
+    )
+    assert (
+        diag == "refusing to replace a newer active runtime with an older Runtime Pack"
+    )
+
+    # 4. app-restore unavailable (prior-app-missing) must NOT clobber prior refusal despite 'unavailable'/'missing'.
+    diag = _run_installer_last_diagnostic(
+        tmp_path,
+        attempt,
+        [
+            p
+            + "RuntimeError: refusing to replace a newer active runtime with an older Runtime Pack",
+            p + "app-restore · status=unavailable · reason=prior-app-missing",
+        ],
+    )
+    assert "refusing to replace a newer active runtime" in diag
+    assert "prior-app-missing" not in diag
+
+    # 5. No prior diagnostic (last == "") and restore fails: restore error IS captured.
+    diag = _run_installer_last_diagnostic(
+        tmp_path,
+        attempt,
+        [
+            p + "ordinary informational line",
+            p
+            + "▸ Restoring previous Vibecrafted.app after failed runtime/foundation update",
+            p + "Error: ditto failed during rollback",
+            p + "app-restore · status=failed · exit=1",
+        ],
+    )
+    assert diag == "Error: ditto failed during rollback"
+
+    # 6. Unrelated error AFTER app-restore sentinel exits in_restore and IS captured.
+    diag = _run_installer_last_diagnostic(
+        tmp_path,
+        attempt,
+        [
+            p
+            + "RuntimeError: refusing to replace a newer active runtime with an older Runtime Pack",
+            p
+            + "▸ Restoring previous Vibecrafted.app after failed runtime/foundation update",
+            p + "Error: ignored restore sub-error",
+            p + "app-restore · status=restored",
+            p + "Error: post-restore sentinel failure",
+        ],
+    )
+    assert diag == "Error: post-restore sentinel failure"
+
+
+def _resign_cold_archive(tmp_path: Path, source: Path) -> None:
+    server = tmp_path / "server"
+    archive = server / "portable.tar.gz"
+    _write_distribution_manifest_stub(source)
+    _write_v2_archive(source, archive, "vibecrafted-fixture")
+    subprocess.run(
+        [
+            "openssl",
+            "dgst",
+            "-sha256",
+            "-sign",
+            str(tmp_path / "fixture.key"),
+            "-out",
+            str(archive) + ".sig",
+            str(archive),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    (server / "SHA256SUMS").write_text(
+        f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n",
+        encoding="utf-8",
+    )
+
+
+def test_macos_channel_downgrade_refusal_restores_prior_app_and_reports_truthfully(
+    tmp_path: Path,
+) -> None:
+    install, destination, env = _cold_fixture(tmp_path)
+    shutil.copytree(env["DMG_APP"], destination)
+    (destination / "Contents/Resources/fixture-cdhash").write_text("app-prior-4.7.1\n")
+    sentinel = destination / "prior-state"
+    sentinel.write_bytes(b"prior App")
+    source = tmp_path / "source"
+    _write_executable(
+        source / "scripts/install-runtime-pack.sh",
+        "#!/bin/bash\n"
+        "printf 'RuntimeError: refusing to replace a newer active runtime with an older Runtime Pack (never downgrades installed tools) · candidate Runtime Pack 4.7.0 was built 20261229, older than active generation 4.7.1 was built 20261229\\n' >&2\n"
+        "exit 1\n",
+    )
+    _resign_cold_archive(tmp_path, source)
+
+    result = _run_cold(install, env)
+    assert result.returncode == 1
+    assert sentinel.read_bytes() == b"prior App"
+    assert "refusing to replace a newer active runtime" in result.stderr
+    assert "nothing was changed" not in result.stderr
+    assert (
+        "your active runtime was left unchanged and the previous Vibecrafted.app was restored"
+        in result.stderr
+    )
+    log = (Path(env["VIBECRAFTED_HOME"]) / "install.log").read_text(encoding="utf-8")
+    assert "app-restore · status=restored" in log
+
+
+def test_macos_channel_downgrade_refusal_when_restore_fails_warns_app_updated(
+    tmp_path: Path,
+) -> None:
+    install, destination, env = _cold_fixture(tmp_path)
+    shutil.copytree(env["DMG_APP"], destination)
+    (destination / "Contents/Resources/fixture-cdhash").write_text("app-prior-4.7.1\n")
+    (destination / "prior-state").write_bytes(b"prior App")
+    source = tmp_path / "source"
+    _write_executable(
+        source / "scripts/install-runtime-pack.sh",
+        "#!/bin/bash\n"
+        "printf 'RuntimeError: refusing to replace a newer active runtime with an older Runtime Pack (never downgrades installed tools) · candidate Runtime Pack 4.7.0 was built 20261229, older than active generation 4.7.1 was built 20261229\\n' >&2\n"
+        "exit 1\n",
+    )
+    # Fail only on --mode restore while letting --mode replace succeed normally.
+    helper_path = source / "scripts/vc-app-update.sh"
+    helper_body = helper_path.read_text(encoding="utf-8")
+    inject = (
+        'for _arg in "$@"; do\n'
+        '  if [[ "$_arg" == "restore" ]]; then\n'
+        '    printf "Error: ditto failed to restore Vibecrafted.app\\n" >&2\n'
+        "    exit 1\n"
+        "  fi\n"
+        "done\n"
+    )
+    helper_path.write_text(
+        helper_body.replace("\nset -", "\n" + inject + "set -", 1),
+        encoding="utf-8",
+    )
+    helper_path.chmod(0o755)
+    _resign_cold_archive(tmp_path, source)
+
+    result = _run_cold(install, env)
+    assert result.returncode == 1
+    assert "refusing to replace a newer active runtime" in result.stderr
+    assert "ditto failed" not in result.stderr
+    assert "nothing was changed" not in result.stderr
+    assert (
+        "was already updated and could not be automatically restored" in result.stderr
+    )
+    log = (Path(env["VIBECRAFTED_HOME"]) / "install.log").read_text(encoding="utf-8")
+    assert "app-restore · status=failed · exit=1" in log
+
+
+def test_macos_channel_downgrade_refusal_without_prior_app_warns_app_updated(
+    tmp_path: Path,
+) -> None:
+    install, destination, env = _cold_fixture(tmp_path)
+    assert not destination.exists()
+    source = tmp_path / "source"
+    _write_executable(
+        source / "scripts/install-runtime-pack.sh",
+        "#!/bin/bash\n"
+        "printf 'RuntimeError: refusing to replace a newer active runtime with an older Runtime Pack (never downgrades installed tools) · candidate Runtime Pack 4.7.0 was built 20261229, older than active generation 4.7.1 was built 20261229\\n' >&2\n"
+        "exit 1\n",
+    )
+    _resign_cold_archive(tmp_path, source)
+
+    result = _run_cold(install, env)
+    assert result.returncode == 1
+    assert destination.is_dir()
+    assert "refusing to replace a newer active runtime" in result.stderr
+    assert "prior-app-missing" not in result.stderr
+    assert "nothing was changed" not in result.stderr
+    assert (
+        "was already updated and could not be automatically restored" in result.stderr
+    )
+    log = (Path(env["VIBECRAFTED_HOME"]) / "install.log").read_text(encoding="utf-8")
+    assert "app-restore · status=unavailable · reason=prior-app-missing" in log

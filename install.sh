@@ -384,6 +384,7 @@ exc_prefix = re.compile(
 )
 last = ""
 collecting = False
+in_restore = False
 with open(sys.argv[1], encoding="utf-8", errors="replace") as stream:
     for line in stream:
         if not line.startswith(prefix):
@@ -392,6 +393,17 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as stream:
         text = raw.strip()
         if not text:
             collecting = False
+            continue
+        if text.startswith("app-restore · "):
+            collecting = False
+            in_restore = False
+            continue
+        if text.startswith("▸ Restoring previous Vibecrafted.app after "):
+            collecting = False
+            if last:
+                in_restore = True
+            continue
+        if in_restore:
             continue
         if text.startswith("{"):
             collecting = False
@@ -490,7 +502,13 @@ on_bootstrap_exit() {
         elif [[ "$status" == "130" || "$status" == "143" ]]; then
           printf '  Next: rerun the installer when ready; completed steps may remain.\n'
         elif [[ "$detail" == *"refusing to replace a newer active runtime"* || "$cause" == *"refusing to replace a newer active runtime"* ]]; then
-          printf '  Next: nothing was changed because your active runtime is already newer than this release. Install a newer Vibecrafted release or wait for this channel to publish a newer version.\n'
+          if [[ "${app_tx_ran:-0}" == "1" && "${app_tx_restored:-0}" == "1" ]]; then
+            printf '  Next: your active runtime was left unchanged and the previous Vibecrafted.app was restored. Install a newer Vibecrafted release or wait for this channel to publish a newer version.\n'
+          elif [[ "${app_tx_ran:-0}" == "1" ]]; then
+            printf '  Next: your active runtime was left unchanged, but %s was already updated and could not be automatically restored. Install a newer Vibecrafted release to realign the App and runtime.\n' "${PAIRED_APP_ROOT:-Vibecrafted.app}"
+          else
+            printf '  Next: nothing was changed because your active runtime is already newer than this release. Install a newer Vibecrafted release or wait for this channel to publish a newer version.\n'
+          fi
         else
           printf '  Next: correct the reported issue, then retry the same installer.\n'
         fi
@@ -2430,6 +2448,7 @@ PY_RELEASE_MANIFEST
 # UI-bundle mutation owner (scripts/vc-app-update.sh) when the installed App is
 # missing or differs from the verified channel DMG App.
 app_tx_ran=0
+app_tx_restored=0
 app_tx_id=""
 app_tx_dir=""
 app_tx_prior=""
@@ -2437,6 +2456,7 @@ app_main_was_running=0
 
 macos_ensure_channel_app() {
   app_tx_ran=0
+  app_tx_restored=0
   app_tx_id=""
   app_tx_dir=""
   app_tx_prior=""
@@ -2501,9 +2521,18 @@ macos_ensure_channel_app() {
 }
 
 macos_restore_prior_channel_app() {
-  [[ "$app_tx_ran" == "1" && -n "$app_tx_prior" && -d "$app_tx_prior" ]] || return 0
+  local restore_status=0
+  app_tx_restored=0
+  [[ "$app_tx_ran" == "1" ]] || return 0
+  if [[ -z "$app_tx_prior" || ! -d "$app_tx_prior" ]]; then
+    installer_log_line "app-restore · status=unavailable · reason=prior-app-missing"
+    return 0
+  fi
   local helper="$candidate_root/scripts/vc-app-update.sh"
-  [[ -f "$helper" ]] || return 0
+  if [[ ! -f "$helper" ]]; then
+    installer_log_line "app-restore · status=unavailable · reason=helper-missing"
+    return 0
+  fi
   info "▸ Restoring previous Vibecrafted.app after failed runtime/foundation update"
   installer_capture env VIBECRAFTED_UPDATE_PYTHON="$bootstrap_python" \
     bash "$helper" \
@@ -2512,7 +2541,13 @@ macos_restore_prior_channel_app() {
     --receipt "$app_tx_dir/restore-receipt.json" \
     --journal "$app_tx_dir/journal.json" \
     --transaction "$app_tx_id" \
-    --mode restore || true
+    --mode restore || restore_status=$?
+  if [[ "$restore_status" == "0" ]]; then
+    app_tx_restored=1
+    installer_log_line "app-restore · status=restored"
+  else
+    installer_log_line "app-restore · status=failed · exit=$restore_status"
+  fi
 }
 
 macos_settle_channel_app() {

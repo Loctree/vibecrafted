@@ -815,11 +815,21 @@ def proposed_font_family(
     )
 
 
+def _toml_basic_string(value: str) -> str:
+    """Encode ``value`` as a TOML 1.0 basic string.
+
+    Uses ``ensure_ascii=False`` so astral/SMP characters stay valid UTF-8 scalar
+    values instead of JSON UTF-16 surrogate pairs, and escapes DEL (U+007F),
+    which TOML 1.0 forbids unescaped in basic strings.
+    """
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) -> str:
     lines = raw.splitlines()
     seen_sections: set[str] = set()
     updated_lines: list[str] = []
-    escaped_family = json.dumps(family)
+    escaped_family = _toml_basic_string(family)
     section_styles = dict(zip(_FONT_SECTIONS, styles, strict=True))
     idx = 0
     while idx < len(lines):
@@ -837,7 +847,7 @@ def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) 
                 if re.match(r"^\s*\[[^\]]+\]\s*(?:#.*)?$", next_line):
                     break
                 match = re.match(
-                    r'^(\s*)family\s*=\s*(?:"[^"]*"|\x27[^\x27]*\x27|[^#\r\n]*?)(\s*#.*)?$',
+                    r'^(\s*)family\s*=\s*(?:"(?:\\.|[^"\\])*"|\x27[^\x27]*\x27|[^#\r\n]*?)(\s*#.*)?\s*$',
                     next_line,
                 )
                 if not replaced_in_section and match:
@@ -858,7 +868,7 @@ def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) 
                     indent, suffix = style_match.groups()
                     suffix = suffix or ""
                     section_body.append(
-                        f"{indent}style = {json.dumps(section_styles[normalized_section])}{suffix}"
+                        f"{indent}style = {_toml_basic_string(section_styles[normalized_section])}{suffix}"
                     )
                     replaced_style = True
                 else:
@@ -868,7 +878,8 @@ def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) 
                 section_body.insert(0, f"family = {escaped_family}")
             if not replaced_style:
                 section_body.insert(
-                    1, f"style = {json.dumps(section_styles[normalized_section])}"
+                    1,
+                    f"style = {_toml_basic_string(section_styles[normalized_section])}",
                 )
             updated_lines.extend(section_body)
             continue
@@ -881,7 +892,9 @@ def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) 
                 updated_lines.append("")
             updated_lines.append(section)
             updated_lines.append(f"family = {escaped_family}")
-            updated_lines.append(f"style = {json.dumps(section_styles[section])}")
+            updated_lines.append(
+                f"style = {_toml_basic_string(section_styles[section])}"
+            )
 
     return "\n".join(updated_lines) + "\n"
 
