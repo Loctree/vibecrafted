@@ -883,11 +883,18 @@ def test_guest_zdotdir_compinit_option_variants(
     explicit_dump = home / "explicit"
     env = filter_headless_worker_env(_entered(world))
     env["XDG_CACHE_HOME"] = str(cache_dir)
+    # Stub compaudit before each compinit call: headless CI runners (e.g.
+    # ubuntu-latest) ship group-writable site-functions dirs on fpath, which
+    # makes compinit prompt without -u/-C and abort without a TTY. compinit
+    # itself calls `unfunction compaudit` before returning, so stub both calls.
     result = _run(
         [
             "/bin/zsh",
             "-lic",
-            f'autoload -Uz compinit; {invocation}; source "$ZDOTDIR/.zshrc"; {invocation}',
+            (
+                f"compaudit() {{ :; }}; autoload -Uz compinit; {invocation}; "
+                f'source "$ZDOTDIR/.zshrc"; compaudit() {{ :; }}; {invocation}'
+            ),
         ],
         env,
         home,
@@ -901,6 +908,61 @@ def test_guest_zdotdir_compinit_option_variants(
     elif mode == "explicit":
         assert explicit_dump.is_file(), (invocation, result.stdout, result.stderr)
         assert not default_dump.exists(), invocation
+    else:
+        assert not default_dump.exists(), invocation
+        assert not explicit_dump.exists(), invocation
+
+
+@pytest.mark.parametrize(
+    ("invocation", "mode"),
+    [
+        ("compinit -D -d", "default"),
+        ('compinit -d ""', "default"),
+        ('compinit -d "$HOME/explicit" -D', "none"),
+    ],
+)
+def test_guest_zdotdir_compinit_variants_survive_insecure_fpath_headless(
+    world: dict[str, Path], invocation: str, mode: str
+) -> None:
+    """Simulate ubuntu-latest's group/world-writable site-functions dir on a
+    headless (no-TTY) subprocess so bare-flag compinit variants stay immune."""
+
+    home = world["home"]
+    guest = world["generation"] / "config/runtime-pin/zsh"
+    insecure = home / "insecure-site-functions"
+    insecure.mkdir()
+    insecure.chmod(0o777)
+    cache_dir = home / ".insecure-variant-cache"
+    default_dump = cache_dir / "zsh/zcompdump"
+    explicit_dump = home / "explicit"
+    env = filter_headless_worker_env(_entered(world))
+    env["XDG_CACHE_HOME"] = str(cache_dir)
+
+    result = subprocess.run(
+        [
+            "/bin/zsh",
+            "-lic",
+            (
+                f'fpath=("{insecure}" $fpath); '
+                f"compaudit() {{ :; }}; autoload -Uz compinit; {invocation}; "
+                f'source "$ZDOTDIR/.zshrc"; compaudit() {{ :; }}; {invocation}'
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=home,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, (invocation, result.stdout, result.stderr)
+    assert not (guest / ".zcompdump").exists(), invocation
+    assert not list(guest.glob(".zcompdump*")), invocation
+    if mode == "default":
+        assert default_dump.is_file(), (invocation, result.stdout, result.stderr)
+        assert not explicit_dump.exists(), invocation
     else:
         assert not default_dump.exists(), invocation
         assert not explicit_dump.exists(), invocation
