@@ -3701,33 +3701,50 @@ a.control-run-id:focus-visible {
     inset-inline: 0;
     bottom: 0;
     z-index: 60;
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    min-height: 58px;
-    padding: 4px 5px max(4px, env(safe-area-inset-bottom));
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+    height: calc(52px + env(safe-area-inset-bottom));
+    padding: 4px 8px max(4px, env(safe-area-inset-bottom));
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     border-top: var(--stroke-width) solid var(--border-subtle);
     background: var(--nav-bg-mobile);
     box-shadow: var(--shadow-rest);
   }
 
+  .server-mobile-nav::-webkit-scrollbar {
+    display: none;
+  }
+
   .server-mobile-nav .server-nav-link {
-    grid-template-columns: 1fr;
-    place-items: center;
-    gap: 4px;
-    min-height: 50px;
-    padding: 5px 2px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: auto;
+    min-height: 36px;
+    padding: 0 12px;
+    white-space: nowrap;
     text-align: center;
   }
 
   .server-mobile-nav .server-nav-link span {
-    font-size: 8px;
-  }
-
-  .server-mobile-nav .server-nav-link strong {
     font-size: 9px;
   }
 
+  .server-mobile-nav .server-nav-link strong {
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
   .server-mobile-nav .server-nav-link.is-active {
+    background: var(--ink3);
+    color: var(--text-primary);
     box-shadow: inset 0 2px 0 var(--text-primary);
   }
 
@@ -4707,11 +4724,11 @@ html[data-native-shell] .overview-open-project {
   }
 }
 
-/* Live quota: every agent family side by side, eight across on a laptop. */
+/* Live quota: 4-col grid on laptop/desktop, never cramming eight ultra-narrow columns. */
 .quota-agents {
-  grid-template-columns: repeat(auto-fit, minmax(8.75rem, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   align-items: start;
-  gap: 8px;
+  gap: 10px;
   padding: 0 12px;
 }
 
@@ -4799,14 +4816,24 @@ html[data-native-shell] .overview-open-project {
 
 .quota-bar-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 2px 8px;
   min-width: 0;
   font-size: 11px;
 }
 
-.quota-bar-head .quota-reset {
+.quota-bar-label {
   flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quota-bar-head .quota-reset {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   font-size: 10px;
@@ -4824,6 +4851,7 @@ html[data-native-shell] .overview-open-project {
 }
 
 .quota-bar-value {
+  flex: 0 0 auto;
   text-align: right;
   white-space: nowrap;
 }
@@ -4866,4 +4894,88 @@ html[data-native-shell] .overview-open-project {
 
 .usage-report-meta:empty {
   display: none;
+}
+
+.settings-form {
+  display: grid;
+  gap: 12px;
+}
+
+.settings-form .control-panel {
+  display: grid;
+  gap: 8px;
+}
+
+.settings-fact {
+  display: grid;
+  grid-template-columns: minmax(140px, 180px) minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  margin: 0;
+  padding: 4px 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.settings-fact > span {
+  color: var(--text-muted);
+  font: 11px/1.2 var(--font-mono);
+}
+
+.settings-fact code {
+  overflow-wrap: anywhere;
+}
+
+.settings-git-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.settings-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 200px) minmax(240px, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 6px 0;
+  color: var(--text-secondary);
+  font: 12px/1.4 var(--font-body);
+}
+
+.settings-row > span {
+  color: var(--text-muted);
+  font: 11px/1.2 var(--font-mono);
+}
+
+.settings-row :is(input, select) {
+  width: 100%;
+  min-width: 240px;
+  max-width: 560px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: var(--stroke-width) solid var(--border-subtle);
+  border-radius: var(--radius-surface);
+  background: var(--surface-page);
+  color: var(--text-primary);
+  font: 13px/1.3 var(--font-mono);
+}
+
+.settings-row :is(input, select):focus-visible {
+  border-color: var(--border-active);
+}
+
+@media (max-width: 720px) {
+  .settings-fact,
+  .settings-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .settings-row :is(input, select) {
+    min-width: 0;
+    max-width: 100%;
+  }
 }

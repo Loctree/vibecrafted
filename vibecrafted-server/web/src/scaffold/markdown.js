@@ -18,6 +18,9 @@
       return "\n%%FENCE" + i + "%%\n";
     });
 
+    // Strip raw HTML comments outside fenced code blocks.
+    text = text.replace(/<!--[\s\S]*?-->/g, "");
+
     var lines = text.split("\n");
     var out = [];
     var i = 0;
@@ -31,24 +34,116 @@
         i++;
       }
       if (i < lines.length && lines[i] === "---") i++;
-      var rows = fm
-        .filter(function (l) {
-          return l.trim().length;
-        })
-        .map(function (l) {
-          var colon = l.indexOf(":");
-          if (colon < 0) {
-            return (
-              '<div class="md-fm-row"><span class="md-fm-val">' +
-              inline(l, occCounter) +
-              "</span></div>"
-            );
+      var fmEntries = [];
+      var fi = 0;
+      while (fi < fm.length) {
+        var fl = fm[fi];
+        if (!fl.trim().length || /^\s*#/.test(fl)) {
+          fi++;
+          continue;
+        }
+        var colon = fl.indexOf(":");
+        if (colon < 0) {
+          fmEntries.push({ key: null, value: fl.trim() });
+          fi++;
+          continue;
+        }
+        var key = fl.slice(0, colon).trim();
+        var rawVal = fl.slice(colon + 1).trim();
+        var blockMatch = rawVal.match(/^([>|])(?:([+-])([1-9]?)|([1-9])([+-]?))\s*$/);
+        if (blockMatch) {
+          var style = blockMatch[1];
+          var chomp = blockMatch[2] || blockMatch[5] || "";
+          var indentHint = (blockMatch[3] || blockMatch[4])
+            ? Number(blockMatch[3] || blockMatch[4])
+            : 0;
+          var blockLines = [];
+          fi++;
+          while (fi < fm.length) {
+            var nextLine = fm[fi];
+            if (!nextLine.trim().length) {
+              // Keep blank lines only if another indented line follows.
+              var look = fi + 1;
+              while (look < fm.length && !fm[look].trim().length) look++;
+              if (look < fm.length && /^[ \t]+/.test(fm[look])) {
+                blockLines.push("");
+                fi++;
+                continue;
+              }
+              break;
+            }
+            if (!/^[ \t]+/.test(nextLine)) break;
+            blockLines.push(nextLine);
+            fi++;
+          }
+          var baseIndent = indentHint;
+          if (!baseIndent) {
+            for (var bi = 0; bi < blockLines.length; bi++) {
+              if (blockLines[bi].length) {
+                var lead = blockLines[bi].match(/^[ \t]*/)[0].length;
+                if (!baseIndent || lead < baseIndent) baseIndent = lead;
+              }
+            }
+          }
+          var stripped = blockLines.map(function (bl) {
+            return bl.length ? bl.slice(baseIndent) : "";
+          });
+          while (chomp === "-" && stripped.length && stripped[stripped.length - 1] === "") {
+            stripped.pop();
+          }
+          var foldedVal;
+          if (style === "|") {
+            foldedVal = stripped.join("\n");
+          } else {
+            var paras = [];
+            var cur = [];
+            for (var pi = 0; pi < stripped.length; pi++) {
+              if (stripped[pi] === "") {
+                if (cur.length) {
+                  paras.push(cur.join(" "));
+                  cur = [];
+                }
+              } else {
+                cur.push(stripped[pi].trim());
+              }
+            }
+            if (cur.length) paras.push(cur.join(" "));
+            foldedVal = paras.join("\n\n");
+          }
+          fmEntries.push({ key: key, value: foldedVal });
+          continue;
+        }
+        // Attach indented continuation lines (e.g. YAML lists or wrapped scalars).
+        if (/^[ \t]+/.test(fm[fi + 1] || "")) {
+          var cont = [];
+          if (rawVal) cont.push(rawVal);
+          fi++;
+          while (fi < fm.length && (!fm[fi].trim().length || /^[ \t]+/.test(fm[fi]))) {
+            if (fm[fi].trim().length) cont.push(fm[fi].trim());
+            fi++;
+          }
+          fmEntries.push({ key: key, value: cont.join("\n") });
+          continue;
+        }
+        fmEntries.push({ key: key, value: rawVal });
+        fi++;
+      }
+      var rows = fmEntries
+        .map(function (entry) {
+          var valHtml = entry.value
+            .split("\n")
+            .map(function (vl) {
+              return inline(vl, occCounter);
+            })
+            .join("<br>");
+          if (entry.key === null) {
+            return '<div class="md-fm-row"><span class="md-fm-val">' + valHtml + "</span></div>";
           }
           return (
             '<div class="md-fm-row"><span class="md-fm-key">' +
-            esc(l.slice(0, colon).trim()) +
+            esc(entry.key) +
             '</span><span class="md-fm-val">' +
-            inline(l.slice(colon + 1).trim(), occCounter) +
+            valHtml +
             "</span></div>"
           );
         })
@@ -237,13 +332,36 @@
         .map(function (p) {
           if (p.t === "status") return statusChip(p.mark, p.occ);
           var t = esc(p.v);
-          t = t.replace(/`([^`]+)`/g, "<code>$1</code>");
+          var codes = [];
+          t = t.replace(/`([^`]+)`/g, function (_, code) {
+            var idx = codes.length;
+            codes.push("<code>" + code + "</code>");
+            return "\u0000CODE" + idx + "\u0000";
+          });
+          var links = [];
+          t = t.replace(
+            /\[([^\]]+)\]\(((?:https?:\/\/|mailto:|\/|\.\.?\/|#)[^)\s]+)\)/g,
+            function (_, label, href) {
+              var idx = links.length;
+              var ext = /^https?:\/\//.test(href)
+                ? ' rel="noopener noreferrer" target="_blank"'
+                : "";
+              links.push('<a href="' + href + '"' + ext + ">" + label + "</a>");
+              return "\u0000LINK" + idx + "\u0000";
+            }
+          );
           t = t.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
           t = t.replace(/(^|[^\*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
           t = t.replace(
-            /\[([^\]]+)\]\((https?:[^)\s]+)\)/g,
-            '<a href="$2" rel="noopener noreferrer" target="_blank">$1</a>'
+            /(^|[\s(\[&;,"'])_([^_\n]+?)_(?=$|[\s)\]&,"'.:;!?])/g,
+            "$1<em>$2</em>"
           );
+          t = t.replace(/\u0000LINK(\d+)\u0000/g, function (_, idx) {
+            return links[Number(idx)];
+          });
+          t = t.replace(/\u0000CODE(\d+)\u0000/g, function (_, idx) {
+            return codes[Number(idx)];
+          });
           return t;
         })
         .join("");

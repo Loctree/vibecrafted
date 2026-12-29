@@ -4,6 +4,9 @@
 _vc_guest_zdotdir="${ZDOTDIR}"
 _vc_user_zdotdir="${VIBECRAFTED_USER_ZDOTDIR:-$HOME}"
 if [[ "$_vc_user_zdotdir" != "$_vc_guest_zdotdir" && -r "$_vc_user_zdotdir/.zshrc" ]]; then
+  if [[ -n "${ZSH_COMPDUMP:-}" ]]; then
+    command mkdir -p -- "${ZSH_COMPDUMP:h}" 2>/dev/null || export ZSH_COMPDUMP="${_vc_user_zdotdir}/.zcompdump"
+  fi
   ZDOTDIR="$_vc_user_zdotdir"
   builtin source "$_vc_user_zdotdir/.zshrc"
   # Only retain the guest when the personal stage left its directory alone.
@@ -19,4 +22,35 @@ fi
 if [[ -o interactive ]] && (( $+functions[vc_runtime_pin_path] )); then
   autoload -Uz add-zsh-hook
   add-zsh-hook precmd vc_runtime_pin_path
+fi
+# Bare `compinit` ignores ZSH_COMPDUMP and defaults to ${ZDOTDIR:-$HOME}/.zcompdump,
+# which would pollute the immutable signed guest ZDOTDIR when called after .zshrc.
+if [[ -o interactive && ${ZDOTDIR+x} == x && "$ZDOTDIR" == "$_vc_guest_zdotdir" && "$_vc_guest_zdotdir" == */config/runtime-pin/zsh ]]; then
+  _vc_compinit_dispatch() {
+    local _vc_has_d=0 _vc_arg
+    for _vc_arg in "$@"; do
+      case "$_vc_arg" in
+        --) break ;;
+        -d|-d*|-D|-[iCDfu]*[dD]*) _vc_has_d=1; break ;;
+      esac
+    done
+    if (( ! $+functions[_vc_orig_compinit] )); then
+      unfunction compinit 2>/dev/null || true
+      autoload -Uz compinit
+      autoload +X -Uz compinit
+      functions -c compinit _vc_orig_compinit
+      compinit() { _vc_compinit_dispatch "$@"; }
+    fi
+    if (( _vc_has_d )); then
+      _vc_orig_compinit "$@"
+    else
+      local _vc_dump="${ZSH_COMPDUMP:-${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump}"
+      command mkdir -p -- "${_vc_dump:h}" 2>/dev/null || _vc_dump="${VIBECRAFTED_USER_ZDOTDIR:-$HOME}/.zcompdump"
+      _vc_orig_compinit -d "$_vc_dump" "$@"
+    fi
+  }
+  if (( ! $+functions[_vc_orig_compinit] && $+functions[compinit] )) && [[ "$functions[compinit]" != *'builtin autoload'* && "$functions[compinit]" != *'_vc_compinit_dispatch'* ]]; then
+    functions -c compinit _vc_orig_compinit
+  fi
+  compinit() { _vc_compinit_dispatch "$@"; }
 fi

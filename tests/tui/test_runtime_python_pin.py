@@ -794,3 +794,61 @@ def test_aliased_profile_without_pin_preserves_aliases_or_refuses_selected_door(
         assert "python_status=0" in result.stdout
         assert "python3_status=0" in result.stdout
         assert "no interpreter is pinned" not in result.stderr
+
+
+def test_guest_zdotdir_keeps_zcompdump_out_of_runtime_pin(
+    world: dict[str, Path],
+) -> None:
+    """Calling compinit (or reading ZSH_COMPDUMP) under the guest ZDOTDIR
+    must never write .zcompdump into the immutable config/runtime-pin/zsh dir."""
+
+    home = world["home"]
+    guest = world["generation"] / "config/runtime-pin/zsh"
+    cache_dir = home / ".fresh-cache"
+    expected = cache_dir / "zsh/zcompdump"
+    env = filter_headless_worker_env(_entered(world))
+    env["XDG_CACHE_HOME"] = str(cache_dir)
+    result = _run(
+        [
+            "/bin/zsh",
+            "-lic",
+            'print -r -- "compdump=$ZSH_COMPDUMP"; autoload -Uz compinit; compinit -u',
+        ],
+        env,
+        home,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"compdump={expected}" in result.stdout
+    assert expected.is_file()
+    assert not (guest / ".zcompdump").exists()
+
+
+def test_guest_zdotdir_compdump_dir_and_resource_safety(
+    world: dict[str, Path],
+) -> None:
+    """User ~/.zshrc calling compinit -d "$ZSH_COMPDUMP" succeeds on a fresh
+    XDG_CACHE_HOME, and re-sourcing guest .zshrc before bare compinit does not
+    recurse infinitely or pollute config/runtime-pin/zsh."""
+
+    home = world["home"]
+    guest = world["generation"] / "config/runtime-pin/zsh"
+    cache_dir = home / ".nonexistent-cache"
+    expected = cache_dir / "zsh/zcompdump"
+    assert not cache_dir.exists()
+    (home / ".zshrc").write_text(
+        'autoload -Uz compinit\ncompinit -u -d "$ZSH_COMPDUMP"\n'
+    )
+    env = filter_headless_worker_env(_entered(world))
+    env["XDG_CACHE_HOME"] = str(cache_dir)
+    result = _run(
+        [
+            "/bin/zsh",
+            "-lic",
+            'source "$ZDOTDIR/.zshrc"; compinit -u',
+        ],
+        env,
+        home,
+    )
+    assert result.returncode == 0, result.stderr
+    assert expected.is_file()
+    assert not (guest / ".zcompdump").exists()
