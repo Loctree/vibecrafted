@@ -2839,69 +2839,531 @@ fn emit_scaffold_control_event(
     }
 }
 
+struct MarkdownStatusToken {
+    line_start: usize,
+    line_content_end: usize,
+    mark_offset: usize,
+}
+
+fn is_status_mark(byte: u8) -> bool {
+    matches!(byte, b' ' | b'x' | b'X' | b'~' | b'!' | b'?')
+}
+
+fn markdown_line_spans(content: &str) -> Vec<(usize, usize, usize)> {
+    let bytes = content.as_bytes();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if let Some(rel_nl) = bytes[pos..].iter().position(|&b| b == b'\n') {
+            let nl = pos + rel_nl;
+            let content_end = if nl > pos && bytes[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            };
+            spans.push((pos, content_end, nl + 1));
+            pos = nl + 1;
+        } else {
+            let content_end = if bytes.len() > pos && bytes[bytes.len() - 1] == b'\r' {
+                bytes.len() - 1
+            } else {
+                bytes.len()
+            };
+            spans.push((pos, content_end, bytes.len()));
+            break;
+        }
+    }
+    spans
+}
+
+fn find_frontmatter_close_line(content: &str, spans: &[(usize, usize, usize)]) -> Option<usize> {
+    if spans.len() < 2 || &content[spans[0].0..spans[0].1] != "---" {
+        return None;
+    }
+    (1..spans.len()).find(|&idx| &content[spans[idx].0..spans[idx].1] == "---")
+}
+
+fn match_fence_open(line: &[u8]) -> Option<(u8, usize)> {
+    let mut i = 0;
+    while i < line.len() && line[i] == b' ' && i < 4 {
+        i += 1;
+    }
+    if i > 3 || i >= line.len() {
+        return None;
+    }
+    let ch = line[i];
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let mut len = 0;
+    while i + len < line.len() && line[i + len] == ch {
+        len += 1;
+    }
+    if len < 3 {
+        return None;
+    }
+    // CommonMark §4.5: backtick fence info string cannot contain backticks.
+    if ch == b'`' && line[i + len..].contains(&b'`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_fence_close(line: &[u8], fence_char: u8, fence_len: usize) -> bool {
+    let mut i = 0;
+    while i < line.len() && line[i] == b' ' && i < 4 {
+        i += 1;
+    }
+    if i > 3 {
+        return false;
+    }
+    let mut count = 0;
+    while i + count < line.len() && line[i + count] == fence_char {
+        count += 1;
+    }
+    if count < fence_len {
+        return false;
+    }
+    line[i + count..].iter().all(|&b| b == b' ' || b == b'\t')
+}
+
+struct LineLinkCache {
+    limit: usize,
+    bracket_scan_end: usize,
+    close_for_open: std::collections::HashMap<usize, usize>,
+    no_paren_from: usize,
+    bad_href: Option<(usize, usize)>,
+    no_backtick_from: std::collections::HashMap<usize, usize>,
+    no_inline_comment_close_from: usize,
+}
+
+impl LineLinkCache {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            bracket_scan_end: 0,
+            close_for_open: std::collections::HashMap::new(),
+            no_paren_from: limit + 1,
+            bad_href: None,
+            no_backtick_from: std::collections::HashMap::new(),
+            no_inline_comment_close_from: limit + 1,
+        }
+    }
+}
+
+fn find_closing_backticks(
+    bytes: &[u8],
+    from: usize,
+    end: usize,
+    run_len: usize,
+    cache: Option<&mut LineLinkCache>,
+) -> Option<usize> {
+    let mut cache = cache.filter(|c| c.limit == end);
+    if let Some(c) = cache.as_deref()
+        && let Some(&no_from) = c.no_backtick_from.get(&run_len)
+        && from >= no_from
+    {
+        return None;
+    }
+    let mut k = from;
+    while k < end {
+        let b = bytes[k];
+        if b == b'\n' {
+            return None;
+        }
+        if b == b'`' {
+            let mut close_end = k;
+            while close_end < end && bytes[close_end] == b'`' {
+                close_end += 1;
+            }
+            if close_end - k == run_len {
+                return Some(k);
+            }
+            k = close_end;
+            continue;
+        }
+        k += 1;
+    }
+    if let Some(c) = cache.as_deref_mut() {
+        c.no_backtick_from
+            .entry(run_len)
+            .and_modify(|existing| *existing = (*existing).min(from))
+            .or_insert(from);
+    }
+    None
+}
+
+fn is_link_whitespace_at(bytes: &[u8], pos: usize) -> bool {
+    let b = bytes[pos];
+    if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        return true;
+    }
+    if b == 0xc2 && pos + 1 < bytes.len() && bytes[pos + 1] == 0xa0 {
+        return true;
+    }
+    if b == 0xe2
+        && pos + 2 < bytes.len()
+        && bytes[pos + 1] == 0x80
+        && (bytes[pos + 2] == 0xa8 || bytes[pos + 2] == 0xa9)
+    {
+        return true;
+    }
+    false
+}
+
+fn match_safe_href_prefix(bytes: &[u8], pos: usize, end: usize) -> usize {
+    let slice = &bytes[pos..end];
+    if slice.starts_with(b"https://") {
+        8
+    } else if slice.starts_with(b"http://") {
+        7
+    } else if slice.starts_with(b"mailto:") {
+        7
+    } else if slice.starts_with(b"../") {
+        3
+    } else if slice.starts_with(b"./") {
+        2
+    } else if slice.starts_with(b"/") || slice.starts_with(b"#") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Deterministic inline Markdown link matcher mirrored byte-for-byte with JS
+/// `matchInlineLink`: `[label](href)` on one line with non-empty label
+/// (allowing inline backtick code spans and skipping escaped characters) and a
+/// safe href prefix without whitespace or `)`.
+fn match_inline_link(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    cache: &mut LineLinkCache,
+) -> Option<usize> {
+    if start >= end || bytes[start] != b'[' {
+        return None;
+    }
+    let use_cache = cache.limit == end;
+    let label_end = if use_cache {
+        if start >= cache.bracket_scan_end {
+            let mut stack = Vec::new();
+            let mut k = start;
+            while k < end {
+                let b = bytes[k];
+                if b == b'\n' {
+                    break;
+                }
+                if b == b'\\' && k + 1 < end && bytes[k + 1] != b'\n' {
+                    k += 2;
+                    continue;
+                }
+                if b == b'`' {
+                    let mut j = k;
+                    while j < end && bytes[j] == b'`' {
+                        j += 1;
+                    }
+                    let run_len = j - k;
+                    k = find_closing_backticks(bytes, j, end, run_len, Some(cache))
+                        .map_or(j, |close| close + run_len);
+                    continue;
+                }
+                if b == b'<' && bytes[k..end].starts_with(b"<!--") {
+                    if k + 4 >= cache.no_inline_comment_close_from {
+                        k += 4;
+                        continue;
+                    }
+                    if let Some(rel_end) = bytes[k + 4..end].windows(3).position(|w| w == b"-->") {
+                        if !bytes[k + 4..k + 4 + rel_end].contains(&b'\n') {
+                            k = k + 4 + rel_end + 3;
+                            continue;
+                        }
+                    } else if !bytes[k + 4..end].contains(&b'\n') {
+                        cache.no_inline_comment_close_from =
+                            cache.no_inline_comment_close_from.min(k + 4);
+                    }
+                    k += 4;
+                    continue;
+                }
+                if b == b'[' {
+                    stack.push(k);
+                    k += 1;
+                    continue;
+                }
+                if b == b']' {
+                    if let Some(open_idx) = stack.pop() {
+                        cache.close_for_open.insert(open_idx, k);
+                        if stack.is_empty() {
+                            cache.bracket_scan_end = k + 1;
+                            break;
+                        }
+                    }
+                    k += 1;
+                    continue;
+                }
+                k += 1;
+            }
+            if !stack.is_empty() || cache.bracket_scan_end <= start {
+                cache.bracket_scan_end = end;
+            }
+        }
+        *cache.close_for_open.get(&start)?
+    } else {
+        let mut k = start + 1;
+        let mut depth = 1usize;
+        let mut found = None;
+        while k < end {
+            let b = bytes[k];
+            if b == b'\n' {
+                return None;
+            }
+            if b == b'\\' && k + 1 < end && bytes[k + 1] != b'\n' {
+                k += 2;
+                continue;
+            }
+            if b == b'`' {
+                let mut j = k;
+                while j < end && bytes[j] == b'`' {
+                    j += 1;
+                }
+                let run_len = j - k;
+                k = find_closing_backticks(bytes, j, end, run_len, None)
+                    .map_or(j, |close| close + run_len);
+                continue;
+            }
+            if b == b'<' && bytes[k..end].starts_with(b"<!--") {
+                if let Some(rel_end) = bytes[k + 4..end].windows(3).position(|w| w == b"-->")
+                    && !bytes[k + 4..k + 4 + rel_end].contains(&b'\n')
+                {
+                    k = k + 4 + rel_end + 3;
+                    continue;
+                }
+                k += 4;
+                continue;
+            }
+            if b == b'[' {
+                depth += 1;
+                k += 1;
+                continue;
+            }
+            if b == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    found = Some(k);
+                    break;
+                }
+                k += 1;
+                continue;
+            }
+            k += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        found?
+    };
+    if label_end == start + 1 || label_end + 1 >= end || bytes[label_end + 1] != b'(' {
+        return None;
+    }
+    let href_start = label_end + 2;
+    if use_cache {
+        if href_start >= cache.no_paren_from {
+            return None;
+        }
+        if let Some((bad_start, bad_end)) = cache.bad_href
+            && href_start >= bad_start
+            && href_start <= bad_end
+        {
+            return None;
+        }
+    }
+    let prefix_len = match_safe_href_prefix(bytes, href_start, end);
+    if prefix_len == 0 {
+        return None;
+    }
+    let allow_bare =
+        (prefix_len == 1 && bytes[href_start] == b'/') || prefix_len == 2 || prefix_len == 3;
+    let min_href_len = if allow_bare {
+        prefix_len
+    } else {
+        prefix_len + 1
+    };
+    let mut p = href_start;
+    while p < end {
+        if bytes[p] == b')' {
+            break;
+        }
+        if is_link_whitespace_at(bytes, p) {
+            if use_cache {
+                cache.bad_href = Some((href_start, p));
+            }
+            return None;
+        }
+        p += 1;
+    }
+    if p >= end {
+        if use_cache && href_start < cache.no_paren_from {
+            cache.no_paren_from = href_start;
+        }
+        return None;
+    }
+    if bytes[p] != b')' || p - href_start < min_href_len {
+        return None;
+    }
+    Some(p + 1)
+}
+
+fn scan_markdown_status_tokens(content: &str) -> Vec<MarkdownStatusToken> {
+    let bytes = content.as_bytes();
+    let spans = markdown_line_spans(content);
+    let body_start_line = find_frontmatter_close_line(content, &spans)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+
+    let mut tokens = Vec::new();
+    let mut open_fence: Option<(u8, usize)> = None;
+    let mut in_comment = false;
+    let mut no_more_comment_close = false;
+
+    for &(line_start, line_content_end, _end) in &spans[body_start_line..] {
+        let line = &bytes[line_start..line_content_end];
+        if let Some((fc, fl)) = open_fence {
+            if is_fence_close(line, fc, fl) {
+                open_fence = None;
+            }
+            continue;
+        }
+
+        let mut col = 0;
+        let line_len = line.len();
+        if in_comment {
+            let Some(rel_end) = line.windows(3).position(|w| w == b"-->") else {
+                continue;
+            };
+            in_comment = false;
+            col = rel_end + 3;
+        } else if let Some(opened) = match_fence_open(line) {
+            open_fence = Some(opened);
+            continue;
+        }
+
+        let mut line_cache: Option<LineLinkCache> = None;
+        while col < line_len {
+            let b = line[col];
+            if b == b'`' {
+                let cache = line_cache.get_or_insert_with(|| LineLinkCache::new(line_len));
+                let mut j = col;
+                while j < line_len && line[j] == b'`' {
+                    j += 1;
+                }
+                let run_len = j - col;
+                if let Some(close) = find_closing_backticks(line, j, line_len, run_len, Some(cache))
+                {
+                    let inner = &line[j..close];
+                    if run_len == 1
+                        && inner.len() == 3
+                        && inner[0] == b'['
+                        && is_status_mark(inner[1])
+                        && inner[2] == b']'
+                    {
+                        tokens.push(MarkdownStatusToken {
+                            line_start,
+                            line_content_end,
+                            mark_offset: line_start + j + 1,
+                        });
+                    }
+                    col = close + run_len;
+                } else {
+                    col = j;
+                }
+                continue;
+            }
+            if b == b'<' && line[col..].starts_with(b"<!--") {
+                if no_more_comment_close {
+                    col += 4;
+                    continue;
+                }
+                let abs_pos = line_start + col;
+                let Some(rel_end) = bytes[abs_pos + 4..].windows(3).position(|w| w == b"-->")
+                else {
+                    no_more_comment_close = true;
+                    col += 4;
+                    continue;
+                };
+                let comment_end_abs = abs_pos + 4 + rel_end;
+                if comment_end_abs + 3 <= line_content_end {
+                    col = comment_end_abs + 3 - line_start;
+                    continue;
+                }
+                in_comment = true;
+                break;
+            }
+            if b == b'[' {
+                let cache = line_cache.get_or_insert_with(|| LineLinkCache::new(line_len));
+                if let Some(link_end) = match_inline_link(line, col, line_len, cache) {
+                    col = link_end;
+                    continue;
+                }
+                if col + 2 < line_len && is_status_mark(line[col + 1]) && line[col + 2] == b']' {
+                    tokens.push(MarkdownStatusToken {
+                        line_start,
+                        line_content_end,
+                        mark_offset: line_start + col + 1,
+                    });
+                    col += 3;
+                    continue;
+                }
+            }
+            col += 1;
+        }
+    }
+    tokens
+}
+
 fn update_markdown_status(
     content: &str,
     item_id: Option<&str>,
     item_index: Option<usize>,
     status: &str,
 ) -> String {
-    let new_symbol = match status.trim() {
+    let trimmed = status.trim();
+    let new_symbol = match trimmed {
         "done" | "completed" | "checked" | "x" | "X" | "[x]" | "[X]" | "true" => "x",
         "running" | "in_progress" | "in-progress" | "~" | "[~]" => "~",
         "unverified" | "done-unverified" | "?" | "[?]" => "?",
         "blocked" | "!" | "[!]" => "!",
-        "todo" | "pending" | "unchecked" | " " | "[ ]" | "false" => " ",
+        "" | "todo" | "pending" | "unchecked" | "[ ]" | "false" => " ",
         custom if custom.starts_with('[') && custom.ends_with(']') && custom.len() == 3 => {
             &custom[1..2]
         }
         custom if custom.len() == 1 => custom,
-        _ => status.trim(),
+        _ => trimmed,
     };
 
-    let mut lines: Vec<String> = content.lines().map(String::from).collect();
-    let trailing_newline = content.ends_with('\n');
+    let tokens = scan_markdown_status_tokens(content);
+    let target = match (item_id, item_index) {
+        (Some(id), _) => tokens
+            .iter()
+            .find(|tok| content[tok.line_start..tok.line_content_end].contains(id)),
+        (None, Some(idx)) => tokens.get(idx),
+        (None, None) => tokens.first(),
+    };
 
-    let mut current_checkbox_idx = 0;
-    let mut updated = false;
-
-    for line in lines.iter_mut() {
-        if line.contains("[ ]")
-            || line.contains("[x]")
-            || line.contains("[X]")
-            || line.contains("[~]")
-            || line.contains("[?]")
-            || line.contains("[!]")
-        {
-            let is_match = match (item_id, item_index) {
-                (Some(id), _) => line.contains(id),
-                (None, Some(idx)) => idx == current_checkbox_idx,
-                (None, None) => true,
-            };
-
-            if is_match
-                && let Some(s) = line.find('[')
-                && let Some(rel_e) = line[s..].find(']')
-            {
-                let e = s + rel_e;
-                if e == s + 2 {
-                    line.replace_range(s + 1..e, new_symbol);
-                    updated = true;
-                    if item_id.is_none() && item_index.is_none() {
-                        break;
-                    }
-                }
-            }
-            current_checkbox_idx += 1;
+    let mut result = content.to_string();
+    if let Some(tok) = target {
+        result.replace_range(tok.mark_offset..tok.mark_offset + 1, new_symbol);
+    } else if let Some(id) = item_id {
+        let eol = if content.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        if !result.is_empty() && !result.ends_with('\n') {
+            result.push_str(eol);
         }
-    }
-
-    if !updated && let Some(id) = item_id {
-        lines.push(format!("- [{new_symbol}] {id}"));
-    }
-
-    let mut result = lines.join("\n");
-    if trailing_newline {
-        result.push('\n');
+        result.push_str(&format!("- [{new_symbol}] {id}"));
+        if content.ends_with('\n') {
+            result.push_str(eol);
+        }
     }
     result
 }
@@ -3027,5 +3489,475 @@ mod tests {
         assert_eq!(paths.get("tests/x_new.py"), Some(&true));
         assert_eq!(paths.get("src/foo.rs"), Some(&true));
         assert_eq!(paths.get("src/keep.rs"), Some(&false));
+    }
+
+    #[test]
+    fn update_status_skips_html_comments() {
+        let src = "<!-- [x] hidden -->\n- [ ] visible\n";
+        let out = update_markdown_status(src, None, Some(0), "x");
+        assert_eq!(out, "<!-- [x] hidden -->\n- [x] visible\n");
+    }
+
+    #[test]
+    fn update_status_skips_closed_yaml_frontmatter() {
+        let src = "---\n# [x] hidden\ntitle: Plan\n---\n- [ ] visible\n";
+        let out = update_markdown_status(src, None, Some(0), "x");
+        assert_eq!(out, "---\n# [x] hidden\ntitle: Plan\n---\n- [x] visible\n");
+    }
+
+    #[test]
+    fn update_status_treats_unclosed_frontmatter_as_body() {
+        let src = "---\n# [x] first\n- [ ] second\n";
+        let out = update_markdown_status(src, None, Some(0), "~");
+        assert_eq!(out, "---\n# [~] first\n- [ ] second\n");
+    }
+
+    #[test]
+    fn update_status_skips_fences_and_opaque_inline_code_but_keeps_standalone_backticks() {
+        let src = concat!(
+            "```md\n- [ ] fenced\n```\n",
+            "~~~md\n- [ ] tilde\n~~~\n",
+            "Use `foo [x] bar` and `` `[!]` `` and `` `<!-- [x] -->` ``.\n",
+            "Standalone `[ ]` then [~] and [?]!\n",
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "x"),
+            concat!(
+                "```md\n- [ ] fenced\n```\n",
+                "~~~md\n- [ ] tilde\n~~~\n",
+                "Use `foo [x] bar` and `` `[!]` `` and `` `<!-- [x] -->` ``.\n",
+                "Standalone `[x]` then [~] and [?]!\n",
+            )
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(1), "!"),
+            concat!(
+                "```md\n- [ ] fenced\n```\n",
+                "~~~md\n- [ ] tilde\n~~~\n",
+                "Use `foo [x] bar` and `` `[!]` `` and `` `<!-- [x] -->` ``.\n",
+                "Standalone `[ ]` then [!] and [?]!\n",
+            )
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(2), "x"),
+            concat!(
+                "```md\n- [ ] fenced\n```\n",
+                "~~~md\n- [ ] tilde\n~~~\n",
+                "Use `foo [x] bar` and `` `[!]` `` and `` `<!-- [x] -->` ``.\n",
+                "Standalone `[ ]` then [~] and [x]!\n",
+            )
+        );
+    }
+
+    #[test]
+    fn update_status_preserves_crlf_and_item_id_lookup() {
+        let src =
+            "---\r\n# [x] yaml\r\n---\r\n<!-- [x] comment -->\r\n- [ ] T1 first\r\n- [ ] T2 second";
+        let by_idx = update_markdown_status(src, None, Some(0), "x");
+        assert_eq!(
+            by_idx,
+            "---\r\n# [x] yaml\r\n---\r\n<!-- [x] comment -->\r\n- [x] T1 first\r\n- [ ] T2 second"
+        );
+        let by_id = update_markdown_status(src, Some("T2"), None, "~");
+        assert_eq!(
+            by_id,
+            "---\r\n# [x] yaml\r\n---\r\n<!-- [x] comment -->\r\n- [ ] T1 first\r\n- [~] T2 second"
+        );
+        let appended = update_markdown_status(src, Some("T3"), None, "!");
+        assert_eq!(appended, format!("{src}\r\n- [!] T3"));
+    }
+
+    #[test]
+    fn update_status_handles_comment_inside_inline_code_and_multiline_comment() {
+        let src = "Keep `<!-- literal -->` and skip <!--\n[x] multiline\n-->\n- [ ] target\n";
+        let out = update_markdown_status(src, None, Some(0), "x");
+        assert_eq!(
+            out,
+            "Keep `<!-- literal -->` and skip <!--\n[x] multiline\n-->\n- [x] target\n"
+        );
+    }
+
+    #[test]
+    fn update_status_multiline_backtick_does_not_swallow_next_line_marker() {
+        let src = "Use `foo\n[x] bar`\n- [ ] visible\n";
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "~"),
+            "Use `foo\n[~] bar`\n- [ ] visible\n"
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(1), "x"),
+            "Use `foo\n[x] bar`\n- [x] visible\n"
+        );
+    }
+
+    #[test]
+    fn blocker1_gfm_table_escaped_pipe_in_code_span_keeps_index_parity() {
+        let src =
+            "| Col | Notes |\n| --- | --- |\n| `a \\| [x]` | ok |\n\n- [ ] First\n- [ ] Second\n";
+        assert_eq!(scan_markdown_status_tokens(src).len(), 2);
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "x"),
+            "| Col | Notes |\n| --- | --- |\n| `a \\| [x]` | ok |\n\n- [x] First\n- [ ] Second\n"
+        );
+
+        let with_cell_status = "| Status | Code |\n| --- | --- |\n| [x] | `a \\| [x]` |\n\n- [ ] First\n- [ ] Second\n";
+        assert_eq!(scan_markdown_status_tokens(with_cell_status).len(), 3);
+        assert_eq!(
+            update_markdown_status(with_cell_status, None, Some(1), "x"),
+            "| Status | Code |\n| --- | --- |\n| [x] | `a \\| [x]` |\n\n- [x] First\n- [ ] Second\n"
+        );
+    }
+
+    #[test]
+    fn blocker2_done_to_todo_space_never_collapses_brackets_or_shifts_index() {
+        let start = "- [x] First\n- [ ] Second\n";
+        for todo_payload in [" ", "   ", "", "todo", "[ ]"] {
+            let toggled = update_markdown_status(start, None, Some(0), todo_payload);
+            assert_eq!(
+                toggled, "- [ ] First\n- [ ] Second\n",
+                "payload {todo_payload:?} must produce [ ] not []"
+            );
+            let next = update_markdown_status(&toggled, None, Some(0), "~");
+            assert_eq!(
+                next, "- [~] First\n- [ ] Second\n",
+                "second toggle after {todo_payload:?} must still target First"
+            );
+        }
+    }
+
+    #[test]
+    fn blocker3_html_comment_split_inside_status_brackets_is_not_a_token() {
+        let src = "[<!-- e -->x]\n- [ ] Real\n";
+        assert_eq!(scan_markdown_status_tokens(src).len(), 1);
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "x"),
+            "[<!-- e -->x]\n- [x] Real\n"
+        );
+
+        let list_split = "- [<!-- e --> ] Fake\n- [ ] Real\n";
+        assert_eq!(scan_markdown_status_tokens(list_split).len(), 1);
+        assert_eq!(
+            update_markdown_status(list_split, None, Some(0), "x"),
+            "- [<!-- e --> ] Fake\n- [x] Real\n"
+        );
+    }
+
+    #[test]
+    fn blocker4_u2028_and_u2029_in_fence_opening_skip_fenced_tokens() {
+        for fence in ["~~~", "```"] {
+            for sep in ['\u{2028}', '\u{2029}'] {
+                let src = format!(
+                    "{fence}txt{sep}info\n- [x] Inside fence\n{fence}\n- [ ] After fence\n"
+                );
+                assert_eq!(
+                    scan_markdown_status_tokens(&src).len(),
+                    1,
+                    "fence={fence} sep={sep:?}"
+                );
+                let expected = format!(
+                    "{fence}txt{sep}info\n- [x] Inside fence\n{fence}\n- [x] After fence\n"
+                );
+                assert_eq!(
+                    update_markdown_status(&src, None, Some(0), "x"),
+                    expected,
+                    "fence={fence} sep={sep:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blocker5_link_with_status_in_href_and_simple_edges_are_skipped() {
+        for src in [
+            "[Docs](/docs/[x])\n- [ ] Next\n",
+            "[broken [Docs](/docs/[x])\n- [ ] Next\n",
+            "[x](/docs)\n- [ ] Next\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            let updated = update_markdown_status(src, None, Some(0), "x");
+            assert!(
+                updated.ends_with("\n- [x] Next\n"),
+                "src={src:?} updated={updated:?}"
+            );
+        }
+        assert_eq!(scan_markdown_status_tokens("[Home](/)\n").len(), 0);
+    }
+
+    #[test]
+    fn blocker5_nested_brackets_in_link_label_with_status_in_href() {
+        let src = "[see [x]](/docs/[x])\n- [ ] Next\n";
+        assert_eq!(
+            scan_markdown_status_tokens(src).len(),
+            1,
+            "[see [x]](/docs/[x]) is a single link; neither label [x] nor href [x] is a task token"
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "x"),
+            "[see [x]](/docs/[x])\n- [x] Next\n"
+        );
+    }
+
+    #[test]
+    fn blocker5_root_slash_link_with_status_like_label_is_skipped() {
+        let src = "[x](/)\n- [ ] Next\n";
+        assert_eq!(
+            scan_markdown_status_tokens(src).len(),
+            1,
+            "[x](/) is a valid root link and must not be treated as a status token"
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "x"),
+            "[x](/)\n- [x] Next\n"
+        );
+    }
+
+    #[test]
+    fn blocker5_unbalanced_prefix_before_status_and_link() {
+        let src = "[broken [x] [Docs](/docs/[x])\n- [ ] Next\n";
+        assert_eq!(scan_markdown_status_tokens(src).len(), 2);
+        assert_eq!(
+            update_markdown_status(src, None, Some(0), "~"),
+            "[broken [~] [Docs](/docs/[x])\n- [ ] Next\n"
+        );
+        assert_eq!(
+            update_markdown_status(src, None, Some(1), "x"),
+            "[broken [x] [Docs](/docs/[x])\n- [x] Next\n"
+        );
+    }
+
+    #[test]
+    fn blocker6_u2028_heading_and_fence_inside_closed_html_comment() {
+        for src in [
+            "# Title\u{2028}sub\n- [ ] Task\n",
+            "#\u{2028}sub\n- [ ] Task\n",
+            "# Title\u{2029}sub\n- [ ] Task\n",
+            "#\u{2029}sub\n- [ ] Task\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            assert!(
+                update_markdown_status(src, None, Some(0), "x").ends_with("\n- [x] Task\n"),
+                "src={src:?}"
+            );
+        }
+
+        for src in [
+            "<!--\n~~~\n-->\n- [ ] Next task\n",
+            "<!--\n```\n-->\n- [ ] Next task\n",
+            "<!-- inline ~~~ -->\n- [ ] Next task\n",
+            "<!-- inline ``` -->\n- [ ] Next task\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            assert!(
+                update_markdown_status(src, None, Some(0), "x").ends_with("\n- [x] Next task\n"),
+                "src={src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round2_link_corner_cases_match_js_scanner_lockstep() {
+        for src in [
+            "[a \\] b](/docs/[x])\n- [ ] Next\n",
+            "[a \\[ b](/docs/[x])\n- [ ] Next\n",
+            "[see [a \\] b]](/docs/[x])\n- [ ] Next\n",
+            "[code `](` here](/docs/[x])\n- [ ] Next\n",
+            "[code `[x]` here](/docs/[x])\n- [ ] Next\n",
+            "![[x]](/img/[x].png)\n- [ ] Next\n",
+            "[Docs <!-- [x] -->](/docs/[x])\n- [ ] Next\n",
+            "[outer [inner](/a)](/b/[x])\n- [ ] Next\n",
+            "[Here](./)\n[Up](../)\n[x](./)\n[x](../)\n- [ ] Next\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            assert!(
+                update_markdown_status(src, None, Some(0), "x").ends_with("\n- [x] Next\n"),
+                "src={src:?}"
+            );
+        }
+
+        // Multiline comment splitting a link yields 2 tokens ([x] after --> and Next)
+        // in exact lockstep with JS scanStatusMatches.
+        let split_src = "[Docs <!--\n-->](/docs/[x])\n- [ ] Next\n";
+        assert_eq!(scan_markdown_status_tokens(split_src).len(), 2);
+        assert_eq!(
+            update_markdown_status(split_src, None, Some(1), "x"),
+            "[Docs <!--\n-->](/docs/[x])\n- [x] Next\n"
+        );
+    }
+
+    #[test]
+    fn codex_reg1_backtick_info_string_and_reg2_control_bytes_keep_parity() {
+        for (src, expected_count) in [
+            ("``` `[x]`\n- [ ] Task\n", 2),
+            ("``` `[x]` [~]\n- [ ] Task\n", 3),
+            ("``` text `[x]`\n- [ ] Task\n", 2),
+            ("```` `[x]`\n- [ ] Task\n", 2),
+        ] {
+            assert_eq!(
+                scan_markdown_status_tokens(src).len(),
+                expected_count,
+                "src={src:?}"
+            );
+            assert!(
+                update_markdown_status(src, None, Some(expected_count - 1), "x")
+                    .ends_with("- [x] Task\n"),
+                "src={src:?}"
+            );
+        }
+
+        for src in [
+            "- \u{0001}VC<!--c-->S:7: :0\u{0002} Sample\n- [ ] Real\n",
+            "- \u{0001}VCS:7: :0\u{0002} Sample\n- [ ] Real\n",
+            "---\ntitle: \u{0001}VCS:7: :0\u{0002}\n---\n- [ ] Real\n",
+            "```\n\u{0001}VCS:0:x:0\u{0002}\n```\n- [ ] Real\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            assert!(
+                update_markdown_status(src, None, Some(0), "x").ends_with("- [x] Real\n"),
+                "src={src:?}"
+            );
+        }
+
+        let adjacent = "\u{0001}[ ]\u{0002}\n- [ ] Real\n";
+        assert_eq!(scan_markdown_status_tokens(adjacent).len(), 2);
+        assert_eq!(
+            update_markdown_status(adjacent, None, Some(0), "x"),
+            "\u{0001}[x]\u{0002}\n- [ ] Real\n"
+        );
+
+        let multi_inline = "[ ] <!-- c --> [x] <!-- d --> [~]\n";
+        assert_eq!(scan_markdown_status_tokens(multi_inline).len(), 3);
+        assert_eq!(
+            update_markdown_status(multi_inline, None, Some(1), "!"),
+            "[ ] <!-- c --> [!] <!-- d --> [~]\n"
+        );
+
+        let multiline_adj = "[ ] <!--\n[x]\n--> [~]\n";
+        assert_eq!(scan_markdown_status_tokens(multiline_adj).len(), 2);
+        assert_eq!(
+            update_markdown_status(multiline_adj, None, Some(1), "x"),
+            "[ ] <!--\n[x]\n--> [x]\n"
+        );
+
+        for src in [
+            "[unclosed <!-- ` --> [Docs](/docs/[x])\n- [ ] Real\n",
+            "[unclosed <!-- ` --> [a `b`](/docs/[x])\n- [ ] Real\n",
+            "[a <!-- ] --> b](/docs/[x])\n- [ ] Real\n",
+        ] {
+            assert_eq!(scan_markdown_status_tokens(src).len(), 1, "src={src:?}");
+            assert!(
+                update_markdown_status(src, None, Some(0), "x").ends_with("- [x] Real\n"),
+                "src={src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_backtick_cache_not_poisoned_by_trailing_unmatched_backtick() {
+        let src_opaque = "[ `foo [x] bar` `\n- [ ] Real\n";
+        assert_eq!(
+            scan_markdown_status_tokens(src_opaque).len(),
+            1,
+            "trailing unmatched backtick must not poison opaque `foo [x] bar`"
+        );
+        assert_eq!(
+            update_markdown_status(src_opaque, None, Some(0), "x"),
+            "[ `foo [x] bar` `\n- [x] Real\n"
+        );
+
+        let src_comment_opaque = "[unclosed <!-- ` --> `foo [x] bar`\n- [ ] Real\n";
+        assert_eq!(
+            scan_markdown_status_tokens(src_comment_opaque).len(),
+            1,
+            "backtick inside HTML comment must not poison opaque `foo [x] bar`"
+        );
+        assert_eq!(
+            update_markdown_status(src_comment_opaque, None, Some(0), "x"),
+            "[unclosed <!-- ` --> `foo [x] bar`\n- [x] Real\n"
+        );
+
+        let src_chip = "[ `[x]` `trailing\n- [ ] Real\n";
+        assert_eq!(scan_markdown_status_tokens(src_chip).len(), 2);
+        assert_eq!(
+            update_markdown_status(src_chip, None, Some(0), "~"),
+            "[ `[~]` `trailing\n- [ ] Real\n"
+        );
+
+        let src_comment_chip = "[unclosed <!-- ` --> `[x]`\n- [ ] Real\n";
+        assert_eq!(scan_markdown_status_tokens(src_comment_chip).len(), 2);
+        assert_eq!(
+            update_markdown_status(src_comment_chip, None, Some(0), "~"),
+            "[unclosed <!-- ` --> `[~]`\n- [ ] Real\n"
+        );
+    }
+
+    #[test]
+    fn codex_dos_linear_time_in_rust() {
+        let cases = [
+            (
+                "50k_open_brackets",
+                format!("{}\n- [ ] Real\n", "[".repeat(50_000)),
+            ),
+            (
+                "50k_open_brackets_trailing_link",
+                format!("{}x](/docs/[x])\n- [ ] Real\n", "[".repeat(50_000)),
+            ),
+            (
+                "5k_unclosed_paren",
+                format!("{}\n- [ ] Real\n", "[a](https://x".repeat(5_000)),
+            ),
+            (
+                "5k_unmatched_bt",
+                format!("{}\n- [ ] Real\n", "` `` ".repeat(5_000)),
+            ),
+            (
+                "5k_open_comment",
+                format!("{}\n- [ ] Real\n", "[<!-- c -->".repeat(5_000)),
+            ),
+        ];
+        for (name, src) in cases {
+            let start = std::time::Instant::now();
+            let tokens = scan_markdown_status_tokens(&src);
+            let elapsed = start.elapsed();
+            assert_eq!(tokens.len(), 1, "{name}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "{name}: took {elapsed:?} (expected <500ms linear)"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_dos_residual_quadratic_variants_in_rust() {
+        let cases = [
+            (
+                "5k_href_space_before_paren",
+                format!("{} )\n- [ ] Real\n", "[a](https://x".repeat(5_000)),
+            ),
+            (
+                "5k_open_comment_bt",
+                format!("{}\n- [ ] Real\n", "[<!-- ` -->".repeat(5_000)),
+            ),
+            (
+                "5k_unclosed_comment_after_open_bracket",
+                format!("{}\n- [ ] Real\n", "[<!-- ".repeat(5_000)),
+            ),
+            (
+                "2k_valid_and_ws_href_alternating",
+                format!(
+                    "{}\n- [ ] Real\n",
+                    "[a](https://x) [b](https://y ".repeat(2_000)
+                ),
+            ),
+        ];
+        for (name, src) in cases {
+            let start = std::time::Instant::now();
+            let tokens = scan_markdown_status_tokens(&src);
+            let elapsed = start.elapsed();
+            assert_eq!(tokens.len(), 1, "{name}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "{name}: took {elapsed:?} (expected <500ms linear)"
+            );
+        }
     }
 }

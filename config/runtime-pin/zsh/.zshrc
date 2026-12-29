@@ -27,13 +27,31 @@ fi
 # which would pollute the immutable signed guest ZDOTDIR when called after .zshrc.
 if [[ -o interactive && ${ZDOTDIR+x} == x && "$ZDOTDIR" == "$_vc_guest_zdotdir" && "$_vc_guest_zdotdir" == */config/runtime-pin/zsh ]]; then
   _vc_compinit_dispatch() {
-    local _vc_has_d=0 _vc_arg
-    for _vc_arg in "$@"; do
-      case "$_vc_arg" in
-        --) break ;;
-        -d|-d*|-D|-[iCDfu]*[dD]*) _vc_has_d=1; break ;;
+    emulate -L zsh
+    local -a _vc_orig=("$@") _vc_pass
+    local _vc_autodump=1 _vc_dumpfile=""
+    # Mirror Zsh 5.9 compinit option parsing (-d optional dumpfile, -D disables dump).
+    while (( $# > 0 )) && [[ $1 == -[dDiuCw] ]]; do
+      case "$1" in
+        -d)
+          _vc_autodump=1
+          shift
+          if (( $# > 0 )) && [[ $1 != -[dfQC] ]]; then
+            _vc_dumpfile="$1"
+            shift
+          fi
+          ;;
+        -D)
+          _vc_autodump=0
+          shift
+          ;;
+        *)
+          _vc_pass+=("$1")
+          shift
+          ;;
       esac
     done
+    _vc_pass+=("$@")
     if (( ! $+functions[_vc_orig_compinit] )); then
       unfunction compinit 2>/dev/null || true
       autoload -Uz compinit
@@ -41,12 +59,12 @@ if [[ -o interactive && ${ZDOTDIR+x} == x && "$ZDOTDIR" == "$_vc_guest_zdotdir" 
       functions -c compinit _vc_orig_compinit
       compinit() { _vc_compinit_dispatch "$@"; }
     fi
-    if (( _vc_has_d )); then
-      _vc_orig_compinit "$@"
+    if (( _vc_autodump == 0 )) || [[ -n "$_vc_dumpfile" ]]; then
+      _vc_orig_compinit "${_vc_orig[@]}"
     else
       local _vc_dump="${ZSH_COMPDUMP:-${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump}"
       command mkdir -p -- "${_vc_dump:h}" 2>/dev/null || _vc_dump="${VIBECRAFTED_USER_ZDOTDIR:-$HOME}/.zcompdump"
-      _vc_orig_compinit -d "$_vc_dump" "$@"
+      _vc_orig_compinit -d "$_vc_dump" "${_vc_pass[@]}"
     fi
   }
   if (( ! $+functions[_vc_orig_compinit] && $+functions[compinit] )) && [[ "$functions[compinit]" != *'builtin autoload'* && "$functions[compinit]" != *'_vc_compinit_dispatch'* ]]; then

@@ -128,7 +128,7 @@ button.render-mode-btn[data-next="rich"]{border-color:color-mix(in srgb,var(--ac
 .md-frontmatter{display:grid;gap:6px;margin:0 0 1.4em;padding:12px 14px;border:var(--stroke-width) solid var(--line);border-radius:var(--radius-surface);background:var(--panel)}
 .md-fm-row{display:grid;grid-template-columns:minmax(96px,160px) minmax(0,1fr);gap:10px;align-items:baseline;padding:3px 0}
 .md-fm-key{color:var(--muted);font:11px var(--font-mono);text-transform:uppercase;letter-spacing:.06em}
-.md-fm-val{font:12.5px/1.45 var(--font-mono);color:var(--text);overflow-wrap:anywhere}
+.md-fm-val{font:12.5px/1.45 var(--font-mono);color:var(--text);overflow-wrap:anywhere;white-space:pre-wrap}
 /* GFM tables */
 .md-table-wrap{margin:.9em 0 1.1em;overflow:auto;border:var(--stroke-width) solid var(--line);border-radius:var(--radius-surface);background:var(--panel)}
 .md-table{width:100%;border-collapse:collapse;font-size:13px;line-height:1.45}
