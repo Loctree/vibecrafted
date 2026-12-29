@@ -287,6 +287,17 @@ pub fn operator_desk_script() -> &'static str {
   };
   revealWorkspace();
   window.addEventListener('hashchange', revealWorkspace);
+  const centerMobileNav = () => {
+    const mobileNav = document.querySelector('.server-mobile-nav');
+    if (mobileNav && mobileNav.scrollWidth > mobileNav.clientWidth) {
+      const activeTab = mobileNav.querySelector('.server-nav-link.is-active');
+      if (activeTab) {
+        mobileNav.scrollLeft = Math.max(0, activeTab.offsetLeft - (mobileNav.clientWidth - activeTab.offsetWidth) / 2);
+      }
+    }
+  };
+  centerMobileNav();
+  window.addEventListener('resize', centerMobileNav);
   const updateAges = () => {
     for (const node of document.querySelectorAll('time[data-age]')) {
       const raw = node.getAttribute('datetime');

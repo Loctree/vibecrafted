@@ -852,3 +852,55 @@ def test_guest_zdotdir_compdump_dir_and_resource_safety(
     assert result.returncode == 0, result.stderr
     assert expected.is_file()
     assert not (guest / ".zcompdump").exists()
+
+
+@pytest.mark.parametrize(
+    ("invocation", "mode"),
+    [
+        ("compinit -u", "default"),
+        ("compinit -u -d", "default"),
+        ('compinit -u -d "$HOME/explicit"', "explicit"),
+        ("compinit -u -D", "none"),
+        ("compinit -D -d", "default"),
+        ("compinit -d -C", "default"),
+        ('compinit -d ""', "default"),
+        ('compinit -u -d ""', "default"),
+        ('compinit -u -d "$HOME/explicit" -d', "explicit"),
+        ("compinit -u -D -d -C", "default"),
+        ('compinit -d "$HOME/explicit" -D', "none"),
+    ],
+)
+def test_guest_zdotdir_compinit_option_variants(
+    world: dict[str, Path], invocation: str, mode: str
+) -> None:
+    """Every Zsh 5.9 compinit -d/-D flag combination routes dumps safely and
+    never writes .zcompdump inside the immutable guest ZDOTDIR."""
+
+    home = world["home"]
+    guest = world["generation"] / "config/runtime-pin/zsh"
+    cache_dir = home / ".variant-cache"
+    default_dump = cache_dir / "zsh/zcompdump"
+    explicit_dump = home / "explicit"
+    env = filter_headless_worker_env(_entered(world))
+    env["XDG_CACHE_HOME"] = str(cache_dir)
+    result = _run(
+        [
+            "/bin/zsh",
+            "-lic",
+            f'autoload -Uz compinit; {invocation}; source "$ZDOTDIR/.zshrc"; {invocation}',
+        ],
+        env,
+        home,
+    )
+    assert result.returncode == 0, (invocation, result.stdout, result.stderr)
+    assert not (guest / ".zcompdump").exists(), invocation
+    assert not list(guest.glob(".zcompdump*")), invocation
+    if mode == "default":
+        assert default_dump.is_file(), (invocation, result.stdout, result.stderr)
+        assert not explicit_dump.exists(), invocation
+    elif mode == "explicit":
+        assert explicit_dump.is_file(), (invocation, result.stdout, result.stderr)
+        assert not default_dump.exists(), invocation
+    else:
+        assert not default_dump.exists(), invocation
+        assert not explicit_dump.exists(), invocation

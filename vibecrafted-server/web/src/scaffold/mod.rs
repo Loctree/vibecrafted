@@ -1577,37 +1577,11 @@ pub mod api {
     );
   }
 
-  // Enumerate every status token in source order so click can rewrite the
-  // matching occurrence without ambiguous search. Fenced code is skipped so
-  // occurrence indices stay in lockstep with mdToHtml (which also lifts fences
-  // before scanning body tokens).
+  // Enumerate every status token in source order using the shared scanner from
+  // markdown.js so frontmatter, fenced code, opaque inline code, and HTML
+  // comments stay in lockstep with mdToHtml and the Rust backend.
   function findStatusMatches(src) {
-    var fenceRanges = [];
-    var fre = /```[\s\S]*?```/g;
-    var fm;
-    while ((fm = fre.exec(src)) !== null) {
-      fenceRanges.push([fm.index, fm.index + fm[0].length]);
-    }
-    function inFence(pos) {
-      for (var fi = 0; fi < fenceRanges.length; fi++) {
-        if (pos >= fenceRanges[fi][0] && pos < fenceRanges[fi][1]) return true;
-      }
-      return false;
-    }
-    var re = new RegExp(STATUS_RE.source, "g");
-    var hits = [];
-    var m;
-    while ((m = re.exec(src)) !== null) {
-      if (inFence(m.index)) continue;
-      hits.push({
-        index: m.index,
-        length: m[0].length,
-        mark: normalizeMark(m[1]),
-        raw: m[0],
-        backticked: m[0].charAt(0) === "`",
-      });
-    }
-    return hits;
+    return scanStatusMatches(src);
   }
 
   function replaceStatusOcc(src, occ, newMark) {

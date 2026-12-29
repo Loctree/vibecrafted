@@ -808,6 +808,69 @@ fn typed_status_update_and_control_event_bridge_holds() {
 }
 
 #[test]
+fn typed_status_update_ignores_frontmatter_comments_fences_and_opaque_inline_code() {
+    use control_core::ScaffoldStatusPatch;
+
+    let home = temp_home("status-skip-hidden");
+    let plan_id = "plan-hidden";
+    let root = write_plan(
+        &home,
+        plan_id,
+        json!([
+            {"id":"tracker","role":"tracker","path":"tracker.md","editable":true,"required":true}
+        ]),
+    );
+    let initial = concat!(
+        "---\n",
+        "# [x] hidden in yaml\n",
+        "title: Plan\n",
+        "---\n\n",
+        "<!-- [x] hidden in comment -->\n",
+        "```md\n",
+        "- [x] hidden in fence\n",
+        "```\n",
+        "Use `foo [x] bar` inline.\n",
+        "- [ ] T1 visible\n",
+    );
+    let expected = concat!(
+        "---\n",
+        "# [x] hidden in yaml\n",
+        "title: Plan\n",
+        "---\n\n",
+        "<!-- [x] hidden in comment -->\n",
+        "```md\n",
+        "- [x] hidden in fence\n",
+        "```\n",
+        "Use `foo [x] bar` inline.\n",
+        "- [x] T1 visible\n",
+    );
+    let tracker_path = root.join("tracker.md");
+    fs::write(&tracker_path, initial).expect("tracker");
+
+    let store = ScaffoldArtifactStore::new(&home);
+    let updated = store
+        .write_status(
+            "vetcoders",
+            "vibecrafted",
+            "2026_0720",
+            plan_id,
+            ScaffoldStatusPatch {
+                artifact_id: "tracker".into(),
+                item_id: None,
+                item_index: Some(0),
+                status: "x".into(),
+                note: None,
+            },
+        )
+        .expect("write status");
+
+    assert_eq!(updated.content, expected);
+    assert_eq!(fs::read_to_string(&tracker_path).expect("read"), expected);
+
+    fs::remove_dir_all(home).ok();
+}
+
+#[test]
 fn doctor_r12_requires_reception_matrix_in_driver() {
     let home = temp_home("r12-missing-matrix");
     let root = write_plan(&home, "plan-r12", declarations());

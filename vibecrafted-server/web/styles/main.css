@@ -4726,7 +4726,7 @@ html[data-native-shell] .overview-open-project {
 
 /* Live quota: 4-col grid on laptop/desktop, never cramming eight ultra-narrow columns. */
 .quota-agents {
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
   align-items: start;
   gap: 10px;
   padding: 0 12px;
@@ -4937,7 +4937,7 @@ html[data-native-shell] .overview-open-project {
 
 .settings-row {
   display: grid;
-  grid-template-columns: minmax(140px, 200px) minmax(240px, 1fr);
+  grid-template-columns: minmax(140px, 200px) minmax(0, 1fr);
   gap: 12px;
   align-items: center;
   padding: 6px 0;
@@ -4952,7 +4952,7 @@ html[data-native-shell] .overview-open-project {
 
 .settings-row :is(input, select) {
   width: 100%;
-  min-width: 240px;
+  min-width: 0;
   max-width: 560px;
   min-height: 36px;
   padding: 6px 10px;
