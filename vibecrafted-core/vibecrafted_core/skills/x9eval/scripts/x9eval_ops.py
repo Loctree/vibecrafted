@@ -2205,7 +2205,17 @@ def evaluate_model_routing(
         elif model.lower() in model_quota:
             q_info = model_quota[model.lower()]
         elif "fable" in model.lower() and "claude:fable" in model_quota:
-            q_info = model_quota["claude:fable"]
+            fable_q = model_quota["claude:fable"]
+            acct_q = agent_quota.get("claude")
+            # Prefer fresh readings, then the tighter of the two limits.
+            if acct_q is None:
+                q_info = fable_q
+            elif acct_q["stale"] != fable_q["stale"]:
+                q_info = fable_q if acct_q["stale"] else acct_q
+            elif float(acct_q["remaining_ratio"]) <= float(fable_q["remaining_ratio"]):
+                q_info = acct_q
+            else:
+                q_info = fable_q
         elif (
             agent == "agy" and "gemini" in model.lower() and "agy:gemini" in model_quota
         ):

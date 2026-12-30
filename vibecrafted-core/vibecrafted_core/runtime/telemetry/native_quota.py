@@ -656,6 +656,7 @@ def collect_omp_usage_history(
 def _is_auxiliary_credit_window(window: dict) -> bool:
     """Return True for auxiliary prepaid / extra-usage buckets that must not mask primary timed subscriptions."""
     text = f"{window.get('id') or ''} {window.get('label') or ''}".lower()
+    text = text.replace("-", " ").replace("_", " ")
     if any(tok in text for tok in ("prepaid", "extra usage", ":extra", "extra credit")):
         return True
     return (window.get("window_minutes") or 0) <= 0 and window.get("resets_at") is None

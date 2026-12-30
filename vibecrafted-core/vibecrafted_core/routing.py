@@ -587,14 +587,77 @@ def _state_for_drain(drain: dict[str, Any], bars: Sequence[dict[str, Any]]) -> s
     return "unknown"
 
 
+_GENERIC_WINDOW_TOKENS = frozenset(
+    [
+        "anthropic",
+        "openai",
+        "xai",
+        "oauth",
+        "tokscale",
+        "agy",
+        "claude",
+        "codex",
+        "grok",
+        "copilot",
+        "limit",
+        "remaining",
+        "usage",
+        "quota",
+        "credits",
+        "window",
+        "5h",
+        "5",
+        "five",
+        "hour",
+        "hours",
+        "daily",
+        "day",
+        "days",
+        "24h",
+        "weekly",
+        "week",
+        "1w",
+        "7d",
+        "7",
+        "seven",
+        "monthly",
+        "month",
+        "30d",
+        "30",
+        "thirty",
+        "one",
+        "all",
+        "models",
+        "account",
+        "overall",
+        "global",
+        "total",
+        "primary",
+        "secondary",
+        "session",
+    ]
+)
+
+
 def _window_merge_key(agent_id: str, window: dict[str, Any]) -> tuple[str, str]:
-    pool = native_quota.window_pool_key(agent_id, window)
     label = str(window.get("label") or window.get("id") or "quota")
+    if native_quota._is_auxiliary_credit_window(window):
+        return "auxiliary", _slug(label)
+
+    pool = native_quota.window_pool_key(agent_id, window)
     if agent_id == "copilot":
         text = f"{window.get('id') or ''} {label}".lower()
         for bucket in ("chat", "completions", "premium"):
             if bucket in text:
                 return pool, bucket
+
+    if pool == "default":
+        generic = _GENERIC_WINDOW_TOKENS.union(_slug(agent_id).split("-"))
+        for value in (label, str(window.get("id") or "")):
+            qualifiers = [t for t in _slug(value).split("-") if t not in generic]
+            if qualifiers:
+                pool = f"model:{'-'.join(qualifiers)}"
+                break
 
     minutes = _optional_float(window.get("window_minutes")) or 0
     if 240 <= minutes <= 360:
@@ -633,19 +696,23 @@ def _merge_quota_windows(
         window["stale"] = bool(bar.get("stale"))
         merged.append(window)
 
-    indices = {_window_merge_key(agent_id, w): i for i, w in enumerate(merged)}
+    # Each original slot can absorb one reading. Siblings never replace each other.
+    existing_slots: dict[tuple[str, str], list[int]] = {}
+    for idx, window in enumerate(merged):
+        existing_slots.setdefault(_window_merge_key(agent_id, window), []).append(idx)
+
     for inc in incoming_windows:
         if not isinstance(inc, dict):
             continue
         key = _window_merge_key(agent_id, inc)
         inc_stale = bool(inc.get("stale"))
-        idx = indices.get(key)
-        if idx is not None:
+        slots = existing_slots.get(key)
+        if slots:
+            idx = slots.pop(0)
             if inc_stale and not merged[idx].get("stale"):
                 continue
             merged[idx] = inc
         elif not inc_stale or not any(not w.get("stale") for w in merged):
-            indices[key] = len(merged)
             merged.append(inc)
     return merged
 

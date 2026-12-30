@@ -705,7 +705,7 @@ def test_x9run_and_x9eval_ops_extract_claude_fable_from_quota_board_bars(
                     {
                         "id": "tokscale:claude:fable",
                         "label": "Claude Fable",
-                        "remaining_ratio": 0.80,
+                        "remaining_ratio": 0.45,
                         "window_minutes": 10080,
                         "stale": False,
                     },
@@ -746,7 +746,7 @@ def test_x9run_and_x9eval_ops_extract_claude_fable_from_quota_board_bars(
         by_slot = {row["slot"]: row for row in decision["slots"]}
         assert by_slot["claude:claude-fable-5-1"]["status"] == "eligible", skill_name
         assert by_slot["claude:claude-fable-5-1"]["remaining_ratio"] == pytest.approx(
-            0.80
+            0.45
         ), skill_name
         assert by_slot["claude:claude-opus-5-5"]["remaining_ratio"] == pytest.approx(
             0.63
@@ -1115,3 +1115,407 @@ def test_overlay_merges_windows_preserves_server_5h_and_never_clobbers_fresh_wit
     assert bars_by_min[10080]["remaining_ratio"] == pytest.approx(0.63)
     assert bars_by_min[10080]["source"] == "tokscale.usage.cli"
     assert claude_row2["drain"]["state"] == "critical"
+
+
+def test_claude_fable_respects_exhausted_account_weekly_and_5h_in_x9run_and_x9eval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Karol PR #191 review #1: account-wide Claude limits (Weekly and 5h) cap
+    all Claude models including Fable. Fable's own sub-limit can only tighten,
+    never relax, an exhausted or tighter account-wide Claude window.
+    """
+    from runpy import run_path
+
+    from vibecrafted_core.package_resources import resource_path
+
+    vc_home = tmp_path / "vc-home"
+    vc_home.mkdir()
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps({"providers": {"claude": {"available": True}}}),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text(
+        '[agents.claude]\nmodels = ["claude-fable-5-2", "claude-opus-5-6"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(vc_home))
+    monkeypatch.setenv("X9RUN_HOME", str(vc_home))
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("X9RUN_TELEMETRY_FILE", raising=False)
+    monkeypatch.delenv("X9EVAL_TELEMETRY_FILE", raising=False)
+
+    scenarios = [
+        (
+            "account_weekly_zero",
+            [
+                {
+                    "id": "tokscale:claude:weekly",
+                    "label": "Claude Weekly",
+                    "remaining_ratio": 0.0,
+                    "window_minutes": 10080,
+                    "stale": False,
+                },
+                {
+                    "id": "tokscale:claude:fable",
+                    "label": "Claude Fable",
+                    "remaining_ratio": 0.80,
+                    "window_minutes": 10080,
+                    "stale": False,
+                },
+            ],
+            "blocked",
+            0.0,
+            "blocked",
+            0.0,
+        ),
+        (
+            "account_5h_zero",
+            [
+                {
+                    "id": "anthropic:5h",
+                    "label": "Claude 5 Hour",
+                    "remaining_ratio": 0.0,
+                    "window_minutes": 300,
+                    "stale": False,
+                },
+                {
+                    "id": "tokscale:claude:weekly",
+                    "label": "Claude Weekly",
+                    "remaining_ratio": 0.63,
+                    "window_minutes": 10080,
+                    "stale": False,
+                },
+                {
+                    "id": "tokscale:claude:fable",
+                    "label": "Claude Fable",
+                    "remaining_ratio": 0.80,
+                    "window_minutes": 10080,
+                    "stale": False,
+                },
+            ],
+            "blocked",
+            0.0,
+            "blocked",
+            0.0,
+        ),
+        (
+            "account_tighter_than_fable",
+            [
+                {
+                    "id": "tokscale:claude:weekly",
+                    "label": "Claude Weekly",
+                    "remaining_ratio": 0.40,
+                    "window_minutes": 10080,
+                    "stale": False,
+                },
+                {
+                    "id": "tokscale:claude:fable",
+                    "label": "Claude Fable",
+                    "remaining_ratio": 0.80,
+                    "window_minutes": 10080,
+                    "stale": False,
+                },
+            ],
+            "eligible",
+            0.40,
+            "eligible",
+            0.40,
+        ),
+        (
+            "fable_tighter_than_account",
+            [
+                {
+                    "id": "tokscale:claude:weekly",
+                    "label": "Claude Weekly",
+                    "remaining_ratio": 0.80,
+                    "window_minutes": 10080,
+                    "stale": False,
+                },
+                {
+                    "id": "tokscale:claude:fable",
+                    "label": "Claude Fable",
+                    "remaining_ratio": 0.20,
+                    "window_minutes": 10080,
+                    "stale": False,
+                },
+            ],
+            "eligible",
+            0.20,
+            "eligible",
+            0.80,
+        ),
+    ]
+
+    for skill_name, script_name in (
+        ("x9run", "x9run_ops.py"),
+        ("x9eval", "x9eval_ops.py"),
+    ):
+        ns = run_path(str(resource_path("skills", skill_name, "scripts", script_name)))
+        for (
+            name,
+            bars,
+            exp_fable_status,
+            exp_fable_rem,
+            exp_opus_status,
+            exp_opus_rem,
+        ) in scenarios:
+            board = {
+                "schema": "vibecrafted.quota-dashboard.v1",
+                "agents": [{"id": "claude", "bars": bars}],
+            }
+            decision = ns["evaluate_model_routing"](
+                selection="claude:claude-fable-5-2,claude:claude-opus-5-6",
+                config_path=str(cfg),
+                state_home=str(vc_home),
+                quota_board=board,
+                capabilities_file=str(caps),
+            )
+            by_slot = {row["slot"]: row for row in decision["slots"]}
+            fable = by_slot["claude:claude-fable-5-2"]
+            opus = by_slot["claude:claude-opus-5-6"]
+            assert fable["status"] == exp_fable_status, (skill_name, name, fable)
+            assert fable["remaining_ratio"] == pytest.approx(exp_fable_rem), (
+                skill_name,
+                name,
+                fable,
+            )
+            assert opus["status"] == exp_opus_status, (skill_name, name, opus)
+            assert opus["remaining_ratio"] == pytest.approx(exp_opus_rem), (
+                skill_name,
+                name,
+                opus,
+            )
+
+
+def test_overlay_never_clobbers_sibling_same_cadence_or_account_with_model_window() -> (
+    None
+):
+    """Karol PR #191 review #2: windows from the same live CLI reading must
+    never overwrite each other, and model-scoped or auxiliary windows (Spark,
+    Sonnet, Opus, Extra usage) must never overwrite an account-wide Weekly bar.
+    """
+    now_s = 1798599500.0
+    future_reset = int(now_s + 86400)
+
+    # Case 1: Codex Weekly 0% + Spark Weekly 100% from the same CLI reading
+    board_codex = {"schema": "vibecrafted.quota-dashboard.v1", "agents": []}
+    routing._overlay_live_cli_windows(
+        board_codex,
+        {
+            "codex": [
+                {
+                    "id": "tokscale:codex:weekly",
+                    "label": "Codex Weekly",
+                    "used_ratio": 1.0,
+                    "remaining_ratio": 0.0,
+                    "window_minutes": 10080,
+                    "resets_at": future_reset,
+                    "stale": False,
+                    "source": "tokscale.usage.cli",
+                },
+                {
+                    "id": "tokscale:codex:spark-weekly",
+                    "label": "Codex Spark Weekly",
+                    "used_ratio": 0.0,
+                    "remaining_ratio": 1.0,
+                    "window_minutes": 10080,
+                    "resets_at": future_reset,
+                    "stale": False,
+                    "source": "tokscale.usage.cli",
+                },
+            ]
+        },
+    )
+    codex_row = board_codex["agents"][0]
+    assert len(codex_row["bars"]) == 2
+    assert codex_row["drain"]["state"] == "exhausted"
+    assert codex_row["drain"]["routable"] is False
+
+    # Case 2: Claude Weekly 0% + Sonnet 95% from the same CLI reading
+    board_claude_sonnet = {"schema": "vibecrafted.quota-dashboard.v1", "agents": []}
+    routing._overlay_live_cli_windows(
+        board_claude_sonnet,
+        {
+            "claude": [
+                {
+                    "id": "tokscale:claude:weekly",
+                    "label": "Claude Weekly",
+                    "used_ratio": 1.0,
+                    "remaining_ratio": 0.0,
+                    "window_minutes": 10080,
+                    "resets_at": future_reset,
+                    "stale": False,
+                    "source": "tokscale.usage.cli",
+                },
+                {
+                    "id": "tokscale:claude:sonnet",
+                    "label": "Claude Sonnet",
+                    "used_ratio": 0.05,
+                    "remaining_ratio": 0.95,
+                    "window_minutes": 10080,
+                    "resets_at": future_reset,
+                    "stale": False,
+                    "source": "tokscale.usage.cli",
+                },
+            ]
+        },
+    )
+    claude_sonnet_row = board_claude_sonnet["agents"][0]
+    assert len(claude_sonnet_row["bars"]) == 2
+    assert claude_sonnet_row["drain"]["state"] == "exhausted"
+    assert claude_sonnet_row["drain"]["routable"] is False
+
+    # Case 3: Claude Weekly 63% + Extra usage 0% from the same CLI reading
+    board_claude_extra = {"schema": "vibecrafted.quota-dashboard.v1", "agents": []}
+    routing._overlay_live_cli_windows(
+        board_claude_extra,
+        {
+            "claude": [
+                {
+                    "id": "tokscale:claude:weekly",
+                    "label": "Claude Weekly",
+                    "used_ratio": 0.37,
+                    "remaining_ratio": 0.63,
+                    "window_minutes": 10080,
+                    "resets_at": future_reset,
+                    "stale": False,
+                    "source": "tokscale.usage.cli",
+                },
+                {
+                    "id": "tokscale:claude:extra-usage",
+                    "label": "Claude Extra usage",
+                    "used_ratio": 1.0,
+                    "remaining_ratio": 0.0,
+                    "window_minutes": 10080,
+                    "resets_at": future_reset,
+                    "stale": False,
+                    "source": "tokscale.usage.cli",
+                },
+            ]
+        },
+    )
+    claude_extra_row = board_claude_extra["agents"][0]
+    assert len(claude_extra_row["bars"]) == 2
+    assert claude_extra_row["drain"]["routable"] is True
+    assert claude_extra_row["drain"]["state"] in {"steady", "idle"}
+
+    # Case 4: Server has fresh account-wide Weekly 0%, CLI brings ONLY model-scoped Spark/Opus/Sonnet
+    for agent_id, server_bar, cli_bar in (
+        (
+            "codex",
+            {
+                "id": "codex:7d",
+                "label": "Codex Weekly",
+                "ratio": 1.0,
+                "remaining_ratio": 0.0,
+                "window_minutes": 10080,
+                "resets_at": future_reset,
+                "stale": False,
+                "source": "vc-server",
+            },
+            {
+                "id": "tokscale:codex:spark-weekly",
+                "label": "Spark Weekly",
+                "used_ratio": 0.0,
+                "remaining_ratio": 1.0,
+                "window_minutes": 10080,
+                "resets_at": future_reset,
+                "stale": False,
+                "source": "tokscale.usage.cli",
+            },
+        ),
+        (
+            "claude",
+            {
+                "id": "anthropic:7d",
+                "label": "Claude Weekly",
+                "ratio": 1.0,
+                "remaining_ratio": 0.0,
+                "window_minutes": 10080,
+                "resets_at": future_reset,
+                "stale": False,
+                "source": "vc-server",
+            },
+            {
+                "id": "tokscale:claude:opus",
+                "label": "Claude Opus",
+                "used_ratio": 0.05,
+                "remaining_ratio": 0.95,
+                "window_minutes": 10080,
+                "resets_at": future_reset,
+                "stale": False,
+                "source": "tokscale.usage.cli",
+            },
+        ),
+    ):
+        board_srv = {
+            "schema": "vibecrafted.quota-dashboard.v1",
+            "agents": [
+                {
+                    "id": agent_id,
+                    "agent": agent_id,
+                    "name": agent_id.capitalize(),
+                    "present": True,
+                    "state": "exhausted",
+                    "tokens": 100,
+                    "bars": [server_bar],
+                }
+            ],
+        }
+        routing._overlay_live_cli_windows(board_srv, {agent_id: [cli_bar]})
+        row = board_srv["agents"][0]
+        assert len(row["bars"]) == 2, agent_id
+        assert any(b["source"] == "vc-server" for b in row["bars"]), agent_id
+        assert any(b["source"] == "tokscale.usage.cli" for b in row["bars"]), agent_id
+        assert row["drain"]["state"] == "exhausted", agent_id
+        assert row["drain"]["routable"] is False, agent_id
+
+    # Case 5: Server Anthropic OAuth id "seven_day" still merges cleanly with CLI "Claude Weekly"
+    board_seven_day = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "claude",
+                "agent": "claude",
+                "name": "Claude",
+                "present": True,
+                "state": "ok",
+                "tokens": 100,
+                "bars": [
+                    {
+                        "id": "seven_day",
+                        "label": "7-day",
+                        "ratio": 0.60,
+                        "remaining_ratio": 0.40,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "stale": False,
+                        "source": "vc-server",
+                    }
+                ],
+            }
+        ],
+    }
+    routing._overlay_live_cli_windows(
+        board_seven_day,
+        {
+            "claude": [
+                {
+                    "id": "tokscale:claude:weekly",
+                    "label": "Claude Weekly",
+                    "used_ratio": 0.37,
+                    "remaining_ratio": 0.63,
+                    "window_minutes": 10080,
+                    "resets_at": future_reset,
+                    "stale": False,
+                    "source": "tokscale.usage.cli",
+                }
+            ]
+        },
+    )
+    seven_day_row = board_seven_day["agents"][0]
+    assert len(seven_day_row["bars"]) == 1
+    assert seven_day_row["bars"][0]["remaining_ratio"] == pytest.approx(0.63)
+    assert seven_day_row["bars"][0]["source"] == "tokscale.usage.cli"
