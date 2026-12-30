@@ -477,12 +477,46 @@ def _find_font_file(tokens: Sequence[str], font_dirs: Sequence[Path]) -> Path | 
     return None
 
 
-def _normalize_toml_section(line: str) -> str | None:
-    match = re.match(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$", line)
+_TOML_TABLE_KEY_PART = r'(?:"(?:\\.|[^"\\])*"|\x27[^\x27]*\x27|[A-Za-z0-9_-]+)'
+_TOML_HEADER_RE = re.compile(
+    rf"^\s*(\[\[?)\s*({_TOML_TABLE_KEY_PART}(?:\s*\.\s*{_TOML_TABLE_KEY_PART})*)\s*(\]\]?)\s*(?:#.*)?$"
+)
+
+
+def _split_toml_lines(raw: str) -> list[str]:
+    """Split text strictly on TOML 1.0 newlines (CRLF or LF).
+
+    Avoids ``str.splitlines()``, which also splits on Unicode line separators
+    such as U+2028/U+2029 that TOML 1.0 permits literally inside basic strings.
+    """
+    if not raw:
+        return []
+    lines = re.split(r"\r\n|\n", raw)
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _parse_toml_table_header(line: str) -> tuple[bool, list[str]] | None:
+    """Return ``(is_array, key_parts)`` for a TOML table/array-of-tables header."""
+    match = _TOML_HEADER_RE.match(line)
     if not match:
         return None
-    inner = match.group(1).strip()
-    parts = [p.strip().strip("\"'").strip() for p in re.split(r"\s*\.\s*", inner)]
+    opener, body, closer = match.groups()
+    if len(opener) != len(closer):
+        return None
+    parts = [
+        p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"') else p
+        for p in re.findall(_TOML_TABLE_KEY_PART, body)
+    ]
+    return (opener == "[[", parts)
+
+
+def _normalize_toml_section(line: str) -> str | None:
+    parsed = _parse_toml_table_header(line)
+    if parsed is None or parsed[0]:
+        return None
+    parts = [json.dumps(p) if "." in p else p for p in parsed[1]]
     return f"[{'.'.join(parts)}]"
 
 
@@ -506,9 +540,9 @@ def _extract_family_from_toml_text(raw: str) -> str | None:
     except (tomllib.TOMLDecodeError, ValueError):
         pass
     in_font_section = False
-    for line in raw.splitlines():
-        normalized = _normalize_toml_section(line)
-        if normalized is not None:
+    for line in _split_toml_lines(raw):
+        if _parse_toml_table_header(line) is not None:
+            normalized = _normalize_toml_section(line)
             in_font_section = normalized in _FONT_SECTIONS
             continue
         if in_font_section:
@@ -815,11 +849,21 @@ def proposed_font_family(
     )
 
 
+def _toml_basic_string(value: str) -> str:
+    """Encode ``value`` as a TOML 1.0 basic string.
+
+    Uses ``ensure_ascii=False`` so astral/SMP characters stay valid UTF-8 scalar
+    values instead of JSON UTF-16 surrogate pairs, and escapes DEL (U+007F),
+    which TOML 1.0 forbids unescaped in basic strings.
+    """
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) -> str:
-    lines = raw.splitlines()
+    lines = _split_toml_lines(raw)
     seen_sections: set[str] = set()
     updated_lines: list[str] = []
-    escaped_family = json.dumps(family)
+    escaped_family = _toml_basic_string(family)
     section_styles = dict(zip(_FONT_SECTIONS, styles, strict=True))
     idx = 0
     while idx < len(lines):
@@ -834,10 +878,10 @@ def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) 
             section_body: list[str] = []
             while idx < len(lines):
                 next_line = lines[idx]
-                if re.match(r"^\s*\[[^\]]+\]\s*(?:#.*)?$", next_line):
+                if _parse_toml_table_header(next_line) is not None:
                     break
                 match = re.match(
-                    r'^(\s*)family\s*=\s*(?:"[^"]*"|\x27[^\x27]*\x27|[^#\r\n]*?)(\s*#.*)?$',
+                    r'^(\s*)family\s*=\s*(?:"(?:\\.|[^"\\])*"|\x27[^\x27]*\x27|[^#\r\n]*?)(\s*#.*)?\s*$',
                     next_line,
                 )
                 if not replaced_in_section and match:
@@ -858,7 +902,7 @@ def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) 
                     indent, suffix = style_match.groups()
                     suffix = suffix or ""
                     section_body.append(
-                        f"{indent}style = {json.dumps(section_styles[normalized_section])}{suffix}"
+                        f"{indent}style = {_toml_basic_string(section_styles[normalized_section])}{suffix}"
                     )
                     replaced_style = True
                 else:
@@ -868,7 +912,8 @@ def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) 
                 section_body.insert(0, f"family = {escaped_family}")
             if not replaced_style:
                 section_body.insert(
-                    1, f"style = {json.dumps(section_styles[normalized_section])}"
+                    1,
+                    f"style = {_toml_basic_string(section_styles[normalized_section])}",
                 )
             updated_lines.extend(section_body)
             continue
@@ -881,7 +926,9 @@ def _rewrite_font_sections(raw: str, family: str, styles: tuple[str, str, str]) 
                 updated_lines.append("")
             updated_lines.append(section)
             updated_lines.append(f"family = {escaped_family}")
-            updated_lines.append(f"style = {json.dumps(section_styles[section])}")
+            updated_lines.append(
+                f"style = {_toml_basic_string(section_styles[section])}"
+            )
 
     return "\n".join(updated_lines) + "\n"
 

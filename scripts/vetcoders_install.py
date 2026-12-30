@@ -30033,6 +30033,58 @@ def pack_install_identity(generation: Path) -> tuple[str, str, str]:
     return full[:8], url, _PACK_INSTALL_ORIGIN
 
 
+_RUNTIME_PACK_SEMVER = re.compile(
+    r"^[vV]?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+    re.ASCII,
+)
+
+
+def _parse_runtime_pack_semver(
+    raw: Any,
+) -> (
+    tuple[
+        tuple[int, str],
+        tuple[int, str],
+        tuple[int, str],
+        int,
+        tuple[tuple[int, int, str], ...],
+    ]
+    | None
+):
+    """Parse a Runtime Pack SemVer string into an orderable tuple.
+
+    Accepts optional leading ``v``/``V``, ``major.minor.patch``, optional
+    pre-release identifiers (ordered below final releases per SemVer 2.0.0),
+    and strictly validates optional ``+build`` metadata before ignoring it.
+    Compares canonical decimal integers via ``(len, str)`` so arbitrarily long
+    numeric identifiers never hit Python's integer string conversion limit.
+    """
+    if not isinstance(raw, str):
+        return None
+    match = _RUNTIME_PACK_SEMVER.fullmatch(raw.strip())
+    if match is None:
+        return None
+    major = (len(match.group(1)), match.group(1))
+    minor = (len(match.group(2)), match.group(2))
+    patch = (len(match.group(3)), match.group(3))
+    prerelease_raw = match.group(4)
+    if prerelease_raw is None:
+        return (major, minor, patch, 1, ())
+    identifiers: list[tuple[int, int, str]] = []
+    for ident in prerelease_raw.split("."):
+        if not ident:
+            return None
+        if ident.isascii() and ident.isdigit():
+            if len(ident) > 1 and ident[0] == "0":
+                return None
+            identifiers.append((0, len(ident), ident))
+        else:
+            identifiers.append((1, 0, ident))
+    return (major, minor, patch, 0, tuple(identifiers))
+
+
 def _runtime_pack_build_date(provenance: Mapping[str, Any]) -> str:
     """``YYYYMMDD`` from ``carrier_basename`` (``…_4.3.0-20260827-3bbe57a2-…``)."""
     match = re.search(
@@ -30046,27 +30098,75 @@ def _runtime_pack_downgrade(
 ) -> list[str]:
     """Explain why installing ``candidate`` over ``active`` is a downgrade.
 
-    Empty list = not a downgrade (or not decidable). Build dates are the only
-    orderable evidence a Runtime Pack carries; component revisions are listed so
-    the founder sees *which* tool would go backwards (2026-08-27: a self-install
-    replaced vc-frame f7755692 with 915ca04e and orphaned 12 live sessions).
+    Empty list = not a downgrade (or not decidable). Compares semantic versions
+    first (ignoring ``+build`` metadata; pre-releases sort below final releases)
+    so same-day releases cannot silently downgrade, and falls back to
+    ``carrier_basename`` build dates when versions are equal or unparseable.
+    Component revisions are listed so the operator sees *which* tool would go
+    backwards (2026-08-27: a self-install replaced vc-frame f7755692 with
+    915ca04e and orphaned 12 live sessions).
     """
+    raw_cand_version = candidate.get("version")
+    cand_version = (
+        raw_cand_version.strip()
+        if isinstance(raw_cand_version, str) and raw_cand_version.strip()
+        else "?"
+    )
+    raw_active_version = active.get("version")
+    active_version = (
+        raw_active_version.strip()
+        if isinstance(raw_active_version, str) and raw_active_version.strip()
+        else "?"
+    )
+    cand_ver = _parse_runtime_pack_semver(raw_cand_version)
+    active_ver = _parse_runtime_pack_semver(raw_active_version)
     cand_date = _runtime_pack_build_date(candidate)
     active_date = _runtime_pack_build_date(active)
-    if not cand_date or not active_date or cand_date >= active_date:
+
+    if cand_ver is not None and active_ver is not None:
+        if cand_ver > active_ver:
+            return []
+        is_version_downgrade = cand_ver < active_ver
+    else:
+        is_version_downgrade = False
+
+    if not is_version_downgrade and (
+        not cand_date or not active_date or cand_date >= active_date
+    ):
         return []
-    reasons = [
-        (
-            f"candidate Runtime Pack {candidate.get('version', '?')} was built {cand_date}, "
-            f"active generation {active.get('version', '?')} was built {active_date}"
+
+    if is_version_downgrade:
+        cand_desc = (
+            f"candidate Runtime Pack {cand_version} was built {cand_date}"
+            if cand_date
+            else f"candidate Runtime Pack {cand_version}"
         )
-    ]
+        active_desc = (
+            f"active generation {active_version} was built {active_date}"
+            if active_date
+            else f"active generation {active_version}"
+        )
+        sep = ", older than " if (cand_date or active_date) else " is older than "
+        headline = f"{cand_desc}{sep}{active_desc}"
+    else:
+        headline = (
+            f"candidate Runtime Pack {cand_version} was built {cand_date}, "
+            f"active generation {active_version} was built {active_date}"
+        )
+    reasons = [headline]
     cand_rev = candidate.get("source_revisions") or {}
     active_rev = active.get("source_revisions") or {}
-    for component in sorted(set(cand_rev) | set(active_rev)):
-        before, after = active_rev.get(component), cand_rev.get(component)
-        if before and after and before != after:
-            reasons.append(f"{component}: {before[:8]} -> {after[:8]}")
+    if isinstance(cand_rev, Mapping) and isinstance(active_rev, Mapping):
+        for component in sorted(set(cand_rev) | set(active_rev)):
+            before, after = active_rev.get(component), cand_rev.get(component)
+            if (
+                isinstance(before, str)
+                and isinstance(after, str)
+                and before
+                and after
+                and before != after
+            ):
+                reasons.append(f"{component}: {before[:8]} -> {after[:8]}")
     return reasons
 
 

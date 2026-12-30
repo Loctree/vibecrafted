@@ -987,13 +987,192 @@ if [[ "$operation" == "install" && -n "$resolve_preference" ]]; then
   [[ -n "$preference_path" ]] && arguments+=(--preference-path "$preference_path")
 fi
 
+preflight_refuse_runtime_pack_downgrade() {
+  # Guard against already-released older Runtime Packs whose bundled
+  # vetcoders_install.py predates SemVer downgrade detection. Runs read-only
+  # before executing $installer_entry so old pack code never starts on a
+  # downgrade, while leaving --allow-older-runtime, --rescue, and uninstall
+  # untouched.
+  [[ "$operation" == "install" && "$verify_only" != "1" && "$allow_older_runtime" != "1" && "$rescue" != "1" ]] || return 0
+  export PYTHONPATH="$payload_root/vibecrafted-core"
+  exec "$pack_python" -P -c '
+import json
+import os
+import re
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+
+PROVENANCE_NAME = "runtime-pack-provenance.json"
+SEMVER_RE = re.compile(
+    r"^[vV]?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+    re.ASCII,
+)
+BUILD_DATE_RE = re.compile(r"-(\d{8})-[0-9a-f]{7,40}-")
+
+
+def resolve_runtime_home():
+    for env_name in ("X9RUN_RUNTIME_HOME", "VIBECRAFTED_RUNTIME_HOME"):
+        explicit = os.environ.get(env_name, "").strip()
+        if explicit:
+            return Path(explicit).expanduser()
+    try:
+        from vibecrafted_core.runtime_paths import vibecrafted_runtime_home
+    except Exception:
+        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg_data:
+            return Path(xdg_data).expanduser() / "vibecrafted"
+        return Path.home() / ".local" / "share" / "vibecrafted"
+    return Path(vibecrafted_runtime_home())
+
+
+def load_provenance(root):
+    path = root / PROVENANCE_NAME
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def parse_semver(raw):
+    if not isinstance(raw, str):
+        return None
+    match = SEMVER_RE.fullmatch(raw.strip())
+    if match is None:
+        return None
+    major = (len(match.group(1)), match.group(1))
+    minor = (len(match.group(2)), match.group(2))
+    patch = (len(match.group(3)), match.group(3))
+    prerelease_raw = match.group(4)
+    if prerelease_raw is None:
+        return (major, minor, patch, 1, ())
+    identifiers = []
+    for ident in prerelease_raw.split("."):
+        if not ident:
+            return None
+        if ident.isascii() and ident.isdigit():
+            if len(ident) > 1 and ident[0] == "0":
+                return None
+            identifiers.append((0, len(ident), ident))
+        else:
+            identifiers.append((1, 0, ident))
+    return (major, minor, patch, 0, tuple(identifiers))
+
+
+def build_date(provenance):
+    match = BUILD_DATE_RE.search(str(provenance.get("carrier_basename", "")))
+    return match.group(1) if match else ""
+
+
+def clean_version(raw):
+    return raw.strip() if isinstance(raw, str) and raw.strip() else "?"
+
+
+def downgrade_reasons(candidate, active):
+    raw_cand_version = candidate.get("version")
+    raw_active_version = active.get("version")
+    cand_version = clean_version(raw_cand_version)
+    active_version = clean_version(raw_active_version)
+    cand_ver = parse_semver(raw_cand_version)
+    active_ver = parse_semver(raw_active_version)
+    cand_date = build_date(candidate)
+    active_date = build_date(active)
+
+    if cand_ver is not None and active_ver is not None:
+        if cand_ver > active_ver:
+            return []
+        is_version_downgrade = cand_ver < active_ver
+    else:
+        is_version_downgrade = False
+
+    if not is_version_downgrade and (
+        not cand_date or not active_date or cand_date >= active_date
+    ):
+        return []
+
+    if is_version_downgrade:
+        cand_desc = (
+            f"candidate Runtime Pack {cand_version} was built {cand_date}"
+            if cand_date
+            else f"candidate Runtime Pack {cand_version}"
+        )
+        active_desc = (
+            f"active generation {active_version} was built {active_date}"
+            if active_date
+            else f"active generation {active_version}"
+        )
+        sep = ", older than " if (cand_date or active_date) else " is older than "
+        headline = f"{cand_desc}{sep}{active_desc}"
+    else:
+        headline = (
+            f"candidate Runtime Pack {cand_version} was built {cand_date}, "
+            f"active generation {active_version} was built {active_date}"
+        )
+
+    reasons = [headline]
+    cand_rev = candidate.get("source_revisions") or {}
+    active_rev = active.get("source_revisions") or {}
+    if isinstance(cand_rev, Mapping) and isinstance(active_rev, Mapping):
+        for component in sorted(set(cand_rev) | set(active_rev)):
+            before, after = active_rev.get(component), cand_rev.get(component)
+            if (
+                isinstance(before, str)
+                and isinstance(after, str)
+                and before
+                and after
+                and before != after
+            ):
+                reasons.append(f"{component}: {before[:8]} -> {after[:8]}")
+    return reasons
+
+
+payload_root = Path(sys.argv[1])
+fallback_carrier = sys.argv[2]
+runtime_home = resolve_runtime_home()
+active_path = runtime_home / "active.json"
+if not active_path.is_file():
+    raise SystemExit(0)
+try:
+    active = json.loads(active_path.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    raise SystemExit(0)
+if not isinstance(active, dict):
+    raise SystemExit(0)
+raw_active_root = str(active.get("runtime_root") or "").strip()
+if not raw_active_root:
+    raise SystemExit(0)
+active_root = Path(raw_active_root)
+if not active_root.is_dir():
+    raise SystemExit(0)
+
+candidate_provenance = load_provenance(payload_root)
+if not candidate_provenance.get("carrier_basename") and fallback_carrier:
+    candidate_provenance = dict(candidate_provenance)
+    candidate_provenance["carrier_basename"] = fallback_carrier
+active_provenance = load_provenance(active_root)
+reasons = downgrade_reasons(candidate_provenance, active_provenance)
+if reasons:
+    print(
+        "refusing to replace a newer active runtime with an older Runtime Pack "
+        "(never downgrades installed tools) · " + " · ".join(reasons),
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+' "$payload_root" "${carrier_basename:-$pack_name}"
+}
+
 run_selected_installer() {
   if [[ -z "$bootstrap_installer" ]]; then
     exec "$pack_python" "$installer_entry" "${arguments[@]}"
   fi
   # Read, bind and compile the exact source bytes once. __file__ retains the
   # explicitly selected owner's path for its existing relative dependencies.
-  exec "$pack_python" -c '
+  exec "$pack_python" -P -c '
 import hashlib, os, pathlib, stat, sys
 source, expected, archive = sys.argv[1:4]
 path = pathlib.Path(source)
@@ -1011,7 +1190,7 @@ except (OSError, ValueError) as exc:
     print("Runtime Pack install failed: " + str(exc), file=sys.stderr)
     sys.exit(2)
 sys.argv = [source, *sys.argv[4:]]
-sys.path[0] = str(path.parent)
+sys.path.insert(0, str(path.parent))
 scope = globals()
 scope.update({"__name__": "__main__", "__file__": source,
          "INSTALLER_BOOTSTRAP_PROVENANCE": {"mode": "explicit-bootstrap", "path": source, "sha256": expected,
@@ -1019,6 +1198,15 @@ scope.update({"__name__": "__main__", "__file__": source,
 exec(compile(body, source, "exec"), scope)
 ' "$installer_entry" "$bootstrap_installer_sha256" "$archive_sha256" "${arguments[@]}"
 }
+
+# Tracked like the installer itself: a TERM during the check must settle this
+# child at once instead of waiting for it to finish.
+preflight_refuse_runtime_pack_downgrade &
+installer_child_pid="$!"
+preflight_status=0
+wait "$installer_child_pid" || preflight_status=$?
+installer_child_pid=""
+[[ "$preflight_status" -eq 0 ]] || exit "$preflight_status"
 
 if [[ -n "$temporary" || -n "$rescue_staging" ]]; then
   run_selected_installer &

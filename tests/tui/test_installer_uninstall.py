@@ -3690,6 +3690,257 @@ def test_runtime_install_always_refuses_older_pack(
     installer._refuse_runtime_pack_downgrade(newer, runtime_home)
 
 
+def test_runtime_pack_downgrade_semver_precedence_and_prerelease_ordering(
+    tmp_path: Path,
+) -> None:
+    # Same-day semver downgrade (4.7.0 over 4.7.1, both built 20261229) MUST refuse.
+    same_day_older = _provenance(
+        "4.7.0+g11111111", "20261229", **{"vc-frame": "1" * 40}
+    )
+    same_day_active = _provenance(
+        "4.7.1+g22222222", "20261229", **{"vc-frame": "2" * 40}
+    )
+    reasons = installer._runtime_pack_downgrade(same_day_older, same_day_active)
+    assert reasons, "same-day 4.7.0 over 4.7.1 must be refused as downgrade"
+    assert "4.7.0+g11111111" in reasons[0] and "4.7.1+g22222222" in reasons[0]
+    assert "vc-frame: 22222222 -> 11111111" in reasons
+
+    # Newer build date cannot override lower SemVer (4.7.0 built 20261230 vs 4.7.1 built 20261229).
+    assert installer._runtime_pack_downgrade(
+        _provenance("4.7.0+g33333333", "20261230"),
+        _provenance("4.7.1+g22222222", "20261229"),
+    )
+    # Older build date MUST be allowed when SemVer is strictly higher (4.7.1 built 20261228 over 4.7.0 built 20261229).
+    assert (
+        installer._runtime_pack_downgrade(
+            _provenance("4.7.1+g44444444", "20261228"),
+            _provenance("4.7.0+g11111111", "20261229"),
+        )
+        == []
+    )
+
+    # Leading v/V prefixes compare cleanly.
+    assert installer._runtime_pack_downgrade(
+        _provenance("v4.7.0+g11111111", "20261229"),
+        _provenance("V4.7.1+g22222222", "20261229"),
+    )
+    assert (
+        installer._runtime_pack_downgrade(
+            _provenance("V4.7.1+g22222222", "20261228"),
+            _provenance("v4.7.0+g11111111", "20261229"),
+        )
+        == []
+    )
+
+    # SemVer 2.0.0 prerelease precedence:
+    # - prerelease < final
+    # - numeric prerelease identifiers compare numerically (2 < 10)
+    # - alphanumeric identifiers compare lexicographically (alpha < beta)
+    # - numeric < alphanumeric (1 < alpha)
+    # - fewer fields < more fields (alpha < alpha.1)
+    downgrade_pairs = [
+        ("4.7.1-rc.1", "4.7.1"),
+        ("4.7.1-rc.2", "4.7.1-rc.10"),
+        ("4.7.1-alpha.1", "4.7.1-beta.1"),
+        ("4.7.1-1", "4.7.1-alpha"),
+        ("4.7.1-alpha", "4.7.1-alpha.1"),
+    ]
+    for cand_ver, active_ver in downgrade_pairs:
+        assert installer._runtime_pack_downgrade(
+            _provenance(cand_ver, "20261229"),
+            _provenance(active_ver, "20261229"),
+        ), f"expected {cand_ver} over {active_ver} to be refused"
+        assert (
+            installer._runtime_pack_downgrade(
+                _provenance(active_ver, "20261228"),
+                _provenance(cand_ver, "20261229"),
+            )
+            == []
+        ), f"expected {active_ver} over {cand_ver} to be allowed"
+
+    # Equal SemVer with different +build metadata falls back to build date.
+    assert installer._runtime_pack_downgrade(
+        _provenance("4.7.1+gaaaaaaaa", "20261228"),
+        _provenance("4.7.1+gbbbbbbbb", "20261229"),
+    )
+    assert (
+        installer._runtime_pack_downgrade(
+            _provenance("4.7.1+gaaaaaaaa", "20261229"),
+            _provenance("4.7.1+gbbbbbbbb", "20261229"),
+        )
+        == []
+    )
+
+    # End-to-end _refuse_runtime_pack_downgrade on same-day 4.7.0 over 4.7.1.
+    runtime_home = tmp_path / "runtime"
+    active_root = runtime_home / "releases" / "4.7.1+g22222222"
+    active_root.mkdir(parents=True)
+    (active_root / installer.RUNTIME_PACK_PROVENANCE_NAME).write_text(
+        json.dumps(same_day_active), encoding="utf-8"
+    )
+    (runtime_home / "active.json").write_text(
+        json.dumps({"runtime_root": str(active_root), "version": "4.7.1+g22222222"}),
+        encoding="utf-8",
+    )
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / installer.RUNTIME_PACK_PROVENANCE_NAME).write_text(
+        json.dumps(same_day_older), encoding="utf-8"
+    )
+    with pytest.raises(
+        RuntimeError, match="refusing to replace a newer active runtime"
+    ):
+        installer._refuse_runtime_pack_downgrade(candidate, runtime_home)
+    installer._refuse_runtime_pack_downgrade(candidate, runtime_home, allow_older=True)
+
+
+def test_runtime_pack_downgrade_missing_dates_and_non_dict_source_revisions() -> None:
+    # Lower semver with missing carrier_basename dates refuses cleanly without "was built ".
+    reasons = installer._runtime_pack_downgrade(
+        {"version": "4.7.0"},
+        {"version": "4.7.1"},
+    )
+    assert reasons == [
+        "candidate Runtime Pack 4.7.0 is older than active generation 4.7.1"
+    ]
+    assert "was built " not in reasons[0]
+
+    # Non-dict source_revisions must never crash.
+    for bad_revs in (None, [], "bad", 42):
+        res = installer._runtime_pack_downgrade(
+            {"version": "4.7.0", "source_revisions": bad_revs},
+            {"version": "4.7.1", "source_revisions": bad_revs},
+        )
+        assert res == [
+            "candidate Runtime Pack 4.7.0 is older than active generation 4.7.1"
+        ]
+
+    # Missing/unparseable version ("", "dev", None) with older build date refuses via date fallback.
+    active = _provenance("4.7.1+gbbbbbbbb", "20261229")
+    for unparseable in ("", "dev", None):
+        cand = {
+            "version": unparseable,
+            "carrier_basename": "Vibecrafted_RuntimePack_4.7.0-20261228-aaaaaaaa-darwin-arm64.tar.gz",
+        }
+        res = installer._runtime_pack_downgrade(cand, active)
+        assert res, f"expected date fallback refusal for version={unparseable!r}"
+        assert "was built 20261228" in res[0]
+
+
+@pytest.mark.parametrize("unparseable", ["", None])
+def test_runtime_pack_downgrade_empty_or_none_version_renders_placeholder_not_none_or_blank(
+    unparseable: object,
+) -> None:
+    active = _provenance("4.7.1+gbbbbbbbb", "20261229")
+    cand = {
+        "version": unparseable,
+        "carrier_basename": "Vibecrafted_RuntimePack_4.7.0-20261228-aaaaaaaa-darwin-arm64.tar.gz",
+    }
+    res = installer._runtime_pack_downgrade(cand, active)
+    assert res
+    assert "None" not in res[0], f"malformed None version rendered: {res[0]!r}"
+    assert "Pack  was" not in res[0], f"empty version double space: {res[0]!r}"
+
+
+def test_runtime_pack_downgrade_non_string_source_revision_values_do_not_crash() -> (
+    None
+):
+    res = installer._runtime_pack_downgrade(
+        {"version": "4.7.0", "source_revisions": {"vc-frame": 123456789}},
+        {"version": "4.7.1", "source_revisions": {"vc-frame": 987654321}},
+    )
+    assert res and res[0].startswith("candidate Runtime Pack 4.7.0")
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "",
+        "dev",
+        None,
+        471,
+        "4.7.1-",
+        "4.7.1-rc..1",
+        "4.7.1-.rc",
+        "4.7.1-rc.",
+        "4.7.1+",
+        "4.7.2+",
+        "4.7.2+..",
+        "4.7.2+a.",
+        "4.7.2+.a",
+        "4.7.2+a..b",
+        "4.7.01",
+        "04.7.1",
+        "4.7.1-01",
+        "4.7.1-rc.01",
+        "４.７.１",
+    ],
+)
+def test_parse_runtime_pack_semver_rejects_malformed_and_non_semver(
+    malformed: object,
+) -> None:
+    assert installer._parse_runtime_pack_semver(malformed) is None
+
+
+def test_parse_runtime_pack_semver_valid_build_metadata_fallback_and_huge_numeric_ids() -> (
+    None
+):
+    # Valid build metadata parses and is ignored in precedence.
+    valid_build = installer._parse_runtime_pack_semver("4.7.2+valid.1-a")
+    plain = installer._parse_runtime_pack_semver("4.7.2")
+    assert valid_build is not None and valid_build == plain
+
+    # Malformed build metadata ("4.7.2+..") returns None and falls back to build-date check.
+    older_bad_meta = {
+        "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
+        "version": "4.7.2+..",
+        "carrier_basename": "Vibecrafted_RuntimePack_4.7.2-20261228-aaaaaaaa-darwin-arm64.tar.gz",
+        "source_revisions": {},
+    }
+    newer_active = {
+        "schema": "io.vetcoders.vibecrafted.runtime-pack-provenance.v1",
+        "version": "4.7.1+valid.1-a",
+        "carrier_basename": "Vibecrafted_RuntimePack_4.7.1-20261229-bbbbbbbb-darwin-arm64.tar.gz",
+        "source_revisions": {},
+    }
+    reasons = installer._runtime_pack_downgrade(older_bad_meta, newer_active)
+    assert reasons and "was built 20261228" in reasons[0]
+
+    # Arbitrary-length (5000-digit) numeric identifiers must not raise ValueError
+    # (Python's 4300-digit int() string conversion limit) and must order numerically.
+    v_small = installer._parse_runtime_pack_semver("4.7.2-2")
+    v_ten = installer._parse_runtime_pack_semver("4.7.2-10")
+    assert v_small is not None and v_ten is not None and v_small < v_ten
+
+    pre_4999 = "4.7.2-" + ("9" * 4999)
+    pre_5000 = "4.7.2-" + ("9" * 5000)
+    parsed_4999 = installer._parse_runtime_pack_semver(pre_4999)
+    parsed_5000 = installer._parse_runtime_pack_semver(pre_5000)
+    assert parsed_4999 is not None and parsed_5000 is not None
+    assert parsed_4999 < parsed_5000
+    assert installer._runtime_pack_downgrade(
+        _provenance(pre_4999, "20261229"),
+        _provenance(pre_5000, "20261229"),
+    )
+    assert (
+        installer._runtime_pack_downgrade(
+            _provenance(pre_5000, "20261228"),
+            _provenance(pre_4999, "20261229"),
+        )
+        == []
+    )
+
+    # 5000-digit major, minor, and patch identifiers also order cleanly without int().
+    for lower, higher in (
+        ("9" * 4999 + ".0.0", "9" * 5000 + ".0.0"),
+        ("1." + "9" * 4999 + ".0", "1." + "9" * 5000 + ".0"),
+        ("1.0." + "9" * 4999, "1.0." + "9" * 5000),
+    ):
+        lo_parsed = installer._parse_runtime_pack_semver(lower)
+        hi_parsed = installer._parse_runtime_pack_semver(higher)
+        assert lo_parsed is not None and hi_parsed is not None and lo_parsed < hi_parsed
+
+
 def _write_run_meta(shared_home: Path, run_id: str, **meta) -> None:
     run_dir = shared_home / "control_plane" / "runtime_runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
