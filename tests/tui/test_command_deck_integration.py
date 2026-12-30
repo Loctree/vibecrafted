@@ -192,6 +192,8 @@ def test_single_native_host_source_contract() -> None:
     assert "CommandDeckSidebar" not in shell
     assert ".inspector(" not in shell
     assert "CommandDeckSidebar" in admin_settings
+    assert "WebConsoleSession(role: .console" in admin_settings
+    assert "WebConsoleSession(role: .tool" not in admin_settings
     assert "AdminSettingsWindowController" in delegate
     assert 'keyEquivalent: ","' in delegate
     assert "adminSettingsWindow?.apply(endpoint: endpoint)" in delegate
@@ -500,6 +502,13 @@ def test_native_session_state_routes_and_reopen(tmp_path: Path) -> None:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if self.path.startswith("/diagnostics"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"""<!doctype html><title>Diagnostics fixture</title>
+<main><a id="health-json" href="/api/scaffold/artifacts?org=o&repo=r&day=d&plan_id=p">Open server health</a></main>""")
                 return
             if self.path.startswith("/scaffold"):
                 self.send_response(200)

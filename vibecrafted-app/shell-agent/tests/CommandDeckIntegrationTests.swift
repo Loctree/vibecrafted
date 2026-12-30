@@ -206,6 +206,11 @@ struct CommandDeckIntegrationTests {
       downloadFailed: { adminDownloadFailures.append($0) }
     )
     defer { admin.close() }
+    // Opening ⌘, before the runtime ever connects stays in `.connecting`
+    // rather than claiming the endpoint is "no longer available".
+    admin.apply(endpoint: nil)
+    try require(admin.model.presentation.phase == .connecting && admin.model.unavailableReason == nil,
+      "Admin settings reported endpoint loss before any server connected: \(admin.model.unavailableReason ?? "nil")")
     admin.apply(endpoint: endpoint)
     admin.present(destination: .settings)
     guard let adminWindow = admin.window else { throw Failure(message: "Admin settings window missing") }
@@ -232,10 +237,24 @@ struct CommandDeckIntegrationTests {
       try require(admin.model.selectedDestination == destination,
         "Admin settings selection drifted for \(destination.path)")
     }
+    // Clicking a regular JSON link (no target=_blank) in Diagnostics must divert
+    // to a .reference tab and leave /diagnostics mounted in the Admin window.
+    admin.present(destination: .diagnostics)
+    try await waitFor { admin.session.navigation.currentURL?.path == "/diagnostics" }
+    adminTabs.removeAll()
+    try await evaluate("document.getElementById('health-json').click()", in: admin.session.webView)
+    try await waitFor {
+      adminTabs.contains { $0.0.path == "/api/scaffold/artifacts" && $0.1 == .reference }
+    }
+    try await Task.sleep(for: .milliseconds(150))
+    try require(admin.session.webView.url?.path == "/diagnostics",
+      "JSON link replaced /diagnostics inside Admin Settings instead of opening a .reference tab")
+
     // Opening a target=_blank / artifact link or download from Admin must route
     // through wired WebConsoleSession callbacks instead of hitting empty no-ops.
     admin.openAdminPath("/scaffold")
     try await waitFor { admin.session.navigation.currentURL?.path == "/scaffold" }
+    adminTabs.removeAll()
     try await evaluate("document.getElementById('api-blank').click()", in: admin.session.webView)
     try await waitFor { adminTabs.contains { $0.0.path == "/api/scaffold/artifacts" } }
     admin.session.events.navigationBlocked(nil, "blocked-by-policy")
@@ -253,7 +272,8 @@ struct CommandDeckIntegrationTests {
       "Navigating ⌘, Admin Settings lost main cockpit DOM state")
 
     // Close and reopen ⌘, without an explicit destination preserves the current route,
-    // retains its session, and follows runtime loss/reconnect.
+    // retains its session, and preserves sub-routes (/run/<id>) & query filters (/usage?...)
+    // across runtime endpoint loss and reconnect.
     let retainedAdminWebView = admin.session.webView
     admin.present(destination: .diagnostics)
     try await waitFor { admin.session.navigation.currentURL?.path == "/diagnostics" }
@@ -265,13 +285,30 @@ struct CommandDeckIntegrationTests {
       "Reopening ⌘, Admin Settings reset the active destination instead of preserving /diagnostics")
     try require(admin.session.webView === retainedAdminWebView && admin.window === adminWindow,
       "Reopening ⌘, Admin Settings recreated its session")
+
+    admin.present(destination: .runs)
+    try await waitFor { admin.session.navigation.currentURL?.path == "/runs" }
+    admin.openAdminPath("/run/42")
+    try await waitFor { admin.session.webView.url?.path == "/run/42" }
     admin.apply(endpoint: nil)
-    try require(admin.model.presentation.phase == .recovering && !admin.model.presentation.exposesCanvas,
+    try require(admin.model.presentation.phase == .recovering
+      && !admin.model.presentation.exposesCanvas
+      && admin.model.unavailableReason != nil,
       "Admin settings kept a stale page after runtime endpoint loss")
     admin.apply(endpoint: endpoint)
     try await waitFor { admin.model.presentation.exposesCanvas }
-    try require(admin.session.webView.url?.path == "/diagnostics",
-      "Admin settings lost its route on runtime reconnect")
+    try require(admin.session.webView.url?.path == "/run/42",
+      "Admin settings lost sub-route /run/42 on runtime reconnect (got \(admin.session.webView.url?.path ?? "nil"))")
+
+    admin.openAdminPath("/usage?days=7")
+    try await waitFor {
+      admin.session.webView.url?.path == "/usage" && admin.session.webView.url?.query == "days=7"
+    }
+    admin.apply(endpoint: nil)
+    admin.apply(endpoint: endpoint)
+    try await waitFor { admin.model.presentation.exposesCanvas }
+    try require(admin.session.webView.url?.path == "/usage" && admin.session.webView.url?.query == "days=7",
+      "Admin settings lost query filter /usage?days=7 on runtime reconnect (got \(admin.session.webView.url?.absoluteString ?? "nil"))")
     print("Witness: ⌘, Admin Settings hosts all 10 admin views independently without disturbing the main cockpit")
   }
 

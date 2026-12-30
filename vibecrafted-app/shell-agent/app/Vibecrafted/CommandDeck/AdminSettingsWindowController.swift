@@ -57,6 +57,7 @@ final class AdminSettingsWindowController: NSWindowController, NSWindowDelegate,
   let session: WebConsoleSession
   let model = AdminSettingsModel()
   private let openExternally: @MainActor (URL) -> Void
+  private var hasAppliedEndpoint = false
 
   init(
     frameAutosaveName: String? = "VibecraftedAdminSettings",
@@ -67,7 +68,7 @@ final class AdminSettingsWindowController: NSWindowController, NSWindowDelegate,
     downloadFinished: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) },
     downloadFailed: @escaping @MainActor (String) -> Void = { _ in }
   ) {
-    session = WebConsoleSession(role: .tool, websiteDataStore: websiteDataStore)
+    session = WebConsoleSession(role: .console, websiteDataStore: websiteDataStore)
     self.openExternally = openExternally
     let window = CommandDeckWindowFactory.makeWindow(
       title: "Settings & Admin", frameAutosaveName: frameAutosaveName, tabbingMode: .disallowed)
@@ -93,12 +94,17 @@ final class AdminSettingsWindowController: NSWindowController, NSWindowDelegate,
   func apply(endpoint: URL?) {
     guard let endpoint else {
       session.apply(endpoint: nil)
-      model.unavailableReason = "The runtime endpoint is no longer available."
+      model.unavailableReason = hasAppliedEndpoint ? "The runtime endpoint is no longer available." : nil
       return
     }
     model.unavailableReason = nil
-    session.apply(endpoint: endpoint, route: model.selectedDestination.path,
-      home: .route(CommandDeckDestination.settings.path))
+    if !hasAppliedEndpoint {
+      hasAppliedEndpoint = true
+      session.apply(endpoint: endpoint, route: model.selectedDestination.path,
+        home: .route(CommandDeckDestination.settings.path))
+    } else {
+      session.apply(endpoint: endpoint)
+    }
   }
 
   func present(destination: CommandDeckDestination? = nil) {
