@@ -16,8 +16,12 @@ final class FrameWebSurfaceController: TerminalSurface {
   @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
   @ObservationIgnored private var generation: UInt64 = 0
   @ObservationIgnored private var navigationGeneration: UInt64?
+  @ObservationIgnored private var pendingFocusReturn = false
 
-  init(websiteDataStore: WKWebsiteDataStore = .default(), bootstrapper: FrameWebAuthBootstrapper) {
+  init(
+    websiteDataStore: WKWebsiteDataStore = FrameWebAuthBootstrapper.persistentWebsiteDataStore(),
+    bootstrapper: FrameWebAuthBootstrapper
+  ) {
     self.bootstrapper = bootstrapper
     self.session = WebConsoleSession(role: .tool, websiteDataStore: websiteDataStore)
     session.events.stateDidChange = { [weak self] state in
@@ -26,7 +30,12 @@ final class FrameWebSurfaceController: TerminalSurface {
       switch state {
       case .idle: self.phase = .idle
       case .loading(let url): self.phase = .loading(url)
-      case .loaded(let url): self.phase = .ready(url)
+      case .loaded(let url):
+        self.phase = .ready(url)
+        if self.pendingFocusReturn {
+          self.pendingFocusReturn = false
+          self.session.webView.window?.makeFirstResponder(self.session.webView)
+        }
       case .failed(_, let reason), .interrupted(let reason): self.phase = .failed(reason: reason)
       }
     }
@@ -35,13 +44,19 @@ final class FrameWebSurfaceController: TerminalSurface {
   deinit { bootstrapTask?.cancel() }
 
   func connect(origin: URL, sessionName: String?) {
+    beginConnection(origin: origin, sessionName: sessionName, returnFocus: false)
+  }
+
+  private func beginConnection(origin: URL, sessionName: String?, returnFocus: Bool) {
     cancelBootstrap()
+    pendingFocusReturn = returnFocus
+    if WebRuntimeOrigin(url: origin) != nil { currentOrigin = origin }
     guard let target = FrameWebLaunch.sessionURL(origin: origin, sessionName: sessionName) else {
+      activeSessionName = nil
       phase = .failed(reason: "Invalid vc-frame session target.")
       return
     }
     let gen = generation
-    currentOrigin = origin
     activeSessionName = sessionName
     phase = .authenticating
     bootstrapTask = Task { @MainActor [weak self, bootstrapper] in
@@ -75,10 +90,11 @@ final class FrameWebSurfaceController: TerminalSurface {
 
   func reconnect() {
     guard let origin = currentOrigin else { return }
-    connect(origin: origin, sessionName: activeSessionName)
+    beginConnection(origin: origin, sessionName: activeSessionName, returnFocus: true)
   }
 
   private func cancelBootstrap() {
+    pendingFocusReturn = false
     bootstrapTask?.cancel()
     bootstrapTask = nil
     generation &+= 1

@@ -59,10 +59,17 @@ def test_terminal_surface_source_security_and_architecture_invariants() -> None:
     assert "/api/fleet/status" in bootstrap
     assert "/info/version" in bootstrap
     assert "FrameWebLaunch.isLoopback(" in bootstrap
+    assert "WKWebsiteDataStore(forIdentifier:" in bootstrap
+    assert "WKWebsiteDataStore = .default()" not in bootstrap
+    assert "WKWebsiteDataStore.default()" not in bootstrap
+    assert "if !Task.isCancelled" in bootstrap
 
     deck = (COMMAND_DECK / "FrameWebDeckView.swift").read_text(encoding="utf-8")
     assert "let onShellShortcut: (AppShellShortcut) -> Void" in deck
     assert "onShellShortcut: (AppShellShortcut) -> Void = { _ in }" not in deck
+    assert "WKWebsiteDataStore = .default()" not in deck
+    assert "WKWebsiteDataStore.default()" not in deck
+    assert "makeFirstResponder(" in deck
 
 
 def _compile_terminal_surface_harness(tmp_path: Path) -> Path:
@@ -209,7 +216,10 @@ def test_terminal_surface_live_cookie_bootstrap_and_session_persistence(
     # Stateful mock vc-frame enforcing UNIQUE token names (matching real tokens.db)
     # and supporting --create-token, --list-tokens, and --revoke-token.
     token_db = tmp_path / "tokens.txt"
-    token_db.write_text("private-browser\nvibecrafted-app\n", encoding="utf-8")
+    token_db.write_text(
+        "private-browser\nvibecrafted-app\nvibecrafted-app-dev-deadbeef0001\n",
+        encoding="utf-8",
+    )
 
     mock_binary = tmp_path / "mock-vc-frame"
     mock_binary.write_text(
@@ -266,8 +276,9 @@ def test_terminal_surface_live_cookie_bootstrap_and_session_persistence(
             f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
         )
         assert "TerminalSurfaceTests passed" in result.stdout
-        # 2 real-CLI lifecycle logins + 1 controller cold login + 1 invalid token test
-        assert FrameWebFixture.login_calls == 4
+        # 2 stable CLI logins + 1 dev CLI login + 1 controller cold login
+        # + 1 invalid token + 2 retry logins (fail+pass) + 1 invalid-first recovery login
+        assert FrameWebFixture.login_calls == 8
         assert FrameWebFixture.version_calls >= 2
         remaining_tokens = [
             line.strip()
@@ -276,11 +287,21 @@ def test_terminal_surface_live_cookie_bootstrap_and_session_persistence(
         ]
         assert "private-browser" in remaining_tokens
         assert "vibecrafted-app" not in remaining_tokens
-        managed_remaining = [
-            name for name in remaining_tokens if name.startswith("vibecrafted-app-")
+        assert "vibecrafted-app-dev-deadbeef0001" not in remaining_tokens
+        stable_remaining = [
+            name
+            for name in remaining_tokens
+            if name.startswith("vibecrafted-app-")
+            and not name.startswith("vibecrafted-app-dev-")
         ]
-        assert len(managed_remaining) == 1, (
-            f"Expected exactly 1 active managed token after 2 logins, got {remaining_tokens}"
+        dev_remaining = [
+            name for name in remaining_tokens if name.startswith("vibecrafted-app-dev-")
+        ]
+        assert len(stable_remaining) == 1, (
+            f"Expected exactly 1 active Stable managed token preserved across Dev login, got {remaining_tokens}"
+        )
+        assert len(dev_remaining) == 1, (
+            f"Expected exactly 1 active Dev managed token after Dev login, got {remaining_tokens}"
         )
     finally:
         server.shutdown()
