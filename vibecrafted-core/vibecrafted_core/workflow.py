@@ -2270,6 +2270,7 @@ def build_launch_command(
     _source_dir: str | Path,
     *,
     prompt_file: str | Path | None = None,
+    report_file: str | Path | None = None,
 ) -> list[str]:
     """Build the worker argv for a launch spec, branching on the workflow's runtime kind."""
     prompt_path = str(prompt_file or spec.file or "")
@@ -2348,7 +2349,14 @@ def build_launch_command(
     # The admission-resolved (and admission-frozen) controls always apply —
     # the resolver owns the default policy now; there is no separate
     # "historical default" lane to preserve (Founder 13716da4a2b8af7049ea1565).
-    worker_command = _stdin_command(worker_agent, controls=controls)
+    add_dirs: tuple[str, ...] = ()
+    if (
+        worker_agent == "grok"
+        and report_file
+        and (controls is None or controls.sandbox_effective != "disabled")
+    ):
+        add_dirs = (str(Path(report_file).expanduser().parent),)
+    worker_command = _stdin_command(worker_agent, controls=controls, add_dirs=add_dirs)
     return _with_effort_override(
         worker_agent,
         _with_model_override(worker_agent, worker_command, spec.model),
@@ -3618,7 +3626,12 @@ def launch_workflow(
     worker_command = (
         list(worker_command_override)
         if worker_command_override is not None
-        else build_launch_command(spec, source_dir, prompt_file=prompt_path)
+        else build_launch_command(
+            spec,
+            source_dir,
+            prompt_file=prompt_path,
+            report_file=report_path,
+        )
     )
     mcp_receipt: dict[str, Any] = {}
     provider_environment: dict[str, str] = {}

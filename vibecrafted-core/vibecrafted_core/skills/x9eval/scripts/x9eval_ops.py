@@ -2034,6 +2034,17 @@ def evaluate_model_routing(
                 continue
             aid = str(row.get("id") or row.get("agent") or "").strip().lower()
             bars = row.get("bars") if isinstance(row.get("bars"), list) else []
+            fable = _summarize_windows(
+                [
+                    b
+                    for b in bars
+                    if isinstance(b, dict)
+                    and b.get("remaining_ratio") is not None
+                    and "fable" in f"{b.get('id') or ''} {b.get('label') or ''}".lower()
+                ]
+            )
+            if fable and ("claude:fable" not in model_quota or not fable["stale"]):
+                model_quota["claude:fable"] = fable
             windows = [
                 {
                     "id": b.get("id"),
@@ -2092,6 +2103,9 @@ def evaluate_model_routing(
                     continue
                 wid = f"{w.get('id') or ''} {w.get('label') or ''}".lower()
                 if "fable" in wid and w.get("remaining_ratio") is not None:
+                    current = model_quota.get("claude:fable")
+                    if current and not current["stale"]:
+                        continue
                     model_quota["claude:fable"] = {
                         "remaining_ratio": float(w["remaining_ratio"]),
                         "stale": bool(w.get("stale", False)),

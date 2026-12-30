@@ -235,10 +235,10 @@ def _render_core_surface_help(topic: str) -> int:
         from .pr_closure import main as pr_closure_main
 
         return _invoke_owned_main(pr_closure_main, ["--help"])
-    if topic == "settlements":
+    if topic in {"settlements", "route", "drain"}:
         parser = _build_parser()
         return _invoke_owned_main(
-            lambda argv: parser.parse_args(argv) or 0, ["settlements", "--help"]
+            lambda argv: parser.parse_args(argv) or 0, [topic, "--help"]
         )
     raise ValueError(f"unsupported core surface help topic: {topic}")
 

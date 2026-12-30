@@ -11,9 +11,12 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
+import shutil
+import subprocess
 import urllib.parse
-from collections.abc import Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -80,14 +83,80 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _server_base_url(base_url: str | None = None) -> str:
+_TOKSCALE_AGENT_IDS = {
+    "claude": "claude",
+    "codex": "codex",
+    "openai": "codex",
+    "chatgpt": "codex",
+    "grok": "grok",
+    "xai": "grok",
+    "copilot": "copilot",
+    "github-copilot": "copilot",
+    "cursor": "cursor",
+    "antigravity": "agy",
+    "gemini": "agy",
+    "agy": "agy",
+    "google": "agy",
+    "kimi": "kimi",
+    "junie": "junie",
+}
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_AGY_LIMIT_RE = re.compile(
+    r"^(?P<head>.+?)\s+Limit Remaining\s+(?P<pct>\d+(?:\.\d+)?)%\s*(?P<when>.*)$"
+)
+_AGY_WHEN_RE = re.compile(
+    r"(?P<date>\d{4}-\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2})(?:\s+(?P<tz>[A-Za-z]{2,5}))?"
+)
+_AGY_TZ_HOURS = {
+    "UTC": 0,
+    "GMT": 0,
+    "CET": 1,
+    "CEST": 2,
+    "EST": -5,
+    "EDT": -4,
+    "PST": -8,
+    "PDT": -7,
+}
+
+
+def _vc_home(home: Path | None) -> Path:
+    if home is not None:
+        return home
+    return Path(os.environ.get("VIBECRAFTED_HOME", "~/.vibecrafted")).expanduser()
+
+
+def _guardian_server_url(home: Path | None = None) -> str | None:
+    """Return a ready http(s) guardian URL, or None when the file is unusable."""
+    path = _vc_home(home) / "server" / "guardian.execution.json"
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict) or loaded.get("ready") is not True:
+        return None
+    url = loaded.get("server_url")
+    if not isinstance(url, str) or not url.strip():
+        return None
+    cleaned = url.strip()
+    parts = urllib.parse.urlsplit(cleaned)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    return cleaned.rstrip("/")
+
+
+def _server_base_url(base_url: str | None = None, *, home: Path | None = None) -> str:
     if base_url:
         return base_url.rstrip("/")
     env_url = os.environ.get("VIBECRAFTED_SERVER_URL", "").strip()
     if env_url:
         return env_url.rstrip("/")
-    port = os.environ.get("VIBECRAFTED_SERVER_PORT", "19432").strip() or "19432"
-    return f"http://127.0.0.1:{port}"
+    port = os.environ.get("VIBECRAFTED_SERVER_PORT", "").strip()
+    if port:
+        return f"http://127.0.0.1:{port}"
+    guardian = _guardian_server_url(home=home)
+    if guardian:
+        return guardian
+    return "http://127.0.0.1:19432"
 
 
 def _local_board(
@@ -210,6 +279,363 @@ def _local_board(
     return board
 
 
+def _clock_s(now: float | None) -> float:
+    return datetime.now(UTC).timestamp() if now is None else float(now)
+
+
+def _clamp_ratio(value: float) -> float:
+    return round(max(0.0, min(1.0, value)), 4)
+
+
+def _optional_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip().rstrip("%")
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _ratio_pair(
+    raw: dict[str, Any], *, used_key: str, remaining_key: str, percent: bool
+) -> tuple[float, float] | None:
+    used = _optional_float(raw.get(used_key))
+    remaining = _optional_float(raw.get(remaining_key))
+    if used is None and remaining is None:
+        return None
+    scale = 100.0 if percent else 1.0
+    if used is not None:
+        used = used / scale
+    if remaining is not None:
+        remaining = remaining / scale
+    if used is None and remaining is not None:
+        used = 1.0 - remaining
+    if remaining is None and used is not None:
+        remaining = 1.0 - used
+    if used is None or remaining is None:
+        return None
+    return _clamp_ratio(used), _clamp_ratio(remaining)
+
+
+def _window_minutes_for_label(label: str) -> int:
+    text = label.lower()
+    if any(token in text for token in ("5h", "five hour", "five-hour")):
+        return 300
+    if any(token in text for token in ("daily", "24h")):
+        return 1440
+    if any(token in text for token in ("monthly", "chat", "completions", "premium")):
+        return 43200
+    if any(token in text for token in ("weekly", "7d")):
+        return 10080
+    return 10080
+
+
+def _slug(label: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+    return slug or "quota"
+
+
+def _parse_reset_epoch(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        parsed = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
+        return int(parsed.timestamp())
+    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return int(parsed.timestamp())
+
+
+def _tokscale_provider_rows(payload: Any) -> list[Any]:
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    for key in ("providers", "usage", "entries"):
+        block = payload.get(key)
+        if isinstance(block, list):
+            return block
+        if isinstance(block, dict):
+            rows: list[Any] = []
+            for name, item in block.items():
+                if isinstance(item, dict) and "provider" not in item:
+                    rows.append({**item, "provider": name})
+                else:
+                    rows.append(item)
+            return rows
+    return []
+
+
+def parse_tokscale_usage_json(
+    payload: Any, *, now: float | None = None
+) -> dict[str, list[dict[str, Any]]]:
+    """Map a `tokscale usage --json` payload onto canonical quota windows."""
+    now_s = _clock_s(now)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for entry in _tokscale_provider_rows(payload):
+        if not isinstance(entry, dict):
+            continue
+        provider = str(entry.get("provider") or "").strip()
+        agent_id = _TOKSCALE_AGENT_IDS.get(provider.lower())
+        if agent_id is None:
+            continue
+        metrics = entry.get("metrics")
+        if not isinstance(metrics, list):
+            continue
+        freshness = (
+            entry.get("freshness") if isinstance(entry.get("freshness"), dict) else {}
+        )
+        fresh_stale = bool(freshness.get("stale", False))
+        for metric in metrics:
+            if not isinstance(metric, dict):
+                continue
+            ratios = _ratio_pair(
+                metric,
+                used_key="used_percent",
+                remaining_key="remaining_percent",
+                percent=True,
+            )
+            if ratios is None:
+                ratios = _ratio_pair(
+                    metric,
+                    used_key="used_ratio",
+                    remaining_key="remaining_ratio",
+                    percent=False,
+                )
+            if ratios is None:
+                continue
+            used_ratio, remaining_ratio = ratios
+            metric_label = str(metric.get("label") or "quota").strip() or "quota"
+            resets_at = _parse_reset_epoch(metric.get("resets_at"))
+            window = {
+                "id": f"tokscale:{agent_id}:{_slug(metric_label)}",
+                "label": f"{provider or agent_id} {metric_label}",
+                "used_ratio": used_ratio,
+                "remaining_ratio": remaining_ratio,
+                "window_minutes": _window_minutes_for_label(metric_label),
+                "resets_at": resets_at,
+                "stale": fresh_stale or (resets_at is not None and resets_at <= now_s),
+                "source": "tokscale.usage.cli",
+            }
+            grouped.setdefault(agent_id, []).append(window)
+    return grouped
+
+
+def _agy_reset_epoch(when: str) -> int | None:
+    text = when.strip()
+    if not text:
+        return None
+    iso_epoch = _parse_reset_epoch(text)
+    if iso_epoch is not None:
+        return iso_epoch
+    match = _AGY_WHEN_RE.search(text)
+    if match is None:
+        return None
+    parsed = datetime.strptime(
+        f"{match.group('date')} {match.group('time')}", "%Y-%m-%d %H:%M"
+    )
+    tz_name = (match.group("tz") or "").upper()
+    offset_hours = _AGY_TZ_HOURS.get(tz_name, 0)
+    parsed = parsed.replace(tzinfo=timezone(timedelta(hours=offset_hours)))
+    return int(parsed.timestamp())
+
+
+def _agy_pool_and_window(head: str) -> tuple[str, str]:
+    tokens = head.split()
+    if len(tokens) >= 2 and f"{tokens[-2]} {tokens[-1]}".lower() == "five hour":
+        return " ".join(tokens[:-2]), f"{tokens[-2]} {tokens[-1]}"
+    if not tokens:
+        return head.strip(), "quota"
+    return " ".join(tokens[:-1]), tokens[-1]
+
+
+def parse_agy_usage_text(
+    raw_text: str, *, now: float | None = None
+) -> list[dict[str, Any]]:
+    """Parse `agy usage` text, including spinner frames and ANSI color."""
+    now_s = _clock_s(now)
+    cleaned = _ANSI_RE.sub("", raw_text or "")
+    windows: list[dict[str, Any]] = []
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.split("\r")[-1].strip()
+        match = _AGY_LIMIT_RE.match(line)
+        if match is None:
+            continue
+        pool, window_name = _agy_pool_and_window(match.group("head"))
+        remaining_ratio = _clamp_ratio(float(match.group("pct")) / 100.0)
+        used_ratio = _clamp_ratio(1.0 - remaining_ratio)
+        label = f"{pool} {window_name}".strip()
+        resets_at = _agy_reset_epoch(match.group("when") or "")
+        windows.append(
+            {
+                "id": f"agy:{_slug(pool)}:{_slug(window_name)}",
+                "label": label,
+                "used_ratio": used_ratio,
+                "remaining_ratio": remaining_ratio,
+                "window_minutes": _window_minutes_for_label(f"{window_name} {label}"),
+                "resets_at": resets_at,
+                "stale": resets_at is not None and resets_at <= now_s,
+                "source": "agy.usage.cli",
+            }
+        )
+    return windows
+
+
+def _default_cli_runner(cmd: list[str], *, timeout: float) -> tuple[int, str, str]:
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, "", ""
+    return completed.returncode, completed.stdout or "", completed.stderr or ""
+
+
+def collect_live_cli_quota_windows(
+    *,
+    agents: Sequence[str] | None = None,
+    timeout_s: float = 8.0,
+    now: float | None = None,
+    cli_runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Read live tokscale and agy quota CLIs into canonical windows.
+
+    A caller-supplied ``cli_runner`` is invoked even when the binaries are
+    absent from PATH. The default runner skips a missing binary silently.
+    """
+    wanted = (
+        None
+        if agents is None
+        else {str(agent).strip().lower() for agent in agents if str(agent).strip()}
+    )
+    run_agy = wanted is None or "agy" in wanted
+    run_tokscale = wanted is None or any(agent != "agy" for agent in wanted)
+
+    def _invoke(cmd: list[str]) -> tuple[int, str, str] | None:
+        if cli_runner is not None:
+            return cli_runner(cmd, timeout=timeout_s)
+        if shutil.which(cmd[0]) is None:
+            return None
+        return _default_cli_runner(cmd, timeout=timeout_s)
+
+    collected: dict[str, list[dict[str, Any]]] = {}
+    if run_tokscale:
+        invoked = _invoke(["tokscale", "--no-spinner", "usage", "--json"])
+        if invoked is not None and invoked[0] == 0 and invoked[1].strip():
+            try:
+                payload = json.loads(invoked[1])
+            except ValueError:
+                payload = None
+            if payload is not None:
+                for agent_id, windows in parse_tokscale_usage_json(
+                    payload, now=now
+                ).items():
+                    if windows and (wanted is None or agent_id in wanted):
+                        collected[agent_id] = windows
+    if run_agy:
+        invoked = _invoke(["agy", "usage"])
+        if invoked is not None and invoked[0] == 0 and invoked[1].strip():
+            windows = parse_agy_usage_text(invoked[1], now=now)
+            if windows and (wanted is None or "agy" in wanted):
+                collected["agy"] = windows
+    return collected
+
+
+def _bars_from_windows(windows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    bars: list[dict[str, Any]] = []
+    for window in windows:
+        if not isinstance(window, dict):
+            continue
+        bars.append(
+            {
+                "id": window.get("id") or window.get("label") or "quota",
+                "label": window.get("label") or window.get("id") or "quota",
+                "ratio": window.get("used_ratio"),
+                "remaining_ratio": window.get("remaining_ratio"),
+                "window_minutes": window.get("window_minutes"),
+                "resets_at": window.get("resets_at"),
+                "stale": bool(window.get("stale")),
+            }
+        )
+    return bars
+
+
+def _state_for_drain(drain: dict[str, Any], bars: Sequence[dict[str, Any]]) -> str:
+    if drain.get("state") == "exhausted":
+        return "exhausted"
+    if drain.get("state") in {"critical", "draining"}:
+        return "low"
+    if drain.get("state") == "stale":
+        return "stale"
+    if bars:
+        return "stale" if all(bar.get("stale") for bar in bars) else "ok"
+    return "unknown"
+
+
+def _overlay_live_cli_windows(
+    board: dict[str, Any], live: dict[str, list[dict[str, Any]]]
+) -> None:
+    if not live:
+        board["draining_alerts"] = _alerts_from_agents(
+            board.get("agents") if isinstance(board.get("agents"), list) else []
+        )
+        return
+    agents = board.get("agents")
+    if not isinstance(agents, list):
+        agents = []
+        board["agents"] = agents
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in agents:
+        if isinstance(row, dict):
+            by_id[str(row.get("id") or row.get("agent") or "")] = row
+    for agent_id, windows in live.items():
+        if not windows:
+            continue
+        row = by_id.get(agent_id)
+        if row is None:
+            row = {
+                "id": agent_id,
+                "agent": agent_id,
+                "name": agent_id.capitalize(),
+                "tokens": 0,
+            }
+            agents.append(row)
+            by_id[agent_id] = row
+        tokens = int(row.get("tokens") or 0)
+        drain = native_quota.compute_drain_metrics(
+            agent_id, list(windows), tokens_recent_24h=tokens
+        )
+        bars = _bars_from_windows(windows)
+        row["bars"] = bars
+        row["drain"] = drain
+        row["state"] = _state_for_drain(drain, bars)
+        row["present"] = True
+    board["draining_alerts"] = _alerts_from_agents(agents)
+
+
 def fetch_quota_board(
     *,
     refresh: bool = False,
@@ -218,6 +644,7 @@ def fetch_quota_board(
     timeout_s: float = 4.0,
     home: Path | None = None,
     omp_db_path: Path | None = None,
+    cli_runner: Callable[..., tuple[int, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Fetch live quota board from vc-server, falling back to local files if unreachable."""
     default_home = (Path.home() / ".vibecrafted").resolve()
@@ -231,42 +658,59 @@ def fetch_quota_board(
         or os.environ.get("VIBECRAFTED_SERVER_URL", "").strip()
         or os.environ.get("VIBECRAFTED_SERVER_PORT", "").strip()
     )
-    if isolated_home and not explicit_server:
-        return _local_board(agents=agents, home=home, omp_db_path=omp_db_path)
-
-    params: dict[str, str] = {}
-    if refresh:
-        params["refresh"] = "preflight"
-    if agents:
-        params["agents"] = ",".join(a.strip().lower() for a in agents if a.strip())
-    query = f"?{urllib.parse.urlencode(params)}" if params else ""
-    parsed = urllib.parse.urlsplit(
-        f"{_server_base_url(base_url)}/api/usage/quota{query}"
+    board: dict[str, Any] | None = None
+    skip_http = (
+        isolated_home
+        and not explicit_server
+        and _guardian_server_url(home=home) is None
     )
-    if parsed.scheme in {"http", "https"} and parsed.hostname:
-        conn_cls = (
-            http.client.HTTPSConnection
-            if parsed.scheme == "https"
-            else http.client.HTTPConnection
+    if not skip_http:
+        params: dict[str, str] = {}
+        if refresh:
+            params["refresh"] = "preflight"
+        if agents:
+            params["agents"] = ",".join(
+                agent.strip().lower() for agent in agents if agent.strip()
+            )
+        query = f"?{urllib.parse.urlencode(params)}" if params else ""
+        parsed = urllib.parse.urlsplit(
+            f"{_server_base_url(base_url, home=home)}/api/usage/quota{query}"
         )
-        path_with_query = parsed.path or "/api/usage/quota"
-        if parsed.query:
-            path_with_query = f"{path_with_query}?{parsed.query}"
-        conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_s)
-        try:
-            conn.request("GET", path_with_query, headers={"Accept": "application/json"})
-            resp = conn.getresponse()
-            if resp.status == 200:
-                payload = json.loads(resp.read().decode("utf-8"))
-                if isinstance(payload, dict) and isinstance(
-                    payload.get("agents"), list
-                ):
-                    return payload
-        except (OSError, ValueError, http.client.HTTPException):
-            pass
-        finally:
-            conn.close()
-    return _local_board(agents=agents, home=home, omp_db_path=omp_db_path)
+        if parsed.scheme in {"http", "https"} and parsed.hostname:
+            conn_cls = (
+                http.client.HTTPSConnection
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection
+            )
+            path_with_query = parsed.path or "/api/usage/quota"
+            if parsed.query:
+                path_with_query = f"{path_with_query}?{parsed.query}"
+            conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_s)
+            try:
+                conn.request(
+                    "GET", path_with_query, headers={"Accept": "application/json"}
+                )
+                resp = conn.getresponse()
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(payload, dict) and isinstance(
+                        payload.get("agents"), list
+                    ):
+                        board = payload
+            except (OSError, ValueError, http.client.HTTPException):
+                board = None
+            finally:
+                conn.close()
+    if board is None:
+        board = _local_board(agents=agents, home=home, omp_db_path=omp_db_path)
+    if refresh and not _truthy_env("VIBECRAFTED_LIVE_CLI_QUOTA_DISABLE"):
+        live = collect_live_cli_quota_windows(
+            agents=agents,
+            timeout_s=max(timeout_s, 8.0),
+            cli_runner=cli_runner,
+        )
+        _overlay_live_cli_windows(board, live)
+    return board
 
 
 def _truthy_env(name: str) -> bool:

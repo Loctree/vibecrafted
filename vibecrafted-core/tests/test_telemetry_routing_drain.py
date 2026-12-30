@@ -7,6 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+import pytest
 from vibecrafted_core import cli, routing
 from vibecrafted_core.runtime.telemetry import native_quota
 
@@ -362,3 +363,391 @@ def test_cli_route_tier_ranks_and_gates_models_from_telemetry(
     assert payload["schema"] == routing.MODEL_ROUTING_SCHEMA
     assert any(s.startswith("claude:") for s in payload["blocked_slots"])
     assert all(not s.startswith("claude:") for s in payload["recommended_slots"])
+
+
+_SAMPLE_TOKSCALE_USAGE = [
+    {
+        "provider": "Claude",
+        "plan": "Max 20x",
+        "email": None,
+        "metrics": [
+            {
+                "label": "Weekly",
+                "used_percent": 37.0,
+                "remaining_percent": 63.0,
+                "remaining_label": None,
+                "resets_at": "2027-01-05T01:00:00+00:00",
+            },
+            {
+                "label": "Fable",
+                "used_percent": 20.0,
+                "remaining_percent": 80.0,
+                "remaining_label": None,
+                "resets_at": "2027-01-05T01:00:00+00:00",
+            },
+        ],
+        "freshness": {"fetched_at": 1798599403, "stale": False},
+    },
+    {
+        "provider": "Codex",
+        "plan": "Pro",
+        "metrics": [
+            {
+                "label": "Weekly",
+                "used_percent": 2.0,
+                "remaining_percent": 98.0,
+                "resets_at": "2027-01-06T01:41:55+00:00",
+            }
+        ],
+    },
+    {
+        "provider": "Copilot",
+        "plan": "Individual",
+        "metrics": [
+            {
+                "label": "Chat",
+                "used_percent": 0.0,
+                "remaining_percent": 100.0,
+                "resets_at": "2027-01-01",
+            },
+            {
+                "label": "Completions",
+                "used_percent": 0.0,
+                "remaining_percent": 100.0,
+                "resets_at": "2027-01-01",
+            },
+            {
+                "label": "Premium",
+                "used_percent": 100.0,
+                "remaining_percent": 0.0,
+                "resets_at": "2027-01-01",
+            },
+        ],
+    },
+    {
+        "provider": "Grok",
+        "metrics": [
+            {
+                "label": "Weekly",
+                "used_percent": 26.0,
+                "remaining_percent": 74.0,
+                "resets_at": "2027-01-03T21:49:59.253+00:00",
+            }
+        ],
+    },
+]
+
+_SAMPLE_AGY_USAGE_TEXT = (
+    "\r⠋ Fetching usage...\r⠙ Fetching usage...\r\x1b[32mQuota:\x1b[0m\n"
+    "Gemini Models          Weekly Limit Remaining     66%   2027-01-05 09:48 CET\n"
+    "Gemini Models          Five Hour Limit Remaining  84%   2026-12-30 07:27 CET\n"
+    "Claude and GPT models  Weekly Limit Remaining     100%  \n"
+    "Claude and GPT models  Five Hour Limit Remaining  100%  \n"
+)
+
+
+def test_server_base_url_discovers_guardian_execution_json_and_respects_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("VIBECRAFTED_SERVER_URL", raising=False)
+    monkeypatch.delenv("VIBECRAFTED_SERVER_PORT", raising=False)
+    server_dir = tmp_path / "server"
+    server_dir.mkdir(parents=True)
+    guardian_file = server_dir / "guardian.execution.json"
+    guardian_file.write_text(
+        json.dumps(
+            {
+                "schema": "vibecrafted.supervisor-guardian.v1",
+                "ready": True,
+                "server_url": "http://127.0.0.1:3024/",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert routing._server_base_url(home=tmp_path) == "http://127.0.0.1:3024"
+    assert (
+        routing._server_base_url("http://127.0.0.1:9999/", home=tmp_path)
+        == "http://127.0.0.1:9999"
+    )
+
+    monkeypatch.setenv("VIBECRAFTED_SERVER_PORT", "18080")
+    assert routing._server_base_url(home=tmp_path) == "http://127.0.0.1:18080"
+
+    monkeypatch.setenv("VIBECRAFTED_SERVER_URL", "http://127.0.0.1:19090/")
+    assert routing._server_base_url(home=tmp_path) == "http://127.0.0.1:19090"
+
+    monkeypatch.delenv("VIBECRAFTED_SERVER_URL")
+    monkeypatch.delenv("VIBECRAFTED_SERVER_PORT")
+
+    # Non-ready or non-HTTP guardian entries must fall back cleanly.
+    guardian_file.write_text(
+        json.dumps({"ready": False, "server_url": "http://127.0.0.1:3024"}),
+        encoding="utf-8",
+    )
+    assert routing._server_base_url(home=tmp_path) == "http://127.0.0.1:19432"
+
+    guardian_file.write_text(
+        json.dumps({"ready": True, "server_url": "file:///etc/passwd"}),
+        encoding="utf-8",
+    )
+    assert routing._server_base_url(home=tmp_path) == "http://127.0.0.1:19432"
+
+
+def test_parse_tokscale_usage_json_extracts_live_provider_windows() -> None:
+    now_s = 1798599500.0  # 2026-12-30 UTC
+    parsed = routing.parse_tokscale_usage_json(_SAMPLE_TOKSCALE_USAGE, now=now_s)
+
+    assert set(parsed) >= {"claude", "codex", "copilot", "grok"}
+    claude_windows = parsed["claude"]
+    assert len(claude_windows) == 2
+    by_label = {str(w["label"]).lower(): w for w in claude_windows}
+    weekly = next(w for k, w in by_label.items() if "weekly" in k)
+    fable = next(w for k, w in by_label.items() if "fable" in k)
+    assert weekly["remaining_ratio"] == pytest.approx(0.63)
+    assert weekly["used_ratio"] == pytest.approx(0.37)
+    assert weekly["stale"] is False
+    assert isinstance(weekly["resets_at"], int)
+    assert fable["remaining_ratio"] == pytest.approx(0.80)
+    assert fable["stale"] is False
+
+    assert parsed["codex"][0]["remaining_ratio"] == pytest.approx(0.98)
+    assert parsed["grok"][0]["remaining_ratio"] == pytest.approx(0.74)
+
+    copilot_premium = next(
+        w for w in parsed["copilot"] if "premium" in str(w["label"]).lower()
+    )
+    assert copilot_premium["remaining_ratio"] == pytest.approx(0.0)
+    assert isinstance(copilot_premium["resets_at"], int)
+
+    for wins in parsed.values():
+        for win in wins:
+            assert not native_quota._is_auxiliary_credit_window(win)
+
+
+def test_parse_agy_usage_text_strips_spinner_and_extracts_windows() -> None:
+    now_s = 1798599500.0  # 2026-12-30 02:58 UTC
+    windows = routing.parse_agy_usage_text(_SAMPLE_AGY_USAGE_TEXT, now=now_s)
+
+    assert len(windows) == 4
+    gemini_weekly = next(
+        w
+        for w in windows
+        if "gemini" in str(w["label"]).lower() and "weekly" in str(w["label"]).lower()
+    )
+    gemini_5h = next(
+        w
+        for w in windows
+        if "gemini" in str(w["label"]).lower()
+        and ("five hour" in str(w["label"]).lower() or "5h" in str(w["id"]).lower())
+    )
+    assert gemini_weekly["remaining_ratio"] == pytest.approx(0.66)
+    assert gemini_weekly["used_ratio"] == pytest.approx(0.34)
+    assert gemini_weekly["window_minutes"] == 10080
+    assert gemini_weekly["stale"] is False
+    assert isinstance(gemini_weekly["resets_at"], int)
+
+    assert gemini_5h["remaining_ratio"] == pytest.approx(0.84)
+    assert gemini_5h["window_minutes"] == 300
+    assert gemini_5h["stale"] is False
+
+    # Non-TTY piped `agy usage` emits TSV rows with ISO-8601 UTC reset stamps.
+    piped_tsv = (
+        "Gemini Models\tWeekly Limit Remaining\t65%\t2027-01-05T08:48:00Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\t80%\t2026-12-30T06:27:38Z\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t100%\t\n"
+    )
+    tsv_windows = routing.parse_agy_usage_text(piped_tsv, now=now_s)
+    assert len(tsv_windows) == 3
+    tsv_weekly = next(
+        w
+        for w in tsv_windows
+        if w["window_minutes"] == 10080 and "gemini" in w["label"].lower()
+    )
+    assert tsv_weekly["remaining_ratio"] == pytest.approx(0.65)
+    assert isinstance(tsv_weekly["resets_at"], int)
+    assert tsv_weekly["resets_at"] == 1799138880
+    assert tsv_weekly["stale"] is False
+
+
+def test_fetch_quota_board_refresh_overlays_live_cli_quotas_only_when_refresh_true(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_s = 1798599500.0
+    vc_home = tmp_path / "vc-home"
+    claude_dir = vc_home / "telemetry" / "claude"
+    claude_dir.mkdir(parents=True)
+    (claude_dir / "quota.json").write_text(
+        json.dumps(
+            {
+                "quota": {
+                    "windows": [
+                        {
+                            "id": "anthropic:7d",
+                            "label": "Claude 7 Day",
+                            "used_ratio": 1.0,
+                            "remaining_ratio": 0.0,
+                            "window_minutes": 10080,
+                            "resets_at": int(now_s - 3600),
+                            "stale": True,
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("VIBECRAFTED_LIVE_CLI_QUOTA_DISABLE", raising=False)
+
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd: list[str], *, timeout: float) -> tuple[int, str, str]:
+        calls.append(list(cmd))
+        prog = Path(cmd[0]).name
+        if prog == "tokscale":
+            return 0, json.dumps(_SAMPLE_TOKSCALE_USAGE), ""
+        if prog == "agy":
+            return 0, _SAMPLE_AGY_USAGE_TEXT, ""
+        return 127, "", "not found"
+
+    # 1. refresh=False MUST NEVER invoke live CLIs.
+    offline_board = routing.fetch_quota_board(
+        refresh=False,
+        home=vc_home,
+        omp_db_path=tmp_path / "missing.db",
+        cli_runner=fake_runner,
+    )
+    assert calls == []
+    offline_by_id = {row["id"]: row for row in offline_board["agents"]}
+    assert offline_by_id["claude"]["state"] == "stale"
+
+    # 2. refresh=True overlays fresh live tokscale + agy windows over stale files.
+    live_board = routing.fetch_quota_board(
+        refresh=True,
+        home=vc_home,
+        omp_db_path=tmp_path / "missing.db",
+        cli_runner=fake_runner,
+    )
+    assert any(Path(cmd[0]).name == "tokscale" for cmd in calls)
+    assert any(Path(cmd[0]).name == "agy" for cmd in calls)
+
+    live_by_id = {row["id"]: row for row in live_board["agents"]}
+    assert live_by_id["claude"]["state"] == "ok"
+    assert any(
+        "fable" in str(b["label"]).lower()
+        and b["remaining_ratio"] == pytest.approx(0.80)
+        for b in live_by_id["claude"]["bars"]
+    )
+    assert live_by_id["codex"]["state"] == "ok"
+    assert live_by_id["codex"]["bars"][0]["remaining_ratio"] == pytest.approx(0.98)
+    assert live_by_id["grok"]["state"] == "ok"
+    assert live_by_id["grok"]["bars"][0]["remaining_ratio"] == pytest.approx(0.74)
+    assert live_by_id["agy"]["state"] == "ok"
+    assert min(
+        b["remaining_ratio"] for b in live_by_id["agy"]["bars"]
+    ) == pytest.approx(0.66)
+    assert live_by_id["copilot"]["state"] == "exhausted"
+
+    # 3. Opt-out env var suppresses live CLI overlay even on refresh=True.
+    calls.clear()
+    monkeypatch.setenv("VIBECRAFTED_LIVE_CLI_QUOTA_DISABLE", "1")
+    routing.fetch_quota_board(
+        refresh=True,
+        home=vc_home,
+        omp_db_path=tmp_path / "missing.db",
+        cli_runner=fake_runner,
+    )
+    assert calls == []
+
+
+def test_x9run_and_x9eval_ops_extract_claude_fable_from_quota_board_bars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from runpy import run_path
+
+    from vibecrafted_core.package_resources import resource_path
+
+    vc_home = tmp_path / "vc-home"
+    vc_home.mkdir()
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {"available": True},
+                    "codex": {"available": True},
+                    "agy": {"available": True},
+                    "grok": {"available": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text(
+        '[agents.claude]\nmodels = ["claude-fable-5-1", "claude-opus-5-5"]\n'
+        '[agents.codex]\nmodels = ["gpt-6.3-astra"]\n',
+        encoding="utf-8",
+    )
+    board = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "claude",
+                "bars": [
+                    {
+                        "id": "tokscale:claude:weekly",
+                        "label": "Claude Weekly",
+                        "remaining_ratio": 0.63,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                    {
+                        "id": "tokscale:claude:fable",
+                        "label": "Claude Fable",
+                        "remaining_ratio": 0.80,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                ],
+            },
+            {
+                "id": "codex",
+                "bars": [
+                    {
+                        "id": "tokscale:codex:weekly",
+                        "label": "Codex Weekly",
+                        "remaining_ratio": 0.98,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    }
+                ],
+            },
+        ],
+    }
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(vc_home))
+    monkeypatch.setenv("X9RUN_HOME", str(vc_home))
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("X9RUN_TELEMETRY_FILE", raising=False)
+    monkeypatch.delenv("X9EVAL_TELEMETRY_FILE", raising=False)
+
+    for skill_name, script_name in (
+        ("x9run", "x9run_ops.py"),
+        ("x9eval", "x9eval_ops.py"),
+    ):
+        ns = run_path(str(resource_path("skills", skill_name, "scripts", script_name)))
+        decision = ns["evaluate_model_routing"](
+            selection="claude:claude-fable-5-1,claude:claude-opus-5-5,codex:gpt-6.3-astra",
+            config_path=str(cfg),
+            state_home=str(vc_home),
+            quota_board=board,
+            capabilities_file=str(caps),
+        )
+        by_slot = {row["slot"]: row for row in decision["slots"]}
+        assert by_slot["claude:claude-fable-5-1"]["status"] == "eligible", skill_name
+        assert by_slot["claude:claude-fable-5-1"]["remaining_ratio"] == pytest.approx(
+            0.80
+        ), skill_name
+        assert by_slot["claude:claude-opus-5-5"]["remaining_ratio"] == pytest.approx(
+            0.63
+        ), skill_name

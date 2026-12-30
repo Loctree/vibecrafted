@@ -404,11 +404,13 @@ WORKFLOW_HELP: dict[str, WorkflowHelp] = {
 # they are absent from the installer owned-alias inventory on purpose.
 CORE_SURFACE_COMMANDS = (
     "claims",
+    "drain",
     "message",
     "pr-closure",
     "reinstall",
     "relocate",
     "resume-session",
+    "route",
     "settlements",
 )
 
@@ -481,6 +483,8 @@ Commands:
   scaffold-doctor     Plan-package gate before implement handoff
   message              Persist/inspect run-addressed Codex queue receipts
   capabilities         Launcher catalog: agents, models, controls, environments (--json)
+  route                Recommend agents by task class and available quota
+  drain                Show provider quota windows and burn-rate alerts
   claims               Atomic Living Tree path claims (acquire|heartbeat|status|list|release)
   settlements          Read-only f/x/n ledger query (summary|list|inspect)
   update               Update to the latest release

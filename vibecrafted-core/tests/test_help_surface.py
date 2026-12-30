@@ -96,6 +96,8 @@ def test_root_help_uses_the_registered_ship_cycle() -> None:
     assert "vibecrafted uninstall --dry-run" in output
     advertised = advertised_compact_verbs("test-version")
     assert set(CORE_SURFACE_COMMANDS) <= set(advertised)
+    assert {"route", "drain"} <= set(CORE_SURFACE_COMMANDS)
+    assert {"route", "drain"} <= set(advertised)
     assert "init" in advertised
     assert "<skill>" not in advertised
 

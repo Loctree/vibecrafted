@@ -34,17 +34,26 @@ metadata:
 
 # x9run — Config-Driven Multi-Wave & HTML-Gated Pipeline
 
-Turns large legacy ports, multi-band rewrites, and complex product cuts into **approval-gated, zero-winner-takes-all, atomic-cut deliveries** on one verified integration branch.
+Integrate large ports and rewrites on one verified branch.
 
 ## Gate 0 — Scope & Orientation (MANDATORY)
 
-- **Decline waves for small tasks:** If the change touches ~1–3 files with no contested seams and finishes inline in **<= 10 min**, skip `x9run` and route to direct delivery, `vc-justdo`, or `vc-delegate`.
-- **Fresh orientation:** Load `vc-init` evidence (`vc-git`, `loctree-mcp`/`loct`, `aicx intents`/`search`) before writing specs. Keep any legacy donor repo strictly **READ-ONLY** and check Upstream Freshness.
+**Quota-Before-Dispatch** (2026-12-29). Before every wave or worker, run live `tokscale usage` + `agy usage` or `vibecrafted drain --refresh`. Never trust stale cache or `stale_quota_unconfirmed`.
+
+- `<=1%` HARD STOP.
+- `<=10%` Critical. Reserve for the live bus operator only.
+- `10-25%` Winding down. No small/medium delegations or subagents.
+- `>75%` Dispatch workers first to the qualifying pool with the earliest reset.
+
+The Operator investigates and writes failing contract or regression tests before dispatch. Under `COMPILE_EMBARGO`, workers write production code only, with zero compiler, test or lint runs. The Operator integrates, compiles, verifies GREEN and delivers.
+
+- For 1–3 uncontested files in <= 10 min, work inline or use `vc-justdo` or `vc-delegate`.
+- Run `vc-init` before specs. Verify donor freshness and keep donors read-only.
 - **Select the global integration tip:** Run `vc-git worktrees triage <repo> --target <local-trunk> --json` per repo, identify the active integration branch from triage, Git ancestry, and ownership evidence (or verified trunk if it is the tip), record branch + full SHA in the atlas and W0, and resolve conflicts before dispatch.
 
 ## Telemetry-First Model Routing & TOML Config
 
-**Routing follows telemetry — never static model dogma.** Never hardcode pet models or retired aliases; TOML tiers (`student`, `absolwent`, `magister`, `doktor`, `profesor`, `x3`, `x6`, `x9`, `x12`, `xai`) are candidate catalogs gated by live quota windows, `runtime_runs` completion, `audit-wave` W2 survival, and Blind Eval scores:
+Rank TOML candidates (`student`, `absolwent`, `magister`, `doktor`, `profesor`, `x3`, `x6`, `x9`, `x12`, `xai`) by live quota, `runtime_runs` completion, `audit-wave` W2 survival and Blind Eval scores. Never hardcode models.
 
 ```bash
 x9run route --tier profesor --repo /path/to/repo
@@ -103,7 +112,7 @@ Deep references:
 1. Write lean per-band conceptual specs: approved product direction, user outcomes, read-only donor pointers, target seams, hard invariants, explicit OUT-of-scope cuts. **Forbidden:** pre-coding Rust/TS structs, interfaces, or internal filenames.
 2. Select top telemetry-verified Professor slots (`x9run route --tier profesor`) and dispatch **3+ independent `vc-scaffold` Professors across model families** (`x9run wave profesor --auto-reroute --skill scaffold --no-embargo ...`), each analyzing **ALL bands in full** into `scaffolds/prof-{claude,codex,agy,...}/`. Record every `run_id` + `provider_native_session_id` in `scaffolds/professor_sessions.json`, then synthesize the strongest cross-family seams into `briefs/`.
 3. **Warm-Session Resume:** After approved corrections on the HTML gate, resume the Professor via `--session <provider_native_session_id>` (preserving prompt cache instead of cold restarts).
-4. Require every brief to: define **3–4 coarse cherry-pickable Atomic Cut commits** (Core/IPC, Store, UI, Tests), **omit `agent:`** in YAML frontmatter, include `COMPILE_EMBARGO`, and include the 1-way megaphone watcher.
+4. Each brief defines **3–4 cherry-pickable Atomic Cut commits**, omits `agent:` in YAML and includes `COMPILE_EMBARGO` and the one-way megaphone watcher.
 5. Pass `x9run_ops.py preflight --selection <tier> --strict-telemetry` (`errors: 0`) before launch.
 
 ### Phase 2–3 — 2-Wave Launch (`COMPILE_EMBARGO` ON) & Megaphone Steering
@@ -118,7 +127,7 @@ Deep references:
 ### Phase 4 — Zero-Winner-Takes-All W2 → W3 Telemetry → W4 Gates
 
 1. Run `x9run_ops.py audit-wave --manifest ... --output ... --markdown ...` (adaptive quorum: `>= 3` clean runs across `>= 2` families).
-2. **W2 (zero compiles/tests, one Integrator per Wire Package):** Cherry-pick the strongest **atomic cut per layer across model families** (`--no-verify`, preserving each worker's truthful `Authored-By:` trailer — **never winner-takes-all**), reconcile seams, author tests, run static checks (`git diff --check`, `loct follow cycles`), record `attestation = W2_STRUCTURALLY_CLOSED`.
+2. **W2 (zero compiles/tests, one Integrator per Wire Package):** Cherry-pick the strongest **atomic cut per layer across model families** (preserving each worker's truthful `Authored-By:` trailer — **never winner-takes-all**), reconcile seams, review coverage, run static checks (`git diff --check`, `loct follow cycles`), record `attestation = W2_STRUCTURALLY_CLOSED`.
 3. **W3 Raw First-Compile Telemetry:** Run exact compiler/typecheck/lint commands unedited and log diagnostics in `.vibecrafted/THE_JOURNAL.md`.
 4. **W4 Repairs & Ship Gates:** Fix defects cleanly (zero silencers), commit with hooks enabled, run full gates + live runtime smoke, deliver a NO-HYPE one-step handoff. Never run `cleanup-wave --apply`, merge to trunk, or force-push without explicit approval.
 

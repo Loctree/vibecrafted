@@ -5287,7 +5287,7 @@ cmd_help() {
       cmd_fork_help
       return
       ;;
-    claims|message|reinstall|relocate|resume-session|settlements)
+    claims|drain|message|reinstall|relocate|resume-session|route|settlements)
       if _run_core_help "$topic"; then
         return 0
       fi
@@ -7305,6 +7305,7 @@ main() {
     stats|status) cmd_stats "$@" ;;
     settlements) cmd_settlements "$@" ;;
     claims|message|pr-closure|relocate|resume-session|usage) cmd_core_cli "$cmd" "$@" ;;
+    drain|route) cmd_core_cli "$cmd" "$@" ;;
     config) cmd_core_cli config "$@" ;;
     reinstall) cmd_core_cli reinstall "$@" ;;
     update|upgrade) cmd_update "$@" ;;
