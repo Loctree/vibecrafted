@@ -122,7 +122,7 @@ struct CommandDeckPresentation: Equatable, Sendable {
 }
 
 /// Native chrome around an injected product canvas: the window toolbar holds
-/// navigation, status and runtime actions; the content area holds only the
+/// navigation and runtime actions; the content area holds only the
 /// canvas and its phase overlay. The App supplies the persistent canvas and
 /// the native action handlers.
 struct CommandDeckView<Canvas: View>: View {
@@ -131,7 +131,7 @@ struct CommandDeckView<Canvas: View>: View {
   var actions: (any CommandDeckActionHandling)?
   var navigation: WebTabNavigation?
   var navigationHandler: (any CommandDeckNavigationHandling)?
-  var openPath: ((String) -> Void)?
+  var openSettings: (() -> Void)? = nil
   var frameOrigin: (() -> URL?)?
   var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
@@ -144,7 +144,9 @@ struct CommandDeckView<Canvas: View>: View {
     actions: (any CommandDeckActionHandling)? = nil,
     navigation: WebTabNavigation? = nil,
     navigationHandler: (any CommandDeckNavigationHandling)? = nil,
-    openPath: ((String) -> Void)? = nil,
+    // Existing tool tabs still pass this label. Only Settings owns sidebar navigation.
+    openPath _: ((String) -> Void)? = nil,
+    openSettings: (() -> Void)? = nil,
     frameOrigin: (() -> URL?)? = nil,
     nativeFrameSpec: (() -> NativeFrameLaunchSpec?)? = nil,
     presentFrame: (() -> Bool)? = nil,
@@ -155,7 +157,7 @@ struct CommandDeckView<Canvas: View>: View {
     self.actions = actions
     self.navigation = navigation
     self.navigationHandler = navigationHandler
-    self.openPath = openPath
+    self.openSettings = openSettings
     self.frameOrigin = frameOrigin
     self.nativeFrameSpec = nativeFrameSpec
     self.presentFrame = presentFrame
@@ -183,39 +185,37 @@ struct CommandDeckView<Canvas: View>: View {
 
   private var shell: some View {
     CommandDeckShell(
-      phase: presentation.phase, navigation: navigation,
-      openPath: openPath, frameOrigin: frameOrigin,
+      openSettings: openSettings, frameOrigin: frameOrigin,
       nativeFrameSpec: nativeFrameSpec,
       presentFrame: presentFrame, restoreFrame: restoreFrame
     ) {
       CommandDeckCanvasStage(
-      phase: presentation.phase,
-      problem: presentation.problem,
-      availableActions: presentation.recoveryCardActions,
-      runtimeWork: presentation.runtimeWork,
-      actions: actions,
-      canvas: canvas
-    )
-    .commandDeckThemed()
-    .animation(
-      reduceMotion ? nil : .easeInOut(duration: CommandDeckMetrics.motionDuration),
-      value: presentation.phase
-    )
-    .toolbar {
-      CommandDeckToolbar(
-        presentation: presentation,
+        phase: presentation.phase,
+        problem: presentation.problem,
+        availableActions: presentation.recoveryCardActions,
+        runtimeWork: presentation.runtimeWork,
         actions: actions,
-        navigation: navigation,
-        navigationHandler: navigationHandler
+        canvas: canvas
       )
-    }
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel("Command Deck")
+      .animation(
+        reduceMotion ? nil : .easeInOut(duration: CommandDeckMetrics.motionDuration),
+        value: presentation.phase
+      )
+      .toolbar {
+        CommandDeckToolbar(
+          presentation: presentation,
+          actions: actions,
+          navigation: navigation,
+          navigationHandler: navigationHandler
+        )
+      }
+      .accessibilityElement(children: .contain)
+      .accessibilityLabel("Command Deck")
     }
   }
 }
 
-private struct CommandDeckCanvasStage<Canvas: View>: View {
+struct CommandDeckCanvasStage<Canvas: View>: View {
   let phase: CommandDeckPhase
   let problem: CommandDeckProblem?
   let availableActions: Set<CommandDeckChromeAction>
@@ -231,17 +231,14 @@ private struct CommandDeckCanvasStage<Canvas: View>: View {
       .opacity(phase.exposesCanvas ? 1 : 0)
       .allowsHitTesting(phase.exposesCanvas)
       .accessibilityHidden(!phase.exposesCanvas)
-      // An overlay never sizes its parent. As a ZStack sibling, the wrapped
-      // copy answered the split view's narrow sizing probe with a minimum
-      // taller than the screen, which pushed the sidebar, the inspector and
-      // the corner mark outside the window.
+      // Wrapped recovery copy must never increase the document's minimum size.
       .overlay {
         if !phase.exposesCanvas {
           overlay
             .transition(.opacity)
         }
       }
-    .background(theme.palette.surface)
+      .background(theme.palette.surface, ignoresSafeAreaEdges: .top)
   }
 
   @ViewBuilder
@@ -264,7 +261,7 @@ private struct CommandDeckCanvasStage<Canvas: View>: View {
 }
 
 /// The one chrome. Bridged into the window's unified toolbar, so the selected
-/// tab shows exactly one status and one action set, at every width: AppKit
+/// tab shows one action set at every width. AppKit
 /// moves items that do not fit into the toolbar's overflow menu.
 struct CommandDeckToolbar: ToolbarContent {
   let presentation: CommandDeckPresentation
@@ -306,58 +303,6 @@ struct CommandDeckToolbar: ToolbarContent {
   }
 }
 
-/// Runtime identity in the toolbar: phase, host, and whether the tab is
-/// mid-navigation. Text-first so the state is readable without colour.
-private struct CommandDeckStatusBadge: View {
-  let phase: CommandDeckPhase
-  let endpointCaption: String?
-  let isLoading: Bool
-
-  @Environment(\.commandDeckTheme) private var theme
-  @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
-  @ScaledMetric(relativeTo: .body) private var symbolPointSize = 12.0
-
-  var body: some View {
-    HStack(spacing: 6) {
-      Image(systemName: phase.statusSymbol)
-        .font(.system(size: symbolPointSize, weight: .medium))
-        .foregroundStyle(statusTint)
-        .symbolRenderingMode(differentiateWithoutColor ? .monochrome : .hierarchical)
-        .accessibilityHidden(true)
-      Text(phase.statusTitle)
-        .font(.callout.weight(.medium))
-        .foregroundStyle(.primary)
-      if let endpointCaption, !endpointCaption.isEmpty {
-        Text(endpointCaption)
-          .font(.callout.monospaced())
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
-          .frame(maxWidth: 220)
-      }
-      if isLoading {
-        ProgressView()
-          .controlSize(.mini)
-          .accessibilityLabel("Loading")
-      }
-    }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 4)
-    .background(.quaternary.opacity(0.35), in: Capsule())
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(Text(phase.statusTitle))
-    .accessibilityValue(endpointCaption ?? "")
-  }
-
-  private var statusTint: Color {
-    switch phase {
-    case .bootstrapping, .connecting, .recovering: theme.palette.amber
-    case .online: .primary
-    case .blocked: theme.palette.destructive
-    }
-  }
-}
-
 private struct CommandDeckProgressCover: View {
   let phase: CommandDeckPhase
 
@@ -383,7 +328,7 @@ private struct CommandDeckProgressCover: View {
     .padding(CommandDeckMetrics.overlayPadding)
     .frame(maxWidth: CommandDeckMetrics.overlayMaxWidth)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(theme.palette.surface)
+    .background(theme.palette.surface, ignoresSafeAreaEdges: .top)
     .accessibilityElement(children: .combine)
   }
 }
