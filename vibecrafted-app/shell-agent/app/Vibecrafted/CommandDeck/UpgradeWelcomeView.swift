@@ -34,7 +34,7 @@ struct UpgradeWelcomeView: View {
     // The card is an overlay, so its wrapped copy can never size the window.
     Color.clear
       .overlay { card }
-      .background(theme.palette.surface)
+      .background(theme.palette.surface, ignoresSafeAreaEdges: .top)
       .accessibilityElement(children: .contain)
       .accessibilityLabel("Runtime upgrade")
   }

@@ -47,7 +47,7 @@ struct RecoveryView: View {
         .strokeBorder(theme.palette.stroke, lineWidth: theme.strokeWidth)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(theme.palette.surface)
+    .background(theme.palette.surface, ignoresSafeAreaEdges: .top)
     .focusSection()
     .defaultFocus($focusedControl, phase == .blocked ? .repairRuntime : .retryConnection)
     .accessibilityElement(children: .contain)
