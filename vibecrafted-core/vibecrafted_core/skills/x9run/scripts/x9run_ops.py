@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -1397,6 +1398,7 @@ _QUOTA_ERROR_MARKERS = (
 
 def _is_aux_credit_window(win: dict[str, Any]) -> bool:
     text = f"{win.get('id') or ''} {win.get('label') or ''}".lower()
+    text = text.replace("-", " ").replace("_", " ")
     if any(tok in text for tok in ("prepaid", "extra usage", ":extra", "extra credit")):
         return True
     return (win.get("window_minutes") or 0) <= 0 and win.get("resets_at") is None
@@ -1636,28 +1638,78 @@ def _read_omp_windows_from_sqlite(
     return by_provider
 
 
-def _summarize_windows(windows: list[dict[str, Any]]) -> dict[str, Any] | None:
-    valid = [
-        w
-        for w in windows
-        if isinstance(w, dict) and w.get("remaining_ratio") is not None
-    ]
-    if not valid:
-        return None
-    fresh = [w for w in valid if not w.get("stale")]
-    all_stale = not fresh
-    pool = fresh if fresh else valid
-    primary = [w for w in pool if not _is_aux_credit_window(w)]
-    eval_pool = primary if primary else pool
-    tightest = min(eval_pool, key=lambda w: float(w.get("remaining_ratio", 1.0)))
-    rem = max(0.0, min(1.0, float(tightest.get("remaining_ratio", 1.0))))
-    return {
-        "remaining_ratio": round(rem, 4),
-        "stale": all_stale,
-        "window_id": str(tightest.get("id") or tightest.get("label") or "quota"),
-        "resets_at": tightest.get("resets_at"),
-        "burn_rate_pct_per_hour": tightest.get("burn_rate_pct_per_hour"),
-    }
+def _window_remaining_ratio(window: dict[str, Any]) -> float | None:
+    for key in ("remaining_ratio", "used_ratio", "ratio"):
+        value = window.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        ratio = max(0.0, min(1.0, value))
+        return ratio if key == "remaining_ratio" else round(1.0 - ratio, 15)
+    return None
+
+
+def _window_stale(window: dict[str, Any], now_s: float) -> bool:
+    if window.get("stale"):
+        return True
+    reset = window.get("resets_at")
+    if isinstance(reset, str):
+        try:
+            stamp = datetime.fromisoformat(reset)
+            return stamp.tzinfo is not None and stamp.timestamp() <= now_s
+        except (ValueError, OverflowError):
+            return False
+    if isinstance(reset, bool) or not isinstance(reset, (int, float)):
+        return False
+    return (isinstance(reset, int) or math.isfinite(reset)) and reset <= now_s
+
+
+def _combine_quota(
+    pool_q: dict[str, Any] | None, acct_q: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Prefer fresh evidence, then enforce the tighter applicable limit."""
+    return min(
+        (q for q in (acct_q, pool_q) if q is not None),
+        key=lambda q: (q["stale"], q["remaining_ratio"]),
+        default=None,
+    )
+
+
+def _summarize_windows(
+    windows: list[dict[str, Any]], *, now_s: float | None = None
+) -> dict[str, Any] | None:
+    if now_s is None:
+        now_s = time.time()
+    tightest: dict[str, Any] | None = None
+    for window in windows:
+        if not isinstance(window, dict) or _is_aux_credit_window(window):
+            continue
+        rem = _window_remaining_ratio(window)
+        if rem is None:
+            continue
+        reading = {
+            "remaining_ratio": rem,
+            "stale": _window_stale(window, now_s),
+            "window_id": str(window.get("id") or window.get("label") or "quota"),
+            "resets_at": window.get("resets_at"),
+            "burn_rate_pct_per_hour": window.get("burn_rate_pct_per_hour"),
+        }
+        tightest = _combine_quota(reading, tightest)
+    return tightest
+
+
+def _quota_pool(agent: str, text: str) -> str:
+    if agent == "claude":
+        for pool in _CLAUDE_MODEL_POOLS:
+            if pool in text:
+                return pool
+    elif agent == "agy":
+        if "gemini" in text:
+            return "gemini"
+        if "claude" in text or "gpt" in text:
+            return "claude_gpt"
+    return "default"
 
 
 def _collect_capabilities_map(
@@ -2296,20 +2348,14 @@ def evaluate_model_routing(
     def _collect_pool_quotas(
         aid: str, windows: list[dict[str, Any]], *, fallback: bool = False
     ) -> list[dict[str, Any]]:
+        if aid not in {"claude", "agy"}:
+            return windows
         pools: dict[str, list[dict[str, Any]]] = {}
         for window in windows:
+            if not isinstance(window, dict):
+                continue
             text = f"{window.get('id') or ''} {window.get('label') or ''}".lower()
-            pool = "default"
-            if aid == "claude":
-                for candidate in _CLAUDE_MODEL_POOLS:
-                    if candidate in text:
-                        pool = candidate
-                        break
-            elif "gemini" in text:
-                pool = "gemini"
-            elif "claude" in text or "gpt" in text:
-                pool = "claude_gpt"
-            pools.setdefault(pool, []).append(window)
+            pools.setdefault(_quota_pool(aid, text), []).append(window)
         for pool, members in pools.items():
             if pool == "default":
                 continue
@@ -2317,12 +2363,11 @@ def evaluate_model_routing(
             current = model_quota.get(key)
             if fallback and current and not current["stale"]:
                 continue
-            info = _summarize_windows(members)
+            info = _summarize_windows(members, now_s=now_s)
             if info and (current is None or fallback or not info["stale"]):
                 model_quota[key] = info
-        if aid == "claude":
-            return pools.get("default") or windows
-        return windows
+        # A model pool is never evidence about an unmeasured sibling.
+        return pools.get("default") or []
 
     # Snapshot overrides / board
     raw_agents = snapshot_data.get("agents") or (
@@ -2335,43 +2380,31 @@ def evaluate_model_routing(
                 continue
             aid = str(row.get("id") or row.get("agent") or "").strip().lower()
             bars = row.get("bars") if isinstance(row.get("bars"), list) else []
-            windows = [
-                b
-                for b in bars
-                if isinstance(b, dict) and b.get("remaining_ratio") is not None
-            ]
-            if aid in {"claude", "agy"}:
-                windows = _collect_pool_quotas(aid, windows)
-            summary = _summarize_windows(windows)
+            windows = _collect_pool_quotas(aid, bars)
+            summary = _summarize_windows(windows, now_s=now_s)
             if aid and summary:
                 agent_quota[aid] = summary
 
-    if isinstance(snapshot_data.get("providers"), dict):
-        for k, v in snapshot_data["providers"].items():
-            if isinstance(v, dict) and v.get("remaining_ratio") is not None:
-                agent_quota[str(k).lower()] = {
-                    "remaining_ratio": float(v["remaining_ratio"]),
-                    "stale": bool(v.get("stale", False)),
-                    "window_id": str(v.get("window_id") or k),
-                    "resets_at": v.get("resets_at"),
-                    "burn_rate_pct_per_hour": v.get("burn_rate_pct_per_hour"),
-                }
-
     for key_name, dest in (
+        ("providers", agent_quota),
         ("subproviders", subprovider_quota),
         ("models", model_quota),
     ):
         block = snapshot_data.get(key_name)
-        if isinstance(block, dict):
-            for k, v in block.items():
-                if isinstance(v, dict) and v.get("remaining_ratio") is not None:
-                    dest[str(k).lower()] = {
-                        "remaining_ratio": float(v["remaining_ratio"]),
-                        "stale": bool(v.get("stale", False)),
-                        "window_id": str(v.get("window_id") or k),
-                        "resets_at": v.get("resets_at"),
-                        "burn_rate_pct_per_hour": v.get("burn_rate_pct_per_hour"),
-                    }
+        if not isinstance(block, dict):
+            continue
+        for key, entry in block.items():
+            if not isinstance(entry, dict):
+                continue
+            remaining = _window_remaining_ratio(entry)
+            if remaining is not None:
+                dest[str(key).lower()] = {
+                    "remaining_ratio": remaining,
+                    "stale": _window_stale(entry, now_s),
+                    "window_id": str(entry.get("window_id") or key),
+                    "resets_at": entry.get("resets_at"),
+                    "burn_rate_pct_per_hour": entry.get("burn_rate_pct_per_hour"),
+                }
 
     # Local ~/.vibecrafted/telemetry/*/quota.json files
     telemetry_dir = resolved_home / "telemetry"
@@ -2383,18 +2416,9 @@ def evaluate_model_routing(
             wins = (
                 qblock.get("windows") if isinstance(qblock.get("windows"), list) else []
             )
-            if aid == "claude":
-                wins = _collect_pool_quotas(
-                    aid,
-                    [
-                        w
-                        for w in wins
-                        if isinstance(w, dict) and w.get("remaining_ratio") is not None
-                    ],
-                    fallback=True,
-                )
+            wins = _collect_pool_quotas(aid, wins, fallback=True)
             if aid not in agent_quota or agent_quota[aid].get("stale"):
-                summary = _summarize_windows(wins)
+                summary = _summarize_windows(wins, now_s=now_s)
                 if summary and (aid not in agent_quota or not summary["stale"]):
                     agent_quota[aid] = summary
                     if f"telemetry_dir:{telemetry_dir}" not in evidence_sources:
@@ -2412,22 +2436,13 @@ def evaluate_model_routing(
         if omp_windows:
             evidence_sources.append(f"omp_usage_history:{omp_db}")
         for prov_name, wins in omp_windows.items():
-            summary = _summarize_windows(wins)
+            summary = _summarize_windows(wins, now_s=now_s)
             if summary:
                 subprovider_quota.setdefault(prov_name, summary)
-            for w in wins:
-                wid = f"{w.get('id') or ''} {w.get('label') or ''}".lower()
-                if "fable" in wid and "claude:fable" not in model_quota:
-                    model_quota["claude:fable"] = {
-                        "remaining_ratio": float(w["remaining_ratio"]),
-                        "stale": bool(w.get("stale", False)),
-                        "window_id": str(w.get("id") or "claude:fable"),
-                        "resets_at": w.get("resets_at"),
-                        "burn_rate_pct_per_hour": None,
-                    }
         for aid, prov_name in _OMP_PROVIDER_BY_AGENT.items():
             if prov_name in omp_windows:
-                summary = _summarize_windows(omp_windows[prov_name])
+                wins = _collect_pool_quotas(aid, omp_windows[prov_name], fallback=True)
+                summary = _summarize_windows(wins, now_s=now_s)
                 if summary and (
                     aid not in agent_quota
                     or (agent_quota[aid]["stale"] and not summary["stale"])
@@ -2471,41 +2486,16 @@ def evaluate_model_routing(
         if agent == "agy" and (err := _invalid_agy_helium_error(model)):
             blocked_reasons.append(f"invalid_agy_model:{err}")
 
-        # Resolve most-specific quota window (model -> omp sub-provider -> agent)
-        q_info: dict[str, Any] | None = None
+        # Exact model and pool quotas are both subject to the account cap.
         slot_key_low = f"{agent}:{model}".lower()
-        pool_q = None
-        if agent == "claude":
-            for pool in _CLAUDE_MODEL_POOLS:
-                if pool in model.lower() and f"claude:{pool}" in model_quota:
-                    pool_q = model_quota[f"claude:{pool}"]
-                    break
-        if pool_q is not None:
-            acct_q = agent_quota.get("claude")
-            # Prefer fresh readings, then the tighter of the two limits.
-            if acct_q is None:
-                q_info = pool_q
-            elif acct_q["stale"] != pool_q["stale"]:
-                q_info = pool_q if acct_q["stale"] else acct_q
-            elif float(acct_q["remaining_ratio"]) <= float(pool_q["remaining_ratio"]):
-                q_info = acct_q
-            else:
-                q_info = pool_q
-        elif slot_key_low in model_quota:
-            q_info = model_quota[slot_key_low]
-        elif model.lower() in model_quota:
-            q_info = model_quota[model.lower()]
-        elif (
-            agent == "agy" and "gemini" in model.lower() and "agy:gemini" in model_quota
-        ):
-            q_info = model_quota["agy:gemini"]
-        elif (
-            agent == "agy"
-            and any(tok in model.lower() for tok in ("claude", "gpt"))
-            and "agy:claude_gpt" in model_quota
-        ):
-            q_info = model_quota["agy:claude_gpt"]
-        elif agent == "omp" and "/" in model:
+        q_info = model_quota.get(slot_key_low) or model_quota.get(model.lower())
+        if agent in {"claude", "agy"}:
+            pool = _quota_pool(agent, model.lower())
+            pool_q = model_quota.get(f"{agent}:{pool}")
+            acct_q = agent_quota.get(agent)
+            applicable = _combine_quota(pool_q, acct_q)
+            q_info = _combine_quota(q_info, applicable)
+        elif q_info is None and agent == "omp" and "/" in model:
             subprov = model.split("/", 1)[0].strip().lower()
             if subprov in subprovider_quota:
                 q_info = subprovider_quota[subprov]

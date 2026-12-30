@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -2648,6 +2649,42 @@ def _cmd_resettle(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _alert_target(alert: dict[str, Any]) -> str:
+    agent = str(alert["agent"])
+    return f"{agent}:{alert['pool']}" if alert.get("pool") else agent
+
+
+def _tighter_pool(row: dict[str, Any]) -> dict[str, Any] | None:
+    pool = row.get("tightest_pool")
+    remaining = row.get("remaining_ratio")
+    if pool and remaining is not None and pool["remaining_ratio"] < remaining:
+        return pool
+    return None
+
+
+def _format_pool_reset(reset: object) -> str:
+    if isinstance(reset, bool) or reset is None:
+        return "reset=?"
+    if isinstance(reset, (int, float)):
+        try:
+            dt = datetime.fromtimestamp(float(reset), tz=UTC)
+            return f"reset={dt.strftime('%Y-%m-%d %H:%MZ')}"
+        except (OverflowError, OSError, ValueError):
+            return f"reset={reset}"
+    if isinstance(reset, str):
+        text = reset.strip()
+        if not text:
+            return "reset=?"
+        try:
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is not None:
+                return f"reset={dt.astimezone(UTC).strftime('%Y-%m-%d %H:%MZ')}"
+        except ValueError:
+            pass
+        return f"reset={text}"
+    return f"reset={reset}"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Top-level ``vibecrafted`` entrypoint: dispatches to python subcommands,
     the legacy bash deck, or the acp/dispatch/stop/observe/await verbs based
@@ -3332,7 +3369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"fallback_chain: {chain}")
             for alert in decision.get("draining_alerts") or []:
                 print(
-                    f"DRAIN [{alert['severity'].upper()}] {alert['agent']}: "
+                    f"DRAIN [{alert['severity'].upper()}] {_alert_target(alert)}: "
                     f"{alert['reason']} -> {alert['recommended_action']}"
                 )
             for cand in decision.get("candidates") or []:
@@ -3341,9 +3378,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if cand.get("remaining_ratio") is not None
                     else "unmeasured"
                 )
+                suffix = ""
+                if pool := _tighter_pool(cand):
+                    suffix = (
+                        f" [tightest pool: {pool['pool']} "
+                        f"{pool['remaining_ratio'] * 100:.0f}% left ({pool['drain_state']})]"
+                    )
                 print(
                     f"  {cand['agent']:<8} score={cand['routing_score']:>3} "
-                    f"drain={cand['drain_state']:<9} {rem:<12} {cand['reason']}"
+                    f"drain={cand['drain_state']:<9} {rem:<12} {cand['reason']}{suffix}"
                 )
         return 0
     if args.command == "drain":
@@ -3357,7 +3400,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"draining_alerts: {len(alerts)}")
             for alert in alerts:
                 print(
-                    f"  [{alert['severity'].upper()}] {alert['agent']}: "
+                    f"  [{alert['severity'].upper()}] {_alert_target(alert)}: "
                     f"{alert['reason']} -> {alert['recommended_action']}"
                 )
             for row in report.get("agents") or []:
@@ -3366,6 +3409,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"  {row['agent']:<8} state={d['state']:<9} "
                     f"score={d['routing_score']:>3} action={d['recommended_action']:<16} {d['reason']}"
                 )
+                pools = row.get("pools") or []
+                if len(pools) > 1 or _tighter_pool(row):
+                    details = []
+                    for pool in pools:
+                        timing = _format_pool_reset(pool.get("resets_at"))
+                        details.append(
+                            f"{pool['pool']} {pool['remaining_ratio'] * 100:.0f}% left "
+                            f"({pool['drain_state']}, {timing})"
+                        )
+                    print("    pools: " + " | ".join(details))
         return 0
     if args.command == "message":
         # In a container run the host remains the only owner. Never fall back

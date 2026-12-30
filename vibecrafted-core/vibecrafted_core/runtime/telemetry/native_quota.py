@@ -681,31 +681,119 @@ def window_pool_key(agent: str, window: dict) -> str:
     return "default"
 
 
-def select_governing_window(agent: str, windows: Sequence[dict]) -> dict | None:
+def window_remaining_ratio(window: dict) -> float | None:
+    """Normalize native remaining/used ratios and dashboard usage bars."""
+    remaining = _number(window.get("remaining_ratio"))
+    if remaining is None:
+        used = _number(window.get("used_ratio"))
+        if used is None:
+            used = _number(window.get("ratio"))
+        if used is None:
+            return None
+        # Avoid rounding 99% usage just above the 1% exhaustion threshold.
+        remaining = round(1.0 - used, 15)
+    return max(0.0, min(1.0, remaining))
+
+
+def _window_epoch(value: object) -> float | None:
+    return _timestamp(value) if isinstance(value, str) else _number(value)
+
+
+def is_window_stale(window: dict, *, now: float | None = None) -> bool:
+    if window.get("stale"):
+        return True
+    reset = _window_epoch(window.get("resets_at"))
+    now_s = datetime.now(UTC).timestamp() if now is None else now
+    return reset is not None and reset <= now_s
+
+
+def _primary_windows(windows: Sequence[dict], now_s: float) -> list[dict]:
+    """Normalize measured subscriptions without mutating cached observations."""
+    primary = []
+    for window in windows:
+        if not isinstance(window, dict) or _is_auxiliary_credit_window(window):
+            continue
+        remaining = window_remaining_ratio(window)
+        if remaining is not None:
+            primary.append(
+                {
+                    **window,
+                    "remaining_ratio": remaining,
+                    "stale": is_window_stale(window, now=now_s),
+                }
+            )
+    return primary
+
+
+def select_governing_window(
+    agent: str, windows: Sequence[dict], *, now: float | None = None
+) -> dict | None:
     """Choose the limiting window for the best available independent pool."""
-    valid = [w for w in windows if isinstance(w, dict)]
-    if not valid:
+    now_s = datetime.now(UTC).timestamp() if now is None else now
+    primary = _primary_windows(windows, now_s)
+    if not primary:
         return None
-    measured = [w for w in valid if w.get("remaining_ratio") is not None] or valid
-    fresh = [w for w in measured if not w.get("stale")] or measured
-    primary = [w for w in fresh if not _is_auxiliary_credit_window(w)] or fresh
+    candidates = [w for w in primary if not w["stale"]] or primary
     aid = (agent or "").strip().lower()
 
     def remaining(window: dict) -> float:
-        ratio = window.get("remaining_ratio")
-        return float(ratio) if ratio is not None else 1.0
+        return window["remaining_ratio"]
 
-    if aid == "claude":
-        account = [w for w in primary if window_pool_key(aid, w) == "default"]
-        if account:
-            return min(account, key=remaining)
-    if aid in {"claude", "agy"}:
-        pools: dict[str, list[dict]] = {}
-        for window in primary:
-            pools.setdefault(window_pool_key(aid, window), []).append(window)
-        tightests = (min(pool, key=remaining) for pool in pools.values())
-        return max(tightests, key=remaining)
-    return min(primary, key=remaining)
+    if aid not in {"claude", "agy"}:
+        return min(candidates, key=remaining)
+
+    pools: dict[str, list[dict]] = {}
+    for window in candidates:
+        pools.setdefault(window_pool_key(aid, window), []).append(window)
+    account = min(pools.pop("default", []), key=remaining, default=None)
+    # A single measured AGY pool cannot speak for its unmeasured sibling.
+    if account is not None and (
+        aid == "claude" or not {"gemini", "claude_gpt"}.issubset(pools)
+    ):
+        return account
+    best = max((min(pool, key=remaining) for pool in pools.values()), key=remaining)
+    return min((account, best), key=remaining) if account is not None else best
+
+
+def summarize_agent_pools(
+    agent: str, windows: Sequence[dict], *, now: float | None = None
+) -> list[dict]:
+    """Expose the tightest fresh reading per pool, retaining stale-only pools."""
+    now_s = datetime.now(UTC).timestamp() if now is None else now
+    pools: dict[str, list[dict]] = {}
+    for window in _primary_windows(windows, now_s):
+        pools.setdefault(window_pool_key(agent, window), []).append(window)
+
+    summaries = []
+    for pool, members in sorted(pools.items()):
+        win = min(members, key=lambda w: (w["stale"], w["remaining_ratio"]))
+        rem = win["remaining_ratio"]
+        if win["stale"]:
+            state = "stale"
+        elif rem <= 0.01:
+            state = "exhausted"
+        elif rem <= 0.10:
+            state = "critical"
+        elif rem <= 0.25:
+            state = "draining"
+        elif rem <= 0.70:
+            state = "steady"
+        else:
+            state = "idle"
+        summaries.append(
+            {
+                "pool": pool,
+                "window_id": win.get("id"),
+                "label": win.get("label"),
+                "remaining_ratio": rem,
+                "used_percent": round((1.0 - rem) * 100.0, 1),
+                "resets_at": win.get("resets_at"),
+                "stale": win["stale"],
+                "drain_state": state,
+                "source": win.get("source"),
+            }
+        )
+    return summaries
 
 
 def compute_drain_metrics(
@@ -717,10 +805,11 @@ def compute_drain_metrics(
 ) -> dict:
     """Compute standardized drain state, burn velocity, and routing score for an agent."""
     now_s = datetime.now(UTC).timestamp() if now is None else now
-    tightest = select_governing_window(agent, windows)
+    tightest = select_governing_window(agent, windows, now=now_s)
+    remaining = window_remaining_ratio(tightest) if tightest is not None else None
     burn_tokens_per_hour = round(max(0, tokens_recent_24h) / 24.0, 1)
 
-    if tightest is None or tightest.get("remaining_ratio") is None:
+    if tightest is None or remaining is None:
         if tokens_recent_24h >= 100_000_000:
             state, score, action = "elevated", 62, "prefer_cheap"
             reason = f"{tokens_recent_24h:,} tokens in 24h (no provider quota window)"
@@ -741,15 +830,14 @@ def compute_drain_metrics(
             "reason": reason,
         }
 
-    all_stale = bool(tightest.get("stale"))
-    remaining = max(0.0, min(1.0, float(tightest["remaining_ratio"])))
+    all_stale = is_window_stale(tightest, now=now_s)
     used_pct = round((1.0 - remaining) * 100.0, 1)
     burn_pct_h = _number(tightest.get("burn_rate_pct_per_hour"))
     eta_s = tightest.get("eta_exhaustion_seconds")
-    resets_at = tightest.get("resets_at")
+    resets_at = _window_epoch(tightest.get("resets_at"))
     hours_to_reset = (
         max(0.0, (float(resets_at) - now_s) / 3600.0)
-        if isinstance(resets_at, (int, float)) and resets_at > now_s
+        if resets_at is not None and resets_at > now_s
         else None
     )
 

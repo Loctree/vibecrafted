@@ -851,7 +851,7 @@ def test_multipool_exhaustion_or_critical_does_not_disable_healthy_sibling_pool(
 
     from vibecrafted_core.package_resources import resource_path
 
-    now_s = 1798599500.0
+    now_s = time.time()
     future_reset = int(now_s + 86400)
 
     # 1. Claude: Fable at 0% or 8% while Weekly is 63% -> claude stays routable & steady
@@ -1109,7 +1109,7 @@ def test_overlay_merges_windows_preserves_server_5h_and_never_clobbers_fresh_wit
     never let stale CLI rows overwrite fresh server rows, must keep unmatched
     fresh server windows (such as 5h), and must preserve bar ``source``.
     """
-    now_s = 1798599500.0
+    now_s = time.time()
     future_reset = int(now_s + 86400)
 
     def _fresh_server_board() -> dict:
@@ -1384,7 +1384,7 @@ def test_overlay_never_clobbers_sibling_same_cadence_or_account_with_model_windo
     never overwrite each other, and model-scoped or auxiliary windows (Spark,
     Sonnet, Opus, Extra usage) must never overwrite an account-wide Weekly bar.
     """
-    now_s = 1798599500.0
+    now_s = time.time()
     future_reset = int(now_s + 86400)
 
     # Case 1: Codex Weekly 0% + Spark Weekly 100% from the same CLI reading
@@ -1627,7 +1627,7 @@ def test_codex_review_session_5h_malformed_dates_nan_claude_subpools_and_devnull
 
     from vibecrafted_core.package_resources import resource_path
 
-    now_s = 1798599500.0
+    now_s = time.time()
     future_reset = int(now_s + 86400)
     future_iso = datetime.fromtimestamp(future_reset, tz=UTC).isoformat()
 
@@ -1998,7 +1998,7 @@ def test_claude_bare_model_subpool_labels_merge_with_server_weekly_windows(
 
     from vibecrafted_core.package_resources import resource_path
 
-    now_s = 1798599500.0
+    now_s = time.time()
     future_iso = datetime.fromtimestamp(int(now_s + 160 * 3600), tz=UTC).isoformat()
 
     assert routing._window_minutes_for_label("Session") is None
@@ -2149,3 +2149,613 @@ def test_claude_bare_model_subpool_labels_merge_with_server_weekly_windows(
         by_slot_dr = {row["slot"]: row for row in dec_drained["slots"]}
         assert by_slot_dr["claude:claude-fable-5-2"]["status"] == "blocked", skill_name
         assert by_slot_dr["claude:claude-opus-5-6"]["status"] == "eligible", skill_name
+
+
+def test_agy_account_cap_blocks_fleet_and_model_routing_while_isolated_pool_leaves_siblings_unblocked(
+    tmp_path: Path,
+) -> None:
+    """PR #191 follow-up (Codex #1, #3, #4): AGY account cap governs all AGY pools;
+    a spent model pool never blocks an unmeasured sibling; local telemetry/agy/quota.json
+    gets the same pool isolation as live boards."""
+    from runpy import run_path
+
+    from vibecrafted_core.package_resources import resource_path
+
+    now_s = time.time()
+    future_reset = int(now_s + 86400)
+    vc_home = tmp_path / "vc-home"
+    vc_home.mkdir()
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "agy": {"available": True},
+                    "claude": {"available": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text(
+        '[agents.agy]\nmodels = ["gemini-4-neon-xhigh", "claude-opus-5-6"]\n'
+        '[agents.claude]\nmodels = ["claude-fable-5-2", "claude-opus-5-6"]\n',
+        encoding="utf-8",
+    )
+
+    # 1. AGY Account Weekly = 0%, Gemini = 80%, Claude/GPT = 90% -> blocks fleet & both pools
+    acct_zero_board = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "agy",
+                "agent": "agy",
+                "state": "ok",
+                "bars": [
+                    {
+                        "id": "agy:account:weekly",
+                        "label": "Account Weekly",
+                        "ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "stale": False,
+                    },
+                    {
+                        "id": "agy:gemini:weekly",
+                        "label": "Gemini Models Weekly",
+                        "ratio": 0.2,
+                        "remaining_ratio": 0.8,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "stale": False,
+                    },
+                    {
+                        "id": "agy:claude-and-gpt:weekly",
+                        "label": "Claude and GPT models Weekly",
+                        "ratio": 0.1,
+                        "remaining_ratio": 0.9,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "stale": False,
+                    },
+                ],
+            }
+        ],
+    }
+    fleet_zero = routing.evaluate_fleet_routing(
+        candidates=["agy"], board=acct_zero_board
+    )
+    agy_cand = fleet_zero["candidates"][0]
+    assert agy_cand["routable"] is False
+    assert agy_cand["drain_state"] == "exhausted"
+    assert agy_cand["remaining_ratio"] == pytest.approx(0.0)
+
+    # 2. AGY Account Weekly = 35% caps both Gemini (80%) and Claude/GPT (90%) at 35%
+    acct_cap_board = json.loads(json.dumps(acct_zero_board))
+    acct_cap_board["agents"][0]["bars"][0]["ratio"] = 0.65
+    acct_cap_board["agents"][0]["bars"][0]["remaining_ratio"] = 0.35
+    fleet_cap = routing.evaluate_fleet_routing(candidates=["agy"], board=acct_cap_board)
+    assert fleet_cap["candidates"][0]["routable"] is True
+    assert fleet_cap["candidates"][0]["remaining_ratio"] == pytest.approx(0.35)
+
+    # 3. Single spent pool with NO account cap and NO sibling reading -> sibling stays unmeasured/eligible
+    gemini_only_zero_board = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "agy",
+                "agent": "agy",
+                "state": "exhausted",
+                "bars": [
+                    {
+                        "id": "agy:gemini:five-hour",
+                        "label": "Gemini Models Five Hour",
+                        "ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 300,
+                        "resets_at": future_reset,
+                        "stale": False,
+                    }
+                ],
+            },
+            {
+                "id": "claude",
+                "agent": "claude",
+                "state": "exhausted",
+                "bars": [
+                    {
+                        "id": "tokscale:claude:fable",
+                        "label": "Claude Fable",
+                        "ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "stale": False,
+                    }
+                ],
+            },
+        ],
+    }
+
+    # 4. Local telemetry/agy/quota.json file fallback with Gemini 0% + Claude/GPT 90%
+    local_home = tmp_path / "local-file-home"
+    agy_dir = local_home / "telemetry" / "agy"
+    agy_dir.mkdir(parents=True)
+    (agy_dir / "quota.json").write_text(
+        json.dumps(
+            {
+                "quota": {
+                    "windows": [
+                        {
+                            "id": "agy:gemini:five-hour",
+                            "label": "Gemini Models Five Hour",
+                            "used_ratio": 1.0,
+                            "remaining_ratio": 0.0,
+                            "window_minutes": 300,
+                            "resets_at": future_reset,
+                            "stale": False,
+                        },
+                        {
+                            "id": "agy:claude-and-gpt:weekly",
+                            "label": "Claude and GPT models Weekly",
+                            "used_ratio": 0.1,
+                            "remaining_ratio": 0.9,
+                            "window_minutes": 10080,
+                            "resets_at": future_reset,
+                            "stale": False,
+                        },
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for skill_name, script_name in (
+        ("x9run", "x9run_ops.py"),
+        ("x9eval", "x9eval_ops.py"),
+    ):
+        ns = run_path(str(resource_path("skills", skill_name, "scripts", script_name)))
+
+        dec_acct_zero = ns["evaluate_model_routing"](
+            selection="agy:gemini-4-neon-xhigh,agy:claude-opus-5-6",
+            config_path=str(cfg),
+            state_home=str(vc_home),
+            quota_board=acct_zero_board,
+            capabilities_file=str(caps),
+        )
+        by_slot = {row["slot"]: row for row in dec_acct_zero["slots"]}
+        assert by_slot["agy:gemini-4-neon-xhigh"]["status"] == "blocked", skill_name
+        assert by_slot["agy:claude-opus-5-6"]["status"] == "blocked", skill_name
+
+        dec_acct_cap = ns["evaluate_model_routing"](
+            selection="agy:gemini-4-neon-xhigh,agy:claude-opus-5-6",
+            config_path=str(cfg),
+            state_home=str(vc_home),
+            quota_board=acct_cap_board,
+            capabilities_file=str(caps),
+        )
+        by_cap = {row["slot"]: row for row in dec_acct_cap["slots"]}
+        assert by_cap["agy:gemini-4-neon-xhigh"]["remaining_ratio"] == pytest.approx(
+            0.35
+        ), skill_name
+        assert by_cap["agy:claude-opus-5-6"]["remaining_ratio"] == pytest.approx(
+            0.35
+        ), skill_name
+
+        dec_iso = ns["evaluate_model_routing"](
+            selection="agy:gemini-4-neon-xhigh,agy:claude-opus-5-6,claude:claude-fable-5-2,claude:claude-opus-5-6",
+            config_path=str(cfg),
+            state_home=str(vc_home),
+            quota_board=gemini_only_zero_board,
+            capabilities_file=str(caps),
+        )
+        by_iso = {row["slot"]: row for row in dec_iso["slots"]}
+        assert by_iso["agy:gemini-4-neon-xhigh"]["status"] == "blocked", skill_name
+        assert by_iso["agy:claude-opus-5-6"]["status"] == "eligible", skill_name
+        assert by_iso["agy:claude-opus-5-6"]["remaining_ratio"] is None, skill_name
+        assert by_iso["claude:claude-fable-5-2"]["status"] == "blocked", skill_name
+        assert by_iso["claude:claude-opus-5-6"]["status"] == "eligible", skill_name
+        assert by_iso["claude:claude-opus-5-6"]["remaining_ratio"] is None, skill_name
+
+        dec_file = ns["evaluate_model_routing"](
+            selection="agy:gemini-4-neon-xhigh,agy:claude-opus-5-6",
+            config_path=str(cfg),
+            state_home=str(local_home),
+            quota_board={"agents": []},
+            capabilities_file=str(caps),
+        )
+        by_file = {row["slot"]: row for row in dec_file["slots"]}
+        assert by_file["agy:gemini-4-neon-xhigh"]["status"] == "blocked", skill_name
+        assert by_file["agy:claude-opus-5-6"]["status"] == "eligible", skill_name
+        assert by_file["agy:claude-opus-5-6"]["remaining_ratio"] == pytest.approx(
+            0.9
+        ), skill_name
+
+
+def test_expired_readings_and_auxiliary_extra_usage_never_block_primary_quota(
+    tmp_path: Path,
+) -> None:
+    """PR #191 follow-up (Codex #5): expired reset timestamps become stale at read time;
+    exhausted optional Extra Usage never masks stale/missing primary subscription quota."""
+    from runpy import run_path
+
+    from vibecrafted_core.package_resources import resource_path
+
+    now_s = time.time()
+    past_reset = int(now_s - 60)
+
+    # 1. Expired primary window (resets_at 60s ago) with saved stale=False -> must be stale, routable=True
+    expired_windows = [
+        {
+            "id": "anthropic:7d",
+            "label": "Claude Weekly",
+            "used_ratio": 1.0,
+            "remaining_ratio": 0.0,
+            "window_minutes": 10080,
+            "resets_at": past_reset,
+            "stale": False,
+        }
+    ]
+    drain_expired = native_quota.compute_drain_metrics(
+        "claude", expired_windows, now=now_s
+    )
+    assert drain_expired["state"] == "stale"
+    assert drain_expired["routable"] is True
+
+    # Local quota.json with expired window marked stale=False must also report stale/routable
+    vc_home = tmp_path / "vc-home"
+    claude_dir = vc_home / "telemetry" / "claude"
+    claude_dir.mkdir(parents=True)
+    (claude_dir / "quota.json").write_text(
+        json.dumps({"quota": {"windows": expired_windows}}),
+        encoding="utf-8",
+    )
+    local_board = routing._local_board(
+        agents=["claude"], home=vc_home, omp_db_path=tmp_path / "absent.db"
+    )
+    fleet_exp = routing.evaluate_fleet_routing(candidates=["claude"], board=local_board)
+    assert fleet_exp["candidates"][0]["drain_state"] == "stale"
+    assert fleet_exp["candidates"][0]["routable"] is True
+
+    # 2. Stale primary + fresh Extra Usage at 0% -> must NOT promote Extra Usage to governing exhausted
+    stale_plus_extra = [
+        {
+            "id": "anthropic:7d",
+            "label": "Claude Weekly",
+            "used_ratio": 0.4,
+            "remaining_ratio": 0.6,
+            "window_minutes": 10080,
+            "resets_at": past_reset,
+            "stale": True,
+        },
+        {
+            "id": "anthropic:extra",
+            "label": "Claude Extra Usage",
+            "used_ratio": 1.0,
+            "remaining_ratio": 0.0,
+            "window_minutes": None,
+            "resets_at": None,
+            "stale": False,
+        },
+    ]
+    gov = native_quota.select_governing_window("claude", stale_plus_extra, now=now_s)
+    assert gov is not None
+    assert gov["id"] == "anthropic:7d"
+    drain_extra = native_quota.compute_drain_metrics(
+        "claude", stale_plus_extra, now=now_s
+    )
+    assert drain_extra["state"] == "stale"
+    assert drain_extra["routable"] is True
+
+    # 3. Only fresh Extra Usage at 0% (no primary windows) -> unmeasured, routable=True
+    only_extra = [stale_plus_extra[1]]
+    assert native_quota.select_governing_window("claude", only_extra, now=now_s) is None
+    drain_only_extra = native_quota.compute_drain_metrics(
+        "claude", only_extra, now=now_s
+    )
+    assert drain_only_extra["routable"] is True
+    assert drain_only_extra["state"] != "exhausted"
+
+    # Verify both model routers agree on expired and stale+Extra Usage cases
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps({"providers": {"claude": {"available": True}}}), encoding="utf-8"
+    )
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text('[agents.claude]\nmodels = ["claude-opus-5-6"]\n', encoding="utf-8")
+    for board_bars in (expired_windows, stale_plus_extra, only_extra):
+        board = {
+            "schema": "vibecrafted.quota-dashboard.v1",
+            "agents": [{"id": "claude", "agent": "claude", "bars": board_bars}],
+        }
+        for skill_name, script_name in (
+            ("x9run", "x9run_ops.py"),
+            ("x9eval", "x9eval_ops.py"),
+        ):
+            ns = run_path(
+                str(resource_path("skills", skill_name, "scripts", script_name))
+            )
+            dec = ns["evaluate_model_routing"](
+                selection="claude:claude-opus-5-6",
+                config_path=str(cfg),
+                state_home=str(tmp_path / "iso"),
+                quota_board=board,
+                capabilities_file=str(caps),
+            )
+            slot = dec["slots"][0]
+            assert slot["status"] == "eligible", (skill_name, board_bars, slot)
+
+
+def test_server_ratio_only_bars_survive_live_cli_overlay_without_dropping_exhausted_window() -> (
+    None
+):
+    """PR #191 follow-up (Codex #2): server bar with ratio=1.0 and no remaining_ratio
+    must not be dropped when live Weekly overlay merges alongside it."""
+    now_s = time.time()
+    future_reset = int(now_s + 3600)
+    future_iso = datetime.fromtimestamp(now_s + 86400 * 3, tz=UTC).isoformat()
+
+    board = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "codex",
+                "agent": "codex",
+                "state": "exhausted",
+                "bars": [
+                    {
+                        "id": "codex:5h",
+                        "label": "Codex 5h",
+                        "ratio": 1.0,
+                        "window_minutes": 300,
+                        "resets_at": future_reset,
+                        "stale": False,
+                        "source": "vc-server",
+                    }
+                ],
+            }
+        ],
+    }
+    live = routing.parse_tokscale_usage_json(
+        [
+            {
+                "provider": "Codex",
+                "metrics": [
+                    {
+                        "label": "Weekly",
+                        "used_percent": 20.0,
+                        "remaining_percent": 80.0,
+                        "resets_at": future_iso,
+                    }
+                ],
+                "freshness": {"stale": False},
+            }
+        ],
+        now=now_s,
+    )
+    routing._overlay_live_cli_windows(board, live)
+    codex = board["agents"][0]
+    assert codex["state"] == "exhausted"
+    assert codex["drain"]["routable"] is False
+    assert any(
+        b.get("window_minutes") == 300
+        and b.get("remaining_ratio") == pytest.approx(0.0)
+        for b in codex["bars"]
+    )
+    decision = routing.evaluate_fleet_routing(candidates=["codex"], board=board)
+    assert decision["candidates"][0]["routable"] is False
+
+
+def test_guardian_receipt_expiry_and_malformed_url_fall_back_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #191 follow-up (Codex #7): expired or malformed guardian receipts fall back cleanly."""
+    monkeypatch.delenv("VIBECRAFTED_SERVER_URL", raising=False)
+    monkeypatch.delenv("VIBECRAFTED_SERVER_PORT", raising=False)
+
+    vc_home = tmp_path / "vc-home"
+    srv_dir = vc_home / "server"
+    srv_dir.mkdir(parents=True)
+    receipt = srv_dir / "guardian.execution.json"
+
+    # 1. Expired receipt -> ignored, falls back to default 19432
+    receipt.write_text(
+        json.dumps(
+            {
+                "ready": True,
+                "expires_at": 1,
+                "server_url": "http://127.0.0.1:3456",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert routing._guardian_server_url(home=vc_home) is None
+    assert routing._server_base_url(home=vc_home) == "http://127.0.0.1:19432"
+
+    # 2. Malformed URLs (invalid IPv6 / non-numeric port) -> ignored without raising ValueError
+    for bad_url in ("http://[", "http://localhost:bad"):
+        receipt.write_text(
+            json.dumps(
+                {
+                    "ready": True,
+                    "expires_at": int(time.time() + 3600),
+                    "server_url": bad_url,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert routing._guardian_server_url(home=vc_home) is None, bad_url
+        board = routing.fetch_quota_board(
+            refresh=False,
+            agents=["codex"],
+            home=vc_home,
+            omp_db_path=tmp_path / "absent.db",
+        )
+        assert isinstance(board.get("agents"), list), bad_url
+
+    # 3. Valid non-expired receipt -> honored
+    receipt.write_text(
+        json.dumps(
+            {
+                "ready": True,
+                "expires_at": int(time.time() + 3600),
+                "server_url": "http://127.0.0.1:3456/",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert routing._guardian_server_url(home=vc_home) == "http://127.0.0.1:3456"
+    assert routing._server_base_url(home=vc_home) == "http://127.0.0.1:3456"
+
+
+def test_drain_and_route_expose_per_pool_headroom_tightest_pool_and_pool_alerts(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PR #191 follow-up (Adrian + Codex #9): drain and route expose per-pool headroom,
+    reset times, tightest sub-pool annotation, and pool-scoped draining alerts while
+    keeping sibling pools routable."""
+    now_s = time.time()
+    future_reset = int(now_s + 7200)
+    board_zero = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "agy",
+                "agent": "agy",
+                "state": "ok",
+                "bars": [
+                    {
+                        "id": "agy:gemini-models:five-hour",
+                        "label": "Gemini Models Five Hour",
+                        "ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 300,
+                        "resets_at": future_reset,
+                        "stale": False,
+                        "source": "agy.usage.cli",
+                    },
+                    {
+                        "id": "agy:claude-and-gpt-models:weekly",
+                        "label": "Claude and GPT models Weekly",
+                        "ratio": 0.0,
+                        "remaining_ratio": 1.0,
+                        "window_minutes": 10080,
+                        "resets_at": None,
+                        "stale": False,
+                        "source": "agy.usage.cli",
+                    },
+                ],
+            }
+        ],
+    }
+
+    report = routing.drain_report(board=board_zero)
+    assert report["draining_count"] >= 1
+    assert any(
+        a["agent"] == "agy"
+        and a.get("pool") == "gemini"
+        and a.get("scope") == "pool"
+        and a["severity"] == "blocked"
+        for a in report["draining_alerts"]
+    ), report["draining_alerts"]
+    agy_row = report["agents"][0]
+    pools_by_name = {p["pool"]: p for p in agy_row["pools"]}
+    assert set(pools_by_name) == {"gemini", "claude_gpt"}
+    assert pools_by_name["gemini"]["remaining_ratio"] == pytest.approx(0.0)
+    assert pools_by_name["gemini"]["resets_at"] == future_reset
+    assert pools_by_name["gemini"]["stale"] is False
+    assert pools_by_name["gemini"]["drain_state"] == "exhausted"
+    assert pools_by_name["claude_gpt"]["remaining_ratio"] == pytest.approx(1.0)
+    assert agy_row["tightest_pool"]["pool"] == "gemini"
+    assert agy_row["tightest_pool"]["remaining_ratio"] == pytest.approx(0.0)
+
+    decision = routing.evaluate_fleet_routing(candidates=["agy"], board=board_zero)
+    cand = decision["candidates"][0]
+    assert cand["routable"] is True
+    assert cand["remaining_ratio"] == pytest.approx(1.0)
+    assert cand["tightest_pool"]["pool"] == "gemini"
+    assert len(cand["pools"]) == 2
+    assert any(
+        a["agent"] == "agy" and a.get("pool") == "gemini"
+        for a in decision["draining_alerts"]
+    )
+
+    # Human-readable CLI output must surface tightest sub-pool (e.g. Gemini 8% alongside AGY 100%)
+    board_low = json.loads(json.dumps(board_zero))
+    board_low["agents"][0]["bars"][0]["ratio"] = 0.92
+    board_low["agents"][0]["bars"][0]["remaining_ratio"] = 0.08
+    monkeypatch.setattr(routing, "fetch_quota_board", lambda **kwargs: board_low)
+
+    assert cli.main(["route", "--candidates", "agy"]) == 0
+    route_out = capsys.readouterr().out
+    assert "gemini" in route_out.lower()
+    assert "8%" in route_out
+
+    assert cli.main(["drain"]) == 0
+    drain_out = capsys.readouterr().out
+    assert "gemini" in drain_out.lower()
+    assert "8%" in drain_out
+    expected_reset = datetime.fromtimestamp(future_reset, tz=UTC).strftime(
+        "%Y-%m-%d %H:%MZ"
+    )
+    assert f"reset={expected_reset}" in drain_out
+    assert f"reset={future_reset}" not in drain_out
+
+
+def test_targeted_route_refresh_only_queries_requested_candidate_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #191 follow-up (Codex #8): route --refresh --candidates codex must not invoke agy."""
+    called_bins: list[str] = []
+
+    def fake_fetch(
+        *,
+        refresh: bool = False,
+        agents: list[str] | tuple[str, ...] | None = None,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        def fake_runner(
+            cmd: list[str], *, timeout: float = 8.0
+        ) -> tuple[int, str, str]:
+            _ = timeout
+            called_bins.append(Path(cmd[0]).name)
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "provider": "Codex",
+                            "metrics": [
+                                {
+                                    "label": "Weekly",
+                                    "used_percent": 10.0,
+                                    "remaining_percent": 90.0,
+                                    "resets_at": datetime.fromtimestamp(
+                                        time.time() + 86400, tz=UTC
+                                    ).isoformat(),
+                                }
+                            ],
+                            "freshness": {"stale": False},
+                        }
+                    ]
+                ),
+                "",
+            )
+
+        return orig_fetch(
+            refresh=refresh,
+            agents=agents,
+            home=tmp_path / "isolated-home",
+            omp_db_path=tmp_path / "absent.db",
+            cli_runner=fake_runner,
+        )
+
+    orig_fetch = routing.fetch_quota_board
+    monkeypatch.setattr(routing, "fetch_quota_board", fake_fetch)
+    decision = routing.evaluate_fleet_routing(candidates=["codex"], refresh=True)
+    assert decision["recommended_agent"] == "codex"
+    assert "tokscale" in called_bins
+    assert "agy" not in called_bins
