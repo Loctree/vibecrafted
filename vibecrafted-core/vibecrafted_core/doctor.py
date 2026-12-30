@@ -1279,6 +1279,138 @@ def _vc_frame_delivery_findings(
                     f"installed physical asset matches selected generation: {path}",
                 )
             )
+    findings.extend(_vc_frame_interaction_contract_findings(view, repair=repair))
+    return findings
+
+
+_REQUIRED_TERMINAL_SWITCHER_CHARS: tuple[tuple[str, str], ...] = (
+    ("Cmd+Left", "\u001b[1;9D"),
+    ("Cmd+Right", "\u001b[1;9C"),
+    ("Cmd+Up", "\u001b[1;9A"),
+    ("Cmd+Down", "\u001b[1;9B"),
+    ("Cmd+Shift+.", "\u001b[46;10u"),
+    ("Cmd+E", "\u001b[101;9u"),
+    ("Cmd+N", "\u001b[110;9u"),
+)
+
+
+def _vc_frame_interaction_contract_findings(
+    view: Path,
+    *,
+    repair: str,
+) -> list[_Finding]:
+    """Detect mouse-reporting, keyboard-protocol, and terminal-policy regressions."""
+    findings: list[_Finding] = []
+    config_toml = view / "config.toml"
+    if config_toml.exists() or config_toml.is_symlink():
+        try:
+            if config_toml.is_symlink() or not config_toml.is_file():
+                raise OSError("expected a physical config.toml")
+            raw_toml = config_toml.read_text(encoding="utf-8")
+            parsed_toml = tomllib.loads(raw_toml) if raw_toml.strip() else {}
+        except (OSError, UnicodeError, ValueError) as exc:
+            findings.append(
+                _Finding(
+                    "fail",
+                    "vc-frame:mouse-mode",
+                    f"{config_toml}: unreadable or invalid operator preferences ({exc}); {repair}",
+                )
+            )
+        else:
+            prefs = parsed_toml.get("preferences")
+            if isinstance(prefs, dict) and prefs.get("mouse_mode") is False:
+                findings.append(
+                    _Finding(
+                        "fail",
+                        "vc-frame:mouse-mode",
+                        f"{config_toml}: preferences.mouse_mode = false overrides config.kdl, "
+                        "disabling clickable Sessions rail/tabs/buttons and turning wheel scroll "
+                        f"into Up/Down arrows; set mouse_mode = true or {repair}",
+                    )
+                )
+
+    config_kdl = view / "config.kdl"
+    if config_kdl.is_file() and not config_kdl.is_symlink():
+        try:
+            active_kdl = "\n".join(
+                line.split("//", 1)[0].strip()
+                for line in config_kdl.read_text(encoding="utf-8").splitlines()
+            )
+        except (OSError, UnicodeError):
+            active_kdl = ""
+        if re.search(r"(?m)^mouse_mode\s+false\b", active_kdl):
+            findings.append(
+                _Finding(
+                    "fail",
+                    "vc-frame:mouse-mode",
+                    f"{config_kdl}: mouse_mode false disables clickable Sessions rail/tabs/buttons "
+                    f"and wheel scrolling; restore mouse_mode true or {repair}",
+                )
+            )
+        if re.search(r"(?m)^support_kitty_keyboard_protocol\s+false\b", active_kdl):
+            findings.append(
+                _Finding(
+                    "fail",
+                    "vc-frame:mouse-mode",
+                    f"{config_kdl}: support_kitty_keyboard_protocol false strands Cmd/Super "
+                    f"navigation shortcuts; restore support_kitty_keyboard_protocol true or {repair}",
+                )
+            )
+
+    policy_toml = view.parent / "terminal-policy.toml"
+    if policy_toml.is_file() and not policy_toml.is_symlink():
+        try:
+            policy = tomllib.loads(policy_toml.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            findings.append(
+                _Finding(
+                    "fail",
+                    "vc-terminal:policy",
+                    f"{policy_toml}: invalid TOML ({exc}); {repair}",
+                )
+            )
+        else:
+            window = policy.get("window")
+            if not isinstance(window, dict) or window.get("option_as_alt") != "Both":
+                findings.append(
+                    _Finding(
+                        "warn",
+                        "vc-terminal:policy",
+                        f'{policy_toml}: window.option_as_alt is not "Both"; {repair}',
+                    )
+                )
+            kb = policy.get("keyboard")
+            bindings = kb.get("bindings", []) if isinstance(kb, dict) else []
+            emitted = {
+                b.get("chars")
+                for b in bindings
+                if isinstance(b, dict) and isinstance(b.get("chars"), str)
+            }
+            missing_keys = [
+                label
+                for label, seq in _REQUIRED_TERMINAL_SWITCHER_CHARS
+                if seq not in emitted
+            ]
+            if missing_keys:
+                findings.append(
+                    _Finding(
+                        "warn",
+                        "vc-terminal:policy",
+                        f"{policy_toml}: missing Cmd switcher bindings ({', '.join(missing_keys)}); {repair}",
+                    )
+                )
+            mouse = policy.get("mouse")
+            mouse_bindings = (
+                mouse.get("bindings", []) if isinstance(mouse, dict) else []
+            )
+            if not mouse_bindings:
+                findings.append(
+                    _Finding(
+                        "warn",
+                        "vc-terminal:policy",
+                        f"{policy_toml}: [mouse].bindings missing; {repair}",
+                    )
+                )
     return findings
 
 

@@ -53,6 +53,20 @@ def _guard_peer_sessions(layouts_dir: Path, config_path: Path) -> None:
     config = _code(config_path.read_text(encoding="utf-8"))
     if "default_layout" in config:
         raise ValueError("config.kdl cannot select Frame host chrome")
+    for required_setting in (
+        "mouse_mode true",
+        "advanced_mouse_actions true",
+        "mouse_hover_effects true",
+        "support_kitty_keyboard_protocol true",
+    ):
+        if required_setting not in config:
+            raise ValueError(f"config.kdl must actively declare `{required_setting}`")
+    for forbidden_setting in (
+        "mouse_mode false",
+        "support_kitty_keyboard_protocol false",
+    ):
+        if forbidden_setting in config:
+            raise ValueError(f"config.kdl cannot disable `{forbidden_setting}`")
 
     operator_layer = _block(operator, "session_layer")
     operator_content = operator.replace(operator_layer, "", 1)
@@ -63,6 +77,18 @@ def _guard_peer_sessions(layouts_dir: Path, config_path: Path) -> None:
 
     for path in sorted(layouts_dir.glob("*.kdl")):
         code = _code(path.read_text(encoding="utf-8"))
+        layer = _block(code, "session_layer")
+        content = code.replace(layer, "", 1)
+        for kind in ("compact-bar", "session-manager", "status-bar"):
+            marker = f'session_canvas_kind "{kind}"'
+            if layer.count(marker) != 1 or marker in content:
+                raise ValueError(
+                    f"{path.name}: session_layer must own exactly one {kind}"
+                )
+        if "rail true" not in layer:
+            raise ValueError(
+                f"{path.name}: session_layer session-manager must keep `rail true`"
+            )
         for marker in ("frame_host", "workspace_surface"):
             if marker in code:
                 raise ValueError(
