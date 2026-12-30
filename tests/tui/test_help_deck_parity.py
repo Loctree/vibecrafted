@@ -34,6 +34,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 UNKNOWN = "not in the command deck"
 CORE_HELP_MARKERS = {
     "claims": ("acquire", "heartbeat"),
+    "drain": ("--refresh", "--json"),
     "message": (
         "Codex `queue --thread`",
         "never starts or resumes another worker",
@@ -42,6 +43,7 @@ CORE_HELP_MARKERS = {
     "reinstall": ("--clean", "--dry-run", "resurrect"),
     "relocate": ("snapshot", "restore"),
     "resume-session": ("--agent-session-id", "always headless"),
+    "route": ("--task-class", "--tier", "--refresh"),
     "settlements": ("summary", "inspect"),
     "pr-closure": ("verify", "admit"),
 }
@@ -325,3 +327,19 @@ def test_unimplemented_prompt_mode_does_not_advertise_a_launcher(
     assert "Usage: vibecrafted prompt" not in text
     assert "Free-form prompt with plan context" not in text
     assert "vc-prompt" not in cli.SHELL_WRAPPER_VERBS
+
+
+def test_deck_routes_route_and_drain_to_core_cli(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    deck_text = SCRIPTS_DECK.read_text(encoding="utf-8")
+    assert 'drain|route) cmd_core_cli "$cmd" "$@" ;;' in deck_text
+
+    for verb in ("route", "drain"):
+        for argv in ([verb, "--help"], ["help", verb]):
+            result = _run(argv, home=home)
+            combined = _display_text(result.stdout + result.stderr)
+            assert UNKNOWN not in combined
+            assert result.returncode == 0, combined
+            for marker in CORE_HELP_MARKERS[verb]:
+                assert marker in combined

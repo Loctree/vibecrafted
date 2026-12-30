@@ -10,10 +10,14 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
+import re
+import shutil
+import subprocess
 import urllib.parse
-from collections.abc import Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -80,14 +84,80 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _server_base_url(base_url: str | None = None) -> str:
+_TOKSCALE_AGENT_IDS = {
+    "claude": "claude",
+    "codex": "codex",
+    "openai": "codex",
+    "chatgpt": "codex",
+    "grok": "grok",
+    "xai": "grok",
+    "copilot": "copilot",
+    "github-copilot": "copilot",
+    "cursor": "cursor",
+    "antigravity": "agy",
+    "gemini": "agy",
+    "agy": "agy",
+    "google": "agy",
+    "kimi": "kimi",
+    "junie": "junie",
+}
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_AGY_LIMIT_RE = re.compile(
+    r"^(?P<head>.+?)\s+Limit Remaining\s+(?P<pct>\d+(?:\.\d+)?)%\s*(?P<when>.*)$"
+)
+_AGY_WHEN_RE = re.compile(
+    r"(?P<date>\d{4}-\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2})(?:\s+(?P<tz>[A-Za-z]{2,5}))?"
+)
+_AGY_TZ_HOURS = {
+    "UTC": 0,
+    "GMT": 0,
+    "CET": 1,
+    "CEST": 2,
+    "EST": -5,
+    "EDT": -4,
+    "PST": -8,
+    "PDT": -7,
+}
+
+
+def _vc_home(home: Path | None) -> Path:
+    if home is not None:
+        return home
+    return Path(os.environ.get("VIBECRAFTED_HOME", "~/.vibecrafted")).expanduser()
+
+
+def _guardian_server_url(home: Path | None = None) -> str | None:
+    """Return a ready http(s) guardian URL, or None when the file is unusable."""
+    path = _vc_home(home) / "server" / "guardian.execution.json"
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict) or loaded.get("ready") is not True:
+        return None
+    url = loaded.get("server_url")
+    if not isinstance(url, str) or not url.strip():
+        return None
+    cleaned = url.strip()
+    parts = urllib.parse.urlsplit(cleaned)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    return cleaned.rstrip("/")
+
+
+def _server_base_url(base_url: str | None = None, *, home: Path | None = None) -> str:
     if base_url:
         return base_url.rstrip("/")
     env_url = os.environ.get("VIBECRAFTED_SERVER_URL", "").strip()
     if env_url:
         return env_url.rstrip("/")
-    port = os.environ.get("VIBECRAFTED_SERVER_PORT", "19432").strip() or "19432"
-    return f"http://127.0.0.1:{port}"
+    port = os.environ.get("VIBECRAFTED_SERVER_PORT", "").strip()
+    if port:
+        return f"http://127.0.0.1:{port}"
+    guardian = _guardian_server_url(home=home)
+    if guardian:
+        return guardian
+    return "http://127.0.0.1:19432"
 
 
 def _local_board(
@@ -158,21 +228,7 @@ def _local_board(
             else quota_block["drain"]
         )
 
-        bars = []
-        for w in windows:
-            if not isinstance(w, dict):
-                continue
-            bars.append(
-                {
-                    "id": w.get("id") or w.get("label") or "quota",
-                    "label": w.get("label") or w.get("id") or "quota",
-                    "ratio": w.get("used_ratio"),
-                    "remaining_ratio": w.get("remaining_ratio"),
-                    "window_minutes": w.get("window_minutes"),
-                    "resets_at": w.get("resets_at"),
-                    "stale": bool(w.get("stale")),
-                }
-            )
+        bars = _bars_from_windows(windows)
 
         state = "unknown"
         if drain["state"] == "exhausted":
@@ -210,6 +266,545 @@ def _local_board(
     return board
 
 
+def _clock_s(now: float | None) -> float:
+    return datetime.now(UTC).timestamp() if now is None else float(now)
+
+
+def _clamp_ratio(value: float) -> float:
+    return round(max(0.0, min(1.0, value)), 4)
+
+
+def _optional_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip().rstrip("%")
+    elif not isinstance(value, (int, float)):
+        return None
+    try:
+        val = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _ratio_pair(
+    raw: dict[str, Any], *, used_key: str, remaining_key: str, percent: bool
+) -> tuple[float, float] | None:
+    used = _optional_float(raw.get(used_key))
+    remaining = _optional_float(raw.get(remaining_key))
+    for value, parsed in (
+        (raw.get(used_key), used),
+        (raw.get(remaining_key), remaining),
+    ):
+        if (
+            parsed is None
+            and value is not None
+            and not (isinstance(value, str) and not value.strip())
+        ):
+            return None
+    if used is None and remaining is None:
+        return None
+    scale = 100.0 if percent else 1.0
+    if used is not None:
+        used = used / scale
+    if remaining is not None:
+        remaining = remaining / scale
+    if used is None and remaining is not None:
+        used = 1.0 - remaining
+    if remaining is None and used is not None:
+        remaining = 1.0 - used
+    if used is None or remaining is None:
+        return None
+    return _clamp_ratio(used), _clamp_ratio(remaining)
+
+
+def _window_minutes_for_label(label: str) -> int | None:
+    normalized = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
+    words = set(normalized.split())
+    if "5h" in words or "5 hour" in normalized or "five hour" in normalized:
+        return 300
+    if words & {"daily", "24h", "1d"} or "1 day" in normalized:
+        return 1440
+    if (
+        words & {"monthly", "30d", "chat", "completions", "premium"}
+        or "30 day" in normalized
+        or "thirty day" in normalized
+    ):
+        return 43200
+    if (
+        words & {"weekly", "7d", "1w"}
+        or "7 day" in normalized
+        or "seven day" in normalized
+        or "1 week" in normalized
+    ):
+        return 10080
+    return None
+
+
+def _slug(label: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+    return slug or "quota"
+
+
+def _parse_reset_epoch_strict(value: Any) -> tuple[int | None, bool]:
+    if value is None:
+        return None, True
+    if isinstance(value, bool):
+        return None, False
+    if isinstance(value, (int, float)):
+        return (int(value), True) if math.isfinite(value) else (None, False)
+    if not isinstance(value, str):
+        return None, False
+    text = value.strip()
+    if not text or text == "-":
+        return None, True
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            parsed = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
+        else:
+            normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+            parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None, False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return int(parsed.timestamp()), True
+
+
+def _parse_reset_epoch(value: Any) -> int | None:
+    return _parse_reset_epoch_strict(value)[0]
+
+
+def _tokscale_provider_rows(payload: Any) -> list[Any]:
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    for key in ("providers", "usage", "entries"):
+        block = payload.get(key)
+        if isinstance(block, list):
+            return block
+        if isinstance(block, dict):
+            rows: list[Any] = []
+            for name, item in block.items():
+                if isinstance(item, dict) and "provider" not in item:
+                    rows.append({**item, "provider": name})
+                else:
+                    rows.append(item)
+            return rows
+    return []
+
+
+def parse_tokscale_usage_json(
+    payload: Any, *, now: float | None = None
+) -> dict[str, list[dict[str, Any]]]:
+    """Map a `tokscale usage --json` payload onto canonical quota windows."""
+    now_s = _clock_s(now)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for entry in _tokscale_provider_rows(payload):
+        if not isinstance(entry, dict):
+            continue
+        provider = str(entry.get("provider") or "").strip()
+        agent_id = _TOKSCALE_AGENT_IDS.get(provider.lower())
+        if agent_id is None:
+            continue
+        metrics = entry.get("metrics")
+        if not isinstance(metrics, list):
+            continue
+        freshness = (
+            entry.get("freshness") if isinstance(entry.get("freshness"), dict) else {}
+        )
+        fresh_stale = bool(freshness.get("stale", False))
+        for metric in metrics:
+            if not isinstance(metric, dict):
+                continue
+            ratios = _ratio_pair(
+                metric,
+                used_key="used_percent",
+                remaining_key="remaining_percent",
+                percent=True,
+            )
+            if ratios is None:
+                ratios = _ratio_pair(
+                    metric,
+                    used_key="used_ratio",
+                    remaining_key="remaining_ratio",
+                    percent=False,
+                )
+            if ratios is None:
+                continue
+            used_ratio, remaining_ratio = ratios
+            metric_label = str(metric.get("label") or "quota").strip() or "quota"
+            resets_at, reset_ok = _parse_reset_epoch_strict(metric.get("resets_at"))
+            if not reset_ok:
+                continue
+            window_minutes = _window_minutes_for_label(metric_label)
+            window = {
+                "id": f"tokscale:{agent_id}:{_slug(metric_label)}",
+                "label": f"{provider or agent_id} {metric_label}",
+                "used_ratio": used_ratio,
+                "remaining_ratio": remaining_ratio,
+                "window_minutes": window_minutes,
+                "resets_at": resets_at,
+                "stale": fresh_stale or (resets_at is not None and resets_at <= now_s),
+                "source": "tokscale.usage.cli",
+            }
+            if (
+                window_minutes is None
+                and agent_id == "claude"
+                and native_quota.window_pool_key(agent_id, window) != "default"
+            ):
+                window["window_minutes"] = 10080
+            grouped.setdefault(agent_id, []).append(window)
+    return grouped
+
+
+def _agy_reset_epoch_strict(when: str) -> tuple[int | None, bool]:
+    text = when.strip()
+    if not text or text == "-":
+        return None, True
+    epoch, ok = _parse_reset_epoch_strict(text)
+    if ok and epoch is not None:
+        return epoch, True
+    match = _AGY_WHEN_RE.search(text)
+    if match is None:
+        return None, False
+    try:
+        parsed = datetime.strptime(
+            f"{match.group('date')} {match.group('time')}", "%Y-%m-%d %H:%M"
+        )
+    except ValueError:
+        return None, False
+    tz_name = (match.group("tz") or "").upper()
+    offset_hours = _AGY_TZ_HOURS.get(tz_name, 0)
+    parsed = parsed.replace(tzinfo=timezone(timedelta(hours=offset_hours)))
+    return int(parsed.timestamp()), True
+
+
+def _agy_reset_epoch(when: str) -> int | None:
+    return _agy_reset_epoch_strict(when)[0]
+
+
+def _agy_pool_and_window(head: str) -> tuple[str, str]:
+    tokens = head.split()
+    if len(tokens) >= 2 and f"{tokens[-2]} {tokens[-1]}".lower() == "five hour":
+        return " ".join(tokens[:-2]), f"{tokens[-2]} {tokens[-1]}"
+    if not tokens:
+        return head.strip(), "quota"
+    return " ".join(tokens[:-1]), tokens[-1]
+
+
+def parse_agy_usage_text(
+    raw_text: str, *, now: float | None = None
+) -> list[dict[str, Any]]:
+    """Parse `agy usage` text, including spinner frames and ANSI color."""
+    now_s = _clock_s(now)
+    cleaned = _ANSI_RE.sub("", raw_text or "")
+    windows: list[dict[str, Any]] = []
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.split("\r")[-1].strip()
+        match = _AGY_LIMIT_RE.match(line)
+        if match is None:
+            continue
+        pool, window_name = _agy_pool_and_window(match.group("head"))
+        remaining_ratio = _clamp_ratio(float(match.group("pct")) / 100.0)
+        used_ratio = _clamp_ratio(1.0 - remaining_ratio)
+        label = f"{pool} {window_name}".strip()
+        resets_at, reset_ok = _agy_reset_epoch_strict(match.group("when") or "")
+        if not reset_ok:
+            continue
+        windows.append(
+            {
+                "id": f"agy:{_slug(pool)}:{_slug(window_name)}",
+                "label": label,
+                "used_ratio": used_ratio,
+                "remaining_ratio": remaining_ratio,
+                "window_minutes": _window_minutes_for_label(f"{window_name} {label}"),
+                "resets_at": resets_at,
+                "stale": resets_at is not None and resets_at <= now_s,
+                "source": "agy.usage.cli",
+            }
+        )
+    return windows
+
+
+def _default_cli_runner(cmd: list[str], *, timeout: float) -> tuple[int, str, str]:
+    try:
+        completed = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, "", ""
+    return completed.returncode, completed.stdout or "", completed.stderr or ""
+
+
+def collect_live_cli_quota_windows(
+    *,
+    agents: Sequence[str] | None = None,
+    timeout_s: float = 8.0,
+    now: float | None = None,
+    cli_runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Read live tokscale and agy quota CLIs into canonical windows.
+
+    A caller-supplied ``cli_runner`` is invoked even when the binaries are
+    absent from PATH. The default runner skips a missing binary silently.
+    """
+    wanted = (
+        None
+        if agents is None
+        else {str(agent).strip().lower() for agent in agents if str(agent).strip()}
+    )
+    run_agy = wanted is None or "agy" in wanted
+    run_tokscale = wanted is None or any(agent != "agy" for agent in wanted)
+
+    def _invoke(cmd: list[str]) -> tuple[int, str, str] | None:
+        if cli_runner is not None:
+            return cli_runner(cmd, timeout=timeout_s)
+        if shutil.which(cmd[0]) is None:
+            return None
+        return _default_cli_runner(cmd, timeout=timeout_s)
+
+    collected: dict[str, list[dict[str, Any]]] = {}
+    if run_tokscale:
+        invoked = _invoke(["tokscale", "--no-spinner", "usage", "--json"])
+        if invoked is not None and invoked[0] == 0 and invoked[1].strip():
+            try:
+                payload = json.loads(invoked[1])
+            except ValueError:
+                payload = None
+            if payload is not None:
+                for agent_id, windows in parse_tokscale_usage_json(
+                    payload, now=now
+                ).items():
+                    if windows and (wanted is None or agent_id in wanted):
+                        collected[agent_id] = windows
+    if run_agy:
+        invoked = _invoke(["agy", "usage"])
+        if invoked is not None and invoked[0] == 0 and invoked[1].strip():
+            windows = parse_agy_usage_text(invoked[1], now=now)
+            if windows and (wanted is None or "agy" in wanted):
+                collected["agy"] = windows
+    return collected
+
+
+def _bars_from_windows(windows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    bars: list[dict[str, Any]] = []
+    for window in windows:
+        if not isinstance(window, dict):
+            continue
+        bars.append(
+            {
+                "id": window.get("id") or window.get("label") or "quota",
+                "label": window.get("label") or window.get("id") or "quota",
+                "ratio": window.get("used_ratio"),
+                "remaining_ratio": window.get("remaining_ratio"),
+                "window_minutes": window.get("window_minutes"),
+                "resets_at": window.get("resets_at"),
+                "stale": bool(window.get("stale")),
+                **({"source": window["source"]} if window.get("source") else {}),
+                **{
+                    key: window[key]
+                    for key in ("burn_rate_pct_per_hour", "eta_exhaustion_seconds")
+                    if window.get(key) is not None
+                },
+            }
+        )
+    return bars
+
+
+def _state_for_drain(drain: dict[str, Any], bars: Sequence[dict[str, Any]]) -> str:
+    if drain.get("state") == "exhausted":
+        return "exhausted"
+    if drain.get("state") in {"critical", "draining"}:
+        return "low"
+    if drain.get("state") == "stale":
+        return "stale"
+    if bars:
+        return "stale" if all(bar.get("stale") for bar in bars) else "ok"
+    return "unknown"
+
+
+_GENERIC_WINDOW_TOKENS = frozenset(
+    [
+        "anthropic",
+        "openai",
+        "xai",
+        "oauth",
+        "tokscale",
+        "agy",
+        "claude",
+        "codex",
+        "grok",
+        "copilot",
+        "limit",
+        "remaining",
+        "usage",
+        "quota",
+        "credits",
+        "window",
+        "5h",
+        "5",
+        "five",
+        "hour",
+        "hours",
+        "daily",
+        "day",
+        "days",
+        "24h",
+        "weekly",
+        "week",
+        "1w",
+        "7d",
+        "7",
+        "seven",
+        "monthly",
+        "month",
+        "30d",
+        "30",
+        "thirty",
+        "one",
+        "all",
+        "models",
+        "account",
+        "overall",
+        "global",
+        "total",
+        "primary",
+        "secondary",
+        "session",
+    ]
+)
+
+
+def _window_merge_key(agent_id: str, window: dict[str, Any]) -> tuple[str, str]:
+    label = str(window.get("label") or window.get("id") or "quota")
+    if native_quota._is_auxiliary_credit_window(window):
+        return "auxiliary", _slug(label)
+
+    pool = native_quota.window_pool_key(agent_id, window)
+    if agent_id == "copilot":
+        text = f"{window.get('id') or ''} {label}".lower()
+        for bucket in ("chat", "completions", "premium"):
+            if bucket in text:
+                return pool, bucket
+
+    if pool == "default":
+        generic = _GENERIC_WINDOW_TOKENS.union(_slug(agent_id).split("-"))
+        for value in (label, str(window.get("id") or "")):
+            qualifiers = [t for t in _slug(value).split("-") if t not in generic]
+            if qualifiers:
+                pool = f"model:{'-'.join(qualifiers)}"
+                break
+
+    minutes = _optional_float(window.get("window_minutes")) or 0
+    if 240 <= minutes <= 360:
+        return pool, "5h"
+    if 1200 <= minutes <= 1800:
+        return pool, "daily"
+    if 8640 <= minutes <= 11520:
+        return pool, "weekly"
+    if 38880 <= minutes <= 46080:
+        return pool, "monthly"
+    text = label.lower().replace("-", " ")
+    for cadence, keywords in (
+        ("5h", ("5h", "five hour", "5 hour")),
+        ("daily", ("daily", "24h")),
+        ("weekly", ("weekly", "7d", "7 day")),
+        ("monthly", ("monthly", "30d")),
+    ):
+        if any(keyword in text for keyword in keywords):
+            return pool, cadence
+    if agent_id == "claude" and pool in native_quota._CLAUDE_MODEL_POOLS:
+        return pool, "weekly"
+    return pool, _slug(label)
+
+
+def _merge_quota_windows(
+    agent_id: str,
+    existing_bars: Sequence[dict[str, Any]],
+    incoming_windows: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    merged = []
+    for bar in existing_bars:
+        if not isinstance(bar, dict):
+            continue
+        window = dict(bar)
+        ratio = window.pop("ratio", None)
+        if ratio is not None:
+            window["used_ratio"] = ratio
+        window["stale"] = bool(bar.get("stale"))
+        merged.append(window)
+
+    # Each original slot can absorb one reading. Siblings never replace each other.
+    existing_slots: dict[tuple[str, str], list[int]] = {}
+    for idx, window in enumerate(merged):
+        existing_slots.setdefault(_window_merge_key(agent_id, window), []).append(idx)
+
+    for inc in incoming_windows:
+        if not isinstance(inc, dict):
+            continue
+        key = _window_merge_key(agent_id, inc)
+        inc_stale = bool(inc.get("stale"))
+        slots = existing_slots.get(key)
+        if slots:
+            idx = slots.pop(0)
+            if inc_stale and not merged[idx].get("stale"):
+                continue
+            merged[idx] = inc
+        elif not inc_stale or not any(not w.get("stale") for w in merged):
+            merged.append(inc)
+    return merged
+
+
+def _overlay_live_cli_windows(
+    board: dict[str, Any], live: dict[str, list[dict[str, Any]]]
+) -> None:
+    if not live:
+        board["draining_alerts"] = _alerts_from_agents(
+            board.get("agents") if isinstance(board.get("agents"), list) else []
+        )
+        return
+    agents = board.get("agents")
+    if not isinstance(agents, list):
+        agents = []
+        board["agents"] = agents
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in agents:
+        if isinstance(row, dict):
+            by_id[str(row.get("id") or row.get("agent") or "")] = row
+    for agent_id, windows in live.items():
+        if not windows:
+            continue
+        row = by_id.get(agent_id)
+        if row is None:
+            row = {
+                "id": agent_id,
+                "agent": agent_id,
+                "name": agent_id.capitalize(),
+                "tokens": 0,
+            }
+            agents.append(row)
+            by_id[agent_id] = row
+        tokens = int(row.get("tokens") or 0)
+        merged = _merge_quota_windows(agent_id, row.get("bars") or [], windows)
+        drain = native_quota.compute_drain_metrics(
+            agent_id, merged, tokens_recent_24h=tokens
+        )
+        bars = _bars_from_windows(merged)
+        row["bars"] = bars
+        row["drain"] = drain
+        row["state"] = _state_for_drain(drain, bars)
+        row["present"] = True
+    board["draining_alerts"] = _alerts_from_agents(agents)
+
+
 def fetch_quota_board(
     *,
     refresh: bool = False,
@@ -218,6 +813,7 @@ def fetch_quota_board(
     timeout_s: float = 4.0,
     home: Path | None = None,
     omp_db_path: Path | None = None,
+    cli_runner: Callable[..., tuple[int, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Fetch live quota board from vc-server, falling back to local files if unreachable."""
     default_home = (Path.home() / ".vibecrafted").resolve()
@@ -231,42 +827,59 @@ def fetch_quota_board(
         or os.environ.get("VIBECRAFTED_SERVER_URL", "").strip()
         or os.environ.get("VIBECRAFTED_SERVER_PORT", "").strip()
     )
-    if isolated_home and not explicit_server:
-        return _local_board(agents=agents, home=home, omp_db_path=omp_db_path)
-
-    params: dict[str, str] = {}
-    if refresh:
-        params["refresh"] = "preflight"
-    if agents:
-        params["agents"] = ",".join(a.strip().lower() for a in agents if a.strip())
-    query = f"?{urllib.parse.urlencode(params)}" if params else ""
-    parsed = urllib.parse.urlsplit(
-        f"{_server_base_url(base_url)}/api/usage/quota{query}"
+    board: dict[str, Any] | None = None
+    skip_http = (
+        isolated_home
+        and not explicit_server
+        and _guardian_server_url(home=home) is None
     )
-    if parsed.scheme in {"http", "https"} and parsed.hostname:
-        conn_cls = (
-            http.client.HTTPSConnection
-            if parsed.scheme == "https"
-            else http.client.HTTPConnection
+    if not skip_http:
+        params: dict[str, str] = {}
+        if refresh:
+            params["refresh"] = "preflight"
+        if agents:
+            params["agents"] = ",".join(
+                agent.strip().lower() for agent in agents if agent.strip()
+            )
+        query = f"?{urllib.parse.urlencode(params)}" if params else ""
+        parsed = urllib.parse.urlsplit(
+            f"{_server_base_url(base_url, home=home)}/api/usage/quota{query}"
         )
-        path_with_query = parsed.path or "/api/usage/quota"
-        if parsed.query:
-            path_with_query = f"{path_with_query}?{parsed.query}"
-        conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_s)
-        try:
-            conn.request("GET", path_with_query, headers={"Accept": "application/json"})
-            resp = conn.getresponse()
-            if resp.status == 200:
-                payload = json.loads(resp.read().decode("utf-8"))
-                if isinstance(payload, dict) and isinstance(
-                    payload.get("agents"), list
-                ):
-                    return payload
-        except (OSError, ValueError, http.client.HTTPException):
-            pass
-        finally:
-            conn.close()
-    return _local_board(agents=agents, home=home, omp_db_path=omp_db_path)
+        if parsed.scheme in {"http", "https"} and parsed.hostname:
+            conn_cls = (
+                http.client.HTTPSConnection
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection
+            )
+            path_with_query = parsed.path or "/api/usage/quota"
+            if parsed.query:
+                path_with_query = f"{path_with_query}?{parsed.query}"
+            conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_s)
+            try:
+                conn.request(
+                    "GET", path_with_query, headers={"Accept": "application/json"}
+                )
+                resp = conn.getresponse()
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(payload, dict) and isinstance(
+                        payload.get("agents"), list
+                    ):
+                        board = payload
+            except (OSError, ValueError, http.client.HTTPException):
+                board = None
+            finally:
+                conn.close()
+    if board is None:
+        board = _local_board(agents=agents, home=home, omp_db_path=omp_db_path)
+    if refresh and not _truthy_env("VIBECRAFTED_LIVE_CLI_QUOTA_DISABLE"):
+        live = collect_live_cli_quota_windows(
+            agents=agents,
+            timeout_s=max(timeout_s, 8.0),
+            cli_runner=cli_runner,
+        )
+        _overlay_live_cli_windows(board, live)
+    return board
 
 
 def _truthy_env(name: str) -> bool:
@@ -293,20 +906,17 @@ def maybe_collect_tokscale(
     return reading
 
 
-def _tightest_bar(bars: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _tightest_bar(
+    bars: list[dict[str, Any]], *, agent: str = ""
+) -> dict[str, Any] | None:
     valid = [
         b for b in bars if isinstance(b, dict) and b.get("remaining_ratio") is not None
     ]
-    if not valid:
-        return None
-    fresh = [b for b in valid if not b.get("stale")]
-    pool = fresh if fresh else valid
-    primary = [b for b in pool if not native_quota._is_auxiliary_credit_window(b)]
-    eval_pool = primary if primary else pool
-    return min(eval_pool, key=lambda b: float(b["remaining_ratio"]))
+    return native_quota.select_governing_window(agent, valid)
 
 
 def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
+    agent_id = str(agent_row.get("id") or agent_row.get("agent") or "unknown")
     existing = agent_row.get("drain")
     bars = agent_row.get("bars") if isinstance(agent_row.get("bars"), list) else []
     if (
@@ -316,7 +926,7 @@ def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
     ):
         if not bars or existing.get("state") != "exhausted":
             return existing
-        tightest = _tightest_bar(bars)
+        tightest = _tightest_bar(bars, agent=agent_id)
         all_bars_stale = all(b.get("stale") for b in bars if isinstance(b, dict))
         if (
             not all_bars_stale
@@ -339,7 +949,7 @@ def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
     ]
     tokens = int(agent_row.get("tokens") or 0)
     return native_quota.compute_drain_metrics(
-        str(agent_row.get("id") or agent_row.get("agent") or "unknown"),
+        agent_id,
         windows,
         tokens_recent_24h=tokens,
     )
@@ -360,10 +970,11 @@ def _alerts_from_agents(agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if severity is None:
             continue
         bars = row.get("bars") if isinstance(row.get("bars"), list) else []
-        tightest = _tightest_bar(bars)
+        agent_id = str(row.get("id") or row.get("agent") or "")
+        tightest = _tightest_bar(bars, agent=agent_id)
         alerts.append(
             {
-                "agent": str(row.get("id") or row.get("agent") or ""),
+                "agent": agent_id,
                 "severity": severity,
                 "drain_state": d_state,
                 "remaining_ratio": tightest.get("remaining_ratio")
@@ -441,7 +1052,7 @@ def evaluate_fleet_routing(
             else max(1, min(100, base_score + bonuses.get(agent_id, 0)))
         )
         bars = row.get("bars") if isinstance(row.get("bars"), list) else []
-        tightest = _tightest_bar(bars)
+        tightest = _tightest_bar(bars, agent=agent_id)
         ranked.append(
             {
                 "agent": agent_id,
@@ -506,10 +1117,11 @@ def drain_report(
             continue
         drain = _ensure_drain(row)
         bars = row.get("bars") if isinstance(row.get("bars"), list) else []
-        tightest = _tightest_bar(bars)
+        agent_id = str(row.get("id") or row.get("agent") or "")
+        tightest = _tightest_bar(bars, agent=agent_id)
         rows.append(
             {
-                "agent": str(row.get("id") or row.get("agent") or ""),
+                "agent": agent_id,
                 "state": str(row.get("state") or "unknown"),
                 "drain": drain,
                 "remaining_ratio": tightest.get("remaining_ratio")

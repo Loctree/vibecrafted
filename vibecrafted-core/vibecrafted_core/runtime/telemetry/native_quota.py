@@ -13,6 +13,7 @@ import json
 import math
 import os
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -655,9 +656,56 @@ def collect_omp_usage_history(
 def _is_auxiliary_credit_window(window: dict) -> bool:
     """Return True for auxiliary prepaid / extra-usage buckets that must not mask primary timed subscriptions."""
     text = f"{window.get('id') or ''} {window.get('label') or ''}".lower()
+    text = text.replace("-", " ").replace("_", " ")
     if any(tok in text for tok in ("prepaid", "extra usage", ":extra", "extra credit")):
         return True
     return (window.get("window_minutes") or 0) <= 0 and window.get("resets_at") is None
+
+
+_CLAUDE_MODEL_POOLS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku")
+
+
+def window_pool_key(agent: str, window: dict) -> str:
+    aid = (agent or "").strip().lower()
+    text = f"{window.get('id') or ''} {window.get('label') or ''}".lower()
+    if aid == "claude":
+        for pool in _CLAUDE_MODEL_POOLS:
+            if pool in text:
+                return pool
+        return "default"
+    if aid == "agy":
+        if "gemini" in text:
+            return "gemini"
+        if "claude" in text or "gpt" in text:
+            return "claude_gpt"
+    return "default"
+
+
+def select_governing_window(agent: str, windows: Sequence[dict]) -> dict | None:
+    """Choose the limiting window for the best available independent pool."""
+    valid = [w for w in windows if isinstance(w, dict)]
+    if not valid:
+        return None
+    measured = [w for w in valid if w.get("remaining_ratio") is not None] or valid
+    fresh = [w for w in measured if not w.get("stale")] or measured
+    primary = [w for w in fresh if not _is_auxiliary_credit_window(w)] or fresh
+    aid = (agent or "").strip().lower()
+
+    def remaining(window: dict) -> float:
+        ratio = window.get("remaining_ratio")
+        return float(ratio) if ratio is not None else 1.0
+
+    if aid == "claude":
+        account = [w for w in primary if window_pool_key(aid, w) == "default"]
+        if account:
+            return min(account, key=remaining)
+    if aid in {"claude", "agy"}:
+        pools: dict[str, list[dict]] = {}
+        for window in primary:
+            pools.setdefault(window_pool_key(aid, window), []).append(window)
+        tightests = (min(pool, key=remaining) for pool in pools.values())
+        return max(tightests, key=remaining)
+    return min(primary, key=remaining)
 
 
 def compute_drain_metrics(
@@ -669,13 +717,10 @@ def compute_drain_metrics(
 ) -> dict:
     """Compute standardized drain state, burn velocity, and routing score for an agent."""
     now_s = datetime.now(UTC).timestamp() if now is None else now
-    valid_windows = [w for w in windows if isinstance(w, dict)]
-    active = [w for w in valid_windows if not w.get("stale")]
-    all_stale = bool(valid_windows) and not active
-    pool_windows = active if active else valid_windows
+    tightest = select_governing_window(agent, windows)
     burn_tokens_per_hour = round(max(0, tokens_recent_24h) / 24.0, 1)
 
-    if not pool_windows:
+    if tightest is None or tightest.get("remaining_ratio") is None:
         if tokens_recent_24h >= 100_000_000:
             state, score, action = "elevated", 62, "prefer_cheap"
             reason = f"{tokens_recent_24h:,} tokens in 24h (no provider quota window)"
@@ -696,18 +741,8 @@ def compute_drain_metrics(
             "reason": reason,
         }
 
-    # Prefer primary timed subscription windows over auxiliary prepaid/extra-credit
-    # buckets (e.g. Cursor prepaid credit or Claude Extra Usage) so an exhausted
-    # optional add-on never masks an available primary weekly/5h subscription window.
-    primary = [w for w in pool_windows if not _is_auxiliary_credit_window(w)]
-    eval_windows = primary if primary else pool_windows
-
-    # Tightest window (lowest remaining_ratio) governs draining risk.
-    tightest = min(
-        eval_windows,
-        key=lambda w: float(w.get("remaining_ratio", 1.0)),
-    )
-    remaining = max(0.0, min(1.0, float(tightest.get("remaining_ratio", 1.0))))
+    all_stale = bool(tightest.get("stale"))
+    remaining = max(0.0, min(1.0, float(tightest["remaining_ratio"])))
     used_pct = round((1.0 - remaining) * 100.0, 1)
     burn_pct_h = _number(tightest.get("burn_rate_pct_per_hour"))
     eta_s = tightest.get("eta_exhaustion_seconds")

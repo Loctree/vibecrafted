@@ -1,6 +1,6 @@
 {
   "schema": "vibecrafted.skill-provenance.v3",
-  "generated_at": "2026-12-29",
+  "generated_at": "2026-12-30",
   "skills": {
     "vc-agents": {
       "sha256": [
@@ -5462,6 +5462,7 @@
         "10c2e0b6e74f47b10e17f27126c4eb254c437d860cbc814322dbbd4deef3946a",
         "7df86dbc396395afe69360cc2f673b6bac9b6822d53c3c8e539b9624a40d8dd2",
         "8684834228803c6c923c4181e4ade69fd557ecc37dcf5c4b74d60d4bf2aaf8ad",
+        "9ece79828929722471f83bf0da37cf7b018e11e35f8b21f2aeaaa32cc8c1a453",
         "a74ec4c449d7c31506f2d67a90fa2a49d8a7cc859ffa3b5acb3b56c79d6fac52"
       ],
       "files": {
@@ -5476,6 +5477,7 @@
           "fa29beb78a477ac5aeb3d4675965b352f3718e29"
         ],
         "SKILL.md": [
+          "3e4224bbbf99c03cbe20d7af46bba7a5fc852577",
           "56dc64eb65a743eca9555d59e6a17886d644bd9f",
           "5abd5917f1d348a8fa0972b290ff21a076e614c4",
           "8c8c25acbbd4d9023e0792670cf64d5732908fe7",
@@ -5532,11 +5534,16 @@
         ],
         "scripts/x9eval_ops.py": [
           "021cef9c59cdea9df0d110d84f74b4a6fc25c7dc",
+          "11670dd814a0aeffb74b85fbbb729e1743fea4a2",
+          "19efff7bf09ddc1287cc5403f212c8e5a86b79b6",
+          "1f9f9318b6ea1b86401495eac85600eb0e352463",
           "42c52198cd66c6178889bf9cd91ad07e639c3e6e",
           "8c54175676e75e29db676104593559cf4be65747",
           "95355356800c2ce25ce8f5fe5ced111f076411ee",
           "a6e4f44b74638fcdfa74e5f5fe76a2f72693e0d8",
+          "ad820215d37c66ab0e964877655b1509808964ae",
           "b9daff9e066a450d281e3856c350ea99afb75743",
+          "d927fcb6d50c79b14d14edbd2533296cda54ec9f",
           "eae39879d25e50f9ab7578221782f542f0721453"
         ],
         "tests/test_x9eval.py": [
@@ -5563,6 +5570,7 @@
         "240e4d670fdbe53eaec2ebaae12cce9625c4b63bcc377e56b243b312dba139be",
         "3f55282bdb63300613b13368f647f86ed9efc447440159f129becafc62c70c45",
         "533802cacd515bfa0bc692f75de4a98bbaf8cb1ecdf0383095aa5edef6932c1b",
+        "5de41b118759b3cbd51289ba2cb362b918708fdee5afdf577eb8531f2491f680",
         "6e3c67535c77e9c134ae044b4190fcc667e79dd1ea0cd8c566bc40e5d1c01818",
         "75fe4b94682077b0b5f7ac10498d598c0b985842705f100c80cdd55da284e07f",
         "760b49aee73b1293d29b805fe37feb66afeddfbea38d876202f36cefba1ed5d3",
@@ -5605,6 +5613,7 @@
           "9f2cdb459ca99d1f012e3fb2870f98d0bc5ff557",
           "c05b60ac9a349b8e98928a4e299267b1e4d8d578",
           "c1de8ed60cc169428c917c9b837b2e83f2f7780e",
+          "e8a2dbcd4a21dffdcf85b0c7145060ad85fb602e",
           "e93e753f2642bf4a392bc88ae90ceeaab088f42a",
           "ef987b86a2005a7218fe5d5a84db0b395a1baf4a",
           "f9b170c1a65d14c1884067dba6081d52ef2aa663",
@@ -5703,8 +5712,13 @@
           "42c52198cd66c6178889bf9cd91ad07e639c3e6e",
           "45422287e79e0cefcb7eeec7d5f94f6bc7c571d0",
           "51c57e85d6e7329f31415643f2092c6feb252dd8",
+          "580c0f8030ef496832c790d1fe3ef1864132559d",
           "76997678f66a0ffb7a3f2dbdd7d0230980d1aee3",
+          "8336b34a6623aeb2f9fe3ade73b912b6ea82a8d1",
+          "8dd2936177908d8e88125911beb95a048f4eabba",
           "95355356800c2ce25ce8f5fe5ced111f076411ee",
+          "c4014659102b2f85d1c7d8b734babc1607f8a840",
+          "c5cc50cfbc15b8561bc1534a782c52d1ba9468ea",
           "d62a68e82f274336bb09c77a2c2cac48f8893948",
           "eae39879d25e50f9ab7578221782f542f0721453",
           "f0ff02a8c5647e9372324a586f49463b3d4cd7f1"
@@ -5746,6 +5760,7 @@
           "c590c22da4202c6a907ed6b73b9dbd4315b22938"
         ],
         "tests/test_x9run_ops.py": [
+          "39a406b04083e388fe7ab3c37ebd41392d494a0a",
           "633ead3f5340f62ad918632e1738abc15c0cfcab",
           "8478c3a4c6c46285ebc94e5b630cf0b6c34279f0",
           "8702587549dac74d36574bada135ceee4b92b604",
@@ -5753,6 +5768,7 @@
           "9747e875bfad9f1c39a70fdfcb4dc95b92db62e8",
           "9d5222f025d8ce5aef94592735b4a20e08116efa",
           "9db72fc3da96477c73a891817288260647e4f1e6",
+          "fa8759e818d7d8ed224a607ca1b08a0384859942",
           "fbcee51bf217e8aea3c2957d74b821c909fe07a1"
         ],
         "tests/test_x9run_wave.py": [

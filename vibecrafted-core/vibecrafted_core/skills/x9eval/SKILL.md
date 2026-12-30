@@ -39,6 +39,15 @@ metadata:
 
 ## Gate 0 — Scope & Orientation (MANDATORY)
 
+**Quota-Before-Dispatch** (2026-12-29). Before every wave or worker, run live `tokscale usage` + `agy usage` or `vibecrafted drain --refresh`. Never trust stale cache or `stale_quota_unconfirmed`.
+
+- `<=1%` HARD STOP.
+- `<=10%` Critical. Reserve for the live bus operator only.
+- `10-25%` Winding down. No small/medium delegations or subagents.
+- `>75%` Dispatch workers first to the qualifying pool with the earliest reset.
+
+The Operator investigates and writes failing contract or regression tests before dispatch. Under `COMPILE_EMBARGO`, workers write production code only, with zero compiler, test or lint runs. The Operator integrates, compiles, verifies GREEN and delivers.
+
 - **Decline 9× for small tasks:** If a coding change touches ~1–3 files with no contested seams and finishes inline in **<= 10 min**, do not run `x9eval` — route to direct delivery, `vc-justdo`, or `vc-delegate`.
 - **Fast-path:** If verified, disjoint plan briefs already exist on disk, enter directly at **W0 Preflight**.
 - **Orientation:** Consume fresh `vc-init` evidence (`vc-git`, `loctree-mcp`/`loct`, `aicx intents`/`search`) before drafting contracts or integrating.
@@ -81,7 +90,7 @@ Headless workers use `$VIBECRAFTED_RUN_ID` control-plane inbox (`vibecrafted mes
 
 1. Run `x9eval_ops.py audit-wave --manifest ... --output ... --markdown ...` (adaptive quorum: `>= 3` eligible clean runs across `>= 2` model families; below quorum → **HARD STOP**).
 2. Prefer [Outsourced Integrator](references/outsourced-integrator.md) (one tracked Integrator per entire Wire Package).
-3. **W2 (zero compiles/tests):** Cherry-pick strongest clean cuts (`--no-verify`, preserving truthful `Authored-By:`), reconcile seams, author tests, run static checks (`git diff --check`, `loct follow cycles`), record `attestation = W2_STRUCTURALLY_CLOSED`.
+3. **W2 (zero compiles/tests):** Cherry-pick strongest clean cuts (preserving truthful `Authored-By:`), reconcile seams, review coverage, run static checks (`git diff --check`, `loct follow cycles`), record `attestation = W2_STRUCTURALLY_CLOSED`.
 4. **W3 Raw First-Compile Telemetry:** Run exact compiler/typecheck/lint commands unedited and log diagnostics in `.vibecrafted/THE_JOURNAL.md`.
 5. **W4 Repairs & Handoff:** Fix defects cleanly (zero silencers), commit with hooks enabled, run full gates + live runtime smoke, deliver NO-HYPE one-step Founder handoff. Never run `cleanup-wave --apply`, merge to trunk, or force-push without the Founder's button.
 

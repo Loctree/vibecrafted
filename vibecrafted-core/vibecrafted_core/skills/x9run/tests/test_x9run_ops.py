@@ -1316,3 +1316,23 @@ def test_route_blocks_invalid_agy_helium_variants_and_excludes_from_reroute(
         )
         assert dec_ok["ready"] is True, valid_model
         assert dec_ok["slots"][0]["status"] == "eligible", valid_model
+
+
+def test_x9run_and_x9eval_skills_sync_charter_quota_and_red_tests_first() -> None:
+    """Charter 2026-12-29 sync: live Quota-Before-Dispatch + Operator RED tests before COMPILE_EMBARGO workers."""
+    x9run_skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    x9eval_skill = (SKILL_ROOT.parent / "x9eval" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+
+    for label, text in (
+        ("x9run/SKILL.md", x9run_skill),
+        ("x9eval/SKILL.md", x9eval_skill),
+    ):
+        assert "Quota-Before-Dispatch" in text, label
+        assert "tokscale usage" in text, label
+        assert "agy usage" in text, label
+        assert "10%" in text and "25%" in text and "75%" in text, label
+        assert "COMPILE_EMBARGO" in text, label
+        low = text.lower()
+        assert ("contract" in low or "regression" in low) and "before" in low, label
