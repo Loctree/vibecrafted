@@ -224,8 +224,19 @@ def _local_board(
             )
             omp_windows = omp_obs.get("windows") or []
             fallback = native_quota.select_governing_window(agent_id, omp_windows)
-            if fallback is not None and (
-                governing is None or not native_quota.is_window_stale(fallback)
+            omp_pools = native_quota.summarize_agent_pools(agent_id, omp_windows)
+            local_pools = native_quota.summarize_agent_pools(agent_id, windows)
+            omp_has_fresh = any(not p["stale"] for p in omp_pools)
+            local_has_fresh = any(not p["stale"] for p in local_pools)
+            if (
+                (
+                    fallback is not None
+                    and (
+                        governing is None or not native_quota.is_window_stale(fallback)
+                    )
+                )
+                or (omp_has_fresh and not local_has_fresh)
+                or (not windows and bool(omp_pools))
             ):
                 windows = omp_windows
 
@@ -349,28 +360,10 @@ def _slug(label: str) -> str:
 
 
 def _parse_reset_epoch_strict(value: Any) -> tuple[int | None, bool]:
-    if value is None:
+    if value is None or (isinstance(value, str) and value.strip() in {"", "-"}):
         return None, True
-    if isinstance(value, bool):
-        return None, False
-    if isinstance(value, (int, float)):
-        return (int(value), True) if math.isfinite(value) else (None, False)
-    if not isinstance(value, str):
-        return None, False
-    text = value.strip()
-    if not text or text == "-":
-        return None, True
-    try:
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-            parsed = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
-        else:
-            normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
-            parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None, False
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return int(parsed.timestamp()), True
+    epoch = native_quota._window_epoch(value)
+    return (int(epoch), True) if epoch is not None else (None, False)
 
 
 def _parse_reset_epoch(value: Any) -> int | None:
@@ -600,12 +593,17 @@ def _bars_from_windows(windows: Sequence[dict[str, Any]]) -> list[dict[str, Any]
     for window in windows:
         if not isinstance(window, dict):
             continue
+        # Preserve malformed evidence through a board round trip.
+        remaining = native_quota.window_remaining_ratio(window)
+        used = window.get("used_ratio")
         bars.append(
             {
                 "id": window.get("id") or window.get("label") or "quota",
                 "label": window.get("label") or window.get("id") or "quota",
-                "ratio": window.get("used_ratio", window.get("ratio")),
-                "remaining_ratio": native_quota.window_remaining_ratio(window),
+                "ratio": used if used is not None else window.get("ratio"),
+                "remaining_ratio": remaining
+                if remaining is not None
+                else window.get("remaining_ratio"),
                 "window_minutes": window.get("window_minutes"),
                 "resets_at": window.get("resets_at"),
                 "stale": native_quota.is_window_stale(window),
@@ -627,9 +625,11 @@ def _state_for_drain(drain: dict[str, Any], bars: Sequence[dict[str, Any]]) -> s
         return "low"
     if drain.get("state") == "stale":
         return "stale"
-    if bars:
-        return "stale" if all(bar.get("stale") for bar in bars) else "ok"
-    return "unknown"
+    dict_bars = [bar for bar in bars if isinstance(bar, dict)]
+    if not dict_bars:
+        return "unknown"
+    all_stale = all(native_quota.is_window_stale(bar) for bar in dict_bars)
+    return "stale" if all_stale else "ok"
 
 
 _GENERIC_WINDOW_TOKENS = frozenset(
@@ -738,7 +738,9 @@ def _merge_quota_windows(
             continue
         window = dict(bar)
         ratio = window.pop("ratio", None)
-        window["remaining_ratio"] = native_quota.window_remaining_ratio(bar)
+        remaining = native_quota.window_remaining_ratio(bar)
+        if remaining is not None:
+            window["remaining_ratio"] = remaining
         if ratio is not None and window.get("used_ratio") is None:
             window["used_ratio"] = ratio
         window["stale"] = native_quota.is_window_stale(window)
@@ -921,7 +923,7 @@ def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
     existing = agent_row.get("drain")
     bars = agent_row.get("bars") if isinstance(agent_row.get("bars"), list) else []
     if (
-        not bars
+        not any(isinstance(bar, dict) for bar in bars)
         and isinstance(existing, dict)
         and "state" in existing
         and "routing_score" in existing

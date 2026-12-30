@@ -2663,26 +2663,17 @@ def _tighter_pool(row: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _format_pool_reset(reset: object) -> str:
-    if isinstance(reset, bool) or reset is None:
+    from .runtime.telemetry import native_quota
+
+    epoch = native_quota._window_epoch(reset)
+    if epoch is None:
+        text = reset.strip() if isinstance(reset, str) else ""
+        return f"reset={text or '?'}"
+    try:
+        dt = datetime.fromtimestamp(epoch, tz=UTC)
+    except (OverflowError, OSError, ValueError):
         return "reset=?"
-    if isinstance(reset, (int, float)):
-        try:
-            dt = datetime.fromtimestamp(float(reset), tz=UTC)
-            return f"reset={dt.strftime('%Y-%m-%d %H:%MZ')}"
-        except (OverflowError, OSError, ValueError):
-            return f"reset={reset}"
-    if isinstance(reset, str):
-        text = reset.strip()
-        if not text:
-            return "reset=?"
-        try:
-            dt = datetime.fromisoformat(text)
-            if dt.tzinfo is not None:
-                return f"reset={dt.astimezone(UTC).strftime('%Y-%m-%d %H:%MZ')}"
-        except ValueError:
-            pass
-        return f"reset={text}"
-    return f"reset={reset}"
+    return f"reset={dt.strftime('%Y-%m-%d %H:%MZ')}"
 
 
 def main(argv: Sequence[str] | None = None) -> int:

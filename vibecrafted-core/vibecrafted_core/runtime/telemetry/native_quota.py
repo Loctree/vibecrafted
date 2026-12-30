@@ -653,13 +653,23 @@ def collect_omp_usage_history(
     }
 
 
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except (ValueError, OverflowError):
+            return None
+    return _number(value)
+
+
 def _is_auxiliary_credit_window(window: dict) -> bool:
     """Return True for auxiliary prepaid / extra-usage buckets that must not mask primary timed subscriptions."""
     text = f"{window.get('id') or ''} {window.get('label') or ''}".lower()
     text = text.replace("-", " ").replace("_", " ")
     if any(tok in text for tok in ("prepaid", "extra usage", ":extra", "extra credit")):
         return True
-    return (window.get("window_minutes") or 0) <= 0 and window.get("resets_at") is None
+    minutes = _finite_number(window.get("window_minutes"))
+    return (minutes is None or minutes <= 0) and window.get("resets_at") is None
 
 
 _CLAUDE_MODEL_POOLS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku")
@@ -683,11 +693,11 @@ def window_pool_key(agent: str, window: dict) -> str:
 
 def window_remaining_ratio(window: dict) -> float | None:
     """Normalize native remaining/used ratios and dashboard usage bars."""
-    remaining = _number(window.get("remaining_ratio"))
+    remaining = _finite_number(window.get("remaining_ratio"))
     if remaining is None:
-        used = _number(window.get("used_ratio"))
+        used = _finite_number(window.get("used_ratio"))
         if used is None:
-            used = _number(window.get("ratio"))
+            used = _finite_number(window.get("ratio"))
         if used is None:
             return None
         # Avoid rounding 99% usage just above the 1% exhaustion threshold.
@@ -696,7 +706,18 @@ def window_remaining_ratio(window: dict) -> float | None:
 
 
 def _window_epoch(value: object) -> float | None:
-    return _timestamp(value) if isinstance(value, str) else _number(value)
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value.strip())
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            return stamp.timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+    epoch = _number(value)
+    if epoch is not None and abs(epoch) >= 1e11:
+        return epoch / 1000.0
+    return epoch
 
 
 def is_window_stale(window: dict, *, now: float | None = None) -> bool:
@@ -725,6 +746,16 @@ def _primary_windows(windows: Sequence[dict], now_s: float) -> list[dict]:
     return primary
 
 
+def _pool_winners(agent: str, primary: list[dict]) -> dict[str, dict]:
+    pools: dict[str, list[dict]] = {}
+    for window in primary:
+        pools.setdefault(window_pool_key(agent, window), []).append(window)
+    return {
+        pool: min(members, key=lambda w: (w["stale"], w["remaining_ratio"]))
+        for pool, members in pools.items()
+    }
+
+
 def select_governing_window(
     agent: str, windows: Sequence[dict], *, now: float | None = None
 ) -> dict | None:
@@ -733,26 +764,40 @@ def select_governing_window(
     primary = _primary_windows(windows, now_s)
     if not primary:
         return None
-    candidates = [w for w in primary if not w["stale"]] or primary
     aid = (agent or "").strip().lower()
-
-    def remaining(window: dict) -> float:
-        return window["remaining_ratio"]
-
     if aid not in {"claude", "agy"}:
-        return min(candidates, key=remaining)
+        return min(primary, key=lambda w: (w["stale"], w["remaining_ratio"]))
 
-    pools: dict[str, list[dict]] = {}
-    for window in candidates:
-        pools.setdefault(window_pool_key(aid, window), []).append(window)
-    account = min(pools.pop("default", []), key=remaining, default=None)
-    # A single measured AGY pool cannot speak for its unmeasured sibling.
-    if account is not None and (
-        aid == "claude" or not {"gemini", "claude_gpt"}.issubset(pools)
-    ):
+    winners = _pool_winners(aid, primary)
+    account = winners.get("default")
+    # A model pool cannot speak for an unmeasured sibling or account.
+    if aid == "claude" or not {"gemini", "claude_gpt"}.issubset(winners):
         return account
-    best = max((min(pool, key=remaining) for pool in pools.values()), key=remaining)
-    return min((account, best), key=remaining) if account is not None else best
+    best = max(
+        (winners["gemini"], winners["claude_gpt"]),
+        key=lambda w: (not w["stale"], w["remaining_ratio"]),
+    )
+    if account is None:
+        return best
+    return min((account, best), key=lambda w: (w["stale"], w["remaining_ratio"]))
+
+
+def _has_unparseable_governing_window(agent: str, windows: Sequence[dict]) -> bool:
+    aid = (agent or "").strip().lower()
+    invalid = {
+        window_pool_key(aid, window)
+        for window in windows
+        if isinstance(window, dict)
+        and not _is_auxiliary_credit_window(window)
+        and any(
+            window.get(k) is not None
+            for k in ("remaining_ratio", "used_ratio", "ratio")
+        )
+        and window_remaining_ratio(window) is None
+    }
+    return "default" in invalid or (
+        aid == "agy" and {"gemini", "claude_gpt"}.issubset(invalid)
+    )
 
 
 def summarize_agent_pools(
@@ -760,13 +805,10 @@ def summarize_agent_pools(
 ) -> list[dict]:
     """Expose the tightest fresh reading per pool, retaining stale-only pools."""
     now_s = datetime.now(UTC).timestamp() if now is None else now
-    pools: dict[str, list[dict]] = {}
-    for window in _primary_windows(windows, now_s):
-        pools.setdefault(window_pool_key(agent, window), []).append(window)
+    winners = _pool_winners(agent, _primary_windows(windows, now_s))
 
     summaries = []
-    for pool, members in sorted(pools.items()):
-        win = min(members, key=lambda w: (w["stale"], w["remaining_ratio"]))
+    for pool, win in sorted(winners.items()):
         rem = win["remaining_ratio"]
         if win["stale"]:
             state = "stale"
@@ -810,7 +852,10 @@ def compute_drain_metrics(
     burn_tokens_per_hour = round(max(0, tokens_recent_24h) / 24.0, 1)
 
     if tightest is None or remaining is None:
-        if tokens_recent_24h >= 100_000_000:
+        if _has_unparseable_governing_window(agent, windows):
+            state, score, action = "stale", 45, "verify_or_use"
+            reason = "Unparseable provider quota window (treated as stale)"
+        elif tokens_recent_24h >= 100_000_000:
             state, score, action = "elevated", 62, "prefer_cheap"
             reason = f"{tokens_recent_24h:,} tokens in 24h (no provider quota window)"
         elif tokens_recent_24h > 0:

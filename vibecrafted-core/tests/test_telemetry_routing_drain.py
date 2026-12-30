@@ -92,7 +92,7 @@ def _make_omp_db(path: Path, now_s: float) -> Path:
             "ok",
             reset_future_ms,
         ),
-        # Antigravity exhausted (100% used)
+        # Antigravity exhausted across both independent pools (100% used)
         (
             now_ms - 120_000,
             "google-antigravity",
@@ -101,6 +101,19 @@ def _make_omp_db(path: Path, now_s: float) -> Path:
             "acc-g",
             "agy:weekly",
             "Gemini",
+            "Weekly",
+            1.0,
+            "exhausted",
+            reset_future_ms,
+        ),
+        (
+            now_ms - 120_000,
+            "google-antigravity",
+            "acct-g",
+            "founder@vetcoders.io",
+            "acc-g",
+            "agy:claude-gpt:weekly",
+            "Claude and GPT",
             "Weekly",
             1.0,
             "exhausted",
@@ -2759,3 +2772,303 @@ def test_targeted_route_refresh_only_queries_requested_candidate_sources(
     assert decision["recommended_agent"] == "codex"
     assert "tokscale" in called_bins
     assert "agy" not in called_bins
+
+
+def test_karol_review_edge_inputs_parity_across_routing_x9run_and_x9eval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #192 Karol + Grok review contract: identical edge inputs must agree across
+    routing.py (native_quota), x9run_ops.py, and x9eval_ops.py:
+    1) non-dict elements in bars never crash evaluate_fleet_routing
+    2) numeric strings ('0.0', '0.5') parse as numbers; unparseable present ratios
+       (NaN, 'abc') never score higher than a stale reading
+    3) string window_minutes ('10080', '0', 'abc') never raise TypeError
+    4) single-pool exhaustion without sibling/account observation (AGY gemini-only 0%,
+       Claude fable-only 0%) leaves sibling/account routable in routing.py just like
+       x9run_ops/x9eval_ops while still emitting pool-scoped blocked alerts
+    5) naive ISO past timestamps and ms-epoch past timestamps are treated as expired
+       (stale), and huge integer resets (10**400) never raise OverflowError.
+    """
+    import math
+    from runpy import run_path
+
+    from vibecrafted_core.package_resources import resource_path
+
+    now_s = time.time()
+    future_reset = int(now_s + 86400)
+    past_reset = int(now_s - 3600)
+    naive_past_iso = (
+        datetime.fromtimestamp(past_reset, tz=UTC).replace(tzinfo=None).isoformat()
+    )
+
+    vc_home = tmp_path / "vc-home-parity"
+    vc_home.mkdir()
+    caps = tmp_path / "caps-parity.json"
+    caps.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "codex": {"available": True},
+                    "agy": {"available": True},
+                    "claude": {"available": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run-parity.toml"
+    cfg.write_text(
+        '[agents.codex]\nmodels = ["gpt-6.3-astra"]\n'
+        '[agents.agy]\nmodels = ["gemini-helium-high", "claude-opus-5-5"]\n'
+        '[agents.claude]\nmodels = ["claude-fable-5-1", "claude-opus-5-5"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(vc_home))
+    monkeypatch.setenv("X9RUN_HOME", str(vc_home))
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("X9RUN_TELEMETRY_FILE", raising=False)
+    monkeypatch.delenv("X9EVAL_TELEMETRY_FILE", raising=False)
+
+    scripts = {
+        skill_name: run_path(
+            str(resource_path("skills", skill_name, "scripts", script_name))
+        )
+        for skill_name, script_name in (
+            ("x9run", "x9run_ops.py"),
+            ("x9eval", "x9eval_ops.py"),
+        )
+    }
+
+    def eval_all(
+        agent: str, bars: list[object], selection: str
+    ) -> tuple[dict[str, object], dict[str, dict[str, dict[str, object]]]]:
+        board = {
+            "schema": "vibecrafted.quota-dashboard.v1",
+            "agents": [{"id": agent, "agent": agent, "state": "ok", "bars": bars}],
+        }
+        route_dec = routing.evaluate_fleet_routing(candidates=[agent], board=board)
+        script_slots: dict[str, dict[str, dict[str, object]]] = {}
+        for name, ns in scripts.items():
+            dec = ns["evaluate_model_routing"](
+                selection=selection,
+                config_path=str(cfg),
+                state_home=str(vc_home),
+                quota_board=board,
+                capabilities_file=str(caps),
+            )
+            script_slots[name] = {row["slot"]: row for row in dec["slots"]}
+        return route_dec, script_slots
+
+    def bar(wid: str = "five_hour", **kwargs: object) -> dict[str, object]:
+        return {
+            "id": wid,
+            "label": wid,
+            "window_minutes": 300,
+            "stale": False,
+            **kwargs,
+        }
+
+    # Baseline stale 0.0 reading scores across all 3 deciders
+    stale_bars = [bar(remaining_ratio=0.0, resets_at=past_reset)]
+    stale_route_dec, stale_scripts = eval_all(
+        "codex", stale_bars, "codex:gpt-6.3-astra"
+    )
+    stale_route_score = stale_route_dec["candidates"][0]["routing_score"]
+    stale_script_scores = {
+        name: slots["codex:gpt-6.3-astra"]["score"]
+        for name, slots in stale_scripts.items()
+    }
+    assert stale_route_dec["candidates"][0]["drain_state"] == "stale"
+
+    # 1. Non-dict bar elements must never crash any decider
+    non_dict_bars: list[object] = [
+        "x",
+        None,
+        42,
+        bar(remaining_ratio=0.4, resets_at=future_reset),
+    ]
+    r_nd, s_nd = eval_all("codex", non_dict_bars, "codex:gpt-6.3-astra")
+    assert r_nd["candidates"][0]["routable"] is True
+    assert r_nd["candidates"][0]["remaining_ratio"] == pytest.approx(0.4)
+    for name, slots in s_nd.items():
+        assert slots["codex:gpt-6.3-astra"]["status"] == "eligible", name
+        assert slots["codex:gpt-6.3-astra"]["remaining_ratio"] == pytest.approx(0.4), (
+            name
+        )
+
+    # 2a. Numeric string ratios ('0.0' -> exhausted, '0.5' -> 0.5)
+    r_str0, s_str0 = eval_all(
+        "codex",
+        [bar(remaining_ratio="0.0", resets_at=future_reset)],
+        "codex:gpt-6.3-astra",
+    )
+    assert r_str0["candidates"][0]["routable"] is False
+    assert r_str0["candidates"][0]["drain_state"] == "exhausted"
+    for name, slots in s_str0.items():
+        assert slots["codex:gpt-6.3-astra"]["status"] == "blocked", name
+        assert slots["codex:gpt-6.3-astra"]["remaining_ratio"] == pytest.approx(0.0), (
+            name
+        )
+
+    r_str5, s_str5 = eval_all(
+        "codex",
+        [bar(remaining_ratio="0.5", resets_at=future_reset)],
+        "codex:gpt-6.3-astra",
+    )
+    assert r_str5["candidates"][0]["routable"] is True
+    assert r_str5["candidates"][0]["remaining_ratio"] == pytest.approx(0.5)
+    for name, slots in s_str5.items():
+        assert slots["codex:gpt-6.3-astra"]["remaining_ratio"] == pytest.approx(0.5), (
+            name
+        )
+
+    # 2b. Unparseable present ratios (NaN, 'abc') must never score better than a stale reading
+    for bad_label, bad_bars in (
+        ("nan", [bar(remaining_ratio=math.nan, resets_at=future_reset)]),
+        ("abc", [bar(remaining_ratio="abc", resets_at=future_reset)]),
+        ("inf-used", [bar(used_ratio="inf", resets_at=future_reset)]),
+    ):
+        r_bad, s_bad = eval_all("codex", bad_bars, "codex:gpt-6.3-astra")
+        cand = r_bad["candidates"][0]
+        assert cand["routable"] is True, bad_label
+        assert cand["drain_state"] == "stale", (bad_label, cand)
+        assert cand["routing_score"] <= stale_route_score, (
+            bad_label,
+            cand["routing_score"],
+            stale_route_score,
+        )
+        for name, slots in s_bad.items():
+            assert slots["codex:gpt-6.3-astra"]["score"] <= stale_script_scores[name], (
+                bad_label,
+                name,
+                slots["codex:gpt-6.3-astra"],
+            )
+
+    # 3. String window_minutes ('10080', '0', 'abc') must never raise TypeError
+    for wm in ("10080", "0", "abc"):
+        r_wm, s_wm = eval_all(
+            "codex",
+            [bar(window_minutes=wm, remaining_ratio=0.5, resets_at=future_reset)],
+            "codex:gpt-6.3-astra",
+        )
+        assert r_wm["candidates"][0]["routable"] is True, wm
+        assert r_wm["candidates"][0]["remaining_ratio"] == pytest.approx(0.5), wm
+        for name, slots in s_wm.items():
+            assert slots["codex:gpt-6.3-astra"]["remaining_ratio"] == pytest.approx(
+                0.5
+            ), (wm, name)
+
+    # 4a. AGY gemini-only 0% (sibling claude_gpt unknown) -> AGY stays routable in routing.py,
+    #     gemini pool alert emitted, and x9run/x9eval block only gemini while keeping claude-opus eligible
+    r_agy, s_agy = eval_all(
+        "agy",
+        [bar("agy:gemini:five-hour", remaining_ratio=0.0, resets_at=future_reset)],
+        "agy:gemini-helium-high,agy:claude-opus-5-5",
+    )
+    assert r_agy["candidates"][0]["routable"] is True, r_agy["candidates"][0]
+    assert any(
+        a["agent"] == "agy" and a.get("pool") == "gemini" and a["severity"] == "blocked"
+        for a in r_agy["draining_alerts"]
+    ), r_agy["draining_alerts"]
+    for name, slots in s_agy.items():
+        assert slots["agy:gemini-helium-high"]["status"] == "blocked", name
+        assert slots["agy:claude-opus-5-5"]["status"] == "eligible", name
+
+    # 4b. Claude fable-only 0% (account unknown) -> Claude stays routable in routing.py,
+    #     fable pool alert emitted, and x9run/x9eval block only fable while keeping opus eligible
+    r_cl, s_cl = eval_all(
+        "claude",
+        [bar("tokscale:claude:fable", remaining_ratio=0.0, resets_at=future_reset)],
+        "claude:claude-fable-5-1,claude:claude-opus-5-5",
+    )
+    assert r_cl["candidates"][0]["routable"] is True, r_cl["candidates"][0]
+    assert any(
+        a["agent"] == "claude"
+        and a.get("pool") == "fable"
+        and a["severity"] == "blocked"
+        for a in r_cl["draining_alerts"]
+    ), r_cl["draining_alerts"]
+    for name, slots in s_cl.items():
+        assert slots["claude:claude-fable-5-1"]["status"] == "blocked", name
+        assert slots["claude:claude-opus-5-5"]["status"] == "eligible", name
+
+    # 5. Naive ISO past, ms-epoch past -> stale in all 3; huge int reset -> never crashes
+    for reset_label, reset_val in (
+        ("naive-iso-past", naive_past_iso),
+        ("ms-epoch-past", past_reset * 1000),
+    ):
+        bars_exp = [bar(remaining_ratio=0.0, resets_at=reset_val)]
+        assert native_quota.is_window_stale(bars_exp[0], now=now_s) is True, reset_label
+        r_exp, s_exp = eval_all("codex", bars_exp, "codex:gpt-6.3-astra")
+        assert r_exp["candidates"][0]["routable"] is True, reset_label
+        assert r_exp["candidates"][0]["drain_state"] == "stale", reset_label
+        for name, ns in scripts.items():
+            summary = ns["_summarize_windows"](bars_exp, now_s=now_s)
+            assert summary is not None and summary["stale"] is True, (reset_label, name)
+            assert s_exp[name]["codex:gpt-6.3-astra"]["status"] == "eligible", (
+                reset_label,
+                name,
+            )
+
+    huge_bars = [bar(remaining_ratio=0.5, resets_at=10**400)]
+    r_huge, s_huge = eval_all("codex", huge_bars, "codex:gpt-6.3-astra")
+    assert r_huge["candidates"][0]["routable"] is True
+    assert r_huge["candidates"][0]["remaining_ratio"] == pytest.approx(0.5)
+    for name, slots in s_huge.items():
+        assert slots["codex:gpt-6.3-astra"]["remaining_ratio"] == pytest.approx(0.5), (
+            name
+        )
+
+    # 6. _local_board must keep Gemini-only OMP history (routable sibling + pool alert)
+    omp_single_db = tmp_path / "omp-gemini-only.db"
+    conn = sqlite3.connect(omp_single_db)
+    conn.execute(
+        """
+        CREATE TABLE usage_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            recorded_at INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            account_key TEXT NOT NULL,
+            email TEXT,
+            account_id TEXT,
+            limit_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            window_label TEXT,
+            used_fraction REAL,
+            status TEXT,
+            resets_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO usage_history (
+            recorded_at, provider, account_key, email, account_id,
+            limit_id, label, window_label, used_fraction, status, resets_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            int((now_s - 60) * 1000),
+            "google-antigravity",
+            "acct-g",
+            "founder@vetcoders.io",
+            "acc-g",
+            "agy:weekly",
+            "Gemini",
+            "Weekly",
+            1.0,
+            "exhausted",
+            future_reset * 1000,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    local_board = routing._local_board(
+        home=tmp_path / "vc-home-single-pool", omp_db_path=omp_single_db
+    )
+    local_dec = routing.evaluate_fleet_routing(candidates=["agy"], board=local_board)
+    assert local_dec["candidates"][0]["routable"] is True
+    assert any(
+        a["agent"] == "agy" and a.get("pool") == "gemini" and a["severity"] == "blocked"
+        for a in local_dec["draining_alerts"]
+    ), local_dec["draining_alerts"]

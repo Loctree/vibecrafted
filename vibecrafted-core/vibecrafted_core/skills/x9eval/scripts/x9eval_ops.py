@@ -1396,12 +1396,23 @@ _QUOTA_ERROR_MARKERS = (
 )
 
 
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value.strip() if isinstance(value, str) else value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _is_aux_credit_window(win: dict[str, Any]) -> bool:
     text = f"{win.get('id') or ''} {win.get('label') or ''}".lower()
     text = text.replace("-", " ").replace("_", " ")
     if any(tok in text for tok in ("prepaid", "extra usage", ":extra", "extra credit")):
         return True
-    return (win.get("window_minutes") or 0) <= 0 and win.get("resets_at") is None
+    minutes = _finite_number(win.get("window_minutes"))
+    return (minutes is None or minutes <= 0) and win.get("resets_at") is None
 
 
 INVALID_AGY_HELIUM_RE = re.compile(r"^gemini-4-helium", re.IGNORECASE)
@@ -1600,19 +1611,15 @@ def _read_omp_windows_from_sqlite(
     for provider, limit_id, label, win_label, used_frac, resets_raw, rec_ms in rows:
         if used_frac is None:
             continue
-        used = max(0.0, min(1.0, float(used_frac)))
+        used = _finite_number(used_frac)
+        if used is not None:
+            used = max(0.0, min(1.0, used))
         rec_s = (
             float(rec_ms) / 1000.0
             if rec_ms and rec_ms > 10_000_000_000
             else float(rec_ms or 0)
         )
-        resets_s: float | None = None
-        if isinstance(resets_raw, (int, float)) and resets_raw > 0:
-            resets_s = (
-                float(resets_raw) / 1000.0
-                if resets_raw > 10_000_000_000
-                else float(resets_raw)
-            )
+        resets_s = _window_epoch(resets_raw)
         age_s = max(0.0, now_s - rec_s) if rec_s > 0 else 999_999.0
         stale = age_s > 6 * 3600 or (resets_s is not None and resets_s <= now_s)
         w_min = (
@@ -1628,8 +1635,8 @@ def _read_omp_windows_from_sqlite(
                 "id": str(limit_id or label or "quota"),
                 "label": f"{label or ''} {win_label or ''}".strip()
                 or str(limit_id or "quota"),
-                "used_ratio": round(used, 4),
-                "remaining_ratio": round(max(0.0, 1.0 - used), 4),
+                "used_ratio": round(used, 4) if used is not None else used_frac,
+                "remaining_ratio": round(1.0 - used, 4) if used is not None else None,
                 "window_minutes": w_min,
                 "resets_at": resets_s,
                 "stale": stale,
@@ -1640,29 +1647,47 @@ def _read_omp_windows_from_sqlite(
 
 def _window_remaining_ratio(window: dict[str, Any]) -> float | None:
     for key in ("remaining_ratio", "used_ratio", "ratio"):
-        value = window.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            continue
-        if isinstance(value, float) and not math.isfinite(value):
+        value = _finite_number(window.get(key))
+        if value is None:
             continue
         ratio = max(0.0, min(1.0, value))
         return ratio if key == "remaining_ratio" else round(1.0 - ratio, 15)
     return None
 
 
+def _window_epoch(reset: object) -> float | None:
+    if isinstance(reset, str):
+        try:
+            stamp = datetime.fromisoformat(reset.strip())
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=UTC)
+            return stamp.timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+    epoch = _finite_number(reset)
+    if epoch is not None and abs(epoch) >= 1e11:
+        return epoch / 1000.0
+    return epoch
+
+
 def _window_stale(window: dict[str, Any], now_s: float) -> bool:
     if window.get("stale"):
         return True
-    reset = window.get("resets_at")
-    if isinstance(reset, str):
-        try:
-            stamp = datetime.fromisoformat(reset)
-            return stamp.tzinfo is not None and stamp.timestamp() <= now_s
-        except (ValueError, OverflowError):
-            return False
-    if isinstance(reset, bool) or not isinstance(reset, (int, float)):
-        return False
-    return (isinstance(reset, int) or math.isfinite(reset)) and reset <= now_s
+    reset = _window_epoch(window.get("resets_at"))
+    return reset is not None and reset <= now_s
+
+
+def _has_unparseable_window(windows: list[dict[str, Any]]) -> bool:
+    return any(
+        isinstance(window, dict)
+        and not _is_aux_credit_window(window)
+        and any(
+            window.get(k) is not None
+            for k in ("remaining_ratio", "used_ratio", "ratio")
+        )
+        and _window_remaining_ratio(window) is None
+        for window in windows
+    )
 
 
 def _combine_quota(
@@ -2077,6 +2102,17 @@ def evaluate_model_routing(
     agent_quota: dict[str, dict[str, Any]] = {}
     subprovider_quota: dict[str, dict[str, Any]] = {}
     model_quota: dict[str, dict[str, Any]] = {}
+    invalid_agents: set[str] = set()
+    invalid_subproviders: set[str] = set()
+    invalid_models: set[str] = set()
+
+    def _quota_summary(
+        windows: list[dict[str, Any]], key: str, invalid: set[str]
+    ) -> dict[str, Any] | None:
+        summary = _summarize_windows(windows, now_s=now_s)
+        if summary is None and _has_unparseable_window(windows):
+            invalid.add(key)
+        return summary
 
     def _collect_pool_quotas(
         aid: str, windows: list[dict[str, Any]], *, fallback: bool = False
@@ -2096,7 +2132,7 @@ def evaluate_model_routing(
             current = model_quota.get(key)
             if fallback and current and not current["stale"]:
                 continue
-            info = _summarize_windows(members, now_s=now_s)
+            info = _quota_summary(members, key, invalid_models)
             if info and (current is None or fallback or not info["stale"]):
                 model_quota[key] = info
         # A model pool is never evidence about an unmeasured sibling.
@@ -2114,14 +2150,14 @@ def evaluate_model_routing(
             aid = str(row.get("id") or row.get("agent") or "").strip().lower()
             bars = row.get("bars") if isinstance(row.get("bars"), list) else []
             windows = _collect_pool_quotas(aid, bars)
-            summary = _summarize_windows(windows, now_s=now_s)
+            summary = _quota_summary(windows, aid, invalid_agents)
             if aid and summary:
                 agent_quota[aid] = summary
 
-    for key_name, dest in (
-        ("providers", agent_quota),
-        ("subproviders", subprovider_quota),
-        ("models", model_quota),
+    for key_name, dest, invalid in (
+        ("providers", agent_quota, invalid_agents),
+        ("subproviders", subprovider_quota, invalid_subproviders),
+        ("models", model_quota, invalid_models),
     ):
         block = snapshot_data.get(key_name)
         if not isinstance(block, dict):
@@ -2138,6 +2174,8 @@ def evaluate_model_routing(
                     "resets_at": entry.get("resets_at"),
                     "burn_rate_pct_per_hour": entry.get("burn_rate_pct_per_hour"),
                 }
+            elif _has_unparseable_window([entry]):
+                invalid.add(str(key).lower())
 
     # Local ~/.vibecrafted/telemetry/*/quota.json files
     telemetry_dir = resolved_home / "telemetry"
@@ -2151,7 +2189,7 @@ def evaluate_model_routing(
             )
             wins = _collect_pool_quotas(aid, wins, fallback=True)
             if aid not in agent_quota or agent_quota[aid].get("stale"):
-                summary = _summarize_windows(wins, now_s=now_s)
+                summary = _quota_summary(wins, aid, invalid_agents)
                 if summary and (aid not in agent_quota or not summary["stale"]):
                     agent_quota[aid] = summary
                     if f"telemetry_dir:{telemetry_dir}" not in evidence_sources:
@@ -2169,13 +2207,13 @@ def evaluate_model_routing(
         if omp_windows:
             evidence_sources.append(f"omp_usage_history:{omp_db}")
         for prov_name, wins in omp_windows.items():
-            summary = _summarize_windows(wins, now_s=now_s)
+            summary = _quota_summary(wins, prov_name, invalid_subproviders)
             if summary:
                 subprovider_quota.setdefault(prov_name, summary)
         for aid, prov_name in _OMP_PROVIDER_BY_AGENT.items():
             if prov_name in omp_windows:
                 wins = _collect_pool_quotas(aid, omp_windows[prov_name], fallback=True)
-                summary = _summarize_windows(wins, now_s=now_s)
+                summary = _quota_summary(wins, aid, invalid_agents)
                 if summary and (
                     aid not in agent_quota
                     or (agent_quota[aid]["stale"] and not summary["stale"])
@@ -2222,20 +2260,33 @@ def evaluate_model_routing(
         # Exact model and pool quotas are both subject to the account cap.
         slot_key_low = f"{agent}:{model}".lower()
         q_info = model_quota.get(slot_key_low) or model_quota.get(model.lower())
+        invalid_quota = (
+            agent in invalid_agents
+            or slot_key_low in invalid_models
+            or model.lower() in invalid_models
+        )
         if agent in {"claude", "agy"}:
             pool = _quota_pool(agent, model.lower())
-            pool_q = model_quota.get(f"{agent}:{pool}")
+            pool_key = f"{agent}:{pool}"
+            pool_q = model_quota.get(pool_key)
+            invalid_quota = invalid_quota or pool_key in invalid_models
             acct_q = agent_quota.get(agent)
             applicable = _combine_quota(pool_q, acct_q)
             q_info = _combine_quota(q_info, applicable)
         elif q_info is None and agent == "omp" and "/" in model:
             subprov = model.split("/", 1)[0].strip().lower()
+            invalid_quota = (
+                invalid_quota
+                or subprov in invalid_subproviders
+                or subprov in invalid_agents
+            )
             if subprov in subprovider_quota:
                 q_info = subprovider_quota[subprov]
             elif subprov in agent_quota:
                 q_info = agent_quota[subprov]
         if q_info is None:
             q_info = agent_quota.get(agent)
+        unparseable = q_info is None and invalid_quota
 
         hist = history_stats.get((agent, model), {})
         total_runs = int(hist.get("total_runs") or 0)
@@ -2282,6 +2333,9 @@ def evaluate_model_routing(
                     )
                 else:
                     reasons.append(f"quota_headroom:{round(rem_ratio * 100)}%")
+        elif unparseable:
+            pillars.append((65.0, 0.20))
+            reasons.append("unparseable_quota_unconfirmed")
 
         if consec_q_fail >= 2 or (consec_q_fail >= 1 and completed_runs == 0):
             blocked_reasons.append(
@@ -2352,6 +2406,8 @@ def evaluate_model_routing(
                 score = max(1, min(100, round(raw_score)))
             else:
                 score = 70
+            if unparseable:
+                score = min(score, 65)
             if demoted_reasons:
                 status = "demoted"
                 score = min(score, 49)
