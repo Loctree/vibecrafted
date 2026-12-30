@@ -77,7 +77,7 @@ struct X9BusDockView: View {
 
   private var composer: some View {
     let name = model.activeAgent?.displayName ?? "agent"
-    let offline = model.activeAgent?.leaseID == nil
+    let offline = model.activeAgent != nil && model.activeAgent?.leaseID == nil
     let sending = model.sendState == .sending
     return VStack(alignment: .leading, spacing: 8) {
       if case .failed(let reason) = model.sendState {
@@ -103,7 +103,7 @@ struct X9BusDockView: View {
         .buttonStyle(.borderedProminent)
         .keyboardShortcut(.return, modifiers: .command)
         .help("Send (⌘Return)")
-        .disabled(sending || offline || model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .disabled(sending || model.activeAgent == nil || offline || model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
     }
     .padding(12)

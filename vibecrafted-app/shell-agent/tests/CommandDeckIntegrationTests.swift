@@ -30,6 +30,24 @@ struct CommandDeckIntegrationTests {
     }
   }
 
+  static func waitForDocumentElement(
+    _ elementID: String, onPath path: String, in view: WKWebView, line: UInt = #line
+  ) async throws {
+    let deadline = Date().addingTimeInterval(10)
+    while true {
+      if view.url?.path == path && !view.isLoading {
+        let ready = (try? await evaluateString(
+          "document.getElementById('\(elementID)') !== null ? 'ready' : ''", in: view)) ?? ""
+        if ready == "ready" { return }
+      }
+      if Date() > deadline {
+        throw Failure(
+          message: "Element '\(elementID)' on \(path) timed out at line \(line) (url=\(view.url?.absoluteString ?? "nil"), loading=\(view.isLoading))")
+      }
+      try await Task.sleep(for: .milliseconds(25))
+    }
+  }
+
   /// Traverse mounted AppKit views and any exposed accessibility children.
   /// SwiftUI hosts its inspector in a distinct native split-view column.
   static func accessibilityNodes(_ root: NSObject) -> [NSObject] {
@@ -177,6 +195,7 @@ struct CommandDeckIntegrationTests {
     // Main window retains its session across routes and close/reopen.
     controller.openWorkspacePath("/scaffold")
     try await waitFor { session.navigation.currentURL?.path == "/scaffold" }
+    try await waitForDocumentElement("draft", onPath: "/scaffold", in: session.webView)
     try await evaluate("document.getElementById('draft').value = 'cockpit-draft'", in: session.webView)
     let retainedWebView = session.webView
     controller.close()
@@ -233,7 +252,9 @@ struct CommandDeckIntegrationTests {
 
     for destination in [CommandDeckDestination.usage, .diagnostics, .runs, .overview, .settings] {
       admin.present(destination: destination)
-      try await waitFor { admin.session.navigation.currentURL?.path == destination.path }
+      try await waitFor {
+        admin.session.navigation.currentURL?.path == destination.path && !admin.session.webView.isLoading
+      }
       try require(admin.model.selectedDestination == destination,
         "Admin settings selection drifted for \(destination.path)")
     }
@@ -241,6 +262,7 @@ struct CommandDeckIntegrationTests {
     // to a .reference tab and leave /diagnostics mounted in the Admin window.
     admin.present(destination: .diagnostics)
     try await waitFor { admin.session.navigation.currentURL?.path == "/diagnostics" }
+    try await waitForDocumentElement("health-json", onPath: "/diagnostics", in: admin.session.webView)
     adminTabs.removeAll()
     try await evaluate("document.getElementById('health-json').click()", in: admin.session.webView)
     try await waitFor {
@@ -254,6 +276,7 @@ struct CommandDeckIntegrationTests {
     // through wired WebConsoleSession callbacks instead of hitting empty no-ops.
     admin.openAdminPath("/scaffold")
     try await waitFor { admin.session.navigation.currentURL?.path == "/scaffold" }
+    try await waitForDocumentElement("api-blank", onPath: "/scaffold", in: admin.session.webView)
     adminTabs.removeAll()
     try await evaluate("document.getElementById('api-blank').click()", in: admin.session.webView)
     try await waitFor { adminTabs.contains { $0.0.path == "/api/scaffold/artifacts" } }
@@ -276,7 +299,7 @@ struct CommandDeckIntegrationTests {
     // across runtime endpoint loss and reconnect.
     let retainedAdminWebView = admin.session.webView
     admin.present(destination: .diagnostics)
-    try await waitFor { admin.session.navigation.currentURL?.path == "/diagnostics" }
+    try await waitFor { admin.session.navigation.currentURL?.path == "/diagnostics" && !admin.session.webView.isLoading }
     admin.close()
     admin.present()
     try await Task.sleep(for: .milliseconds(150))
@@ -287,26 +310,27 @@ struct CommandDeckIntegrationTests {
       "Reopening ⌘, Admin Settings recreated its session")
 
     admin.present(destination: .runs)
-    try await waitFor { admin.session.navigation.currentURL?.path == "/runs" }
+    try await waitFor { admin.session.navigation.currentURL?.path == "/runs" && !admin.session.webView.isLoading }
     admin.openAdminPath("/run/42")
-    try await waitFor { admin.session.webView.url?.path == "/run/42" }
+    try await waitFor { admin.session.webView.url?.path == "/run/42" && !admin.session.webView.isLoading }
     admin.apply(endpoint: nil)
     try require(admin.model.presentation.phase == .recovering
       && !admin.model.presentation.exposesCanvas
       && admin.model.unavailableReason != nil,
       "Admin settings kept a stale page after runtime endpoint loss")
     admin.apply(endpoint: endpoint)
-    try await waitFor { admin.model.presentation.exposesCanvas }
+    try await waitFor { admin.model.presentation.exposesCanvas && !admin.session.webView.isLoading }
     try require(admin.session.webView.url?.path == "/run/42",
       "Admin settings lost sub-route /run/42 on runtime reconnect (got \(admin.session.webView.url?.path ?? "nil"))")
 
     admin.openAdminPath("/usage?days=7")
     try await waitFor {
       admin.session.webView.url?.path == "/usage" && admin.session.webView.url?.query == "days=7"
+        && !admin.session.webView.isLoading
     }
     admin.apply(endpoint: nil)
     admin.apply(endpoint: endpoint)
-    try await waitFor { admin.model.presentation.exposesCanvas }
+    try await waitFor { admin.model.presentation.exposesCanvas && !admin.session.webView.isLoading }
     try require(admin.session.webView.url?.path == "/usage" && admin.session.webView.url?.query == "days=7",
       "Admin settings lost query filter /usage?days=7 on runtime reconnect (got \(admin.session.webView.url?.absoluteString ?? "nil"))")
     print("Witness: ⌘, Admin Settings hosts all 10 admin views independently without disturbing the main cockpit")

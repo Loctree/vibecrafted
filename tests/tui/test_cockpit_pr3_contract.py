@@ -66,6 +66,37 @@ def test_cockpit_pr3_source_security_and_routing_invariants() -> None:
     assert "selectAgent(" in rail
     assert "selectRoom(" in rail
 
+    dock_view = (COMMAND_DECK / "X9BusDockView.swift").read_text(encoding="utf-8")
+    assert "model.activeAgent != nil && model.activeAgent?.leaseID == nil" in dock_view
+
+    assert "frameSurfaceActive" in shell
+    assert "frameSurface.currentOrigin != nil || frameSurface.phase != .idle" in shell
+
+    roster_store = (COMMAND_DECK / "CockpitRosterStore.swift").read_text(
+        encoding="utf-8"
+    )
+    assert "func updateRuntime(" in roster_store
+
+    delegate = (APP / "AppDelegate.swift").read_text(encoding="utf-8")
+    assert "CockpitRosterStore(" in delegate
+    assert "X9BusDockModel(" in delegate
+    assert "FrameWebSurfaceController(" in delegate
+    assert "FrameWebAuthBootstrapper.persistentWebsiteDataStore()" in delegate
+    assert "FrameWebAuthBootstrapper.defaultTokenLifecycle(" in delegate
+    assert "onFocusFrameSession" in delegate
+    assert "updateRuntime(frameExecutable:" in delegate
+    assert "frameWebSurface.connect(" in delegate
+    assert "roster: cockpitRoster" in delegate
+    assert "frameSurface: frameWebSurface" in delegate
+    assert "x9busDock: x9busDock" in delegate
+    assert "selectCockpitAgentFromMenu" in delegate
+    assert "mainWindow?.window?.isKeyWindow == true" in delegate
+    assert (
+        'withTitle: "Console", action: #selector(openConsoleFromStatusItem), keyEquivalent: "1"'
+        not in delegate
+    )
+    assert '("Console", #selector(openConsoleFromStatusItem), "1")' not in delegate
+
 
 def _compile_cockpit_pr3_harness(tmp_path: Path) -> Path:
     if sys.platform != "darwin":

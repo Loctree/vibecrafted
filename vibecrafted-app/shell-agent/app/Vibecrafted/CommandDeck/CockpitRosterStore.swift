@@ -11,7 +11,7 @@ final class CockpitRosterStore: CockpitRosterProviding {
   private(set) var frameSessions: [String] = []
   var onFocusFrameSession: (@MainActor (String) -> Void)?
 
-  private let discovery: RosterDiscovery
+  private var discovery: RosterDiscovery
   @ObservationIgnored private var agentsByRoom: [String: [CockpitRosterAgent]] = [:]
   @ObservationIgnored private var refreshGeneration: UInt64 = 0
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
@@ -29,6 +29,15 @@ final class CockpitRosterStore: CockpitRosterProviding {
   }
 
   deinit { refreshTask?.cancel() }
+
+  func updateRuntime(frameExecutable: URL?, environment: [String: String]) {
+    discovery = RosterDiscovery(
+      bridgeRoot: discovery.bridgeRoot,
+      x9busExecutable: discovery.x9busExecutable,
+      frameExecutable: frameExecutable,
+      environment: environment)
+    refresh()
+  }
 
   func refresh() {
     refreshTask?.cancel()

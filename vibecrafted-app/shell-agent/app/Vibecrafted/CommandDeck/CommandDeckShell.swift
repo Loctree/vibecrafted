@@ -39,6 +39,11 @@ struct CommandDeckShell<Workspace: View>: View {
     }
   }
 
+  private var frameSurfaceActive: Bool {
+    guard let frameSurface else { return false }
+    return frameSurface.currentOrigin != nil || frameSurface.phase != .idle
+  }
+
   private var cockpit: some View {
     Group {
       if let roster {
@@ -56,7 +61,7 @@ struct CommandDeckShell<Workspace: View>: View {
     .navigationTitle("Vibecrafted")
     .toolbarRole(.editor)
     .toolbar {
-      if frameSurface != nil {
+      if frameSurfaceActive {
         ToolbarItem(placement: .primaryAction) {
           Button(showingWebConsole ? "Frame" : "Dashboard",
             systemImage: showingWebConsole ? "terminal" : "rectangle.grid.2x2") {
@@ -79,6 +84,9 @@ struct CommandDeckShell<Workspace: View>: View {
     .onChange(of: roster?.selectedAgent, initial: true) { _, agent in
       if roster != nil { x9busDock?.focus(agent: agent) }
     }
+    .onChange(of: frameSurface?.activeSessionName) { _, newValue in
+      if newValue != nil && showingWebConsole { showingWebConsole = false }
+    }
     .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleSidebar)) { _ in
       guard windowAnchor.window?.isKeyWindow == true else { return }
       handleShortcut(.toggleSidebar)
@@ -88,7 +96,7 @@ struct CommandDeckShell<Workspace: View>: View {
   private var cockpitDetail: some View {
     HSplitView {
       Group {
-        if let frameSurface, !showingWebConsole {
+        if frameSurfaceActive, let frameSurface, !showingWebConsole {
           FrameWebDeckView(controller: frameSurface, onShellShortcut: handleShortcut)
         } else {
           workspace()

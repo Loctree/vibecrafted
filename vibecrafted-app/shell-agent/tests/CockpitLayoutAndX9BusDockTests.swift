@@ -286,6 +286,14 @@ struct CockpitLayoutAndX9BusDockTests {
     try require(settingsOpened == 1, "Settings trigger broken in unified cockpit mode")
   }
 
+  static func realRosterStoreUpdateRuntimeContract(bridgeHome: URL) async throws {
+    let store = CockpitRosterStore(bridgeRoot: bridgeHome, x9busExecutable: nil, frameExecutable: nil)
+    store.refresh()
+    try await waitFor { store.rooms.contains { $0.slug == "local" } }
+    store.updateRuntime(frameExecutable: nil, environment: [:])
+    try await waitFor { store.rooms.contains { $0.slug == "local" } }
+  }
+
   static func main() async {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
@@ -306,6 +314,7 @@ struct CockpitLayoutAndX9BusDockTests {
       try await unifiedCockpitLayoutAndSyncContract(
         bridgeHome: bridgeHome, ch4Bus: ch4Bus, ch6Bus: ch6Bus, mockX9Bus: mockX9Bus
       )
+      try await realRosterStoreUpdateRuntimeContract(bridgeHome: bridgeHome)
       print("CockpitLayoutAndX9BusDockTests passed")
       exit(0)
     } catch let failure as Failure {

@@ -18,7 +18,11 @@ final class AdminSettingsModel: CommandDeckActionHandling {
   func receiveWebState(_ value: WebConsoleLoadState) {
     webState = value
     switch value {
-    case .loaded: hasLoadedOnce = true
+    case .loaded(let url):
+      hasLoadedOnce = true
+      if let destination = CommandDeckDestination.allCases.first(where: { $0.path == url.path }) {
+        selectedDestination = destination
+      }
     case .loading: break
     // Endpoint loss sends idle. Keep the previous document covered until reconnect finishes.
     case .idle, .failed, .interrupted: hasLoadedOnce = false
@@ -175,6 +179,7 @@ private struct AdminSettingsView: View {
         }
     }
     .onChange(of: session.navigation.currentURL?.path) { _, path in
+      guard !session.navigation.isLoading, path == session.navigation.currentURL?.path else { return }
       // History and web links update the highlight without starting another load.
       if let destination = CommandDeckDestination.allCases.first(where: { $0.path == path }) {
         model.selectedDestination = destination
