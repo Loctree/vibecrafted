@@ -1982,3 +1982,170 @@ def test_codex_review_session_5h_malformed_dates_nan_claude_subpools_and_devnull
     )
     assert (rc, out, err) == (0, "[]", "")
     assert captured_kwargs.get("stdin") is subprocess.DEVNULL
+
+
+def test_claude_bare_model_subpool_labels_merge_with_server_weekly_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Karol PR #191 round-4 contract (fabr.py): tokscale reports Claude
+    per-model caps as bare 'Fable' / 'Sonnet' / 'Opus' / 'Haiku' without a
+    cadence word. They are weekly caps and must merge over server
+    'Claude 7 Day (Fable)' (10080m) so a refreshed 100% live reading replaces
+    an older 0% server bar and a drained 0% live reading replaces a 90% bar,
+    while unknown labels like 'Session' still return None.
+    """
+    from runpy import run_path
+
+    from vibecrafted_core.package_resources import resource_path
+
+    now_s = 1798599500.0
+    future_iso = datetime.fromtimestamp(int(now_s + 160 * 3600), tz=UTC).isoformat()
+
+    assert routing._window_minutes_for_label("Session") is None
+
+    for pool_label, pool_id in (
+        ("Fable", "fable"),
+        ("Sonnet", "sonnet"),
+        ("Opus", "opus"),
+        ("Haiku", "haiku"),
+    ):
+        parsed = routing.parse_tokscale_usage_json(
+            [
+                {
+                    "provider": "Claude",
+                    "metrics": [
+                        {
+                            "label": "Weekly",
+                            "used_percent": 40.0,
+                            "remaining_percent": 60.0,
+                            "resets_at": future_iso,
+                        },
+                        {
+                            "label": pool_label,
+                            "used_percent": 0.0,
+                            "remaining_percent": 100.0,
+                            "resets_at": future_iso,
+                        },
+                    ],
+                    "freshness": {"stale": False},
+                }
+            ],
+            now=now_s,
+        )
+        sub_win = next(
+            w for w in parsed["claude"] if pool_id in str(w["label"]).lower()
+        )
+        assert sub_win["window_minutes"] == 10080, pool_label
+        assert routing._window_merge_key("claude", sub_win) == (pool_id, "weekly")
+
+    # End-to-end overlay + evaluate_model_routing (matching Karol's fabr.py)
+    vc_home = tmp_path / "vc-home-fabr"
+    vc_home.mkdir()
+    caps = tmp_path / "caps-fabr.json"
+    caps.write_text(
+        json.dumps({"providers": {"claude": {"available": True}}}),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run-fabr.toml"
+    cfg.write_text(
+        '[agents.claude]\nmodels = ["claude-opus-5-6", "claude-fable-5-2"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(vc_home))
+    monkeypatch.setenv("X9RUN_HOME", str(vc_home))
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("X9RUN_TELEMETRY_FILE", raising=False)
+    monkeypatch.delenv("X9EVAL_TELEMETRY_FILE", raising=False)
+
+    def _overlay_case(left_server: float, left_live: float) -> dict[str, object]:
+        board: dict[str, object] = {
+            "schema": "vibecrafted.quota-dashboard.v1",
+            "agents": [
+                {
+                    "id": "claude",
+                    "agent": "claude",
+                    "tokens": 0,
+                    "bars": [
+                        {
+                            "id": "anthropic:7d",
+                            "label": "Claude 7 Day",
+                            "ratio": 0.4,
+                            "remaining_ratio": 0.6,
+                            "window_minutes": 10080,
+                            "resets_at": int(now_s + 36000),
+                            "stale": False,
+                            "source": "vc-server",
+                        },
+                        {
+                            "id": "anthropic:7d:fable",
+                            "label": "Claude 7 Day (Fable)",
+                            "ratio": 1.0 - left_server,
+                            "remaining_ratio": left_server,
+                            "window_minutes": 10080,
+                            "resets_at": int(now_s - 60),
+                            "stale": False,
+                            "source": "vc-server",
+                        },
+                    ],
+                }
+            ],
+        }
+        live = routing.parse_tokscale_usage_json(
+            [
+                {
+                    "provider": "Claude",
+                    "metrics": [
+                        {
+                            "label": "Weekly",
+                            "used_percent": 40.0,
+                            "remaining_percent": 60.0,
+                            "resets_at": future_iso,
+                        },
+                        {
+                            "label": "Fable",
+                            "used_percent": (1.0 - left_live) * 100.0,
+                            "remaining_percent": left_live * 100.0,
+                            "resets_at": future_iso,
+                        },
+                    ],
+                    "freshness": {"stale": False},
+                }
+            ],
+            now=now_s,
+        )
+        routing._overlay_live_cli_windows(board, live)
+        return board
+
+    recovered_board = _overlay_case(0.0, 1.0)
+    assert len(recovered_board["agents"][0]["bars"]) == 2
+    drained_board = _overlay_case(0.9, 0.0)
+    assert len(drained_board["agents"][0]["bars"]) == 2
+
+    for skill_name, script_name in (
+        ("x9run", "x9run_ops.py"),
+        ("x9eval", "x9eval_ops.py"),
+    ):
+        ns = run_path(str(resource_path("skills", skill_name, "scripts", script_name)))
+        dec_recovered = ns["evaluate_model_routing"](
+            selection="claude:claude-opus-5-6,claude:claude-fable-5-2",
+            config_path=str(cfg),
+            state_home=str(vc_home),
+            quota_board=recovered_board,
+            capabilities_file=str(caps),
+        )
+        by_slot_rec = {row["slot"]: row for row in dec_recovered["slots"]}
+        assert by_slot_rec["claude:claude-fable-5-2"]["status"] == "eligible", (
+            skill_name
+        )
+        assert by_slot_rec["claude:claude-opus-5-6"]["status"] == "eligible", skill_name
+
+        dec_drained = ns["evaluate_model_routing"](
+            selection="claude:claude-opus-5-6,claude:claude-fable-5-2",
+            config_path=str(cfg),
+            state_home=str(vc_home),
+            quota_board=drained_board,
+            capabilities_file=str(caps),
+        )
+        by_slot_dr = {row["slot"]: row for row in dec_drained["slots"]}
+        assert by_slot_dr["claude:claude-fable-5-2"]["status"] == "blocked", skill_name
+        assert by_slot_dr["claude:claude-opus-5-6"]["status"] == "eligible", skill_name

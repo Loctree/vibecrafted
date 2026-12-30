@@ -439,16 +439,23 @@ def parse_tokscale_usage_json(
             resets_at, reset_ok = _parse_reset_epoch_strict(metric.get("resets_at"))
             if not reset_ok:
                 continue
+            window_minutes = _window_minutes_for_label(metric_label)
             window = {
                 "id": f"tokscale:{agent_id}:{_slug(metric_label)}",
                 "label": f"{provider or agent_id} {metric_label}",
                 "used_ratio": used_ratio,
                 "remaining_ratio": remaining_ratio,
-                "window_minutes": _window_minutes_for_label(metric_label),
+                "window_minutes": window_minutes,
                 "resets_at": resets_at,
                 "stale": fresh_stale or (resets_at is not None and resets_at <= now_s),
                 "source": "tokscale.usage.cli",
             }
+            if (
+                window_minutes is None
+                and agent_id == "claude"
+                and native_quota.window_pool_key(agent_id, window) != "default"
+            ):
+                window["window_minutes"] = 10080
             grouped.setdefault(agent_id, []).append(window)
     return grouped
 
@@ -714,6 +721,8 @@ def _window_merge_key(agent_id: str, window: dict[str, Any]) -> tuple[str, str]:
     ):
         if any(keyword in text for keyword in keywords):
             return pool, cadence
+    if agent_id == "claude" and pool in native_quota._CLAUDE_MODEL_POOLS:
+        return pool, "weekly"
     return pool, _slug(label)
 
 
