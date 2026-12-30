@@ -21460,6 +21460,61 @@ def _assert_kdl_preference_merge_is_unambiguous(
         )
 
 
+def _vc_frame_user_prefs_mouse_mode_repair(
+    config_toml: Path,
+) -> tuple[str | None, str | None]:
+    """Ensure vc-frame onboarding `config.toml` never leaves `mouse_mode = false`.
+
+    `vc-frame onboard` writes `config.toml` beside `config.kdl`, and vc-frame
+    applies `config.toml` *after* `config.kdl`. Setting `mouse_mode = false`
+    there silently overrides `mouse_mode true` in `config.kdl`, killing mouse
+    reporting: clicks on the Sessions rail, tab bar, and buttons stop working,
+    and host terminals (vc-terminal / Alacritty) translate wheel scroll in
+    alt-screen into Up/Down arrow keys (`ESC O A` / `ESC O B`).
+
+    Returns `(repaired_text, error)`. Both are `None` when the file is absent
+    or already healthy.
+    """
+    if not _path_present(config_toml):
+        return None, None
+    if (
+        any(item.is_symlink() for item in (config_toml, config_toml.parent))
+        or not config_toml.is_file()
+    ):
+        return (
+            None,
+            "vc-frame operator preferences path is aliased or not a regular file",
+        )
+    try:
+        text = config_toml.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        return None, f"unreadable vc-frame operator preferences: {exc}"
+    if not text.strip():
+        return None, None
+    if "\0" in text:
+        return None, "vc-frame operator preferences contain NUL bytes"
+    try:
+        import tomllib
+
+        parsed = tomllib.loads(text)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"invalid vc-frame operator preferences TOML: {exc}"
+    preferences = parsed.get("preferences")
+    if not isinstance(preferences, dict) or preferences.get("mouse_mode") is not False:
+        return None, None
+    repaired = _toml_replace_or_insert(text, "preferences.mouse_mode", "true")
+    try:
+        repaired_parsed = tomllib.loads(repaired)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"failed to rewrite vc-frame operator preferences: {exc}"
+    if (
+        not isinstance(repaired_parsed.get("preferences"), dict)
+        or repaired_parsed["preferences"].get("mouse_mode") is not True
+    ):
+        return None, "failed to restore preferences.mouse_mode = true in config.toml"
+    return repaired, None
+
+
 def _runtime_preference_paths(product_config: Path) -> tuple[Path, ...]:
     """Canonical user-owned content, distinct from generated executable/config assets."""
     return (
@@ -25483,6 +25538,21 @@ def _stage_runtime_product_config(
                 preference["user_override_keys"]
             )
 
+    live_frame_prefs = product / "vc-frame/config.toml"
+    staged_frame_prefs = staged / "vc-frame/config.toml"
+    if _path_present(live_frame_prefs) and (
+        live_frame_prefs.is_symlink() or not live_frame_prefs.is_file()
+    ):
+        raise RuntimeInstallRefusal(
+            f"vc-frame operator preferences path is aliased or not a regular file: "
+            f"{live_frame_prefs}"
+        )
+    repaired_frame_prefs, frame_prefs_error = _vc_frame_user_prefs_mouse_mode_repair(
+        staged_frame_prefs
+    )
+    if frame_prefs_error is None and repaired_frame_prefs is not None:
+        staged_frame_prefs.write_bytes(repaired_frame_prefs.encode("utf-8"))
+
     theme = staged / "terminal-theme.toml"
     if not theme.exists():
         theme_source = generation / "config/vc-terminal/themes/dark.toml"
@@ -27571,6 +27641,32 @@ def _runtime_config_repair_plan(
                     "merged into this preference"
                     if stale
                     else "preference diverges from its reconciled postimage"
+                ),
+                "backup": "",
+            }
+        )
+    frame_prefs = product_config / "vc-frame/config.toml"
+    repaired_frame_prefs, frame_prefs_error = _vc_frame_user_prefs_mouse_mode_repair(
+        frame_prefs
+    )
+    if frame_prefs_error is not None:
+        entries.append(
+            {
+                "path": str(frame_prefs),
+                "action": "conflict",
+                "reason": frame_prefs_error,
+                "backup": "",
+            }
+        )
+    elif repaired_frame_prefs is not None:
+        entries.append(
+            {
+                "path": str(frame_prefs),
+                "action": "repair",
+                "reason": (
+                    "vc-frame/config.toml disables mouse_mode (breaks clickable "
+                    "Sessions rail, tabs, and wheel scrolling); restoring "
+                    "mouse_mode = true"
                 ),
                 "backup": "",
             }

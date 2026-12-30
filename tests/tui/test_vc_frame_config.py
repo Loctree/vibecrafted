@@ -89,6 +89,49 @@ def test_vc_frame_config_enables_kitty_protocol_for_super_switcher() -> None:
     assert "support_kitty_keyboard_protocol true" in payload
 
 
+def test_vc_frame_config_enables_mouse_mode_and_rail_hover() -> None:
+    """Mouse reporting is mandatory for clickable Sessions rail, tabs, buttons, and scrolling."""
+    payload = VC_FRAME_CONFIG.read_text(encoding="utf-8")
+    active = "\n".join(line.split("//", 1)[0].strip() for line in payload.splitlines())
+
+    assert "mouse_mode true" in active
+    assert "mouse_mode false" not in active
+    assert "advanced_mouse_actions true" in active
+    assert "mouse_hover_effects true" in active
+
+
+def test_terminal_policy_preserves_cmd_switcher_and_mouse_bindings() -> None:
+    """vc-terminal host policy must keep Option-as-Alt, Cmd CSI-u chords, and wheel bindings."""
+    import tomllib
+
+    policy_path = REPO_ROOT / "config" / "vc-terminal" / "vibecrafted.toml"
+    policy = tomllib.loads(policy_path.read_text(encoding="utf-8"))
+
+    assert policy["window"]["option_as_alt"] == "Both"
+    emitted = {
+        binding.get("chars")
+        for binding in policy["keyboard"]["bindings"]
+        if isinstance(binding, dict) and isinstance(binding.get("chars"), str)
+    }
+    for seq in (
+        "\u001b[1;9D",
+        "\u001b[1;9C",
+        "\u001b[1;9A",
+        "\u001b[1;9B",
+        "\u001b[46;10u",
+        "\u001b[101;9u",
+        "\u001b[110;9u",
+    ):
+        assert seq in emitted, f"missing Cmd CSI-u binding {seq!r} in {policy_path}"
+    mouse_bindings = policy["mouse"]["bindings"]
+    assert any(
+        b.get("mouse") == "WheelUp" and b.get("mode") == "~Alt" for b in mouse_bindings
+    )
+    assert any(
+        b.get("mouse") == "WheelUp" and b.get("mods") == "Shift" for b in mouse_bindings
+    )
+
+
 def test_quick_cmd_shortcut_reuses_active_compact_bar_including_locked_mode() -> None:
     """Cmd+Shift+. is a shared message, not a second quick-command launcher."""
     payload = VC_FRAME_CONFIG.read_text(encoding="utf-8")
