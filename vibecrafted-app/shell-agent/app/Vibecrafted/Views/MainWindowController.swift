@@ -139,7 +139,9 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
     roster: (any CockpitRosterProviding)? = nil,
     frameSurface: FrameWebSurfaceController? = nil,
     x9busDock: X9BusDockModel? = nil,
-    onShellShortcut: ((AppShellShortcut) -> Void)? = nil
+    onShellShortcut: ((AppShellShortcut) -> Void)? = nil,
+    nativeFrameSupported: Bool = NativeFrameRuntimeCapability.hasGhosttyKit,
+    onNativeFrameVisibilityChange: ((Bool) -> Void)? = nil
   ) {
     self.session = session
     self.openSettings = openSettings
@@ -157,7 +159,9 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
         presentFrame: { [weak self] in self?.presentConfiguredFrame() ?? false },
         restoreFrame: { [weak self] in self?.restoreFromFrame() },
         roster: roster, frameSurface: frameSurface, x9busDock: x9busDock,
-        onShellShortcut: onShellShortcut),
+        onShellShortcut: onShellShortcut,
+        nativeFrameSupported: nativeFrameSupported,
+        onNativeFrameVisibilityChange: onNativeFrameVisibilityChange),
       in: window)
   }
 
@@ -264,6 +268,8 @@ private struct CommandDeckRootView: View {
   var frameSurface: FrameWebSurfaceController? = nil
   var x9busDock: X9BusDockModel? = nil
   var onShellShortcut: ((AppShellShortcut) -> Void)? = nil
+  var nativeFrameSupported: Bool = NativeFrameRuntimeCapability.hasGhosttyKit
+  var onNativeFrameVisibilityChange: ((Bool) -> Void)? = nil
 
   var body: some View {
     CommandDeckView(
@@ -273,7 +279,9 @@ private struct CommandDeckRootView: View {
       nativeFrameSpec: nativeFrameSpec,
       presentFrame: presentFrame, restoreFrame: restoreFrame,
       roster: roster, frameSurface: frameSurface, x9busDock: x9busDock,
-      onShellShortcut: onShellShortcut
+      onShellShortcut: onShellShortcut,
+      nativeFrameSupported: nativeFrameSupported,
+      onNativeFrameVisibilityChange: onNativeFrameVisibilityChange
     ) {
       WebConsoleHost(session: session)
     }

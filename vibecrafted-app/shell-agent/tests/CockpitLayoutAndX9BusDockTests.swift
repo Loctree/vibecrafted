@@ -102,7 +102,17 @@ struct CockpitLayoutAndX9BusDockTests {
       isActive: true,
       hasUnread: false
     )
-    let localArgs = X9BusCommandBuilder.sendTextArguments(for: validLocal, bridgeHome: bridgeHome)
+    let sampleID = X9BusCommandBuilder.makeMessageID()
+    let sampleID2 = X9BusCommandBuilder.makeMessageID()
+    try require(X9BusCommandBuilder.isValidMessageID(sampleID),
+      "makeMessageID must return 24 lowercase hex chars, got \(sampleID)")
+    try require(sampleID != sampleID2, "makeMessageID must produce distinct IDs")
+    try require(!X9BusCommandBuilder.isValidMessageID("short"), "Short message ID must be rejected")
+    try require(!X9BusCommandBuilder.isValidMessageID("ABCDEF0123456789ABCDEF01"), "Uppercase hex ID must be rejected")
+
+    let localArgs = X9BusCommandBuilder.sendTextArguments(
+      for: validLocal, messageID: sampleID, bridgeHome: bridgeHome
+    )
     try require(localArgs != nil, "Valid local agent must produce --send-text arguments")
     try require(
       localArgs == [
@@ -111,10 +121,15 @@ struct CockpitLayoutAndX9BusDockTests {
         "--session", "sess-beta-6",
         "--lease", "66666666666666666666666666666666",
         "--bus", ch6Bus.path,
+        "--message-id", sampleID,
         "--bridge-home", bridgeHome.path,
         "--hold-seconds", "0",
       ],
       "Unexpected local --send-text argv: \(String(describing: localArgs))"
+    )
+    try require(
+      X9BusCommandBuilder.sendTextArguments(for: validLocal, messageID: "not-valid-hex", bridgeHome: bridgeHome) == nil,
+      "Malformed messageID must fail closed"
     )
 
     // Non-local room uses --room <slug> and MUST NOT combine --room with --bridge-home.
@@ -131,7 +146,9 @@ struct CockpitLayoutAndX9BusDockTests {
       isActive: true,
       hasUnread: false
     )
-    let roomArgs = X9BusCommandBuilder.sendTextArguments(for: validRoom, bridgeHome: bridgeHome)
+    let roomArgs = X9BusCommandBuilder.sendTextArguments(
+      for: validRoom, messageID: sampleID, bridgeHome: bridgeHome
+    )
     try require(roomArgs?.contains("--room") == true && roomArgs?.contains("others") == true,
       "Project room agent must pass --room <slug>: \(String(describing: roomArgs))")
     try require(roomArgs?.contains("--bridge-home") != true,
@@ -143,7 +160,7 @@ struct CockpitLayoutAndX9BusDockTests {
       provider: "agy", providerSessionID: "sess-beta-6", leaseID: nil,
       busPath: ch6Bus, frameSessionName: nil, isActive: false, hasUnread: false
     )
-    try require(X9BusCommandBuilder.sendTextArguments(for: missingLease) == nil,
+    try require(X9BusCommandBuilder.sendTextArguments(for: missingLease, messageID: sampleID) == nil,
       "Unleased agent must fail closed")
 
     let inactiveWithStaleLease = CockpitRosterAgent(
@@ -152,7 +169,7 @@ struct CockpitLayoutAndX9BusDockTests {
       leaseID: "66666666666666666666666666666666",
       busPath: ch6Bus, frameSessionName: nil, isActive: false, hasUnread: false
     )
-    try require(X9BusCommandBuilder.sendTextArguments(for: inactiveWithStaleLease) == nil,
+    try require(X9BusCommandBuilder.sendTextArguments(for: inactiveWithStaleLease, messageID: sampleID) == nil,
       "Inactive agent with stale 32-hex lease ID must fail closed")
 
     let badLease = CockpitRosterAgent(
@@ -160,7 +177,7 @@ struct CockpitLayoutAndX9BusDockTests {
       provider: "agy", providerSessionID: "sess-beta-6", leaseID: "not-32-hex!",
       busPath: ch6Bus, frameSessionName: nil, isActive: true, hasUnread: false
     )
-    try require(X9BusCommandBuilder.sendTextArguments(for: badLease) == nil,
+    try require(X9BusCommandBuilder.sendTextArguments(for: badLease, messageID: sampleID) == nil,
       "Malformed lease ID must fail closed")
 
     let badChannel = CockpitRosterAgent(
@@ -168,7 +185,7 @@ struct CockpitLayoutAndX9BusDockTests {
       provider: "agy", providerSessionID: "sess", leaseID: "66666666666666666666666666666666",
       busPath: ch6Bus, frameSessionName: nil, isActive: true, hasUnread: false
     )
-    try require(X9BusCommandBuilder.sendTextArguments(for: badChannel) == nil,
+    try require(X9BusCommandBuilder.sendTextArguments(for: badChannel, messageID: sampleID) == nil,
       "Out-of-range channel must fail closed")
 
     // Receipt parsing.
@@ -239,9 +256,31 @@ struct CockpitLayoutAndX9BusDockTests {
       "Same-recipient refresh must preserve .failed banner, got \(dock.sendState)")
     try require(dock.draftText == "FAIL_ME", "Same-recipient refresh must preserve draftText")
 
-    // Switching to another recipient clears the previous recipient's .failed banner.
+    // Switching to another recipient clears the previous recipient's .failed banner,
+    // and switching BACK preserves the pending draft + its idempotent --message-id for retry!
     dock.focus(agent: alpha)
     try require(dock.sendState == .idle, "Switching recipient must reset .failed state to .idle")
+    dock.focus(agent: beta)
+    try require(dock.draftText == "FAIL_ME", "Returning to recipient must restore failed draftText")
+
+    // Retry of the failed draft MUST send the exact same --message-id (verified in Python log).
+    await dock.sendDraft()
+    guard case .failed = dock.sendState else {
+      throw Failure(message: "Retried FAIL_ME must still report .failed, got \(dock.sendState)")
+    }
+    try require(dock.draftText == "FAIL_ME", "Retried failed send must keep draftText intact")
+
+    // Editing the failed draft to new text rotates --message-id and succeeds cleanly.
+    dock.draftText = "Przelaczamy sie na PR 3"
+    await dock.sendDraft()
+    try require(dock.sendState == .idle, "Edited draft send must succeed, got \(dock.sendState)")
+    try require(dock.draftText.isEmpty, "Confirmed edited draft send must clear draftText")
+
+    // Sending identical text a second time after confirmation mints a brand-new --message-id.
+    dock.draftText = "Przelaczamy sie na PR 3"
+    await dock.sendDraft()
+    try require(dock.sendState == .idle, "Second confirmed send must succeed, got \(dock.sendState)")
+    try require(dock.draftText.isEmpty, "Second confirmed send must clear draftText")
 
     // Focusing an inactive agent even with a stale 32-hex lease must fail closed without invoking x9bus.
     let inactiveBeta = CockpitRosterAgent(
@@ -297,6 +336,25 @@ struct CockpitLayoutAndX9BusDockTests {
     let actions = DummyActions()
 
     var receivedShortcuts: [AppShellShortcut] = []
+    var nativeVisibilityHistory: [Bool] = []
+    let idleBoot = FrameWebAuthBootstrapper(
+      websiteDataStore: .nonPersistent(),
+      expectedVersion: { "4.7.0+test" },
+      mintToken: { FrameWebMintedToken(name: "test", secret: "test") },
+      versionProbeAttempts: 1,
+      versionProbeDelay: .milliseconds(10)
+    )
+    let idleSurface = FrameWebSurfaceController(
+      websiteDataStore: .nonPersistent(),
+      bootstrapper: idleBoot
+    )
+    let nativeSpec = try NativeFrameLaunchSpec(
+      frameExecutable: URL(fileURLWithPath: "/usr/bin/true"),
+      workingDirectory: bridgeHome,
+      environment: ProcessInfo.processInfo.environment,
+      defaultSessionName: "vibecrafted",
+      chromeless: true
+    )
     let controller = MainWindowController(
       frameAutosaveName: nil,
       model: model,
@@ -304,15 +362,32 @@ struct CockpitLayoutAndX9BusDockTests {
       actions: actions,
       openSettings: { settingsOpened += 1 },
       roster: roster,
+      frameSurface: idleSurface,
       x9busDock: dock,
-      onShellShortcut: { receivedShortcuts.append($0) }
+      onShellShortcut: { receivedShortcuts.append($0) },
+      nativeFrameSupported: true,
+      onNativeFrameVisibilityChange: { nativeVisibilityHistory.append($0) }
     )
+    controller.nativeFrameSpec = { nativeSpec }
     defer { controller.close() }
     controller.showWindow(nil)
     guard let window = controller.window else { throw Failure(message: "Main cockpit window missing") }
     window.setFrame(NSRect(x: 40, y: 40, width: 1320, height: 840), display: true)
     window.layoutIfNeeded()
     try await Task.sleep(for: .milliseconds(250))
+
+    // Cockpit window WITH roster and NO [tools.vc-frame] URL (idleSurface):
+    // Ctrl+Cmd+J (.commandDeckToggleTerminal) MUST open the native terminal and toggle back!
+    try require(nativeVisibilityHistory.last == false,
+      "Native terminal should start hidden before Ctrl+Cmd+J, got \(nativeVisibilityHistory)")
+    NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: window)
+    try await waitFor { nativeVisibilityHistory.last == true }
+    NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: window)
+    try await waitFor { nativeVisibilityHistory.last == false }
+    NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: window)
+    try await waitFor { nativeVisibilityHistory.last == true }
+    NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: window)
+    try await waitFor { nativeVisibilityHistory.last == false }
 
     // Initial focus syncs dock to Alpha (ch4).
     try await waitFor { dock.activeAgent?.channel == 4 }
@@ -335,6 +410,7 @@ struct CockpitLayoutAndX9BusDockTests {
     // CommandDeckShell exits Dashboard back to Frame even when activeSessionName is unchanged.
     let bootstrapper = FrameWebAuthBootstrapper(
       websiteDataStore: .nonPersistent(),
+      expectedVersion: { "4.7.0+test" },
       mintToken: { FrameWebMintedToken(name: "test", secret: "test") },
       versionProbeAttempts: 1,
       versionProbeDelay: .milliseconds(10)

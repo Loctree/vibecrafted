@@ -54,6 +54,7 @@ def test_cockpit_pr3_source_security_and_routing_invariants() -> None:
     assert "--send-text" in dock_model
     assert "--channel" in dock_model
     assert "--lease" in dock_model
+    assert "--message-id" in dock_model
     assert "--hold-seconds" in dock_model
     assert "message_published" in dock_model
     assert "agent.isActive" in dock_model
@@ -87,6 +88,10 @@ def test_cockpit_pr3_source_security_and_routing_invariants() -> None:
         "private var cockpitDetail: some View {", 1
     )[0]
     assert ".commandDeckToggleTerminal" in cockpit_section
+    cockpit_detail = shell.split("private var cockpitDetail: some View {", 1)[1].split(
+        "private func handleShortcut(", 1
+    )[0]
+    assert "NativeFrameDeckView(" in cockpit_detail
 
     main_window = (APP / "Views/MainWindowController.swift").read_text(encoding="utf-8")
     assert "onShellShortcut:" in main_window
@@ -103,6 +108,7 @@ def test_cockpit_pr3_source_security_and_routing_invariants() -> None:
     assert "FrameWebSurfaceController(" in delegate
     assert "FrameWebAuthBootstrapper.persistentWebsiteDataStore()" in delegate
     assert "FrameWebAuthBootstrapper.defaultTokenLifecycle(" in delegate
+    assert "expectedVersion:" in delegate
     assert "onFocusFrameSession" in delegate
     assert "updateRuntime(frameExecutable:" in delegate
     assert "x9busDock.updateRuntime(environment:" in delegate
@@ -113,6 +119,10 @@ def test_cockpit_pr3_source_security_and_routing_invariants() -> None:
     assert "x9busDock: x9busDock" in delegate
     assert "selectCockpitAgentFromMenu" in delegate
     assert "mainWindow?.window?.isKeyWindow == true" in delegate
+    assert (
+        "NativeFrameRuntimeCapability.hasGhosttyKit && buildNativeFrameLaunchSpec() != nil"
+        in delegate
+    )
     assert (
         'withTitle: "Console", action: #selector(openConsoleFromStatusItem), keyEquivalent: "1"'
         not in delegate
@@ -262,9 +272,20 @@ def test_cockpit_pr3_roster_sync_x9bus_dock_and_split_layout(tmp_path: Path) -> 
         for line in invocations_log.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(logged) == 2, (
-        f"Expected 2 mock x9bus sends (1 ok + 1 fail), got {logged}"
+    assert len(logged) == 5, (
+        f"Expected 5 mock x9bus sends (1 ok + 2 identical-ID retries + 1 edited ok + 1 repeat ok), got {logged}"
     )
+
+    def _message_id(call: dict[str, object]) -> str:
+        args = call["args"]
+        assert isinstance(args, list)
+        assert "--message-id" in args, f"Missing --message-id in {args}"
+        idx = args.index("--message-id")
+        mid = args[idx + 1]
+        assert isinstance(mid, str) and len(mid) == 24
+        assert all(c in "0123456789abcdef" for c in mid), f"Bad message-id: {mid}"
+        return mid
+
     ok_call = logged[0]
     assert ok_call["args"][:3] == ["--send-text", "--channel", "6"]
     assert "--provider" in ok_call["args"] and "agy" in ok_call["args"]
@@ -277,3 +298,22 @@ def test_cockpit_pr3_roster_sync_x9bus_dock_and_split_layout(tmp_path: Path) -> 
     assert "--hold-seconds" in ok_call["args"]
     assert ok_call["stdin"] == "Przelaczamy sie na PR 3"
     assert ok_call["env_marker"] == "canonical-env-ok"
+
+    m1 = _message_id(logged[0])
+    m2_first_fail = _message_id(logged[1])
+    m2_retry = _message_id(logged[2])
+    m3_edited = _message_id(logged[3])
+    m4_second_confirmed = _message_id(logged[4])
+
+    assert logged[1]["stdin"] == "FAIL_ME"
+    assert logged[2]["stdin"] == "FAIL_ME"
+    assert m2_first_fail == m2_retry, (
+        f"Failed send + retry MUST reuse the exact same --message-id: {m2_first_fail} != {m2_retry}"
+    )
+    assert m2_first_fail != m1, "Distinct draft must use a fresh --message-id"
+    assert m3_edited != m2_retry, (
+        "Editing failed draft to new content must mint a fresh --message-id"
+    )
+    assert m4_second_confirmed != m3_edited, (
+        "Sending a new message after confirmed delivery must mint a fresh --message-id"
+    )

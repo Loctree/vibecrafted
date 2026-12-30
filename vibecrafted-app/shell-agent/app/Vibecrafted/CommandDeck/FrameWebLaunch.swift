@@ -104,6 +104,40 @@ enum FrameWebLaunch {
     return endpointURL(origin: origin, path: "/\(segment)")
   }
 
+  static func versionArguments() -> [String] { ["--version"] }
+
+  static func parseBinaryVersion(_ stdout: String) -> String? {
+    for line in stdout.split(whereSeparator: \.isNewline) {
+      let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { continue }
+      let parts = trimmed.split { $0 == " " || $0 == "\t" }
+      guard parts.count == 2, parts[0] == "vc-frame" else { return nil }
+      let version = String(parts[1])
+      return isSemanticVersion(version) ? version : nil
+    }
+    return nil
+  }
+
+  static func matchesVersionResponse(_ responseBody: String, expectedBinaryVersion: String) -> Bool {
+    let body = responseBody.trimmingCharacters(in: .whitespacesAndNewlines)
+    let expected = expectedBinaryVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard isSemanticVersion(body), isSemanticVersion(expected) else { return false }
+    let coreExpected = expected.prefix { $0 != "+" }
+    return body == expected || body == coreExpected
+  }
+
+  private static func isSemanticVersion(_ version: String) -> Bool {
+    guard version.utf8.count <= 128, version.utf8.allSatisfy({ $0 < 128 }) else { return false }
+    // Numeric identifiers forbid leading zeroes except in build metadata.
+    let number = #"(?:0|[1-9][0-9]*)"#
+    let prerelease = #"(?:\#(number)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"#
+    let build = #"[0-9A-Za-z-]+"#
+    let pattern = #"\A\#(number)\.\#(number)\.\#(number)"#
+      + #"(?:-\#(prerelease)(?:\.\#(prerelease))*)?"#
+      + #"(?:\+\#(build)(?:\.\#(build))*)?\z"#
+    return version.range(of: pattern, options: .regularExpression) != nil
+  }
+
   static func versionProbeURL(origin: URL) -> URL? {
     endpointURL(origin: origin, path: "/info/version")
   }

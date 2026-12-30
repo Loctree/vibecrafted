@@ -22,10 +22,21 @@ enum X9BusDockSendState: Equatable, Sendable {
 }
 
 enum X9BusCommandBuilder {
+  static func makeMessageID() -> String {
+    var generator = SystemRandomNumberGenerator()
+    return (0..<12).map { _ in
+      String(format: "%02x", UInt8.random(in: .min ... .max, using: &generator))
+    }.joined()
+  }
+
+  static func isValidMessageID(_ value: String) -> Bool {
+    value.count == 24 && value.allSatisfy { "0123456789abcdef".contains($0) }
+  }
+
   static func sendTextArguments(
-    for agent: CockpitRosterAgent, bridgeHome: URL? = nil, holdSeconds: UInt32 = 0
+    for agent: CockpitRosterAgent, messageID: String, bridgeHome: URL? = nil, holdSeconds: UInt32 = 0
   ) -> [String]? {
-    guard agent.isActive, (1...9).contains(agent.channel),
+    guard isValidMessageID(messageID), agent.isActive, (1...9).contains(agent.channel),
       !agent.provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       !agent.providerSessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       let lease = agent.leaseID, lease.count == 32,
@@ -36,7 +47,7 @@ enum X9BusCommandBuilder {
     var arguments = [
       "--send-text", "--channel", String(agent.channel),
       "--provider", agent.provider, "--session", agent.providerSessionID,
-      "--lease", lease, "--bus", busPath.path,
+      "--lease", lease, "--bus", busPath.path, "--message-id", messageID,
     ]
     if agent.roomSlug != "local",
       !agent.roomSlug.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -189,8 +200,16 @@ final class X9BusDockModel {
     }
   }
 
+  private struct DraftRecord {
+    let text: String
+    var messageID: String?
+    var messageText: String?
+  }
+
   @ObservationIgnored private var environment: [String: String]
-  @ObservationIgnored private var drafts: [Recipient: String] = [:]
+  @ObservationIgnored private var drafts: [Recipient: DraftRecord] = [:]
+  @ObservationIgnored private var activeDraftMessageID: String?
+  @ObservationIgnored private var activeDraftMessageText: String?
   @ObservationIgnored private var pending = Set<Recipient>()
   @ObservationIgnored private var watcher: BusFileWatch?
   @ObservationIgnored private var generation: UInt64 = 0
@@ -235,8 +254,14 @@ final class X9BusDockModel {
     let sameRecipient = previous == next
     let sameBusPath = activeAgent?.busPath == agent?.busPath
     if !sameRecipient {
-      if let previous { drafts[previous] = draftText.isEmpty ? nil : draftText }
-      draftText = next.flatMap { drafts.removeValue(forKey: $0) } ?? ""
+      if let previous {
+        drafts[previous] = draftText.isEmpty ? nil : DraftRecord(
+          text: draftText, messageID: activeDraftMessageID, messageText: activeDraftMessageText)
+      }
+      let restored = next.flatMap { drafts.removeValue(forKey: $0) }
+      draftText = restored?.text ?? ""
+      activeDraftMessageID = restored?.messageID
+      activeDraftMessageText = restored?.messageText
     }
     if !sameRecipient || !sameBusPath { messages = [] }
     activeAgent = agent
@@ -288,7 +313,17 @@ final class X9BusDockModel {
       sendState = .failed("x9bus executable not found.")
       return
     }
-    guard let arguments = X9BusCommandBuilder.sendTextArguments(for: agent, bridgeHome: bridgeHome)
+    let messageID: String
+    if activeDraftMessageText == text, let existing = activeDraftMessageID,
+      X9BusCommandBuilder.isValidMessageID(existing) {
+      messageID = existing
+    } else {
+      messageID = X9BusCommandBuilder.makeMessageID()
+      activeDraftMessageID = messageID
+      activeDraftMessageText = text
+    }
+    guard let arguments = X9BusCommandBuilder.sendTextArguments(
+      for: agent, messageID: messageID, bridgeHome: bridgeHome)
     else {
       sendState = .failed("Invalid channel, session, lease or bus path. Refresh the roster.")
       return
@@ -303,12 +338,21 @@ final class X9BusDockModel {
     }.value
     pending.remove(recipient)
     guard activeAgent.map(Recipient.init) == recipient else {
-      if failure == nil, drafts[recipient] == original { drafts[recipient] = nil }
+      if failure == nil {
+        if drafts[recipient]?.text == original {
+          drafts[recipient] = nil
+        } else if drafts[recipient]?.messageID == messageID {
+          drafts[recipient]?.messageID = nil
+          drafts[recipient]?.messageText = nil
+        }
+      }
       return
     }
     if let failure {
       sendState = .failed(failure)
     } else {
+      activeDraftMessageID = nil
+      activeDraftMessageText = nil
       if draftText == original { draftText = "" }
       sendState = .idle
       reloadMessages()

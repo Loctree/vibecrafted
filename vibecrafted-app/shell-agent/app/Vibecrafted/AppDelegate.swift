@@ -138,6 +138,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     }
     let bootstrapper = FrameWebAuthBootstrapper(
       websiteDataStore: dataStore,
+      expectedVersion: { @MainActor in await lifecycle()?.expectedVersion() },
       mintToken: { @MainActor in
         guard let tokens = lifecycle() else { throw CockpitFrameBootstrapError.runtimeUnavailable }
         return try await tokens.mintToken()
@@ -754,9 +755,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       openTerminal: { [unowned self] directory in
         guard self.canonicalInstall != nil else { throw NativeCommandError.pathNotAllowed }
         self.terminalWorkingDirectory = directory
-        if NativeFrameRuntimeCapability.hasGhosttyKit {
+        if self.frameWebSurface.currentOrigin != nil || self.frameWebSurface.phase != .idle
+          || NativeFrameRuntimeCapability.hasGhosttyKit {
           self.showMainWindowIfNeeded()
-          NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: nil)
+          NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: self.mainWindow?.window)
         } else {
           self.launchWorkspaceTerminal()
         }
@@ -800,7 +802,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   @objc private func goHome() { selectedNavigationHandler()?.navigate(.home) }
   @objc private func toggleCommandDeckTerminal() {
     showMainWindowIfNeeded()
-    NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: nil)
+    NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: mainWindow?.window)
   }
   @objc private func toggleCommandDeckSidebar() {
     NotificationCenter.default.post(name: .commandDeckToggleSidebar, object: nil)
@@ -841,6 +843,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       return cockpitRoster.agents.contains { $0.channel == item.tag }
     case #selector(toggleCommandDeckTerminal):
       return frameWebSurface.currentOrigin != nil || frameWebSurface.phase != .idle
+        || (NativeFrameRuntimeCapability.hasGhosttyKit && buildNativeFrameLaunchSpec() != nil)
     case #selector(openSelectedPageInBrowser):
       guard let url = selectedSession()?.navigation.currentURL else { return false }
       return url.scheme == "http" || url.scheme == "https"

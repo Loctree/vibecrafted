@@ -20,6 +20,8 @@ struct CommandDeckShell<Workspace: View>: View {
   var frameSurface: FrameWebSurfaceController? = nil
   var x9busDock: X9BusDockModel? = nil
   var onShellShortcut: ((AppShellShortcut) -> Void)? = nil
+  var nativeFrameSupported: Bool = NativeFrameRuntimeCapability.hasGhosttyKit
+  var onNativeFrameVisibilityChange: ((Bool) -> Void)? = nil
   @ViewBuilder var workspace: () -> Workspace
 
   @State private var rosterVisibility: NavigationSplitViewVisibility = .all
@@ -49,7 +51,7 @@ struct CommandDeckShell<Workspace: View>: View {
       if let roster {
         NavigationSplitView(columnVisibility: $rosterVisibility) {
           SingleFocusRosterRail(roster: roster, onRevealFrame: {
-            if showingWebConsole { showingWebConsole = false }
+            if frameSurfaceActive && showingWebConsole { showingWebConsole = false }
           })
           .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 260)
         } detail: {
@@ -71,6 +73,8 @@ struct CommandDeckShell<Workspace: View>: View {
           }
           .help("Toggle Dashboard and Terminal (⌃⌘J)")
         }
+      } else if nativeFrameSupported && nativeFrameSpec != nil {
+        nativeFrameToolbar
       }
       if x9busDock != nil {
         ToolbarItem(placement: .primaryAction) {
@@ -93,18 +97,35 @@ struct CommandDeckShell<Workspace: View>: View {
     .onChange(of: frameSurface?.focusRequestCount) { _, _ in
       if showingWebConsole { showingWebConsole = false }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { _ in
-      guard windowAnchor.window?.isKeyWindow == true, frameSurfaceActive else { return }
-      showingWebConsole.toggle()
+    .onChange(of: showingNativeFrame, initial: true) { _, visible in
+      onNativeFrameVisibilityChange?(visible)
     }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { _ in
-      guard windowAnchor.window?.isKeyWindow == true, frameSurfaceActive else { return }
-      showingWebConsole = false
+    .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { note in
+      guard targetsThisWindow(note) else { return }
+      if frameSurfaceActive {
+        showingWebConsole.toggle()
+      } else if nativeFrameSpec != nil {
+        if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
+      }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleSidebar)) { _ in
-      guard windowAnchor.window?.isKeyWindow == true else { return }
+    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
+      guard targetsThisWindow(note) else { return }
+      if frameSurfaceActive {
+        showingWebConsole = false
+      } else if !projectingFrame && nativeFrameSpec != nil {
+        activateFrame()
+      }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleSidebar)) { note in
+      guard targetsThisWindow(note) else { return }
       handleShortcut(.toggleSidebar)
     }
+  }
+
+  private func targetsThisWindow(_ notification: Notification) -> Bool {
+    guard let window = windowAnchor.window else { return false }
+    if let target = notification.object as? NSWindow { return target === window }
+    return window.isKeyWindow
   }
 
   private var cockpitDetail: some View {
@@ -112,8 +133,10 @@ struct CommandDeckShell<Workspace: View>: View {
       Group {
         if frameSurfaceActive, let frameSurface, !showingWebConsole {
           FrameWebDeckView(controller: frameSurface, onShellShortcut: handleShortcut)
-        } else {
+        } else if frameSurfaceActive {
           workspace()
+        } else {
+          nativeWorkspace()
         }
       }
       .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
@@ -121,6 +144,37 @@ struct CommandDeckShell<Workspace: View>: View {
       if let x9busDock, x9busDockVisible {
         X9BusDockView(model: x9busDock, onCollapse: { x9busDockVisible = false })
           .frame(minWidth: 260, idealWidth: 340, maxWidth: 480, maxHeight: .infinity)
+      }
+    }
+  }
+
+  private func nativeWorkspace(showUnavailableMark: Bool = false) -> some View {
+    // Keep the native surface mounted across dashboard route and visibility changes.
+    ZStack {
+      VStack(spacing: 0) {
+        if projectingFrame && mountedNativeFrameSpec == nil {
+          FrameProjectionBar(onBack: restoreDashboardFromFrame)
+        }
+        workspace()
+          .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+            if !projectingFrame && (showUnavailableMark || frameAvailable) {
+              FrameProjectionMarkButton(available: frameAvailable, present: activateFrame)
+                .padding(.trailing, 16)
+                .padding(.bottom, 12)
+                .padding(.top, 4)
+            }
+          }
+      }
+      .opacity(showingNativeFrame ? 0 : 1)
+      .allowsHitTesting(!showingNativeFrame)
+      .accessibilityHidden(showingNativeFrame)
+      if let spec = mountedNativeFrameSpec {
+        NativeFrameDeckView(spec: spec, visible: showingNativeFrame,
+          shellRequest: shellRequest, onBack: restoreDashboardFromFrame)
+          .opacity(showingNativeFrame ? 1 : 0)
+          .allowsHitTesting(showingNativeFrame)
+          .accessibilityHidden(!showingNativeFrame)
+          .disabled(!showingNativeFrame)
       }
     }
   }
@@ -152,67 +206,48 @@ struct CommandDeckShell<Workspace: View>: View {
   }
 
   private var fullWidthShell: some View {
-    // Keep the native surface mounted across dashboard route and visibility changes.
-    ZStack {
-      VStack(spacing: 0) {
-        if projectingFrame && mountedNativeFrameSpec == nil {
-          FrameProjectionBar(onBack: restoreDashboardFromFrame)
-        }
-        workspace()
-          .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
-            if !projectingFrame {
-              FrameProjectionMarkButton(available: frameAvailable, present: activateFrame)
-                .padding(.trailing, 16)
-                .padding(.bottom, 12)
-                .padding(.top, 4)
-            }
-          }
+    nativeWorkspace(showUnavailableMark: true)
+      .onChange(of: showingNativeFrame, initial: true) { _, visible in
+        onNativeFrameVisibilityChange?(visible)
       }
-      .opacity(showingNativeFrame ? 0 : 1)
-      .allowsHitTesting(!showingNativeFrame)
-      .accessibilityHidden(showingNativeFrame)
-      if let spec = mountedNativeFrameSpec {
-        NativeFrameDeckView(spec: spec, visible: showingNativeFrame,
-          shellRequest: shellRequest, onBack: restoreDashboardFromFrame)
-          .opacity(showingNativeFrame ? 1 : 0)
-          .allowsHitTesting(showingNativeFrame)
-          .accessibilityHidden(!showingNativeFrame)
-          .disabled(!showingNativeFrame)
+      .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { _ in
+        guard nativeFrameSpec != nil else { return }
+        if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
       }
-    }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { _ in
-      guard nativeFrameSpec != nil else { return }
-      if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
-    }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { _ in
-      if !projectingFrame && nativeFrameSpec != nil { activateFrame() }
-    }
-    .background(BrowserToolbarStripper())
-    .background(theme.palette.surface, ignoresSafeAreaEdges: .top)
-    .navigationTitle("Vibecrafted")
-    .toolbarRole(.editor)
-    .toolbar {
-      if NativeFrameRuntimeCapability.hasGhosttyKit && nativeFrameSpec != nil {
-        ToolbarItem(placement: .primaryAction) {
-          Button(projectingFrame ? "Dashboard" : "Terminal",
-            systemImage: projectingFrame ? "rectangle.grid.2x2" : "terminal") {
-            if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
-          }
-          .disabled(!projectingFrame && !frameAvailable)
-          .help("Toggle Dashboard and Terminal (⌃⌘J)")
-        }
-        if !projectingFrame {
-          ToolbarItem(placement: .primaryAction) {
-            Button("New Shell", systemImage: "plus.rectangle") {
-              shellRequest += 1
-              activateFrame()
-            }
-            .disabled(nativeFrameSpec?() == nil)
-            .help("Open a login shell directly, without starting vc-frame")
-          }
-        }
+      .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { _ in
+        if !projectingFrame && nativeFrameSpec != nil { activateFrame() }
       }
-      settingsToolbar
+      .background(BrowserToolbarStripper())
+      .background(theme.palette.surface, ignoresSafeAreaEdges: .top)
+      .navigationTitle("Vibecrafted")
+      .toolbarRole(.editor)
+      .toolbar {
+        if nativeFrameSupported && nativeFrameSpec != nil {
+          nativeFrameToolbar
+        }
+        settingsToolbar
+      }
+  }
+
+  @ToolbarContentBuilder
+  private var nativeFrameToolbar: some ToolbarContent {
+    ToolbarItem(placement: .primaryAction) {
+      Button(projectingFrame ? "Dashboard" : "Terminal",
+        systemImage: projectingFrame ? "rectangle.grid.2x2" : "terminal") {
+        if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
+      }
+      .disabled(!projectingFrame && !frameAvailable)
+      .help("Toggle Dashboard and Terminal (⌃⌘J)")
+    }
+    if !projectingFrame {
+      ToolbarItem(placement: .primaryAction) {
+        Button("New Shell", systemImage: "plus.rectangle") {
+          shellRequest += 1
+          activateFrame()
+        }
+        .disabled(nativeFrameSpec?() == nil)
+        .help("Open a login shell directly, without starting vc-frame")
+      }
     }
   }
 
@@ -228,7 +263,7 @@ struct CommandDeckShell<Workspace: View>: View {
   }
 
   private var frameAvailable: Bool {
-    if NativeFrameRuntimeCapability.hasGhosttyKit { return nativeFrameSpec?() != nil }
+    if nativeFrameSupported { return nativeFrameSpec?() != nil }
     return frameOrigin?() != nil
   }
 
@@ -237,7 +272,7 @@ struct CommandDeckShell<Workspace: View>: View {
   }
 
   private func activateFrame() {
-    if NativeFrameRuntimeCapability.hasGhosttyKit {
+    if nativeFrameSupported {
       guard let spec = nativeFrameSpec?() else { return }
       if mountedNativeFrameSpec != spec {
         mountedNativeFrameSpec = spec

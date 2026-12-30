@@ -152,6 +152,42 @@ struct TerminalSurfaceTests {
     }
 
     try require(FrameWebLaunch.versionProbeURL(origin: loopback)?.absoluteString == "http://127.0.0.1:8082/info/version", "versionProbeURL mismatch")
+    try require(FrameWebLaunch.versionArguments() == ["--version"], "versionArguments mismatch")
+    try require(
+      FrameWebLaunch.parseBinaryVersion("vc-frame 4.7.0+gaa409839\n") == "4.7.0+gaa409839",
+      "parseBinaryVersion failed on real vc-frame --version output"
+    )
+    try require(
+      FrameWebLaunch.parseBinaryVersion("vc-frame 4.7.0\n") == "4.7.0",
+      "parseBinaryVersion failed on plain semver output"
+    )
+    for badVersion in ["", "nginx 1.25.0\n", "vc-frame\n", "vc-frame 4.7.0 extra\n", "<html>4.7.0</html>"] {
+      try require(
+        FrameWebLaunch.parseBinaryVersion(badVersion) == nil,
+        "parseBinaryVersion must reject '\(badVersion)'"
+      )
+    }
+    try require(
+      FrameWebLaunch.matchesVersionResponse("4.7.0\n", expectedBinaryVersion: "4.7.0+gaa409839"),
+      "Real vc-frame web /info/version (core semver) must match binary version with +build suffix"
+    )
+    try require(
+      FrameWebLaunch.matchesVersionResponse("4.7.0+fixture", expectedBinaryVersion: "4.7.0+fixture"),
+      "Exact binary version match must succeed"
+    )
+    for mismatched in [
+      "", "4.6.0", "9.9.9", "4.7.0+other", "<!doctype html><html>dev</html>",
+      #"{"version":"4.7.0"}"#, "4.7.0\nextra", "ok",
+    ] {
+      try require(
+        !FrameWebLaunch.matchesVersionResponse(mismatched, expectedBinaryVersion: "4.7.0+gaa409839"),
+        "matchesVersionResponse must reject '\(mismatched)'"
+      )
+    }
+    try require(
+      !FrameWebLaunch.matchesVersionResponse("4.7.0+other", expectedBinaryVersion: "4.7.0"),
+      "Plain binary version must not accept arbitrary +build metadata"
+    )
     try require(FrameWebLaunch.loginURL(origin: loopback)?.absoluteString == "http://127.0.0.1:8082/command/login", "loginURL mismatch")
     try require(FrameWebLaunch.authProbeURL(origin: loopback)?.absoluteString == "http://127.0.0.1:8082/api/fleet/status", "authProbeURL mismatch")
     try require(FrameWebLaunch.fleetURL(origin: loopback)?.absoluteString == "http://127.0.0.1:8082/fleet", "fleetURL mismatch")
@@ -320,6 +356,7 @@ struct TerminalSurfaceTests {
     var revokedNames: [String] = []
     let bootstrapper = FrameWebAuthBootstrapper(
       websiteDataStore: store,
+      expectedVersion: { "4.7.0+gfixture" },
       mintToken: {
         mintCalls += 1
         return FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42")
@@ -475,6 +512,7 @@ struct TerminalSurfaceTests {
     var orphanRevoked: [String] = []
     let badBootstrapper = FrameWebAuthBootstrapper(
       websiteDataStore: badStore,
+      expectedVersion: { "4.7.0+gfixture" },
       mintToken: { FrameWebMintedToken(name: "vibecrafted-app-orphan", secret: secretToken) },
       revokeToken: { orphanRevoked.append($0) },
       versionProbeAttempts: 2,
@@ -500,6 +538,7 @@ struct TerminalSurfaceTests {
 
     // 6. Default controller uses dedicated persistent store (never WKWebsiteDataStore.default()).
     let defaultStoreBoot = FrameWebAuthBootstrapper(
+      expectedVersion: { "4.7.0+gfixture" },
       mintToken: { FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42") }
     )
     let defaultStoreController = FrameWebSurfaceController(bootstrapper: defaultStoreBoot)
@@ -517,6 +556,7 @@ struct TerminalSurfaceTests {
     var retryAttempt = 0
     let retryBootstrapper = FrameWebAuthBootstrapper(
       websiteDataStore: retryStore,
+      expectedVersion: { "4.7.0+gfixture" },
       mintToken: {
         retryAttempt += 1
         if retryAttempt == 1 {
@@ -576,6 +616,7 @@ struct TerminalSurfaceTests {
     let invalidFirstStore = WKWebsiteDataStore.nonPersistent()
     let invalidFirstBoot = FrameWebAuthBootstrapper(
       websiteDataStore: invalidFirstStore,
+      expectedVersion: { "4.7.0+gfixture" },
       mintToken: { FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42") },
       versionProbeAttempts: 5,
       versionProbeDelay: .milliseconds(25)
@@ -614,6 +655,7 @@ struct TerminalSurfaceTests {
     var cleanupCalledAfterCancel = false
     let cancelBoot = FrameWebAuthBootstrapper(
       websiteDataStore: cancelStore,
+      expectedVersion: { "4.7.0+gfixture" },
       mintToken: { FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42") },
       cleanupPriorTokens: { _ in cleanupCalledAfterCancel = true },
       versionProbeAttempts: 5,
@@ -625,6 +667,65 @@ struct TerminalSurfaceTests {
     }
     _ = await cancelledTask.value
     try require(!cleanupCalledAfterCancel, "Cancelled bootstrap task must never invoke cleanupPriorTokens")
+  }
+
+  static func foreignServerVersionRejectionContract(
+    foreignOrigin: URL, wrongVersionOrigin: URL, failingBinary: URL
+  ) async throws {
+    // Seed a valid-looking session_token cookie for BOTH foreign origins so a bug in
+    // version verification would leak the cookie to /api/fleet/status!
+    for target in [foreignOrigin, wrongVersionOrigin] {
+      let store = WKWebsiteDataStore.nonPersistent()
+      if let cookie = FrameWebCookieParser.extractSessionCookie(
+        headers: ["Set-Cookie": "session_token=sess_secret_must_not_leak; HttpOnly; Path=/"],
+        for: target
+      ) {
+        await store.httpCookieStore.setCookie(cookie)
+      }
+      var mintCalls = 0
+      let boot = FrameWebAuthBootstrapper(
+        websiteDataStore: store,
+        expectedVersion: { "4.7.0+gfixture" },
+        mintToken: {
+          mintCalls += 1
+          return FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_must_not_leak")
+        },
+        versionProbeAttempts: 3,
+        versionProbeDelay: .milliseconds(25)
+      )
+      let res = await boot.bootstrap(origin: target)
+      if case .serviceUnreachable = res {
+        // expected
+      } else {
+        throw Failure(message: "Foreign/mismatched server \(target) must fail closed, got \(res)")
+      }
+      try require(mintCalls == 0, "Foreign/mismatched server \(target) must NEVER mint a token (got \(mintCalls))")
+    }
+
+    // If local vc-frame --version itself fails, bootstrap MUST fail closed without sending cookie or token.
+    let failingVersion = FrameWebAuthBootstrapper.defaultExpectedVersion(
+      frameBinary: failingBinary,
+      environment: ProcessInfo.processInfo.environment
+    )
+    try require(await failingVersion() == nil, "Failing binary --version must return nil")
+    var failVerMints = 0
+    let failVerBoot = FrameWebAuthBootstrapper(
+      websiteDataStore: .nonPersistent(),
+      expectedVersion: failingVersion,
+      mintToken: {
+        failVerMints += 1
+        return FrameWebMintedToken(name: "should-not-mint", secret: "tok_must_not_leak")
+      },
+      versionProbeAttempts: 2,
+      versionProbeDelay: .milliseconds(25)
+    )
+    let failRes = await failVerBoot.bootstrap(origin: foreignOrigin)
+    if case .serviceUnreachable = failRes {
+      // expected
+    } else {
+      throw Failure(message: "Unavailable local binary version must fail closed, got \(failRes)")
+    }
+    try require(failVerMints == 0, "Unavailable local binary version must never mint a token")
   }
 
   static func defaultTokenMinterAndLifecycleContract(
@@ -642,6 +743,7 @@ struct TerminalSurfaceTests {
     let store1 = WKWebsiteDataStore.nonPersistent()
     let boot1 = FrameWebAuthBootstrapper(
       websiteDataStore: store1,
+      expectedVersion: stableLifecycle.expectedVersion,
       mintToken: stableLifecycle.mintToken,
       cleanupPriorTokens: stableLifecycle.cleanupPriorTokens,
       revokeToken: stableLifecycle.revokeToken,
@@ -656,6 +758,7 @@ struct TerminalSurfaceTests {
     let store2 = WKWebsiteDataStore.nonPersistent()
     let boot2 = FrameWebAuthBootstrapper(
       websiteDataStore: store2,
+      expectedVersion: stableLifecycle.expectedVersion,
       mintToken: stableLifecycle.mintToken,
       cleanupPriorTokens: stableLifecycle.cleanupPriorTokens,
       revokeToken: stableLifecycle.revokeToken,
@@ -674,6 +777,7 @@ struct TerminalSurfaceTests {
     let devStore = WKWebsiteDataStore.nonPersistent()
     let devBoot = FrameWebAuthBootstrapper(
       websiteDataStore: devStore,
+      expectedVersion: devLifecycle.expectedVersion,
       mintToken: devLifecycle.mintToken,
       cleanupPriorTokens: devLifecycle.cleanupPriorTokens,
       revokeToken: devLifecycle.revokeToken,
@@ -701,6 +805,8 @@ struct TerminalSurfaceTests {
     let origin = URL(string: CommandLine.arguments[1])!
     let mockBinary = URL(fileURLWithPath: CommandLine.arguments[2])
     let failingBinary = URL(fileURLWithPath: CommandLine.arguments[3])
+    let foreignOrigin = URL(string: CommandLine.arguments[4])!
+    let wrongVersionOrigin = URL(string: CommandLine.arguments[5])!
     try require(
       origin.scheme == "http" && origin.host == "127.0.0.1" && origin.port != nil,
       "Fixture origin must be loopback HTTP"
@@ -708,6 +814,11 @@ struct TerminalSurfaceTests {
     try launchHelpersContract()
     try keyboardFocusPolicyContract()
     try cookieParserContract(origin)
+    try await foreignServerVersionRejectionContract(
+      foreignOrigin: foreignOrigin,
+      wrongVersionOrigin: wrongVersionOrigin,
+      failingBinary: failingBinary
+    )
     try await defaultTokenMinterAndLifecycleContract(
       origin: origin, mockBinary: mockBinary, failingBinary: failingBinary
     )

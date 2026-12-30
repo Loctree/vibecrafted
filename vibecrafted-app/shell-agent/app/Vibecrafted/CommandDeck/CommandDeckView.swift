@@ -141,6 +141,8 @@ struct CommandDeckView<Canvas: View>: View {
   var frameSurface: FrameWebSurfaceController? = nil
   var x9busDock: X9BusDockModel? = nil
   var onShellShortcut: ((AppShellShortcut) -> Void)? = nil
+  var nativeFrameSupported: Bool = NativeFrameRuntimeCapability.hasGhosttyKit
+  var onNativeFrameVisibilityChange: ((Bool) -> Void)? = nil
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -160,6 +162,8 @@ struct CommandDeckView<Canvas: View>: View {
     frameSurface: FrameWebSurfaceController? = nil,
     x9busDock: X9BusDockModel? = nil,
     onShellShortcut: ((AppShellShortcut) -> Void)? = nil,
+    nativeFrameSupported: Bool = NativeFrameRuntimeCapability.hasGhosttyKit,
+    onNativeFrameVisibilityChange: ((Bool) -> Void)? = nil,
     @ViewBuilder canvas: () -> Canvas
   ) {
     self.presentation = presentation
@@ -175,6 +179,8 @@ struct CommandDeckView<Canvas: View>: View {
     self.frameSurface = frameSurface
     self.x9busDock = x9busDock
     self.onShellShortcut = onShellShortcut
+    self.nativeFrameSupported = nativeFrameSupported
+    self.onNativeFrameVisibilityChange = onNativeFrameVisibilityChange
     self.canvas = canvas()
   }
 
@@ -202,7 +208,9 @@ struct CommandDeckView<Canvas: View>: View {
       nativeFrameSpec: nativeFrameSpec,
       presentFrame: presentFrame, restoreFrame: restoreFrame,
       roster: roster, frameSurface: frameSurface, x9busDock: x9busDock,
-      onShellShortcut: onShellShortcut
+      onShellShortcut: onShellShortcut,
+      nativeFrameSupported: nativeFrameSupported,
+      onNativeFrameVisibilityChange: onNativeFrameVisibilityChange
     ) {
       CommandDeckCanvasStage(
         phase: presentation.phase,
