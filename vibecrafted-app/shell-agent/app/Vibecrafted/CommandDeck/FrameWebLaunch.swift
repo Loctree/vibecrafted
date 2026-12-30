@@ -31,7 +31,23 @@ enum FrameWebLaunch {
     host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
   }
 
+  static let frameWebsiteDataStoreIdentifier = UUID(uuidString: "7F4E9A2C-5B1D-4D3E-8A6F-9C2E1B4D7A31")!
   static let defaultTokenName = "vibecrafted-app"
+
+  static func managedTokenPrefix(
+    forBundleIdentifier bundleIdentifier: String? = Bundle.main.bundleIdentifier
+  ) -> String {
+    let base = "io.vetcoders.vibecrafted."
+    guard let identifier = bundleIdentifier?.lowercased(), identifier.hasPrefix(base) else {
+      return defaultTokenName
+    }
+    let suffix = identifier.dropFirst(base.count)
+      .replacingOccurrences(of: ".", with: "-")
+      .replacingOccurrences(of: "_", with: "-")
+      .filter { $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }
+      .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    return suffix.isEmpty ? defaultTokenName : "\(defaultTokenName)-\(suffix)"
+  }
 
   static func makeUniqueTokenName(prefix: String = defaultTokenName) -> String {
     let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12)
@@ -39,7 +55,11 @@ enum FrameWebLaunch {
   }
 
   static func isManagedTokenName(_ name: String, prefix: String = defaultTokenName) -> Bool {
-    name == prefix || name.hasPrefix("\(prefix)-")
+    if name == prefix { return true }
+    guard name.hasPrefix("\(prefix)-") else { return false }
+    // A longer app-copy prefix can start with this prefix too.
+    let suffix = name.dropFirst(prefix.count + 1)
+    return suffix.utf8.count == 12 && suffix.allSatisfy { $0.isHexDigit && !$0.isUppercase && $0.isASCII }
   }
 
   static func createTokenArguments(tokenName: String = defaultTokenName) -> [String] {

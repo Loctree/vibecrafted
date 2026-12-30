@@ -94,8 +94,14 @@ final class FrameWebAuthBootstrapper {
   private let versionProbeDelay: Duration
   private let directRequest = FrameWebDirectRequest()
 
+  static func persistentWebsiteDataStore(
+    identifier: UUID = FrameWebLaunch.frameWebsiteDataStoreIdentifier
+  ) -> WKWebsiteDataStore {
+    WKWebsiteDataStore(forIdentifier: identifier)
+  }
+
   init(
-    websiteDataStore: WKWebsiteDataStore = .default(),
+    websiteDataStore: WKWebsiteDataStore = FrameWebAuthBootstrapper.persistentWebsiteDataStore(),
     urlSession: URLSession = {
       let config = URLSessionConfiguration.ephemeral
       config.httpCookieAcceptPolicy = .never
@@ -151,7 +157,9 @@ final class FrameWebAuthBootstrapper {
 
     let result = await logIn(secret: minted.secret, at: login, origin: origin)
     if case .authenticated = result {
-      await cleanupPriorTokens?(minted.name)
+      if !Task.isCancelled {
+        await cleanupPriorTokens?(minted.name)
+      }
     } else {
       await revokeToken?(minted.name)
     }
@@ -214,11 +222,12 @@ final class FrameWebAuthBootstrapper {
   private enum MintError: Error { case unavailable }
 
   static func defaultTokenMinter(
-    frameBinary: URL, environment: [String: String]
+    frameBinary: URL, environment: [String: String],
+    tokenPrefix: String = FrameWebLaunch.managedTokenPrefix()
   ) -> @MainActor () async throws -> FrameWebMintedToken {
     {
       try Task.checkCancellation()
-      let name = FrameWebLaunch.makeUniqueTokenName()
+      let name = FrameWebLaunch.makeUniqueTokenName(prefix: tokenPrefix)
       let stdout = try await runTokenCommand(
         frameBinary, environment: environment, arguments: FrameWebLaunch.createTokenArguments(tokenName: name))
       guard let secret = FrameWebLaunch.parseCreatedTokenOutput(stdout) else {
@@ -232,20 +241,22 @@ final class FrameWebAuthBootstrapper {
   }
 
   static func defaultTokenLifecycle(
-    frameBinary: URL, environment: [String: String]
+    frameBinary: URL, environment: [String: String],
+    tokenPrefix: String = FrameWebLaunch.managedTokenPrefix()
   ) -> FrameWebTokenLifecycle {
     let revoke: @MainActor (String) async -> Void = { name in
+      guard FrameWebLaunch.isManagedTokenName(name, prefix: tokenPrefix) else { return }
       _ = try? await runTokenCommand(
         frameBinary, environment: environment, arguments: FrameWebLaunch.revokeTokenArguments(tokenName: name))
     }
     return FrameWebTokenLifecycle(
-      mintToken: defaultTokenMinter(frameBinary: frameBinary, environment: environment),
+      mintToken: defaultTokenMinter(frameBinary: frameBinary, environment: environment, tokenPrefix: tokenPrefix),
       cleanupPriorTokens: { keeping in
         guard let stdout = try? await runTokenCommand(
           frameBinary, environment: environment, arguments: FrameWebLaunch.listTokensArguments())
         else { return }
-        for name in FrameWebLaunch.parseListedTokenNames(stdout)
-        where FrameWebLaunch.isManagedTokenName(name) && name != keeping {
+        for name in FrameWebLaunch.parseListedTokenNames(stdout) where name != keeping {
+          guard !Task.isCancelled else { return }
           await revoke(name)
         }
       },
