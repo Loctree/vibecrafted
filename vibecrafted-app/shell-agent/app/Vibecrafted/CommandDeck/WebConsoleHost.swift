@@ -72,6 +72,7 @@ final class WebTabNavigation {
 final class WebConsoleSession: NSObject {
   let role: WebTabRole
   let webView: WKWebView
+  var websiteDataStore: WKWebsiteDataStore { webView.configuration.websiteDataStore }
   let navigation = WebTabNavigation()
   var events: WebConsoleEvents
 
