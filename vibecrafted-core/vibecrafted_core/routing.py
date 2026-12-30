@@ -227,21 +227,7 @@ def _local_board(
             else quota_block["drain"]
         )
 
-        bars = []
-        for w in windows:
-            if not isinstance(w, dict):
-                continue
-            bars.append(
-                {
-                    "id": w.get("id") or w.get("label") or "quota",
-                    "label": w.get("label") or w.get("id") or "quota",
-                    "ratio": w.get("used_ratio"),
-                    "remaining_ratio": w.get("remaining_ratio"),
-                    "window_minutes": w.get("window_minutes"),
-                    "resets_at": w.get("resets_at"),
-                    "stale": bool(w.get("stale")),
-                }
-            )
+        bars = _bars_from_windows(windows)
 
         state = "unknown"
         if drain["state"] == "exhausted":
@@ -578,6 +564,12 @@ def _bars_from_windows(windows: Sequence[dict[str, Any]]) -> list[dict[str, Any]
                 "window_minutes": window.get("window_minutes"),
                 "resets_at": window.get("resets_at"),
                 "stale": bool(window.get("stale")),
+                **({"source": window["source"]} if window.get("source") else {}),
+                **{
+                    key: window[key]
+                    for key in ("burn_rate_pct_per_hour", "eta_exhaustion_seconds")
+                    if window.get(key) is not None
+                },
             }
         )
     return bars
@@ -593,6 +585,69 @@ def _state_for_drain(drain: dict[str, Any], bars: Sequence[dict[str, Any]]) -> s
     if bars:
         return "stale" if all(bar.get("stale") for bar in bars) else "ok"
     return "unknown"
+
+
+def _window_merge_key(agent_id: str, window: dict[str, Any]) -> tuple[str, str]:
+    pool = native_quota.window_pool_key(agent_id, window)
+    label = str(window.get("label") or window.get("id") or "quota")
+    if agent_id == "copilot":
+        text = f"{window.get('id') or ''} {label}".lower()
+        for bucket in ("chat", "completions", "premium"):
+            if bucket in text:
+                return pool, bucket
+
+    minutes = _optional_float(window.get("window_minutes")) or 0
+    if 240 <= minutes <= 360:
+        return pool, "5h"
+    if 1200 <= minutes <= 1800:
+        return pool, "daily"
+    if 8640 <= minutes <= 11520:
+        return pool, "weekly"
+    if 38880 <= minutes <= 46080:
+        return pool, "monthly"
+    text = label.lower().replace("-", " ")
+    for cadence, keywords in (
+        ("5h", ("5h", "five hour", "5 hour")),
+        ("daily", ("daily", "24h")),
+        ("weekly", ("weekly", "7d", "7 day")),
+        ("monthly", ("monthly", "30d")),
+    ):
+        if any(keyword in text for keyword in keywords):
+            return pool, cadence
+    return pool, _slug(label)
+
+
+def _merge_quota_windows(
+    agent_id: str,
+    existing_bars: Sequence[dict[str, Any]],
+    incoming_windows: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    merged = []
+    for bar in existing_bars:
+        if not isinstance(bar, dict):
+            continue
+        window = dict(bar)
+        ratio = window.pop("ratio", None)
+        if ratio is not None:
+            window["used_ratio"] = ratio
+        window["stale"] = bool(bar.get("stale"))
+        merged.append(window)
+
+    indices = {_window_merge_key(agent_id, w): i for i, w in enumerate(merged)}
+    for inc in incoming_windows:
+        if not isinstance(inc, dict):
+            continue
+        key = _window_merge_key(agent_id, inc)
+        inc_stale = bool(inc.get("stale"))
+        idx = indices.get(key)
+        if idx is not None:
+            if inc_stale and not merged[idx].get("stale"):
+                continue
+            merged[idx] = inc
+        elif not inc_stale or not any(not w.get("stale") for w in merged):
+            indices[key] = len(merged)
+            merged.append(inc)
+    return merged
 
 
 def _overlay_live_cli_windows(
@@ -625,10 +680,11 @@ def _overlay_live_cli_windows(
             agents.append(row)
             by_id[agent_id] = row
         tokens = int(row.get("tokens") or 0)
+        merged = _merge_quota_windows(agent_id, row.get("bars") or [], windows)
         drain = native_quota.compute_drain_metrics(
-            agent_id, list(windows), tokens_recent_24h=tokens
+            agent_id, merged, tokens_recent_24h=tokens
         )
-        bars = _bars_from_windows(windows)
+        bars = _bars_from_windows(merged)
         row["bars"] = bars
         row["drain"] = drain
         row["state"] = _state_for_drain(drain, bars)
@@ -737,20 +793,17 @@ def maybe_collect_tokscale(
     return reading
 
 
-def _tightest_bar(bars: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _tightest_bar(
+    bars: list[dict[str, Any]], *, agent: str = ""
+) -> dict[str, Any] | None:
     valid = [
         b for b in bars if isinstance(b, dict) and b.get("remaining_ratio") is not None
     ]
-    if not valid:
-        return None
-    fresh = [b for b in valid if not b.get("stale")]
-    pool = fresh if fresh else valid
-    primary = [b for b in pool if not native_quota._is_auxiliary_credit_window(b)]
-    eval_pool = primary if primary else pool
-    return min(eval_pool, key=lambda b: float(b["remaining_ratio"]))
+    return native_quota.select_governing_window(agent, valid)
 
 
 def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
+    agent_id = str(agent_row.get("id") or agent_row.get("agent") or "unknown")
     existing = agent_row.get("drain")
     bars = agent_row.get("bars") if isinstance(agent_row.get("bars"), list) else []
     if (
@@ -760,7 +813,7 @@ def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
     ):
         if not bars or existing.get("state") != "exhausted":
             return existing
-        tightest = _tightest_bar(bars)
+        tightest = _tightest_bar(bars, agent=agent_id)
         all_bars_stale = all(b.get("stale") for b in bars if isinstance(b, dict))
         if (
             not all_bars_stale
@@ -783,7 +836,7 @@ def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
     ]
     tokens = int(agent_row.get("tokens") or 0)
     return native_quota.compute_drain_metrics(
-        str(agent_row.get("id") or agent_row.get("agent") or "unknown"),
+        agent_id,
         windows,
         tokens_recent_24h=tokens,
     )
@@ -804,10 +857,11 @@ def _alerts_from_agents(agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if severity is None:
             continue
         bars = row.get("bars") if isinstance(row.get("bars"), list) else []
-        tightest = _tightest_bar(bars)
+        agent_id = str(row.get("id") or row.get("agent") or "")
+        tightest = _tightest_bar(bars, agent=agent_id)
         alerts.append(
             {
-                "agent": str(row.get("id") or row.get("agent") or ""),
+                "agent": agent_id,
                 "severity": severity,
                 "drain_state": d_state,
                 "remaining_ratio": tightest.get("remaining_ratio")
@@ -885,7 +939,7 @@ def evaluate_fleet_routing(
             else max(1, min(100, base_score + bonuses.get(agent_id, 0)))
         )
         bars = row.get("bars") if isinstance(row.get("bars"), list) else []
-        tightest = _tightest_bar(bars)
+        tightest = _tightest_bar(bars, agent=agent_id)
         ranked.append(
             {
                 "agent": agent_id,
@@ -950,10 +1004,11 @@ def drain_report(
             continue
         drain = _ensure_drain(row)
         bars = row.get("bars") if isinstance(row.get("bars"), list) else []
-        tightest = _tightest_bar(bars)
+        agent_id = str(row.get("id") or row.get("agent") or "")
+        tightest = _tightest_bar(bars, agent=agent_id)
         rows.append(
             {
-                "agent": str(row.get("id") or row.get("agent") or ""),
+                "agent": agent_id,
                 "state": str(row.get("state") or "unknown"),
                 "drain": drain,
                 "remaining_ratio": tightest.get("remaining_ratio")

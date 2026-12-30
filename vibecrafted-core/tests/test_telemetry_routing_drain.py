@@ -751,3 +751,367 @@ def test_x9run_and_x9eval_ops_extract_claude_fable_from_quota_board_bars(
         assert by_slot["claude:claude-opus-5-5"]["remaining_ratio"] == pytest.approx(
             0.63
         ), skill_name
+
+
+def test_multipool_exhaustion_or_critical_does_not_disable_healthy_sibling_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Karol & Adrian review counterexamples: a single model pool at 0% or 8%
+    must never disable or drop to critical an agent whose sibling pool has headroom.
+    """
+    from runpy import run_path
+
+    from vibecrafted_core.package_resources import resource_path
+
+    now_s = 1798599500.0
+    future_reset = int(now_s + 86400)
+
+    # 1. Claude: Fable at 0% or 8% while Weekly is 63% -> claude stays routable & steady
+    for fable_rem in (0.0, 0.08):
+        board = {
+            "schema": "vibecrafted.quota-dashboard.v1",
+            "agents": [
+                {
+                    "id": "claude",
+                    "agent": "claude",
+                    "state": "ok",
+                    "bars": [
+                        {
+                            "id": "tokscale:claude:weekly",
+                            "label": "Claude Weekly",
+                            "ratio": 0.37,
+                            "remaining_ratio": 0.63,
+                            "window_minutes": 10080,
+                            "resets_at": future_reset,
+                            "stale": False,
+                        },
+                        {
+                            "id": "tokscale:claude:fable",
+                            "label": "Claude Fable",
+                            "ratio": round(1.0 - fable_rem, 4),
+                            "remaining_ratio": fable_rem,
+                            "window_minutes": 10080,
+                            "resets_at": future_reset,
+                            "stale": False,
+                        },
+                    ],
+                }
+            ],
+        }
+        decision = routing.evaluate_fleet_routing(candidates=["claude"], board=board)
+        cand = decision["candidates"][0]
+        assert cand["routable"] is True, fable_rem
+        assert cand["drain_state"] == "steady", fable_rem
+        assert cand["remaining_ratio"] == pytest.approx(0.63), fable_rem
+        assert cand["routing_score"] >= 60, fable_rem
+
+    # Claude: Weekly at 0% -> account pool exhausted -> claude unroutable
+    claude_all_zero = native_quota.compute_drain_metrics(
+        "claude",
+        [
+            {
+                "id": "tokscale:claude:weekly",
+                "label": "Claude Weekly",
+                "remaining_ratio": 0.0,
+                "window_minutes": 10080,
+                "resets_at": future_reset,
+                "stale": False,
+            },
+            {
+                "id": "tokscale:claude:fable",
+                "label": "Claude Fable",
+                "remaining_ratio": 0.0,
+                "window_minutes": 10080,
+                "resets_at": future_reset,
+                "stale": False,
+            },
+        ],
+        now=now_s,
+    )
+    assert claude_all_zero["state"] == "exhausted"
+    assert claude_all_zero["routable"] is False
+
+    # 2. AGY: Gemini 5h at 0% or 8% while Claude/GPT pool is 100% -> agy stays routable & healthy
+    for gemini_5h_rem in (0.0, 0.08):
+        board = {
+            "schema": "vibecrafted.quota-dashboard.v1",
+            "agents": [
+                {
+                    "id": "agy",
+                    "agent": "agy",
+                    "state": "ok",
+                    "bars": [
+                        {
+                            "id": "agy:gemini-models:weekly",
+                            "label": "Gemini Models Weekly",
+                            "ratio": 0.35,
+                            "remaining_ratio": 0.65,
+                            "window_minutes": 10080,
+                            "resets_at": future_reset,
+                            "stale": False,
+                        },
+                        {
+                            "id": "agy:gemini-models:five-hour",
+                            "label": "Gemini Models Five Hour",
+                            "ratio": round(1.0 - gemini_5h_rem, 4),
+                            "remaining_ratio": gemini_5h_rem,
+                            "window_minutes": 300,
+                            "resets_at": future_reset,
+                            "stale": False,
+                        },
+                        {
+                            "id": "agy:claude-and-gpt-models:weekly",
+                            "label": "Claude and GPT models Weekly",
+                            "ratio": 0.0,
+                            "remaining_ratio": 1.0,
+                            "window_minutes": 10080,
+                            "resets_at": None,
+                            "stale": False,
+                        },
+                        {
+                            "id": "agy:claude-and-gpt-models:five-hour",
+                            "label": "Claude and GPT models Five Hour",
+                            "ratio": 0.0,
+                            "remaining_ratio": 1.0,
+                            "window_minutes": 300,
+                            "resets_at": None,
+                            "stale": False,
+                        },
+                    ],
+                }
+            ],
+        }
+        decision = routing.evaluate_fleet_routing(candidates=["agy"], board=board)
+        cand = decision["candidates"][0]
+        assert cand["routable"] is True, gemini_5h_rem
+        assert cand["drain_state"] in {"idle", "steady"}, gemini_5h_rem
+        assert cand["routing_score"] >= 90, gemini_5h_rem
+
+    # AGY: ALL pools exhausted -> agy unroutable
+    agy_all_zero = native_quota.compute_drain_metrics(
+        "agy",
+        [
+            {
+                "id": "agy:gemini-models:five-hour",
+                "label": "Gemini Models Five Hour",
+                "remaining_ratio": 0.0,
+                "window_minutes": 300,
+                "resets_at": future_reset,
+                "stale": False,
+            },
+            {
+                "id": "agy:claude-and-gpt-models:five-hour",
+                "label": "Claude and GPT models Five Hour",
+                "remaining_ratio": 0.0,
+                "window_minutes": 300,
+                "resets_at": future_reset,
+                "stale": False,
+            },
+        ],
+        now=now_s,
+    )
+    assert agy_all_zero["state"] == "exhausted"
+    assert agy_all_zero["routable"] is False
+
+    # 3. Model-level routing (x9run_ops & x9eval_ops): blocks ONLY the exhausted model pool
+    vc_home = tmp_path / "vc-home"
+    vc_home.mkdir()
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {"available": True},
+                    "agy": {"available": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run.toml"
+    cfg.write_text(
+        '[agents.claude]\nmodels = ["claude-fable-5-1", "claude-opus-5-5"]\n'
+        '[agents.agy]\nmodels = ["gemini-4-neon-high"]\n',
+        encoding="utf-8",
+    )
+    mixed_board = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "claude",
+                "bars": [
+                    {
+                        "id": "tokscale:claude:weekly",
+                        "label": "Claude Weekly",
+                        "remaining_ratio": 0.63,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                    {
+                        "id": "tokscale:claude:fable",
+                        "label": "Claude Fable",
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                ],
+            },
+            {
+                "id": "agy",
+                "bars": [
+                    {
+                        "id": "agy:gemini-models:weekly",
+                        "label": "Gemini Models Weekly",
+                        "remaining_ratio": 0.65,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                    {
+                        "id": "agy:gemini-models:five-hour",
+                        "label": "Gemini Models Five Hour",
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 300,
+                        "stale": False,
+                    },
+                    {
+                        "id": "agy:claude-and-gpt-models:weekly",
+                        "label": "Claude and GPT models Weekly",
+                        "remaining_ratio": 1.0,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                ],
+            },
+        ],
+    }
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(vc_home))
+    monkeypatch.setenv("X9RUN_HOME", str(vc_home))
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("X9RUN_TELEMETRY_FILE", raising=False)
+    monkeypatch.delenv("X9EVAL_TELEMETRY_FILE", raising=False)
+
+    for skill_name, script_name in (
+        ("x9run", "x9run_ops.py"),
+        ("x9eval", "x9eval_ops.py"),
+    ):
+        ns = run_path(str(resource_path("skills", skill_name, "scripts", script_name)))
+        decision = ns["evaluate_model_routing"](
+            selection="claude:claude-fable-5-1,claude:claude-opus-5-5,agy:gemini-4-neon-high",
+            config_path=str(cfg),
+            state_home=str(vc_home),
+            quota_board=mixed_board,
+            capabilities_file=str(caps),
+        )
+        by_slot = {row["slot"]: row for row in decision["slots"]}
+        assert by_slot["claude:claude-fable-5-1"]["status"] == "blocked", skill_name
+        assert by_slot["claude:claude-opus-5-5"]["status"] == "eligible", skill_name
+        assert by_slot["claude:claude-opus-5-5"]["remaining_ratio"] == pytest.approx(
+            0.63
+        ), skill_name
+        assert by_slot["agy:gemini-4-neon-high"]["status"] == "blocked", skill_name
+        assert by_slot["agy:gemini-4-neon-high"]["remaining_ratio"] == pytest.approx(
+            0.0
+        ), skill_name
+
+
+def test_overlay_merges_windows_preserves_server_5h_and_never_clobbers_fresh_with_stale() -> (
+    None
+):
+    """Karol & Adrian review counterexamples: merging live CLI windows must
+    never let stale CLI rows overwrite fresh server rows, must keep unmatched
+    fresh server windows (such as 5h), and must preserve bar ``source``.
+    """
+    now_s = 1798599500.0
+    future_reset = int(now_s + 86400)
+
+    def _fresh_server_board() -> dict:
+        return {
+            "schema": "vibecrafted.quota-dashboard.v1",
+            "agents": [
+                {
+                    "id": "claude",
+                    "agent": "claude",
+                    "name": "Claude",
+                    "present": True,
+                    "state": "low",
+                    "tokens": 1000,
+                    "bars": [
+                        {
+                            "id": "anthropic:5h",
+                            "label": "Claude 5 Hour",
+                            "ratio": 0.98,
+                            "remaining_ratio": 0.02,
+                            "window_minutes": 300,
+                            "resets_at": int(now_s + 3600),
+                            "stale": False,
+                            "source": "vc-server",
+                        },
+                        {
+                            "id": "anthropic:7d",
+                            "label": "Claude 7 Day",
+                            "ratio": 0.60,
+                            "remaining_ratio": 0.40,
+                            "window_minutes": 10080,
+                            "resets_at": future_reset,
+                            "stale": False,
+                            "source": "vc-server",
+                        },
+                    ],
+                }
+            ],
+        }
+
+    # Case 1: Stale tokscale Weekly (95% left, stale=True) must NOT replace fresh server 2% / 40%
+    board_stale_cli = _fresh_server_board()
+    routing._overlay_live_cli_windows(
+        board_stale_cli,
+        {
+            "claude": [
+                {
+                    "id": "tokscale:claude:weekly",
+                    "label": "Claude Weekly",
+                    "used_ratio": 0.05,
+                    "remaining_ratio": 0.95,
+                    "window_minutes": 10080,
+                    "resets_at": future_reset,
+                    "stale": True,
+                    "source": "tokscale.usage.cli",
+                }
+            ]
+        },
+    )
+    claude_row = board_stale_cli["agents"][0]
+    assert claude_row["drain"]["state"] == "critical"
+    weekly_bar = next(b for b in claude_row["bars"] if b["window_minutes"] == 10080)
+    five_h_bar = next(b for b in claude_row["bars"] if b["window_minutes"] == 300)
+    assert weekly_bar["remaining_ratio"] == pytest.approx(0.40)
+    assert weekly_bar["stale"] is False
+    assert five_h_bar["remaining_ratio"] == pytest.approx(0.02)
+
+    # Case 2: Fresh tokscale Weekly (63% left) updates Weekly AND preserves server's fresh 5h + source
+    board_fresh_cli = _fresh_server_board()
+    routing._overlay_live_cli_windows(
+        board_fresh_cli,
+        {
+            "claude": [
+                {
+                    "id": "tokscale:claude:weekly",
+                    "label": "Claude Weekly",
+                    "used_ratio": 0.37,
+                    "remaining_ratio": 0.63,
+                    "window_minutes": 10080,
+                    "resets_at": future_reset,
+                    "stale": False,
+                    "source": "tokscale.usage.cli",
+                }
+            ]
+        },
+    )
+    claude_row2 = board_fresh_cli["agents"][0]
+    bars_by_min = {b["window_minutes"]: b for b in claude_row2["bars"]}
+    assert set(bars_by_min) == {300, 10080}
+    assert bars_by_min[300]["remaining_ratio"] == pytest.approx(0.02)
+    assert bars_by_min[300]["source"] == "vc-server"
+    assert bars_by_min[10080]["remaining_ratio"] == pytest.approx(0.63)
+    assert bars_by_min[10080]["source"] == "tokscale.usage.cli"
+    assert claude_row2["drain"]["state"] == "critical"

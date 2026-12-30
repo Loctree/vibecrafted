@@ -2301,29 +2301,35 @@ def evaluate_model_routing(
                 continue
             aid = str(row.get("id") or row.get("agent") or "").strip().lower()
             bars = row.get("bars") if isinstance(row.get("bars"), list) else []
-            fable = _summarize_windows(
-                [
-                    b
-                    for b in bars
-                    if isinstance(b, dict)
-                    and b.get("remaining_ratio") is not None
-                    and "fable" in f"{b.get('id') or ''} {b.get('label') or ''}".lower()
-                ]
-            )
-            if fable and ("claude:fable" not in model_quota or not fable["stale"]):
-                model_quota["claude:fable"] = fable
             windows = [
-                {
-                    "id": b.get("id"),
-                    "label": b.get("label"),
-                    "remaining_ratio": b.get("remaining_ratio"),
-                    "window_minutes": b.get("window_minutes"),
-                    "resets_at": b.get("resets_at"),
-                    "stale": bool(b.get("stale")),
-                }
+                b
                 for b in bars
                 if isinstance(b, dict) and b.get("remaining_ratio") is not None
             ]
+            if aid in {"claude", "agy"}:
+                pools: dict[str, list[dict[str, Any]]] = {}
+                for window in windows:
+                    text = (
+                        f"{window.get('id') or ''} {window.get('label') or ''}".lower()
+                    )
+                    pool = "default"
+                    if aid == "claude":
+                        if "fable" in text:
+                            pool = "fable"
+                    elif "gemini" in text:
+                        pool = "gemini"
+                    elif "claude" in text or "gpt" in text:
+                        pool = "claude_gpt"
+                    pools.setdefault(pool, []).append(window)
+                for pool, members in pools.items():
+                    if pool == "default":
+                        continue
+                    key = f"{aid}:{pool}"
+                    info = _summarize_windows(members)
+                    if info and (key not in model_quota or not info["stale"]):
+                        model_quota[key] = info
+                if aid == "claude":
+                    windows = pools.get("default") or windows
             summary = _summarize_windows(windows)
             if aid and summary:
                 agent_quota[aid] = summary
@@ -2467,6 +2473,16 @@ def evaluate_model_routing(
             q_info = model_quota[model.lower()]
         elif "fable" in model.lower() and "claude:fable" in model_quota:
             q_info = model_quota["claude:fable"]
+        elif (
+            agent == "agy" and "gemini" in model.lower() and "agy:gemini" in model_quota
+        ):
+            q_info = model_quota["agy:gemini"]
+        elif (
+            agent == "agy"
+            and any(tok in model.lower() for tok in ("claude", "gpt"))
+            and "agy:claude_gpt" in model_quota
+        ):
+            q_info = model_quota["agy:claude_gpt"]
         elif agent == "omp" and "/" in model:
             subprov = model.split("/", 1)[0].strip().lower()
             if subprov in subprovider_quota:

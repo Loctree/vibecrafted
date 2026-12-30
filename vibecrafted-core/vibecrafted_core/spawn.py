@@ -5658,12 +5658,7 @@ def _default_command(
     raise ValueError(f"unsupported agent: {agent}")
 
 
-def _stdin_command(
-    agent: str,
-    controls: ExecutionControls | None = None,
-    *,
-    add_dirs: Sequence[str | Path] = (),
-) -> list[str]:
+def _stdin_command(agent: str, controls: ExecutionControls | None = None) -> list[str]:
     """Build an agent command that receives the full prompt on stdin.
 
     The command argv must carry flags and paths only; large prompt bodies belong
@@ -5728,17 +5723,11 @@ def _stdin_command(
             "json-stream",
         ]
     if agent == "grok":
-        add_dir_args: list[str] = []
-        for directory in add_dirs:
-            text = str(directory).strip()
-            if text:
-                add_dir_args.extend(["--add-dir", text])
         return [
             "grok",
             "--cwd",
             ".",
             *flags,
-            *add_dir_args,
             "--no-alt-screen",
             "--output-format",
             "streaming-json",
