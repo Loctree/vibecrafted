@@ -126,7 +126,20 @@ def _vc_home(home: Path | None) -> Path:
     return Path(os.environ.get("VIBECRAFTED_HOME", "~/.vibecrafted")).expanduser()
 
 
-def _guardian_server_url(home: Path | None = None) -> str | None:
+def _split_server_url(url: str) -> urllib.parse.SplitResult | None:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        _ = parts.port  # urlsplit validates the port lazily.
+    except ValueError:
+        return None
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    return parts
+
+
+def _guardian_server_url(
+    home: Path | None = None, *, now: float | None = None
+) -> str | None:
     """Return a ready http(s) guardian URL, or None when the file is unusable."""
     path = _vc_home(home) / "server" / "guardian.execution.json"
     try:
@@ -135,14 +148,15 @@ def _guardian_server_url(home: Path | None = None) -> str | None:
         return None
     if not isinstance(loaded, dict) or loaded.get("ready") is not True:
         return None
+    if "expires_at" in loaded:
+        expires = native_quota._window_epoch(loaded["expires_at"])
+        if expires is None or expires <= _clock_s(now):
+            return None
     url = loaded.get("server_url")
-    if not isinstance(url, str) or not url.strip():
+    if not isinstance(url, str):
         return None
     cleaned = url.strip()
-    parts = urllib.parse.urlsplit(cleaned)
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
-        return None
-    return cleaned.rstrip("/")
+    return cleaned.rstrip("/") if _split_server_url(cleaned) is not None else None
 
 
 def _server_base_url(base_url: str | None = None, *, home: Path | None = None) -> str:
@@ -201,18 +215,28 @@ def _local_board(
             if isinstance(quota_block.get("windows"), list)
             else []
         )
-        all_windows_stale = bool(windows) and all(
-            isinstance(w, dict) and w.get("stale") for w in windows
-        )
+        governing = native_quota.select_governing_window(agent_id, windows)
         if (
-            not windows or all_windows_stale
+            governing is None or native_quota.is_window_stale(governing)
         ) and agent_id in native_quota.OMP_PROVIDER_MAP:
             omp_obs = native_quota.collect_omp_usage_history(
                 agent_id, db_path=omp_db_path
             )
-            omp_windows = omp_obs.get("windows")
-            if omp_windows and (
-                not windows or any(not w.get("stale") for w in omp_windows)
+            omp_windows = omp_obs.get("windows") or []
+            fallback = native_quota.select_governing_window(agent_id, omp_windows)
+            omp_pools = native_quota.summarize_agent_pools(agent_id, omp_windows)
+            local_pools = native_quota.summarize_agent_pools(agent_id, windows)
+            omp_has_fresh = any(not p["stale"] for p in omp_pools)
+            local_has_fresh = any(not p["stale"] for p in local_pools)
+            if (
+                (
+                    fallback is not None
+                    and (
+                        governing is None or not native_quota.is_window_stale(fallback)
+                    )
+                )
+                or (omp_has_fresh and not local_has_fresh)
+                or (not windows and bool(omp_pools))
             ):
                 windows = omp_windows
 
@@ -230,19 +254,7 @@ def _local_board(
 
         bars = _bars_from_windows(windows)
 
-        state = "unknown"
-        if drain["state"] == "exhausted":
-            state = "exhausted"
-        elif drain["state"] in {"critical", "draining"}:
-            state = "low"
-        elif drain["state"] == "stale":
-            state = "stale"
-        elif bars:
-            state = "stale" if all(b.get("stale") for b in bars) else "ok"
-        elif raw:
-            state = "unknown"
-        else:
-            state = "absent"
+        state = _state_for_drain(drain, bars) if raw or bars else "absent"
 
         rows.append(
             {
@@ -348,28 +360,10 @@ def _slug(label: str) -> str:
 
 
 def _parse_reset_epoch_strict(value: Any) -> tuple[int | None, bool]:
-    if value is None:
+    if value is None or (isinstance(value, str) and value.strip() in {"", "-"}):
         return None, True
-    if isinstance(value, bool):
-        return None, False
-    if isinstance(value, (int, float)):
-        return (int(value), True) if math.isfinite(value) else (None, False)
-    if not isinstance(value, str):
-        return None, False
-    text = value.strip()
-    if not text or text == "-":
-        return None, True
-    try:
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-            parsed = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
-        else:
-            normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
-            parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None, False
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return int(parsed.timestamp()), True
+    epoch = native_quota._window_epoch(value)
+    return (int(epoch), True) if epoch is not None else (None, False)
 
 
 def _parse_reset_epoch(value: Any) -> int | None:
@@ -599,15 +593,20 @@ def _bars_from_windows(windows: Sequence[dict[str, Any]]) -> list[dict[str, Any]
     for window in windows:
         if not isinstance(window, dict):
             continue
+        # Preserve malformed evidence through a board round trip.
+        remaining = native_quota.window_remaining_ratio(window)
+        used = window.get("used_ratio")
         bars.append(
             {
                 "id": window.get("id") or window.get("label") or "quota",
                 "label": window.get("label") or window.get("id") or "quota",
-                "ratio": window.get("used_ratio"),
-                "remaining_ratio": window.get("remaining_ratio"),
+                "ratio": used if used is not None else window.get("ratio"),
+                "remaining_ratio": remaining
+                if remaining is not None
+                else window.get("remaining_ratio"),
                 "window_minutes": window.get("window_minutes"),
                 "resets_at": window.get("resets_at"),
-                "stale": bool(window.get("stale")),
+                "stale": native_quota.is_window_stale(window),
                 **({"source": window["source"]} if window.get("source") else {}),
                 **{
                     key: window[key]
@@ -626,9 +625,11 @@ def _state_for_drain(drain: dict[str, Any], bars: Sequence[dict[str, Any]]) -> s
         return "low"
     if drain.get("state") == "stale":
         return "stale"
-    if bars:
-        return "stale" if all(bar.get("stale") for bar in bars) else "ok"
-    return "unknown"
+    dict_bars = [bar for bar in bars if isinstance(bar, dict)]
+    if not dict_bars:
+        return "unknown"
+    all_stale = all(native_quota.is_window_stale(bar) for bar in dict_bars)
+    return "stale" if all_stale else "ok"
 
 
 _GENERIC_WINDOW_TOKENS = frozenset(
@@ -737,9 +738,12 @@ def _merge_quota_windows(
             continue
         window = dict(bar)
         ratio = window.pop("ratio", None)
-        if ratio is not None:
+        remaining = native_quota.window_remaining_ratio(bar)
+        if remaining is not None:
+            window["remaining_ratio"] = remaining
+        if ratio is not None and window.get("used_ratio") is None:
             window["used_ratio"] = ratio
-        window["stale"] = bool(bar.get("stale"))
+        window["stale"] = native_quota.is_window_stale(window)
         merged.append(window)
 
     # Each original slot can absorb one reading. Siblings never replace each other.
@@ -751,14 +755,16 @@ def _merge_quota_windows(
         if not isinstance(inc, dict):
             continue
         key = _window_merge_key(agent_id, inc)
-        inc_stale = bool(inc.get("stale"))
+        inc_stale = native_quota.is_window_stale(inc)
+        inc = {**inc, "stale": inc_stale}
         slots = existing_slots.get(key)
         if slots:
             idx = slots.pop(0)
             if inc_stale and not merged[idx].get("stale"):
                 continue
             merged[idx] = inc
-        elif not inc_stale or not any(not w.get("stale") for w in merged):
+        else:
+            # Keep unmatched stale pools visible. Freshness is ranked per pool.
             merged.append(inc)
     return merged
 
@@ -842,10 +848,10 @@ def fetch_quota_board(
                 agent.strip().lower() for agent in agents if agent.strip()
             )
         query = f"?{urllib.parse.urlencode(params)}" if params else ""
-        parsed = urllib.parse.urlsplit(
+        parsed = _split_server_url(
             f"{_server_base_url(base_url, home=home)}/api/usage/quota{query}"
         )
-        if parsed.scheme in {"http", "https"} and parsed.hostname:
+        if parsed is not None and parsed.hostname:
             conn_cls = (
                 http.client.HTTPSConnection
                 if parsed.scheme == "https"
@@ -909,10 +915,7 @@ def maybe_collect_tokscale(
 def _tightest_bar(
     bars: list[dict[str, Any]], *, agent: str = ""
 ) -> dict[str, Any] | None:
-    valid = [
-        b for b in bars if isinstance(b, dict) and b.get("remaining_ratio") is not None
-    ]
-    return native_quota.select_governing_window(agent, valid)
+    return native_quota.select_governing_window(agent, bars)
 
 
 def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
@@ -920,77 +923,90 @@ def _ensure_drain(agent_row: dict[str, Any]) -> dict[str, Any]:
     existing = agent_row.get("drain")
     bars = agent_row.get("bars") if isinstance(agent_row.get("bars"), list) else []
     if (
-        isinstance(existing, dict)
+        not any(isinstance(bar, dict) for bar in bars)
+        and isinstance(existing, dict)
         and "state" in existing
         and "routing_score" in existing
     ):
-        if not bars or existing.get("state") != "exhausted":
-            return existing
-        tightest = _tightest_bar(bars, agent=agent_id)
-        all_bars_stale = all(b.get("stale") for b in bars if isinstance(b, dict))
-        if (
-            not all_bars_stale
-            and tightest is not None
-            and float(tightest.get("remaining_ratio", 0.0)) <= 0.01
-        ):
-            return existing
-    windows = [
-        {
-            "id": b.get("id"),
-            "label": b.get("label"),
-            "window_minutes": b.get("window_minutes"),
-            "remaining_ratio": b.get("remaining_ratio"),
-            "used_ratio": b.get("ratio"),
-            "resets_at": b.get("resets_at"),
-            "stale": bool(b.get("stale")),
-        }
-        for b in bars
-        if isinstance(b, dict) and b.get("remaining_ratio") is not None
-    ]
-    tokens = int(agent_row.get("tokens") or 0)
+        return existing
+    # Native selection normalizes dashboard ratios and expiry at read time.
+    # Pass complete bars so the governing window retains its burn rate and ETA.
     return native_quota.compute_drain_metrics(
-        agent_id,
-        windows,
-        tokens_recent_24h=tokens,
+        agent_id, bars, tokens_recent_24h=int(agent_row.get("tokens") or 0)
     )
 
 
+def _pool_fields(agent_id: str, bars: list[dict[str, Any]]) -> dict[str, Any]:
+    pools = native_quota.summarize_agent_pools(agent_id, bars)
+    tightest = min(
+        pools, key=lambda p: (p["stale"], p["remaining_ratio"]), default=None
+    )
+    return {"pools": pools, "tightest_pool": tightest}
+
+
 def _alerts_from_agents(agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    severity = {"exhausted": "blocked", "critical": "critical", "draining": "warning"}
+    pool_actions = {
+        "exhausted": "avoid_pool",
+        "critical": "reroute_pool",
+        "draining": "throttle_pool",
+    }
     alerts: list[dict[str, Any]] = []
     for row in agents:
         if not isinstance(row, dict):
             continue
         drain = _ensure_drain(row)
-        d_state = str(drain.get("state") or "idle")
-        severity = {
-            "exhausted": "blocked",
-            "critical": "critical",
-            "draining": "warning",
-        }.get(d_state)
-        if severity is None:
-            continue
+        state = str(drain.get("state") or "idle")
         bars = row.get("bars") if isinstance(row.get("bars"), list) else []
         agent_id = str(row.get("id") or row.get("agent") or "")
-        tightest = _tightest_bar(bars, agent=agent_id)
-        alerts.append(
-            {
-                "agent": agent_id,
-                "severity": severity,
-                "drain_state": d_state,
-                "remaining_ratio": tightest.get("remaining_ratio")
-                if tightest
-                else None,
-                "burn_rate_pct_per_hour": drain.get("burn_rate_pct_per_hour"),
-                "eta_exhaustion_seconds": drain.get("eta_exhaustion_seconds"),
-                "resets_at": tightest.get("resets_at") if tightest else None,
-                "recommended_action": drain.get("recommended_action", "throttle"),
-                "reason": drain.get("reason", ""),
-            }
-        )
+        if state in severity:
+            governing = _tightest_bar(bars, agent=agent_id) or {}
+            alerts.append(
+                {
+                    "agent": agent_id,
+                    "scope": "agent",
+                    "pool": None,
+                    "severity": severity[state],
+                    "drain_state": state,
+                    "remaining_ratio": governing.get("remaining_ratio"),
+                    "burn_rate_pct_per_hour": drain.get("burn_rate_pct_per_hour"),
+                    "eta_exhaustion_seconds": drain.get("eta_exhaustion_seconds"),
+                    "resets_at": governing.get("resets_at"),
+                    "recommended_action": drain.get("recommended_action", "throttle"),
+                    "reason": drain.get("reason", ""),
+                }
+            )
+        if state == "exhausted":
+            continue
+        for pool in native_quota.summarize_agent_pools(agent_id, bars):
+            pool_state = pool["drain_state"]
+            if pool_state not in severity:
+                continue
+            if pool["pool"] == "default" and state in severity:
+                continue
+            alerts.append(
+                {
+                    "agent": agent_id,
+                    "scope": "pool",
+                    "pool": pool["pool"],
+                    "severity": severity[pool_state],
+                    "drain_state": pool_state,
+                    "remaining_ratio": pool["remaining_ratio"],
+                    "burn_rate_pct_per_hour": None,
+                    "eta_exhaustion_seconds": None,
+                    "resets_at": pool["resets_at"],
+                    "recommended_action": pool_actions[pool_state],
+                    "reason": (
+                        f"Pool '{pool['pool']}' {pool['used_percent']:.1f}% used "
+                        f"({pool_state}); sibling pools remain available"
+                    ),
+                }
+            )
     alerts.sort(
         key=lambda a: (
-            _SEVERITY_RANK.get(str(a.get("severity")), 9),
-            str(a.get("agent")),
+            _SEVERITY_RANK[a["severity"]],
+            a["agent"],
+            a["pool"] or "",
         )
     )
     return alerts
@@ -1003,9 +1019,9 @@ def draining_alerts(
 ) -> list[dict[str, Any]]:
     """Return active draining/critical/exhausted alerts across all telemetry providers."""
     snapshot = board if board is not None else fetch_quota_board(refresh=refresh)
-    if isinstance(snapshot.get("draining_alerts"), list):
-        return list(snapshot["draining_alerts"])
     agents = snapshot.get("agents") if isinstance(snapshot.get("agents"), list) else []
+    if not agents and isinstance(snapshot.get("draining_alerts"), list):
+        return list(snapshot["draining_alerts"])
     return _alerts_from_agents(agents)
 
 
@@ -1019,7 +1035,11 @@ def evaluate_fleet_routing(
 ) -> dict[str, Any]:
     """Rank fleet agents by live quota headroom, draining velocity, and task class."""
     normalized_class = (task_class or "medium").strip().lower() or "medium"
-    snapshot = board if board is not None else fetch_quota_board(refresh=refresh)
+    snapshot = (
+        board
+        if board is not None
+        else fetch_quota_board(refresh=refresh, agents=candidates)
+    )
     agents = snapshot.get("agents") if isinstance(snapshot.get("agents"), list) else []
     alerts = _alerts_from_agents(agents)
 
@@ -1043,7 +1063,12 @@ def evaluate_fleet_routing(
         if agent_id in deny_set:
             continue
         drain = _ensure_drain(row)
-        state = str(row.get("state") or "unknown")
+        bars = row.get("bars") if isinstance(row.get("bars"), list) else []
+        state = (
+            _state_for_drain(drain, bars)
+            if bars
+            else str(row.get("state") or "unknown")
+        )
         routable = bool(drain.get("routable", True)) and state != "exhausted"
         base_score = int(drain.get("routing_score", 70))
         adjusted = (
@@ -1051,12 +1076,12 @@ def evaluate_fleet_routing(
             if not routable
             else max(1, min(100, base_score + bonuses.get(agent_id, 0)))
         )
-        bars = row.get("bars") if isinstance(row.get("bars"), list) else []
         tightest = _tightest_bar(bars, agent=agent_id)
         ranked.append(
             {
                 "agent": agent_id,
                 "state": state,
+                **_pool_fields(agent_id, bars),
                 "drain_state": str(drain.get("state") or "idle"),
                 "routable": routable,
                 "routing_score": adjusted,
@@ -1122,7 +1147,10 @@ def drain_report(
         rows.append(
             {
                 "agent": agent_id,
-                "state": str(row.get("state") or "unknown"),
+                "state": _state_for_drain(drain, bars)
+                if bars
+                else str(row.get("state") or "unknown"),
+                **_pool_fields(agent_id, bars),
                 "drain": drain,
                 "remaining_ratio": tightest.get("remaining_ratio")
                 if tightest
