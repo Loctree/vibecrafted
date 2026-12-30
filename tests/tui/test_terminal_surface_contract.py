@@ -58,6 +58,11 @@ def test_terminal_surface_source_security_and_architecture_invariants() -> None:
     assert "/command/login" in bootstrap
     assert "/api/fleet/status" in bootstrap
     assert "/info/version" in bootstrap
+    assert "FrameWebLaunch.isLoopback(" in bootstrap
+
+    deck = (COMMAND_DECK / "FrameWebDeckView.swift").read_text(encoding="utf-8")
+    assert "let onShellShortcut: (AppShellShortcut) -> Void" in deck
+    assert "onShellShortcut: (AppShellShortcut) -> Void = { _ in }" not in deck
 
 
 def _compile_terminal_surface_harness(tmp_path: Path) -> Path:
@@ -103,6 +108,7 @@ def test_terminal_surface_live_cookie_bootstrap_and_session_persistence(
 
     class FrameWebFixture(http.server.BaseHTTPRequestHandler):
         login_calls = 0
+        version_calls = 0
         lock = threading.Lock()
 
         def _has_valid_session_cookie(self) -> bool:
@@ -119,6 +125,16 @@ def test_terminal_surface_live_cookie_bootstrap_and_session_persistence(
 
         def do_GET(self) -> None:
             if self.path == "/info/version":
+                with self.lock:
+                    self.__class__.version_calls += 1
+                    first = self.__class__.version_calls == 1
+                if first:
+                    # Simulate transient 503 during vc-frame web cold start.
+                    self.send_response(503)
+                    self._send_security_headers()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 body = b"4.7.0+fixture"
                 self.send_response(200)
                 self._send_security_headers()
@@ -190,15 +206,41 @@ def test_terminal_surface_live_cookie_bootstrap_and_session_persistence(
         def log_message(self, *_: object) -> None:
             pass
 
+    # Stateful mock vc-frame enforcing UNIQUE token names (matching real tokens.db)
+    # and supporting --create-token, --list-tokens, and --revoke-token.
+    token_db = tmp_path / "tokens.txt"
+    token_db.write_text("private-browser\nvibecrafted-app\n", encoding="utf-8")
+
     mock_binary = tmp_path / "mock-vc-frame"
     mock_binary.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" = "web" ] && [ "$2" = "--create-token" ] && [ "$3" = "--token-name" ] && [ "$4" = "vibecrafted-app" ]; then\n'
-        '  printf "Created token successfully\\n\\nvibecrafted-app: %s\\n" '
-        f'"{valid_auth_token}"\n'
-        "  exit 0\n"
-        "fi\n"
-        "exit 2\n",
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        f"db = pathlib.Path({str(token_db)!r})\n"
+        "args = sys.argv[1:]\n"
+        "names = [l.strip() for l in db.read_text().splitlines() if l.strip()]\n"
+        "if len(args) == 4 and args[:3] == ['web', '--create-token', '--token-name']:\n"
+        "    name = args[3]\n"
+        "    if name in names:\n"
+        "        sys.stderr.write(f\"Token name '{name}' already exists\\n\")\n"
+        "        sys.exit(2)\n"
+        "    names.append(name)\n"
+        "    db.write_text('\\n'.join(names) + '\\n')\n"
+        f"    print(f'Created token successfully\\n\\n{{name}}: {valid_auth_token}')\n"
+        "    sys.exit(0)\n"
+        "if args == ['web', '--list-tokens']:\n"
+        "    for n in names:\n"
+        "        print(f'{n}: created at 2026-12-30 10:00:00')\n"
+        "    sys.exit(0)\n"
+        "if len(args) == 3 and args[:2] == ['web', '--revoke-token']:\n"
+        "    target = args[2]\n"
+        "    if target not in names:\n"
+        "        sys.stderr.write('Token by that name does not exist.\\n')\n"
+        "        sys.exit(2)\n"
+        "    names = [n for n in names if n != target]\n"
+        "    db.write_text('\\n'.join(names) + ('\\n' if names else ''))\n"
+        "    print(f'Successfully revoked token: {target}')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
         encoding="utf-8",
     )
     mock_binary.chmod(0o755)
@@ -224,9 +266,22 @@ def test_terminal_surface_live_cookie_bootstrap_and_session_persistence(
             f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
         )
         assert "TerminalSurfaceTests passed" in result.stdout
-        assert (
-            FrameWebFixture.login_calls == 2
-        )  # 1 cold valid login + 1 invalid token test
+        # 2 real-CLI lifecycle logins + 1 controller cold login + 1 invalid token test
+        assert FrameWebFixture.login_calls == 4
+        assert FrameWebFixture.version_calls >= 2
+        remaining_tokens = [
+            line.strip()
+            for line in token_db.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert "private-browser" in remaining_tokens
+        assert "vibecrafted-app" not in remaining_tokens
+        managed_remaining = [
+            name for name in remaining_tokens if name.startswith("vibecrafted-app-")
+        ]
+        assert len(managed_remaining) == 1, (
+            f"Expected exactly 1 active managed token after 2 logins, got {remaining_tokens}"
+        )
     finally:
         server.shutdown()
         server.server_close()

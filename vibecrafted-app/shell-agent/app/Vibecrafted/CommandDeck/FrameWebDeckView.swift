@@ -132,7 +132,7 @@ private struct TerminalShortcutHostView: NSViewRepresentable {
 
 private final class TerminalShortcutContainerView: NSView {
   weak var terminal: NSView?
-  var onShellShortcut: (AppShellShortcut) -> Void = { _ in }
+  var onShellShortcut: ((AppShellShortcut) -> Void)?
   private var monitor: Any?
 
   override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -157,8 +157,8 @@ private final class TerminalShortcutContainerView: NSView {
           responder === terminal || responder.isDescendant(of: terminal)
         else { return false }
         let target = TerminalKeyboardFocusPolicy.route(charactersIgnoringModifiers: key, modifiers: flags)
-        guard case .appShell(let shortcut) = target else { return false }
-        self.onShellShortcut(shortcut)
+        guard case .appShell(let shortcut) = target, let onShellShortcut = self.onShellShortcut else { return false }
+        onShellShortcut(shortcut)
         return true
       }
       return handled ? nil : event
@@ -174,7 +174,7 @@ private final class TerminalShortcutContainerView: NSView {
 
 struct FrameWebDeckView: View {
   let controller: FrameWebSurfaceController
-  var onShellShortcut: (AppShellShortcut) -> Void = { _ in }
+  let onShellShortcut: (AppShellShortcut) -> Void
 
   var body: some View {
     ZStack {

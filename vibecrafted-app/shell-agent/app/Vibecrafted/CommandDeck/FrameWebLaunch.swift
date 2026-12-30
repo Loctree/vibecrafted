@@ -33,8 +33,33 @@ enum FrameWebLaunch {
 
   static let defaultTokenName = "vibecrafted-app"
 
+  static func makeUniqueTokenName(prefix: String = defaultTokenName) -> String {
+    let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12)
+    return "\(prefix)-\(suffix)"
+  }
+
+  static func isManagedTokenName(_ name: String, prefix: String = defaultTokenName) -> Bool {
+    name == prefix || name.hasPrefix("\(prefix)-")
+  }
+
   static func createTokenArguments(tokenName: String = defaultTokenName) -> [String] {
     ["web", "--create-token", "--token-name", tokenName]
+  }
+
+  static func revokeTokenArguments(tokenName: String) -> [String] {
+    ["web", "--revoke-token", tokenName]
+  }
+
+  static func listTokensArguments() -> [String] {
+    ["web", "--list-tokens"]
+  }
+
+  static func parseListedTokenNames(_ stdout: String) -> [String] {
+    stdout.split(whereSeparator: \.isNewline).compactMap { line in
+      guard let marker = line.range(of: ": created at ") else { return nil }
+      let name = line[..<marker.lowerBound].trimmingCharacters(in: .whitespaces)
+      return name.isEmpty ? nil : name
+    }
   }
 
   static func parseCreatedTokenOutput(_ stdout: String) -> String? {

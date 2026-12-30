@@ -43,6 +43,31 @@ struct TerminalSurfaceTests {
         == ["web", "--create-token", "--token-name", "custom-app"],
       "Unexpected custom createTokenArguments"
     )
+    try require(
+      FrameWebLaunch.revokeTokenArguments(tokenName: "vibecrafted-app-abc123")
+        == ["web", "--revoke-token", "vibecrafted-app-abc123"],
+      "Unexpected revokeTokenArguments"
+    )
+    try require(
+      FrameWebLaunch.listTokensArguments() == ["web", "--list-tokens"],
+      "Unexpected listTokensArguments"
+    )
+
+    let uniqueA = FrameWebLaunch.makeUniqueTokenName()
+    let uniqueB = FrameWebLaunch.makeUniqueTokenName()
+    try require(uniqueA != uniqueB, "makeUniqueTokenName must produce distinct names")
+    try require(FrameWebLaunch.isManagedTokenName(uniqueA), "Unique token name must be managed")
+    try require(FrameWebLaunch.isManagedTokenName(FrameWebLaunch.defaultTokenName), "Legacy default token name must be managed")
+    try require(!FrameWebLaunch.isManagedTokenName("private-browser"), "Unrelated user token must not be managed")
+
+    let listed = FrameWebLaunch.parseListedTokenNames(
+      "vibecrafted-app-aaa111: created at 2026-12-30 10:00:00\n"
+        + "private-browser: created at 2026-12-30 09:00:00 [READ-ONLY]\n"
+    )
+    try require(
+      listed == ["vibecrafted-app-aaa111", "private-browser"],
+      "Unexpected parseListedTokenNames result: \(listed)"
+    )
 
     let multiLine = "Created token successfully\n\nvibecrafted-app: tok_live_fixture_42\n"
     try require(
@@ -135,6 +160,16 @@ struct TerminalSurfaceTests {
         == .appShell(.previousTab),
       "Cmd+Shift+[ must route to previousTab"
     )
+    try require(
+      TerminalKeyboardFocusPolicy.route(charactersIgnoringModifiers: "s", modifiers: [.command, .control])
+        == .appShell(.toggleSidebar),
+      "Ctrl+Cmd+S must route to toggleSidebar to match AppDelegate"
+    )
+    try require(
+      TerminalKeyboardFocusPolicy.route(charactersIgnoringModifiers: "\\", modifiers: [.command])
+        == .appShell(.toggleSidebar),
+      "Cmd+\\ must route to toggleSidebar"
+    )
 
     // vc-frame Key Contract v3: Control and Option shortcuts MUST pass to terminal!
     for key in ["g", "p", "t", "n", "h", "s", "o", "c", "d", "l", "r"] {
@@ -192,20 +227,73 @@ struct TerminalSurfaceTests {
     let ipv6Origin = URL(string: "http://[::1]:8082/")!
     let ipv6Parsed = FrameWebCookieParser.extractSessionCookie(headers: headers, for: ipv6Origin)
     try require(ipv6Parsed?.value == "sess_live_99", "IPv6 loopback session_token cookie must be accepted")
+
+    // Comma-joined multi Set-Cookie: foreign Domain on unrelated cookie must NOT reject our session_token.
+    let multiWithForeignOther = FrameWebCookieParser.extractSessionCookie(
+      headers: [
+        "Set-Cookie": "other=1; Domain=other.example; Path=/, session_token=sess_live_99; HttpOnly; Path=/"
+      ],
+      for: origin
+    )
+    try require(
+      multiWithForeignOther?.value == "sess_live_99",
+      "Foreign Domain on unrelated Set-Cookie entry must not reject session_token"
+    )
+
+    let multiWithForeignSession = FrameWebCookieParser.extractSessionCookie(
+      headers: [
+        "Set-Cookie": "session_token=bad; Domain=evil.example; Path=/, other=1; Path=/"
+      ],
+      for: origin
+    )
+    try require(
+      multiWithForeignSession == nil,
+      "Foreign Domain on session_token in multi Set-Cookie must still be rejected"
+    )
+
+    // Comma inside Expires= attribute must not break cookie splitting.
+    let withExpiresComma = FrameWebCookieParser.extractSessionCookie(
+      headers: [
+        "Set-Cookie": "session_token=sess_live_99; Expires=Wed, 30 Dec 2099 12:00:00 GMT; HttpOnly; Path=/"
+      ],
+      for: origin
+    )
+    try require(
+      withExpiresComma?.value == "sess_live_99",
+      "Expires attribute containing comma must parse cleanly"
+    )
   }
 
   static func liveWebBootstrapAndPersistenceContract(_ origin: URL) async throws {
     let store = WKWebsiteDataStore.nonPersistent()
     var mintCalls = 0
+    var revokedNames: [String] = []
     let bootstrapper = FrameWebAuthBootstrapper(
       websiteDataStore: store,
       mintToken: {
         mintCalls += 1
-        return "tok_live_fixture_42"
+        return FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42")
+      },
+      cleanupPriorTokens: { keeping in
+        revokedNames.append("kept:\(keeping)")
+      },
+      revokeToken: { name in
+        revokedNames.append("revoked:\(name)")
       },
       versionProbeAttempts: 5,
       versionProbeDelay: .milliseconds(50)
     )
+
+    // 0. Non-loopback origin MUST be refused before minting or transmitting any local token.
+    for remote in ["http://example.com:8082/", "https://10.0.0.5:8082/"] {
+      let remoteResult = await bootstrapper.bootstrap(origin: URL(string: remote)!)
+      if case .serviceUnreachable = remoteResult {
+        // expected
+      } else {
+        throw Failure(message: "Non-loopback origin \(remote) must fail before auth, got \(remoteResult)")
+      }
+    }
+    try require(mintCalls == 0, "Non-loopback origin must never invoke mintToken (got \(mintCalls))")
 
     let controller = FrameWebSurfaceController(
       websiteDataStore: store,
@@ -241,6 +329,10 @@ struct TerminalSurfaceTests {
       return false
     }
     try require(mintCalls == 1, "Expected exactly 1 token mint on cold bootstrap, got \(mintCalls)")
+    try require(
+      revokedNames.count == 1 && revokedNames[0].hasPrefix("kept:vibecrafted-app-"),
+      "Expected cleanupPriorTokens invoked once with kept token name, got \(revokedNames)"
+    )
     try require(controller.activeSessionName == "x9bus", "Expected activeSessionName == x9bus")
     try require(controller.session.webView.window === window, "WKWebView must be mounted in window")
 
@@ -327,12 +419,14 @@ struct TerminalSurfaceTests {
       "Shortcut monitor must not intercept events from other windows, got \(receivedShortcuts)"
     )
 
-    // 5. Invalid token fails cleanly and NEVER leaks secret token text into phase reason
+    // 5. Invalid token fails cleanly, revokes orphan token, and NEVER leaks secret token text into phase reason
     let badStore = WKWebsiteDataStore.nonPersistent()
     let secretToken = "tok_secret_must_never_leak_777"
+    var orphanRevoked: [String] = []
     let badBootstrapper = FrameWebAuthBootstrapper(
       websiteDataStore: badStore,
-      mintToken: { secretToken },
+      mintToken: { FrameWebMintedToken(name: "vibecrafted-app-orphan", secret: secretToken) },
+      revokeToken: { orphanRevoked.append($0) },
       versionProbeAttempts: 2,
       versionProbeDelay: .milliseconds(25)
     )
@@ -349,19 +443,52 @@ struct TerminalSurfaceTests {
       try require(!reason.isEmpty, "Failure reason must be non-empty")
       try require(!reason.contains(secretToken), "Failure reason must never leak raw auth token")
     }
+    try require(
+      orphanRevoked == ["vibecrafted-app-orphan"],
+      "Failed login must revoke newly minted orphan token, got \(orphanRevoked)"
+    )
   }
 
-  static func defaultTokenMinterContract(mockBinary: URL, failingBinary: URL) async throws {
-    let minter = FrameWebAuthBootstrapper.defaultTokenMinter(
+  static func defaultTokenMinterAndLifecycleContract(
+    origin: URL, mockBinary: URL, failingBinary: URL
+  ) async throws {
+    let env = ProcessInfo.processInfo.environment
+    let lifecycle = FrameWebAuthBootstrapper.defaultTokenLifecycle(
       frameBinary: mockBinary,
-      environment: ProcessInfo.processInfo.environment
+      environment: env
     )
-    let token = try await minter()
-    try require(token == "tok_live_fixture_42", "defaultTokenMinter returned unexpected token: \(token)")
+
+    // First cold bootstrap with unique-enforcing mock vc-frame:
+    // revokes legacy "vibecrafted-app", keeps newly minted unique token + preserves "private-browser".
+    let store1 = WKWebsiteDataStore.nonPersistent()
+    let boot1 = FrameWebAuthBootstrapper(
+      websiteDataStore: store1,
+      mintToken: lifecycle.mintToken,
+      cleanupPriorTokens: lifecycle.cleanupPriorTokens,
+      revokeToken: lifecycle.revokeToken,
+      versionProbeAttempts: 5,
+      versionProbeDelay: .milliseconds(25)
+    )
+    let r1 = await boot1.bootstrap(origin: origin)
+    try require(r1 == .authenticated(cookieName: "session_token"), "Cycle 1 real-CLI bootstrap failed: \(r1)")
+
+    // Second cold bootstrap (fresh data store simulating cookie expiry 4 weeks later):
+    // MUST succeed with a NEW unique token name (never DuplicateName exit 2) and revoke cycle 1's token!
+    let store2 = WKWebsiteDataStore.nonPersistent()
+    let boot2 = FrameWebAuthBootstrapper(
+      websiteDataStore: store2,
+      mintToken: lifecycle.mintToken,
+      cleanupPriorTokens: lifecycle.cleanupPriorTokens,
+      revokeToken: lifecycle.revokeToken,
+      versionProbeAttempts: 5,
+      versionProbeDelay: .milliseconds(25)
+    )
+    let r2 = await boot2.bootstrap(origin: origin)
+    try require(r2 == .authenticated(cookieName: "session_token"), "Cycle 2 re-login after cookie expiry failed: \(r2)")
 
     let failingMinter = FrameWebAuthBootstrapper.defaultTokenMinter(
       frameBinary: failingBinary,
-      environment: ProcessInfo.processInfo.environment
+      environment: env
     )
     var failedAsExpected = false
     do {
@@ -384,7 +511,9 @@ struct TerminalSurfaceTests {
     try launchHelpersContract()
     try keyboardFocusPolicyContract()
     try cookieParserContract(origin)
-    try await defaultTokenMinterContract(mockBinary: mockBinary, failingBinary: failingBinary)
+    try await defaultTokenMinterAndLifecycleContract(
+      origin: origin, mockBinary: mockBinary, failingBinary: failingBinary
+    )
     try await liveWebBootstrapAndPersistenceContract(origin)
     print("TerminalSurfaceTests passed")
   }

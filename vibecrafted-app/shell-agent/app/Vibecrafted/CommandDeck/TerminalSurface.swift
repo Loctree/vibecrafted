@@ -74,7 +74,7 @@ enum TerminalKeyboardFocusPolicy {
       default: return .terminal
       }
     }
-    if flags == [.command, .option], key == "s" { return .appShell(.toggleSidebar) }
+    if flags == [.command, .control], key == "s" { return .appShell(.toggleSidebar) }
     return .terminal
   }
 }

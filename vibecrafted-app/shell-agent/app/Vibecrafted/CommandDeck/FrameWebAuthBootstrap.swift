@@ -4,18 +4,30 @@ import WebKit
 enum FrameWebCookieParser {
   static func extractSessionCookie(headers: [String: String], for origin: URL) -> HTTPCookie? {
     guard let expected = WebRuntimeOrigin(url: origin) else { return nil }
-    // Foundation can normalize or discard a Domain attribute during parsing.
     for (field, value) in headers where field.lowercased() == "set-cookie" {
-      for attribute in value.split(separator: ";").dropFirst() {
-        let pair = attribute.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-        guard pair[0].trimmingCharacters(in: .whitespaces).lowercased() == "domain" else { continue }
-        guard pair.count == 2, matches(pair[1].trimmingCharacters(in: .whitespaces), host: expected.host)
-        else { return nil }
+      // A joined header starts a new cookie only before a token and "=".
+      // In particular, keep the comma in an Expires date.
+      let entries = value.replacingOccurrences(
+        of: #",(?=[ \t]*[!#$%&'*+.^_`|~0-9A-Za-z-]+=)"#, with: "\n", options: .regularExpression)
+      for entry in entries.split(whereSeparator: \.isNewline) {
+        let fields = entry.split(separator: ";", omittingEmptySubsequences: false)
+        guard let first = fields.first, let equals = first.firstIndex(of: "="),
+          first[..<equals].trimmingCharacters(in: .whitespaces) == "session_token"
+        else { continue }
+
+        // Foundation can normalize or discard a Domain attribute during parsing.
+        for attribute in fields.dropFirst() {
+          let pair = attribute.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+          guard pair[0].trimmingCharacters(in: .whitespaces).lowercased() == "domain" else { continue }
+          guard pair.count == 2, matches(pair[1].trimmingCharacters(in: .whitespaces), host: expected.host)
+          else { return nil }
+        }
+        let sessionEntry = entry.trimmingCharacters(in: .whitespaces)
+        return HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": sessionEntry], for: origin)
+          .first { isSessionCookie($0, for: expected) }
       }
     }
-    return HTTPCookie.cookies(withResponseHeaderFields: headers, for: origin).first {
-      isSessionCookie($0, for: expected)
-    }
+    return nil
   }
 
   static func isSessionCookie(_ cookie: HTTPCookie, for origin: WebRuntimeOrigin) -> Bool {
@@ -44,6 +56,17 @@ struct FrameWebLoginRequest: Encodable, Sendable {
   let remember_me: Bool
 }
 
+struct FrameWebMintedToken: Equatable, Sendable {
+  let name: String
+  let secret: String
+}
+
+struct FrameWebTokenLifecycle: Sendable {
+  let mintToken: @MainActor () async throws -> FrameWebMintedToken
+  let cleanupPriorTokens: @MainActor (String) async -> Void
+  let revokeToken: @MainActor (String) async -> Void
+}
+
 enum FrameWebAuthBootstrapResult: Equatable, Sendable {
   case alreadyAuthenticated
   case authenticated(cookieName: String)
@@ -64,7 +87,9 @@ private final class FrameWebDirectRequest: NSObject, URLSessionTaskDelegate {
 final class FrameWebAuthBootstrapper {
   private let websiteDataStore: WKWebsiteDataStore
   private let urlSession: URLSession
-  private let mintToken: @MainActor () async throws -> String
+  private let mintToken: @MainActor () async throws -> FrameWebMintedToken
+  private let cleanupPriorTokens: (@MainActor (String) async -> Void)?
+  private let revokeToken: (@MainActor (String) async -> Void)?
   private let versionProbeAttempts: Int
   private let versionProbeDelay: Duration
   private let directRequest = FrameWebDirectRequest()
@@ -78,13 +103,17 @@ final class FrameWebAuthBootstrapper {
       config.timeoutIntervalForRequest = 5
       return URLSession(configuration: config)
     }(),
-    mintToken: @MainActor @escaping () async throws -> String,
+    mintToken: @MainActor @escaping () async throws -> FrameWebMintedToken,
+    cleanupPriorTokens: (@MainActor (String) async -> Void)? = nil,
+    revokeToken: (@MainActor (String) async -> Void)? = nil,
     versionProbeAttempts: Int = 20,
     versionProbeDelay: Duration = .milliseconds(150)
   ) {
     self.websiteDataStore = websiteDataStore
     self.urlSession = urlSession
     self.mintToken = mintToken
+    self.cleanupPriorTokens = cleanupPriorTokens
+    self.revokeToken = revokeToken
     self.versionProbeAttempts = versionProbeAttempts
     self.versionProbeDelay = versionProbeDelay
   }
@@ -96,6 +125,9 @@ final class FrameWebAuthBootstrapper {
       let status = FrameWebLaunch.authProbeURL(origin: origin),
       let login = FrameWebLaunch.loginURL(origin: origin)
     else { return .serviceUnreachable(reason: "Invalid vc-frame web origin.") }
+    guard FrameWebLaunch.isLoopback(expected.host) else {
+      return .serviceUnreachable(reason: "Local vc-frame web authentication is restricted to loopback origins.")
+    }
 
     let unreachable = FrameWebAuthBootstrapResult.serviceUnreachable(
       reason: "vc-frame web is not reachable at \(expected.scheme)://\(expected.host):\(expected.port).")
@@ -111,18 +143,33 @@ final class FrameWebAuthBootstrapper {
     }
 
     guard !Task.isCancelled else { return unreachable }
-    guard let token = try? await mintToken().trimmingCharacters(in: .whitespacesAndNewlines),
-      !token.isEmpty else {
+    guard let minted = try? await mintToken(),
+      !minted.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else {
       return .tokenMintFailed(reason: "Could not create a vc-frame web token.")
     }
 
+    let result = await logIn(secret: minted.secret, at: login, origin: origin)
+    if case .authenticated = result {
+      await cleanupPriorTokens?(minted.name)
+    } else {
+      await revokeToken?(minted.name)
+    }
+    return result
+  }
+
+  private func logIn(secret: String, at login: URL, origin: URL) async -> FrameWebAuthBootstrapResult {
+    let token = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !token.isEmpty else {
+      return .tokenMintFailed(reason: "Could not create a vc-frame web token.")
+    }
     // POST /command/login. Only the status and Set-Cookie header are relevant.
     var request = URLRequest(url: login)
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try? JSONEncoder().encode(FrameWebLoginRequest(auth_token: token, remember_me: true))
     guard request.httpBody != nil, let response = await send(request), !Task.isCancelled else {
-      return unreachable
+      return .serviceUnreachable(reason: "Could not reach vc-frame web during login.")
     }
     let code = response.statusCode
     guard code == 200 else {
@@ -135,7 +182,8 @@ final class FrameWebAuthBootstrapper {
     guard let cookie = FrameWebCookieParser.extractSessionCookie(headers: headers, for: origin) else {
       return .loginRejected(statusCode: code, message: "vc-frame web login did not return a valid session cookie.")
     }
-    await store.setCookie(cookie)
+    guard !Task.isCancelled else { return .serviceUnreachable(reason: "vc-frame web login cancelled.") }
+    await websiteDataStore.httpCookieStore.setCookie(cookie)
     return .authenticated(cookieName: cookie.name)
   }
 
@@ -146,8 +194,8 @@ final class FrameWebAuthBootstrapper {
         do { try await Task.sleep(for: versionProbeDelay) } catch { return false }
       }
       guard !Task.isCancelled else { return false }
-      if let response = await send(URLRequest(url: url)) {
-        return response.statusCode == 200
+      if let response = await send(URLRequest(url: url)), response.statusCode == 200 {
+        return true
       }
     }
     return false
@@ -167,34 +215,70 @@ final class FrameWebAuthBootstrapper {
 
   static func defaultTokenMinter(
     frameBinary: URL, environment: [String: String]
-  ) -> @MainActor () async throws -> String {
+  ) -> @MainActor () async throws -> FrameWebMintedToken {
     {
       try Task.checkCancellation()
-      return try await withCheckedThrowingContinuation { continuation in
-        DispatchQueue.global(qos: .utility).async {
-          let process = Process()
-          process.executableURL = frameBinary
-          process.arguments = FrameWebLaunch.createTokenArguments()
-          process.environment = environment
-          process.standardInput = FileHandle.nullDevice
-          do {
-            // Reuse the native pipe drains, termination handler and timeout.
-            try NativeInstallerProcess.run(process, timeout: 5, label: "vc-frame web", onTimeout: { _ in }) {
-              [process] result in
-              defer { withExtendedLifetime(process) {} }
-              guard result.clean, result.terminationStatus == 0, !result.timedOut,
-                !result.outputTruncated, !result.pipeDrainTimedOut,
-                let stdout = String(data: result.stdout, encoding: .utf8),
-                let token = FrameWebLaunch.parseCreatedTokenOutput(stdout)
-              else {
-                continuation.resume(throwing: MintError.unavailable)
-                return
-              }
-              continuation.resume(returning: token)
+      let name = FrameWebLaunch.makeUniqueTokenName()
+      let stdout = try await runTokenCommand(
+        frameBinary, environment: environment, arguments: FrameWebLaunch.createTokenArguments(tokenName: name))
+      guard let secret = FrameWebLaunch.parseCreatedTokenOutput(stdout) else {
+        // The command succeeded, but no usable secret reached the caller.
+        _ = try? await runTokenCommand(
+          frameBinary, environment: environment, arguments: FrameWebLaunch.revokeTokenArguments(tokenName: name))
+        throw MintError.unavailable
+      }
+      return FrameWebMintedToken(name: name, secret: secret)
+    }
+  }
+
+  static func defaultTokenLifecycle(
+    frameBinary: URL, environment: [String: String]
+  ) -> FrameWebTokenLifecycle {
+    let revoke: @MainActor (String) async -> Void = { name in
+      _ = try? await runTokenCommand(
+        frameBinary, environment: environment, arguments: FrameWebLaunch.revokeTokenArguments(tokenName: name))
+    }
+    return FrameWebTokenLifecycle(
+      mintToken: defaultTokenMinter(frameBinary: frameBinary, environment: environment),
+      cleanupPriorTokens: { keeping in
+        guard let stdout = try? await runTokenCommand(
+          frameBinary, environment: environment, arguments: FrameWebLaunch.listTokensArguments())
+        else { return }
+        for name in FrameWebLaunch.parseListedTokenNames(stdout)
+        where FrameWebLaunch.isManagedTokenName(name) && name != keeping {
+          await revoke(name)
+        }
+      },
+      revokeToken: revoke
+    )
+  }
+
+  // Revocation must still run when cancellation interrupted a login.
+  private static func runTokenCommand(
+    _ frameBinary: URL, environment: [String: String], arguments: [String]
+  ) async throws -> String {
+    try await withCheckedThrowingContinuation { continuation in
+      DispatchQueue.global(qos: .utility).async {
+        let process = Process()
+        process.executableURL = frameBinary
+        process.arguments = arguments
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        do {
+          try NativeInstallerProcess.run(process, timeout: 5, label: "vc-frame web", onTimeout: { _ in }) {
+            [process] result in
+            defer { withExtendedLifetime(process) {} }
+            guard result.clean, result.terminationStatus == 0, !result.timedOut,
+              !result.outputTruncated, !result.pipeDrainTimedOut,
+              let stdout = String(data: result.stdout, encoding: .utf8)
+            else {
+              continuation.resume(throwing: MintError.unavailable)
+              return
             }
-          } catch {
-            continuation.resume(throwing: MintError.unavailable)
+            continuation.resume(returning: stdout)
           }
+        } catch {
+          continuation.resume(throwing: MintError.unavailable)
         }
       }
     }
