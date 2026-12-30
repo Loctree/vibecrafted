@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -573,7 +574,94 @@ def test_parse_agy_usage_text_strips_spinner_and_extracts_windows() -> None:
 def test_fetch_quota_board_refresh_overlays_live_cli_quotas_only_when_refresh_true(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    now_s = 1798599500.0
+    now_dt = datetime.now(UTC)
+    now_s = now_dt.timestamp()
+    resets_5d = (now_dt + timedelta(days=5)).replace(microsecond=0).isoformat()
+    resets_6d = (now_dt + timedelta(days=6)).replace(microsecond=0).isoformat()
+    resets_3d = (now_dt + timedelta(days=3)).replace(microsecond=0).isoformat()
+    resets_2d_date = (now_dt + timedelta(days=2)).strftime("%Y-%m-%d")
+    agy_weekly_dt = (now_dt + timedelta(days=5)).strftime("%Y-%m-%d %H:%M UTC")
+    agy_5h_dt = (now_dt + timedelta(hours=4)).strftime("%Y-%m-%d %H:%M UTC")
+
+    live_tokscale_payload = [
+        {
+            "provider": "Claude",
+            "plan": "Max 20x",
+            "email": None,
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 37.0,
+                    "remaining_percent": 63.0,
+                    "remaining_label": None,
+                    "resets_at": resets_5d,
+                },
+                {
+                    "label": "Fable",
+                    "used_percent": 20.0,
+                    "remaining_percent": 80.0,
+                    "remaining_label": None,
+                    "resets_at": resets_5d,
+                },
+            ],
+            "freshness": {"fetched_at": int(now_s) - 30, "stale": False},
+        },
+        {
+            "provider": "Codex",
+            "plan": "Pro",
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 2.0,
+                    "remaining_percent": 98.0,
+                    "resets_at": resets_6d,
+                }
+            ],
+        },
+        {
+            "provider": "Copilot",
+            "plan": "Individual",
+            "metrics": [
+                {
+                    "label": "Chat",
+                    "used_percent": 0.0,
+                    "remaining_percent": 100.0,
+                    "resets_at": resets_2d_date,
+                },
+                {
+                    "label": "Completions",
+                    "used_percent": 0.0,
+                    "remaining_percent": 100.0,
+                    "resets_at": resets_2d_date,
+                },
+                {
+                    "label": "Premium",
+                    "used_percent": 100.0,
+                    "remaining_percent": 0.0,
+                    "resets_at": resets_2d_date,
+                },
+            ],
+        },
+        {
+            "provider": "Grok",
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 26.0,
+                    "remaining_percent": 74.0,
+                    "resets_at": resets_3d,
+                }
+            ],
+        },
+    ]
+    live_agy_text = (
+        "\r⠋ Fetching usage...\r\x1b[32mQuota:\x1b[0m\n"
+        f"Gemini Models          Weekly Limit Remaining     66%   {agy_weekly_dt}\n"
+        f"Gemini Models          Five Hour Limit Remaining  84%   {agy_5h_dt}\n"
+        "Claude and GPT models  Weekly Limit Remaining     100%  \n"
+        "Claude and GPT models  Five Hour Limit Remaining  100%  \n"
+    )
+
     vc_home = tmp_path / "vc-home"
     claude_dir = vc_home / "telemetry" / "claude"
     claude_dir.mkdir(parents=True)
@@ -605,9 +693,9 @@ def test_fetch_quota_board_refresh_overlays_live_cli_quotas_only_when_refresh_tr
         calls.append(list(cmd))
         prog = Path(cmd[0]).name
         if prog == "tokscale":
-            return 0, json.dumps(_SAMPLE_TOKSCALE_USAGE), ""
+            return 0, json.dumps(live_tokscale_payload), ""
         if prog == "agy":
-            return 0, _SAMPLE_AGY_USAGE_TEXT, ""
+            return 0, live_agy_text, ""
         return 127, "", "not found"
 
     # 1. refresh=False MUST NEVER invoke live CLIs.
@@ -1519,3 +1607,378 @@ def test_overlay_never_clobbers_sibling_same_cadence_or_account_with_model_windo
     assert len(seven_day_row["bars"]) == 1
     assert seven_day_row["bars"][0]["remaining_ratio"] == pytest.approx(0.63)
     assert seven_day_row["bars"][0]["source"] == "tokscale.usage.cli"
+
+
+def test_codex_review_session_5h_malformed_dates_nan_claude_subpools_and_devnull(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #191 round-3 contract tests covering Codex + Karol review findings:
+    1) '5-hour' maps to 300m while unknown/'Session' returns None and never
+       overwrites server Weekly 0%;
+    2) malformed resets_at ('2027-02-30') and non-finite ratios ('NaN'/'inf')
+       skip only the corrupt window without raising or becoming 100%;
+    3) exhausted Claude single-model subpools (Sonnet/Opus/Haiku) isolate from
+       account-wide Claude Weekly while account-wide 0% still blocks all models;
+    4) _default_cli_runner passes stdin=subprocess.DEVNULL.
+    """
+    import subprocess
+    from runpy import run_path
+    from types import SimpleNamespace
+
+    from vibecrafted_core.package_resources import resource_path
+
+    now_s = 1798599500.0
+    future_reset = int(now_s + 86400)
+    future_iso = datetime.fromtimestamp(future_reset, tz=UTC).isoformat()
+
+    # 1. _window_minutes_for_label: 5-hour -> 300, unknown/Session -> None
+    assert routing._window_minutes_for_label("5-hour") == 300
+    assert routing._window_minutes_for_label("5 hour") == 300
+    assert routing._window_minutes_for_label("Five Hour Limit Remaining") == 300
+    assert routing._window_minutes_for_label("Session") is None
+    assert routing._window_minutes_for_label("Custom Bucket") is None
+
+    # Server Claude Weekly 0% + CLI Session 90% must keep both and stay exhausted
+    parsed_session = routing.parse_tokscale_usage_json(
+        [
+            {
+                "provider": "Claude",
+                "metrics": [
+                    {
+                        "label": "Session",
+                        "used_percent": 10.0,
+                        "remaining_percent": 90.0,
+                        "resets_at": future_iso,
+                    }
+                ],
+            }
+        ],
+        now=now_s,
+    )
+    assert len(parsed_session["claude"]) == 1
+    assert parsed_session["claude"][0]["window_minutes"] is None
+
+    board_session = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "claude",
+                "agent": "claude",
+                "name": "Claude",
+                "present": True,
+                "state": "exhausted",
+                "tokens": 100,
+                "bars": [
+                    {
+                        "id": "anthropic:7d",
+                        "label": "Claude Weekly",
+                        "ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "stale": False,
+                        "source": "vc-server",
+                    }
+                ],
+            }
+        ],
+    }
+    routing._overlay_live_cli_windows(board_session, parsed_session)
+    sess_row = board_session["agents"][0]
+    assert len(sess_row["bars"]) == 2
+    assert sess_row["drain"]["state"] == "exhausted"
+    assert sess_row["drain"]["routable"] is False
+
+    # CLI '5-hour' merges with server 5h (300m) and leaves server Weekly (10080m) untouched
+    parsed_5h = routing.parse_tokscale_usage_json(
+        [
+            {
+                "provider": "Claude",
+                "metrics": [
+                    {
+                        "label": "5-hour",
+                        "used_percent": 25.0,
+                        "remaining_percent": 75.0,
+                        "resets_at": future_iso,
+                    }
+                ],
+            }
+        ],
+        now=now_s,
+    )
+    assert parsed_5h["claude"][0]["window_minutes"] == 300
+    board_5h = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "claude",
+                "agent": "claude",
+                "name": "Claude",
+                "present": True,
+                "state": "low",
+                "tokens": 100,
+                "bars": [
+                    {
+                        "id": "anthropic:5h",
+                        "label": "Claude 5 Hour",
+                        "ratio": 0.80,
+                        "remaining_ratio": 0.20,
+                        "window_minutes": 300,
+                        "resets_at": future_reset,
+                        "stale": False,
+                        "source": "vc-server",
+                    },
+                    {
+                        "id": "anthropic:7d",
+                        "label": "Claude Weekly",
+                        "ratio": 0.50,
+                        "remaining_ratio": 0.50,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "stale": False,
+                        "source": "vc-server",
+                    },
+                ],
+            }
+        ],
+    }
+    routing._overlay_live_cli_windows(board_5h, parsed_5h)
+    bars_5h = {b["window_minutes"]: b for b in board_5h["agents"][0]["bars"]}
+    assert set(bars_5h) == {300, 10080}
+    assert bars_5h[300]["remaining_ratio"] == pytest.approx(0.75)
+    assert bars_5h[10080]["remaining_ratio"] == pytest.approx(0.50)
+
+    # 2. Malformed resets_at ('2027-02-30') and non-finite ratios ('NaN'/'inf')
+    parsed_bad = routing.parse_tokscale_usage_json(
+        [
+            {
+                "provider": "Claude",
+                "metrics": [
+                    {
+                        "label": "Weekly",
+                        "used_percent": 38.0,
+                        "remaining_percent": 62.0,
+                        "resets_at": future_iso,
+                    },
+                    {
+                        "label": "Bad Date",
+                        "used_percent": 50.0,
+                        "remaining_percent": 50.0,
+                        "resets_at": "2027-02-30",
+                    },
+                    {
+                        "label": "NaN Bucket",
+                        "used_percent": None,
+                        "remaining_percent": "NaN",
+                        "resets_at": future_iso,
+                    },
+                    {
+                        "label": "Inf Bucket",
+                        "used_percent": "inf",
+                        "remaining_percent": None,
+                        "resets_at": future_iso,
+                    },
+                ],
+            }
+        ],
+        now=now_s,
+    )
+    assert len(parsed_bad["claude"]) == 1
+    assert parsed_bad["claude"][0]["label"] == "Claude Weekly"
+    assert parsed_bad["claude"][0]["remaining_ratio"] == pytest.approx(0.62)
+
+    agy_with_bad_date = (
+        "Gemini Models          Weekly Limit Remaining     66%   2027-01-05 09:48 CET\n"
+        "Gemini Models          Five Hour Limit Remaining  84%   2027-02-30 07:27 CET\n"
+    )
+    parsed_agy_bad = routing.parse_agy_usage_text(agy_with_bad_date, now=now_s)
+    assert len(parsed_agy_bad) == 1
+    assert parsed_agy_bad[0]["window_minutes"] == 10080
+    assert parsed_agy_bad[0]["remaining_ratio"] == pytest.approx(0.66)
+
+    # 3. Exhausted Claude single-model subpools (Sonnet / Opus Weekly / Haiku)
+    for pool_label, expected_pool in (
+        ("Claude Sonnet", "sonnet"),
+        ("Claude Opus Weekly", "opus"),
+        ("Claude Haiku", "haiku"),
+        ("Claude Fable", "fable"),
+        ("Claude Weekly", "default"),
+    ):
+        assert (
+            native_quota.window_pool_key("claude", {"label": pool_label})
+            == expected_pool
+        )
+
+    for subpool_id, subpool_label in (
+        ("tokscale:claude:sonnet", "Claude Sonnet"),
+        ("tokscale:claude:opus-weekly", "Claude Opus Weekly"),
+        ("tokscale:claude:haiku", "Claude Haiku"),
+    ):
+        sub_board = {
+            "schema": "vibecrafted.quota-dashboard.v1",
+            "agents": [
+                {
+                    "id": "claude",
+                    "agent": "claude",
+                    "state": "ok",
+                    "bars": [
+                        {
+                            "id": "tokscale:claude:weekly",
+                            "label": "Claude Weekly",
+                            "ratio": 0.20,
+                            "remaining_ratio": 0.80,
+                            "window_minutes": 10080,
+                            "resets_at": future_reset,
+                            "stale": False,
+                        },
+                        {
+                            "id": subpool_id,
+                            "label": subpool_label,
+                            "ratio": 1.0,
+                            "remaining_ratio": 0.0,
+                            "window_minutes": 10080,
+                            "resets_at": future_reset,
+                            "stale": False,
+                        },
+                    ],
+                }
+            ],
+        }
+        decision = routing.evaluate_fleet_routing(
+            candidates=["claude"], board=sub_board
+        )
+        cand = decision["candidates"][0]
+        assert cand["routable"] is True, subpool_label
+        assert cand["drain_state"] == "steady", subpool_label
+        assert cand["remaining_ratio"] == pytest.approx(0.80), subpool_label
+
+    # Model-level routing isolates Sonnet/Opus/Haiku AND still caps all under Weekly 0%
+    vc_home = tmp_path / "vc-home-subpools"
+    vc_home.mkdir()
+    caps = tmp_path / "caps-subpools.json"
+    caps.write_text(
+        json.dumps({"providers": {"claude": {"available": True}}}),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "x9run-subpools.toml"
+    cfg.write_text(
+        '[agents.claude]\nmodels = ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(vc_home))
+    monkeypatch.setenv("X9RUN_HOME", str(vc_home))
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", str(tmp_path / "missing.db"))
+    monkeypatch.delenv("X9RUN_TELEMETRY_FILE", raising=False)
+    monkeypatch.delenv("X9EVAL_TELEMETRY_FILE", raising=False)
+
+    subpool_board = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "claude",
+                "bars": [
+                    {
+                        "id": "tokscale:claude:weekly",
+                        "label": "Claude Weekly",
+                        "remaining_ratio": 0.80,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                    {
+                        "id": "tokscale:claude:sonnet",
+                        "label": "Claude Sonnet",
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                    {
+                        "id": "tokscale:claude:opus-weekly",
+                        "label": "Claude Opus Weekly",
+                        "remaining_ratio": 0.40,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                ],
+            }
+        ],
+    }
+    account_zero_board = {
+        "schema": "vibecrafted.quota-dashboard.v1",
+        "agents": [
+            {
+                "id": "claude",
+                "bars": [
+                    {
+                        "id": "tokscale:claude:weekly",
+                        "label": "Claude Weekly",
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                    {
+                        "id": "tokscale:claude:opus-weekly",
+                        "label": "Claude Opus Weekly",
+                        "remaining_ratio": 0.80,
+                        "window_minutes": 10080,
+                        "stale": False,
+                    },
+                ],
+            }
+        ],
+    }
+
+    for skill_name, script_name in (
+        ("x9run", "x9run_ops.py"),
+        ("x9eval", "x9eval_ops.py"),
+    ):
+        ns = run_path(str(resource_path("skills", skill_name, "scripts", script_name)))
+        dec = ns["evaluate_model_routing"](
+            selection="claude:claude-sonnet-5-6,claude:claude-opus-5-6,claude:claude-haiku-5-5",
+            config_path=str(cfg),
+            state_home=str(vc_home),
+            quota_board=subpool_board,
+            capabilities_file=str(caps),
+        )
+        by_slot = {row["slot"]: row for row in dec["slots"]}
+        assert by_slot["claude:claude-sonnet-5-6"]["status"] == "blocked", skill_name
+        assert by_slot["claude:claude-sonnet-5-6"]["remaining_ratio"] == pytest.approx(
+            0.0
+        ), skill_name
+        assert by_slot["claude:claude-opus-5-6"]["status"] == "eligible", skill_name
+        assert by_slot["claude:claude-opus-5-6"]["remaining_ratio"] == pytest.approx(
+            0.40
+        ), skill_name
+        assert by_slot["claude:claude-haiku-5-5"]["status"] == "eligible", skill_name
+        assert by_slot["claude:claude-haiku-5-5"]["remaining_ratio"] == pytest.approx(
+            0.80
+        ), skill_name
+
+        dec_zero = ns["evaluate_model_routing"](
+            selection="claude:claude-sonnet-5-6,claude:claude-opus-5-6,claude:claude-haiku-5-5",
+            config_path=str(cfg),
+            state_home=str(vc_home),
+            quota_board=account_zero_board,
+            capabilities_file=str(caps),
+        )
+        by_slot_zero = {row["slot"]: row for row in dec_zero["slots"]}
+        assert by_slot_zero["claude:claude-opus-5-6"]["status"] == "blocked", skill_name
+        assert by_slot_zero["claude:claude-opus-5-6"][
+            "remaining_ratio"
+        ] == pytest.approx(0.0), skill_name
+        assert by_slot_zero["claude:claude-haiku-5-5"]["status"] == "blocked", (
+            skill_name
+        )
+
+    # 4. _default_cli_runner must pass stdin=subprocess.DEVNULL
+    captured_kwargs: dict[str, object] = {}
+
+    def fake_subprocess_run(cmd: list[str], **kwargs: object) -> object:
+        captured_kwargs.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(routing.subprocess, "run", fake_subprocess_run)
+    rc, out, err = routing._default_cli_runner(
+        ["tokscale", "--no-spinner", "usage", "--json"], timeout=3.0
+    )
+    assert (rc, out, err) == (0, "[]", "")
+    assert captured_kwargs.get("stdin") is subprocess.DEVNULL

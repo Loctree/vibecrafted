@@ -662,11 +662,17 @@ def _is_auxiliary_credit_window(window: dict) -> bool:
     return (window.get("window_minutes") or 0) <= 0 and window.get("resets_at") is None
 
 
+_CLAUDE_MODEL_POOLS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku")
+
+
 def window_pool_key(agent: str, window: dict) -> str:
     aid = (agent or "").strip().lower()
     text = f"{window.get('id') or ''} {window.get('label') or ''}".lower()
-    if aid == "claude" and "fable" in text:
-        return "fable"
+    if aid == "claude":
+        for pool in _CLAUDE_MODEL_POOLS:
+            if pool in text:
+                return pool
+        return "default"
     if aid == "agy":
         if "gemini" in text:
             return "gemini"
@@ -690,10 +696,10 @@ def select_governing_window(agent: str, windows: Sequence[dict]) -> dict | None:
         return float(ratio) if ratio is not None else 1.0
 
     if aid == "claude":
-        # Fable has its own cap, separate from account-wide limits.
         account = [w for w in primary if window_pool_key(aid, w) == "default"]
-        primary = account or primary
-    elif aid == "agy":
+        if account:
+            return min(account, key=remaining)
+    if aid in {"claude", "agy"}:
         pools: dict[str, list[dict]] = {}
         for window in primary:
             pools.setdefault(window_pool_key(aid, window), []).append(window)

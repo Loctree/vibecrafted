@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -276,17 +277,15 @@ def _clamp_ratio(value: float) -> float:
 def _optional_float(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
     if isinstance(value, str):
-        text = value.strip().rstrip("%")
-        if not text:
-            return None
-        try:
-            return float(text)
-        except ValueError:
-            return None
-    return None
+        value = value.strip().rstrip("%")
+    elif not isinstance(value, (int, float)):
+        return None
+    try:
+        val = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
 
 
 def _ratio_pair(
@@ -294,6 +293,16 @@ def _ratio_pair(
 ) -> tuple[float, float] | None:
     used = _optional_float(raw.get(used_key))
     remaining = _optional_float(raw.get(remaining_key))
+    for value, parsed in (
+        (raw.get(used_key), used),
+        (raw.get(remaining_key), remaining),
+    ):
+        if (
+            parsed is None
+            and value is not None
+            and not (isinstance(value, str) and not value.strip())
+        ):
+            return None
     if used is None and remaining is None:
         return None
     scale = 100.0 if percent else 1.0
@@ -310,17 +319,27 @@ def _ratio_pair(
     return _clamp_ratio(used), _clamp_ratio(remaining)
 
 
-def _window_minutes_for_label(label: str) -> int:
-    text = label.lower()
-    if any(token in text for token in ("5h", "five hour", "five-hour")):
+def _window_minutes_for_label(label: str) -> int | None:
+    normalized = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
+    words = set(normalized.split())
+    if "5h" in words or "5 hour" in normalized or "five hour" in normalized:
         return 300
-    if any(token in text for token in ("daily", "24h")):
+    if words & {"daily", "24h", "1d"} or "1 day" in normalized:
         return 1440
-    if any(token in text for token in ("monthly", "chat", "completions", "premium")):
+    if (
+        words & {"monthly", "30d", "chat", "completions", "premium"}
+        or "30 day" in normalized
+        or "thirty day" in normalized
+    ):
         return 43200
-    if any(token in text for token in ("weekly", "7d")):
+    if (
+        words & {"weekly", "7d", "1w"}
+        or "7 day" in normalized
+        or "seven day" in normalized
+        or "1 week" in normalized
+    ):
         return 10080
-    return 10080
+    return None
 
 
 def _slug(label: str) -> str:
@@ -328,27 +347,33 @@ def _slug(label: str) -> str:
     return slug or "quota"
 
 
-def _parse_reset_epoch(value: Any) -> int | None:
-    if isinstance(value, bool) or value is None:
-        return None
+def _parse_reset_epoch_strict(value: Any) -> tuple[int | None, bool]:
+    if value is None:
+        return None, True
+    if isinstance(value, bool):
+        return None, False
     if isinstance(value, (int, float)):
-        return int(value)
+        return (int(value), True) if math.isfinite(value) else (None, False)
     if not isinstance(value, str):
-        return None
+        return None, False
     text = value.strip()
-    if not text:
-        return None
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        parsed = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
-        return int(parsed.timestamp())
-    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+    if not text or text == "-":
+        return None, True
     try:
-        parsed = datetime.fromisoformat(normalized)
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            parsed = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
+        else:
+            normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+            parsed = datetime.fromisoformat(normalized)
     except ValueError:
-        return None
+        return None, False
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
-    return int(parsed.timestamp())
+    return int(parsed.timestamp()), True
+
+
+def _parse_reset_epoch(value: Any) -> int | None:
+    return _parse_reset_epoch_strict(value)[0]
 
 
 def _tokscale_provider_rows(payload: Any) -> list[Any]:
@@ -411,7 +436,9 @@ def parse_tokscale_usage_json(
                 continue
             used_ratio, remaining_ratio = ratios
             metric_label = str(metric.get("label") or "quota").strip() or "quota"
-            resets_at = _parse_reset_epoch(metric.get("resets_at"))
+            resets_at, reset_ok = _parse_reset_epoch_strict(metric.get("resets_at"))
+            if not reset_ok:
+                continue
             window = {
                 "id": f"tokscale:{agent_id}:{_slug(metric_label)}",
                 "label": f"{provider or agent_id} {metric_label}",
@@ -426,23 +453,30 @@ def parse_tokscale_usage_json(
     return grouped
 
 
-def _agy_reset_epoch(when: str) -> int | None:
+def _agy_reset_epoch_strict(when: str) -> tuple[int | None, bool]:
     text = when.strip()
-    if not text:
-        return None
-    iso_epoch = _parse_reset_epoch(text)
-    if iso_epoch is not None:
-        return iso_epoch
+    if not text or text == "-":
+        return None, True
+    epoch, ok = _parse_reset_epoch_strict(text)
+    if ok and epoch is not None:
+        return epoch, True
     match = _AGY_WHEN_RE.search(text)
     if match is None:
-        return None
-    parsed = datetime.strptime(
-        f"{match.group('date')} {match.group('time')}", "%Y-%m-%d %H:%M"
-    )
+        return None, False
+    try:
+        parsed = datetime.strptime(
+            f"{match.group('date')} {match.group('time')}", "%Y-%m-%d %H:%M"
+        )
+    except ValueError:
+        return None, False
     tz_name = (match.group("tz") or "").upper()
     offset_hours = _AGY_TZ_HOURS.get(tz_name, 0)
     parsed = parsed.replace(tzinfo=timezone(timedelta(hours=offset_hours)))
-    return int(parsed.timestamp())
+    return int(parsed.timestamp()), True
+
+
+def _agy_reset_epoch(when: str) -> int | None:
+    return _agy_reset_epoch_strict(when)[0]
 
 
 def _agy_pool_and_window(head: str) -> tuple[str, str]:
@@ -470,7 +504,9 @@ def parse_agy_usage_text(
         remaining_ratio = _clamp_ratio(float(match.group("pct")) / 100.0)
         used_ratio = _clamp_ratio(1.0 - remaining_ratio)
         label = f"{pool} {window_name}".strip()
-        resets_at = _agy_reset_epoch(match.group("when") or "")
+        resets_at, reset_ok = _agy_reset_epoch_strict(match.group("when") or "")
+        if not reset_ok:
+            continue
         windows.append(
             {
                 "id": f"agy:{_slug(pool)}:{_slug(window_name)}",
@@ -490,6 +526,7 @@ def _default_cli_runner(cmd: list[str], *, timeout: float) -> tuple[int, str, st
     try:
         completed = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,

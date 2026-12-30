@@ -1970,6 +1970,9 @@ def _collect_run_and_audit_history(
     return stats, sources
 
 
+_CLAUDE_MODEL_POOLS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku")
+
+
 def evaluate_model_routing(
     *,
     selection: str | None = None,
@@ -2023,6 +2026,37 @@ def evaluate_model_routing(
     subprovider_quota: dict[str, dict[str, Any]] = {}
     model_quota: dict[str, dict[str, Any]] = {}
 
+    def _collect_pool_quotas(
+        aid: str, windows: list[dict[str, Any]], *, fallback: bool = False
+    ) -> list[dict[str, Any]]:
+        pools: dict[str, list[dict[str, Any]]] = {}
+        for window in windows:
+            text = f"{window.get('id') or ''} {window.get('label') or ''}".lower()
+            pool = "default"
+            if aid == "claude":
+                for candidate in _CLAUDE_MODEL_POOLS:
+                    if candidate in text:
+                        pool = candidate
+                        break
+            elif "gemini" in text:
+                pool = "gemini"
+            elif "claude" in text or "gpt" in text:
+                pool = "claude_gpt"
+            pools.setdefault(pool, []).append(window)
+        for pool, members in pools.items():
+            if pool == "default":
+                continue
+            key = f"{aid}:{pool}"
+            current = model_quota.get(key)
+            if fallback and current and not current["stale"]:
+                continue
+            info = _summarize_windows(members)
+            if info and (current is None or fallback or not info["stale"]):
+                model_quota[key] = info
+        if aid == "claude":
+            return pools.get("default") or windows
+        return windows
+
     # Snapshot overrides / board
     raw_agents = snapshot_data.get("agents") or (
         quota_board.get("agents") if isinstance(quota_board, dict) else None
@@ -2040,29 +2074,7 @@ def evaluate_model_routing(
                 if isinstance(b, dict) and b.get("remaining_ratio") is not None
             ]
             if aid in {"claude", "agy"}:
-                pools: dict[str, list[dict[str, Any]]] = {}
-                for window in windows:
-                    text = (
-                        f"{window.get('id') or ''} {window.get('label') or ''}".lower()
-                    )
-                    pool = "default"
-                    if aid == "claude":
-                        if "fable" in text:
-                            pool = "fable"
-                    elif "gemini" in text:
-                        pool = "gemini"
-                    elif "claude" in text or "gpt" in text:
-                        pool = "claude_gpt"
-                    pools.setdefault(pool, []).append(window)
-                for pool, members in pools.items():
-                    if pool == "default":
-                        continue
-                    key = f"{aid}:{pool}"
-                    info = _summarize_windows(members)
-                    if info and (key not in model_quota or not info["stale"]):
-                        model_quota[key] = info
-                if aid == "claude":
-                    windows = pools.get("default") or windows
+                windows = _collect_pool_quotas(aid, windows)
             summary = _summarize_windows(windows)
             if aid and summary:
                 agent_quota[aid] = summary
@@ -2104,21 +2116,16 @@ def evaluate_model_routing(
             wins = (
                 qblock.get("windows") if isinstance(qblock.get("windows"), list) else []
             )
-            for w in wins:
-                if not isinstance(w, dict):
-                    continue
-                wid = f"{w.get('id') or ''} {w.get('label') or ''}".lower()
-                if "fable" in wid and w.get("remaining_ratio") is not None:
-                    current = model_quota.get("claude:fable")
-                    if current and not current["stale"]:
-                        continue
-                    model_quota["claude:fable"] = {
-                        "remaining_ratio": float(w["remaining_ratio"]),
-                        "stale": bool(w.get("stale", False)),
-                        "window_id": str(w.get("id") or "claude:fable"),
-                        "resets_at": w.get("resets_at"),
-                        "burn_rate_pct_per_hour": w.get("burn_rate_pct_per_hour"),
-                    }
+            if aid == "claude":
+                wins = _collect_pool_quotas(
+                    aid,
+                    [
+                        w
+                        for w in wins
+                        if isinstance(w, dict) and w.get("remaining_ratio") is not None
+                    ],
+                    fallback=True,
+                )
             if aid not in agent_quota or agent_quota[aid].get("stale"):
                 summary = _summarize_windows(wins)
                 if summary and (aid not in agent_quota or not summary["stale"]):
@@ -2200,22 +2207,27 @@ def evaluate_model_routing(
         # Resolve most-specific quota window (model -> omp sub-provider -> agent)
         q_info: dict[str, Any] | None = None
         slot_key_low = f"{agent}:{model}".lower()
-        if slot_key_low in model_quota:
-            q_info = model_quota[slot_key_low]
-        elif model.lower() in model_quota:
-            q_info = model_quota[model.lower()]
-        elif "fable" in model.lower() and "claude:fable" in model_quota:
-            fable_q = model_quota["claude:fable"]
+        pool_q = None
+        if agent == "claude":
+            for pool in _CLAUDE_MODEL_POOLS:
+                if pool in model.lower() and f"claude:{pool}" in model_quota:
+                    pool_q = model_quota[f"claude:{pool}"]
+                    break
+        if pool_q is not None:
             acct_q = agent_quota.get("claude")
             # Prefer fresh readings, then the tighter of the two limits.
             if acct_q is None:
-                q_info = fable_q
-            elif acct_q["stale"] != fable_q["stale"]:
-                q_info = fable_q if acct_q["stale"] else acct_q
-            elif float(acct_q["remaining_ratio"]) <= float(fable_q["remaining_ratio"]):
+                q_info = pool_q
+            elif acct_q["stale"] != pool_q["stale"]:
+                q_info = pool_q if acct_q["stale"] else acct_q
+            elif float(acct_q["remaining_ratio"]) <= float(pool_q["remaining_ratio"]):
                 q_info = acct_q
             else:
-                q_info = fable_q
+                q_info = pool_q
+        elif slot_key_low in model_quota:
+            q_info = model_quota[slot_key_low]
+        elif model.lower() in model_quota:
+            q_info = model_quota[model.lower()]
         elif (
             agent == "agy" and "gemini" in model.lower() and "agy:gemini" in model_quota
         ):
