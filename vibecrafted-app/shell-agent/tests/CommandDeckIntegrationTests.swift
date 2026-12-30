@@ -192,10 +192,18 @@ struct CommandDeckIntegrationTests {
     // 2. Dedicated ⌘, Admin & Settings window: hosts all 10 admin views + footer
     //    on its own independent WebConsoleSession without disturbing the main cockpit.
     var adminExternals: [URL] = []
+    var adminTabs: [(URL, WebTabRole)] = []
+    var adminBlocked: [String] = []
+    var adminDownloads: [URL] = []
+    var adminDownloadFailures: [String] = []
     let admin = AdminSettingsWindowController(
       frameAutosaveName: nil,
       websiteDataStore: .nonPersistent(),
-      openExternally: { adminExternals.append($0) }
+      openExternally: { adminExternals.append($0) },
+      openInTab: { url, role in adminTabs.append((url, role)) },
+      navigationBlocked: { _, reason in adminBlocked.append(reason) },
+      downloadFinished: { adminDownloads.append($0) },
+      downloadFailed: { adminDownloadFailures.append($0) }
     )
     defer { admin.close() }
     admin.apply(endpoint: endpoint)
@@ -224,17 +232,37 @@ struct CommandDeckIntegrationTests {
       try require(admin.model.selectedDestination == destination,
         "Admin settings selection drifted for \(destination.path)")
     }
+    // Opening a target=_blank / artifact link or download from Admin must route
+    // through wired WebConsoleSession callbacks instead of hitting empty no-ops.
+    admin.openAdminPath("/scaffold")
+    try await waitFor { admin.session.navigation.currentURL?.path == "/scaffold" }
+    try await evaluate("document.getElementById('api-blank').click()", in: admin.session.webView)
+    try await waitFor { adminTabs.contains { $0.0.path == "/api/scaffold/artifacts" } }
+    admin.session.events.navigationBlocked(nil, "blocked-by-policy")
+    admin.session.events.downloadFinished(URL(fileURLWithPath: "/tmp/admin-report.txt"))
+    admin.session.events.downloadFailed("download-error")
+    try require(adminBlocked == ["blocked-by-policy"], "Admin settings dropped navigationBlocked event")
+    try require(adminDownloads.map(\.lastPathComponent) == ["admin-report.txt"],
+      "Admin settings dropped downloadFinished event")
+    try require(adminDownloadFailures == ["download-error"], "Admin settings dropped downloadFailed event")
+
     // Main cockpit stayed untouched while navigating all admin views in ⌘,.
     try require(session.webView === retainedWebView && session.webView.url?.path == "/scaffold",
       "Navigating ⌘, Admin Settings disturbed the main cockpit route")
     try require(try await evaluateString("document.getElementById('draft').value", in: session.webView) == "cockpit-draft",
       "Navigating ⌘, Admin Settings lost main cockpit DOM state")
 
-    // Close and reopen ⌘, retains its session and follows runtime loss/reconnect.
+    // Close and reopen ⌘, without an explicit destination preserves the current route,
+    // retains its session, and follows runtime loss/reconnect.
     let retainedAdminWebView = admin.session.webView
-    admin.close()
     admin.present(destination: .diagnostics)
     try await waitFor { admin.session.navigation.currentURL?.path == "/diagnostics" }
+    admin.close()
+    admin.present()
+    try await Task.sleep(for: .milliseconds(150))
+    try require(admin.model.selectedDestination == .diagnostics
+      && admin.session.navigation.currentURL?.path == "/diagnostics",
+      "Reopening ⌘, Admin Settings reset the active destination instead of preserving /diagnostics")
     try require(admin.session.webView === retainedAdminWebView && admin.window === adminWindow,
       "Reopening ⌘, Admin Settings recreated its session")
     admin.apply(endpoint: nil)

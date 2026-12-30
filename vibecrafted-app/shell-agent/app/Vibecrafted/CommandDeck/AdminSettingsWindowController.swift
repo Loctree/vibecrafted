@@ -61,7 +61,11 @@ final class AdminSettingsWindowController: NSWindowController, NSWindowDelegate,
   init(
     frameAutosaveName: String? = "VibecraftedAdminSettings",
     websiteDataStore: WKWebsiteDataStore = .default(),
-    openExternally: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
+    openExternally: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) },
+    openInTab: @escaping @MainActor (URL, WebTabRole) -> Void = { _, _ in },
+    navigationBlocked: @escaping @MainActor (URL?, String) -> Void = { _, _ in },
+    downloadFinished: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) },
+    downloadFailed: @escaping @MainActor (String) -> Void = { _ in }
   ) {
     session = WebConsoleSession(role: .tool, websiteDataStore: websiteDataStore)
     self.openExternally = openExternally
@@ -72,6 +76,10 @@ final class AdminSettingsWindowController: NSWindowController, NSWindowDelegate,
     model.retry = { [weak session] in session?.retry() }
     session.events.stateDidChange = { [weak model] state in model?.receiveWebState(state) }
     session.events.openExternally = openExternally
+    session.events.openInTab = openInTab
+    session.events.navigationBlocked = navigationBlocked
+    session.events.downloadFinished = downloadFinished
+    session.events.downloadFailed = downloadFailed
     CommandDeckWindowFactory.mount(
       AdminSettingsView(
         model: model, session: session, navigationHandler: self,

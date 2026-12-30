@@ -195,6 +195,33 @@ def test_single_native_host_source_contract() -> None:
     assert "AdminSettingsWindowController" in delegate
     assert 'keyEquivalent: ","' in delegate
     assert "adminSettingsWindow?.apply(endpoint: endpoint)" in delegate
+    for event_name in (
+        "session.events.openInTab",
+        "session.events.navigationBlocked",
+        "session.events.downloadFinished",
+        "session.events.downloadFailed",
+    ):
+        assert event_name in admin_settings, (
+            f"AdminSettingsWindowController must wire {event_name}"
+        )
+    admin_factory = delegate.split("private func ensureAdminSettingsWindow()", 1)[
+        1
+    ].split("private func showAdminSettings(", 1)[0]
+    for callback in (
+        "openExternally:",
+        "openInTab:",
+        "navigationBlocked:",
+        "downloadFinished:",
+        "downloadFailed:",
+    ):
+        assert callback in admin_factory, (
+            f"AppDelegate.ensureAdminSettingsWindow must wire {callback}"
+        )
+    assert (
+        "private func showAdminSettings(destination: CommandDeckDestination? = nil)"
+        in delegate
+    )
+    assert "openSettings: { [weak self] in self?.showAdminSettings() }" in delegate
     # One WKWebView per tab: the coordinator adds native tabs and never a
     # WebKit-created view; the console session stays the App's single one.
     assert "addTabbedWindow" in coordinator

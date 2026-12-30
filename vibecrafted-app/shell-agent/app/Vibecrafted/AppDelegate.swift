@@ -213,7 +213,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   func showMainWindowIfNeeded() {
     if mainWindow == nil {
       mainWindow = MainWindowController(model: model, session: webSession, actions: self,
-        openSettings: { [weak self] in self?.showAdminSettings(destination: .settings) },
+        openSettings: { [weak self] in self?.showAdminSettings() },
         openExternally: { [unowned self] url in self.openExternalURL(url) })
       mainWindow?.frameWebURL = { [weak self] in
         guard let self, let destination = ToolDestination.named("vc-frame"),
@@ -233,15 +233,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   private func ensureAdminSettingsWindow() -> AdminSettingsWindowController {
     if let adminSettingsWindow { return adminSettingsWindow }
     let controller = AdminSettingsWindowController(
-      openExternally: { [weak self] url in self?.openExternalURL(url) })
+      openExternally: { [weak self] url in self?.openExternalURL(url) },
+      openInTab: { [weak self] url, role in
+        guard let self else { return }
+        if case .unavailable(let reason) = self.tabs.open(.url(url, role)) {
+          self.showNativeMessage("Cannot open in a tab", reason)
+        }
+      },
+      navigationBlocked: { [weak self] _, reason in
+        self?.showNativeMessage("Navigation blocked", reason)
+      },
+      downloadFinished: { url in NSWorkspace.shared.activateFileViewerSelecting([url]) },
+      downloadFailed: { [weak self] reason in self?.showNativeMessage("Download failed", reason) })
     adminSettingsWindow = controller
     return controller
   }
 
-  private func showAdminSettings(destination: CommandDeckDestination = .settings) {
+  private func showAdminSettings(destination: CommandDeckDestination? = nil) {
     let controller = ensureAdminSettingsWindow()
     if controller.session.appliedEndpoint == nil {
-      controller.model.selectedDestination = destination
+      if let destination { controller.model.selectedDestination = destination }
       controller.apply(endpoint: model.endpoint)
       controller.present()
     } else {
