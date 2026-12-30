@@ -16,14 +16,119 @@ struct CommandDeckShell<Workspace: View>: View {
   var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
   var restoreFrame: (() -> Void)?
+  var roster: (any CockpitRosterProviding)? = nil
+  var frameSurface: FrameWebSurfaceController? = nil
+  var x9busDock: X9BusDockModel? = nil
+  var onShellShortcut: ((AppShellShortcut) -> Void)? = nil
   @ViewBuilder var workspace: () -> Workspace
 
+  @State private var rosterVisibility: NavigationSplitViewVisibility = .all
+  @State private var x9busDockVisible = true
+  @State private var showingWebConsole = false
+  @State private var windowAnchor = NSView(frame: .zero)
   @State private var projectingFrame = false
   @State private var shellRequest = 0
   @State private var mountedNativeFrameSpec: NativeFrameLaunchSpec?
   @Environment(\.commandDeckTheme) private var theme
 
   var body: some View {
+    if roster == nil && x9busDock == nil && frameSurface == nil {
+      fullWidthShell
+    } else {
+      cockpit
+    }
+  }
+
+  private var cockpit: some View {
+    Group {
+      if let roster {
+        NavigationSplitView(columnVisibility: $rosterVisibility) {
+          SingleFocusRosterRail(roster: roster)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 260)
+        } detail: {
+          cockpitDetail
+        }
+      } else {
+        cockpitDetail
+      }
+    }
+    .background(BrowserToolbarStripper(anchor: windowAnchor))
+    .navigationTitle("Vibecrafted")
+    .toolbarRole(.editor)
+    .toolbar {
+      if frameSurface != nil {
+        ToolbarItem(placement: .primaryAction) {
+          Button(showingWebConsole ? "Frame" : "Dashboard",
+            systemImage: showingWebConsole ? "terminal" : "rectangle.grid.2x2") {
+            showingWebConsole.toggle()
+          }
+        }
+      }
+      if x9busDock != nil {
+        ToolbarItem(placement: .primaryAction) {
+          Button("Toggle x9bus", systemImage: "bubble.left.and.bubble.right") {
+            x9busDockVisible.toggle()
+          }
+          .labelStyle(.iconOnly)
+          .help(x9busDockVisible ? "Hide x9bus" : "Show x9bus")
+          .accessibilityIdentifier("cockpit-toggle-x9bus-button")
+        }
+      }
+      settingsToolbar
+    }
+    .onChange(of: roster?.selectedAgent, initial: true) { _, agent in
+      if roster != nil { x9busDock?.focus(agent: agent) }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleSidebar)) { _ in
+      guard windowAnchor.window?.isKeyWindow == true else { return }
+      handleShortcut(.toggleSidebar)
+    }
+  }
+
+  private var cockpitDetail: some View {
+    HSplitView {
+      Group {
+        if let frameSurface, !showingWebConsole {
+          FrameWebDeckView(controller: frameSurface, onShellShortcut: handleShortcut)
+        } else {
+          workspace()
+        }
+      }
+      .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+      .layoutPriority(1)
+      if let x9busDock, x9busDockVisible {
+        X9BusDockView(model: x9busDock, onCollapse: { x9busDockVisible = false })
+          .frame(minWidth: 260, idealWidth: 340, maxWidth: 480, maxHeight: .infinity)
+      }
+    }
+  }
+
+  private func handleShortcut(_ shortcut: AppShellShortcut) {
+    switch shortcut {
+    case .switchAgent(let channel):
+      roster?.selectAgent(channel: channel)
+    case .toggleSidebar:
+      rosterVisibility = rosterVisibility == .detailOnly ? .all : .detailOnly
+    case .openSettings:
+      openSettings?()
+    case .closeWindow:
+      NSApp.keyWindow?.performClose(nil)
+    case .toggleCodeDiff:
+      onShellShortcut?(shortcut)
+    case .newTab, .nextTab, .previousTab:
+      if let onShellShortcut {
+        onShellShortcut(shortcut)
+      } else if shortcut == .newTab {
+        NSApp.sendAction(#selector(NSResponder.newWindowForTab(_:)), to: nil, from: nil)
+      } else if shortcut == .nextTab {
+        NSApp.keyWindow?.selectNextTab(nil)
+      } else {
+        NSApp.keyWindow?.selectPreviousTab(nil)
+      }
+    }
+  }
+
+  private var fullWidthShell: some View {
     // Keep the native surface mounted across dashboard route and visibility changes.
     ZStack {
       VStack(spacing: 0) {
@@ -84,12 +189,17 @@ struct CommandDeckShell<Workspace: View>: View {
           }
         }
       }
-      if openSettings != nil {
-        ToolbarItem(placement: .primaryAction) {
-          Button("Settings", systemImage: "gearshape") { openSettings?() }
-            .help("Settings & Admin (⌘,)")
-            .accessibilityIdentifier("command-deck-settings-button")
-        }
+      settingsToolbar
+    }
+  }
+
+  @ToolbarContentBuilder
+  private var settingsToolbar: some ToolbarContent {
+    if openSettings != nil {
+      ToolbarItem(placement: .primaryAction) {
+        Button("Settings", systemImage: "gearshape") { openSettings?() }
+          .help("Settings & Admin (⌘,)")
+          .accessibilityIdentifier("command-deck-settings-button")
       }
     }
   }
@@ -182,8 +292,10 @@ struct FrameProjectionMarkButton: View {
 /// macOS puts Back / Forward / Reload into a window that hosts a web view.
 /// Those are not this product's chrome. The sidebar toggle stays.
 struct BrowserToolbarStripper: NSViewRepresentable {
+  var anchor: NSView? = nil
+
   func makeNSView(context: Context) -> NSView {
-    let view = NSView(frame: .zero)
+    let view = anchor ?? NSView(frame: .zero)
     DispatchQueue.main.async { Self.strip(view.window) }
     return view
   }
