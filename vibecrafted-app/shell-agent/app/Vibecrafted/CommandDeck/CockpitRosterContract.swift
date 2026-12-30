@@ -32,6 +32,7 @@ protocol CockpitRosterProviding: AnyObject {
   var selectedRoomSlug: String { get }
   var agents: [CockpitRosterAgent] { get }
   var selectedAgent: CockpitRosterAgent? { get }
+  var selectedFrameSessionName: String? { get }
   var frameSessions: [String] { get }
   var onFocusFrameSession: (@MainActor (String) -> Void)? { get set }
   func selectRoom(_ slug: String)

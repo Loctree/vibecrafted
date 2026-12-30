@@ -25,7 +25,7 @@ enum X9BusCommandBuilder {
   static func sendTextArguments(
     for agent: CockpitRosterAgent, bridgeHome: URL? = nil, holdSeconds: UInt32 = 0
   ) -> [String]? {
-    guard (1...9).contains(agent.channel),
+    guard agent.isActive, (1...9).contains(agent.channel),
       !agent.provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       !agent.providerSessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       let lease = agent.leaseID, lease.count == 32,
@@ -173,7 +173,7 @@ final class X9BusDockModel {
   private(set) var messages: [X9BusDockMessage] = []
   var draftText: String = ""
   private(set) var sendState: X9BusDockSendState = .idle
-  let x9busExecutable: URL?
+  private(set) var x9busExecutable: URL?
   let bridgeHome: URL?
   var isAvailable: Bool { x9busExecutable != nil }
 
@@ -189,25 +189,41 @@ final class X9BusDockModel {
     }
   }
 
+  @ObservationIgnored private var environment: [String: String]
   @ObservationIgnored private var drafts: [Recipient: String] = [:]
   @ObservationIgnored private var pending = Set<Recipient>()
   @ObservationIgnored private var watcher: BusFileWatch?
   @ObservationIgnored private var generation: UInt64 = 0
 
-  init(x9busExecutable: URL? = X9BusDockModel.resolveDefaultExecutable(), bridgeHome: URL? = nil) {
+  init(
+    x9busExecutable: URL? = X9BusDockModel.resolveDefaultExecutable(), bridgeHome: URL? = nil,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) {
     self.x9busExecutable = x9busExecutable
     self.bridgeHome = bridgeHome
+    self.environment = environment
   }
 
-  nonisolated static func resolveDefaultExecutable() -> URL? {
-    let environment = ProcessInfo.processInfo.environment
+  func updateRuntime(environment: [String: String]) {
+    self.environment = environment
+    if x9busExecutable == nil {
+      x9busExecutable = Self.resolveDefaultExecutable(environment: environment)
+    }
+  }
+
+  nonisolated static func resolveDefaultExecutable(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> URL? {
     let manager = FileManager.default
     let home = environment["HOME"] ?? manager.homeDirectoryForCurrentUser.path
-    let paths = [
+    var paths = [
       environment["X9BUS_BIN"], "\(home)/.local/bin/x9bus",
       "/opt/homebrew/bin/x9bus", "/usr/local/bin/x9bus",
-    ]
-    guard let path = paths.compactMap({ $0 }).first(where: {
+    ].compactMap { $0 }
+    for directory in (environment["PATH"] ?? "").split(separator: ":") {
+      paths.append("\(directory)/x9bus")
+    }
+    guard let path = paths.first(where: {
       !$0.isEmpty && manager.isExecutableFile(atPath: $0)
     }) else { return nil }
     return URL(fileURLWithPath: path)
@@ -216,14 +232,20 @@ final class X9BusDockModel {
   func focus(agent: CockpitRosterAgent?) {
     let previous = activeAgent.map(Recipient.init)
     let next = agent.map(Recipient.init)
-    if previous != next {
+    let sameRecipient = previous == next
+    let sameBusPath = activeAgent?.busPath == agent?.busPath
+    if !sameRecipient {
       if let previous { drafts[previous] = draftText.isEmpty ? nil : draftText }
       draftText = next.flatMap { drafts.removeValue(forKey: $0) } ?? ""
     }
-    if previous != next || activeAgent?.busPath != agent?.busPath { messages = [] }
+    if !sameRecipient || !sameBusPath { messages = [] }
     activeAgent = agent
-    sendState = next.map { pending.contains($0) } == true ? .sending : .idle
-    watcher = nil
+    if !sameRecipient {
+      sendState = next.map { pending.contains($0) } == true ? .sending : .idle
+    } else if let next, pending.contains(next) {
+      sendState = .sending
+    }
+    if !sameBusPath { watcher = nil }
     reloadMessages()
   }
 
@@ -275,8 +297,9 @@ final class X9BusDockModel {
     let recipient = Recipient(agent)
     pending.insert(recipient)
     sendState = .sending
+    let environment = self.environment
     let failure = await Task.detached(priority: .userInitiated) {
-      await Self.publish(text, executable: executable, arguments: arguments)
+      await Self.publish(text, executable: executable, arguments: arguments, environment: environment)
     }.value
     pending.remove(recipient)
     guard activeAgent.map(Recipient.init) == recipient else {
@@ -293,11 +316,12 @@ final class X9BusDockModel {
   }
 
   private nonisolated static func publish(
-    _ text: String, executable: URL, arguments: [String]
+    _ text: String, executable: URL, arguments: [String], environment: [String: String]
   ) async -> String? {
     let process = Process()
     process.executableURL = executable
     process.arguments = arguments
+    process.environment = environment
     let input = Pipe()
     process.standardInput = input
     let writer = input.fileHandleForWriting

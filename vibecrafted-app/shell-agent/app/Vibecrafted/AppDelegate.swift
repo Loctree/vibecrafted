@@ -248,7 +248,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       mainWindow = MainWindowController(model: model, session: webSession, actions: self,
         openSettings: { [weak self] in self?.showAdminSettings() },
         openExternally: { [unowned self] url in self.openExternalURL(url) },
-        roster: cockpitRoster, frameSurface: frameWebSurface, x9busDock: x9busDock)
+        roster: cockpitRoster, frameSurface: frameWebSurface, x9busDock: x9busDock,
+        onShellShortcut: { [weak self] shortcut in self?.handleCockpitShortcut(shortcut) })
       mainWindow?.frameWebURL = { [weak self] in
         guard let self, let destination = ToolDestination.named("vc-frame"),
           case .available(let url, .service) = self.tabs.resolve(destination)
@@ -263,6 +264,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     mainWindow?.showWindow(nil)
     mainWindow?.window?.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+  }
+
+  private func handleCockpitShortcut(_ shortcut: AppShellShortcut) {
+    switch shortcut {
+    case .toggleCodeDiff:
+      if adminSettingsWindow?.window?.isVisible == true {
+        adminSettingsWindow?.close()
+      } else {
+        showAdminSettings(destination: .structure)
+      }
+    case .newTab:
+      NSApp.sendAction(#selector(NSResponder.newWindowForTab(_:)), to: nil, from: nil)
+    case .nextTab:
+      NSApp.keyWindow?.selectNextTab(nil)
+    case .previousTab:
+      NSApp.keyWindow?.selectPreviousTab(nil)
+    case .switchAgent, .openSettings, .closeWindow, .toggleSidebar:
+      break
+    }
   }
 
   func applicationDidBecomeActive(_ notification: Notification) {
@@ -562,6 +582,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         self.applyResolution(resolution)
         if let install = self.canonicalInstall, let env = self.canonicalRuntimeEnvironment {
           self.cockpitRoster.updateRuntime(frameExecutable: install.frame, environment: env)
+          self.x9busDock.updateRuntime(environment: env)
           self.ensureFrameWebClient(install: install, environment: env)
         }
         self.renderServerStatus()
@@ -618,6 +639,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       }
       self.inspectConfigurationAtLaunch()
       self.cockpitRoster.updateRuntime(frameExecutable: install.frame, environment: environment)
+      self.x9busDock.updateRuntime(environment: environment)
       self.ensureFrameWebClient(install: install, environment: environment)
       self.refreshServerStatus()
   }
@@ -817,7 +839,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       return adminSettingsWindow?.window?.isKeyWindow == true || mainWindow?.window?.isKeyWindow == true
     case #selector(selectCockpitAgentFromMenu(_:)):
       return cockpitRoster.agents.contains { $0.channel == item.tag }
-    case #selector(toggleCommandDeckTerminal): return canonicalInstall != nil
+    case #selector(toggleCommandDeckTerminal):
+      return frameWebSurface.currentOrigin != nil || frameWebSurface.phase != .idle
     case #selector(openSelectedPageInBrowser):
       guard let url = selectedSession()?.navigation.currentURL else { return false }
       return url.scheme == "http" || url.scheme == "https"
@@ -3725,12 +3748,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     }
     viewMenu.addItem(withTitle: "Switch Agent", action: nil, keyEquivalent: "").submenu = switchAgent
     viewMenu.addItem(.separator())
-    if NativeFrameRuntimeCapability.hasGhosttyKit {
-      let terminal = viewMenu.addItem(withTitle: "Toggle Dashboard and Terminal",
-        action: #selector(toggleCommandDeckTerminal), keyEquivalent: "j")
-      terminal.keyEquivalentModifierMask = [.control, .command]
-      terminal.target = self
-    }
+    let terminal = viewMenu.addItem(withTitle: "Toggle Dashboard and Terminal",
+      action: #selector(toggleCommandDeckTerminal), keyEquivalent: "j")
+    terminal.keyEquivalentModifierMask = [.control, .command]
+    terminal.target = self
     let toggleSidebar = viewMenu.addItem(
       withTitle: "Toggle Sidebar", action: #selector(toggleCommandDeckSidebar), keyEquivalent: "s")
     toggleSidebar.keyEquivalentModifierMask = [.command, .control]

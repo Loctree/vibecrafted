@@ -8,6 +8,7 @@ final class CockpitRosterStore: CockpitRosterProviding {
   private(set) var selectedRoomSlug: String = "local"
   private(set) var agents: [CockpitRosterAgent] = []
   private(set) var selectedAgent: CockpitRosterAgent?
+  private(set) var selectedFrameSessionName: String?
   private(set) var frameSessions: [String] = []
   var onFocusFrameSession: (@MainActor (String) -> Void)?
 
@@ -56,15 +57,21 @@ final class CockpitRosterStore: CockpitRosterProviding {
     rooms = snapshot.rooms
     frameSessions = snapshot.frameSessions
     // Keep selections made while discovery was in flight, without emitting a focus event.
-    selectRoom(agentsByRoom[selectedRoomSlug] == nil ? "local" : selectedRoomSlug)
+    let nextRoomSlug = agentsByRoom[selectedRoomSlug] == nil ? "local" : selectedRoomSlug
+    selectedRoomSlug = nextRoomSlug
+    agents = agentsByRoom[nextRoomSlug] ?? []
     if let id = selectedAgent?.id {
       selectedAgent = agents.first { $0.id == id }
+    }
+    if let name = selectedFrameSessionName, !frameSessions.contains(name) {
+      selectedFrameSessionName = nil
     }
   }
 
   func selectRoom(_ slug: String) {
     guard rooms.contains(where: { $0.slug == slug }) else { return }
     selectedRoomSlug = slug
+    selectedFrameSessionName = nil
     agents = agentsByRoom[slug] ?? []
     if selectedAgent?.roomSlug != slug { selectedAgent = nil }
   }
@@ -90,11 +97,16 @@ final class CockpitRosterStore: CockpitRosterProviding {
 
   private func select(_ agent: CockpitRosterAgent) {
     selectedAgent = agent
-    if let name = agent.frameSessionName { selectFrameSession(name) }
+    selectedFrameSessionName = nil
+    if let name = agent.frameSessionName, let sanitized = Self.validFrameSessionName(name) {
+      onFocusFrameSession?(sanitized)
+    }
   }
 
   func selectFrameSession(_ name: String) {
     guard let sanitized = Self.validFrameSessionName(name) else { return }
+    selectedAgent = nil
+    selectedFrameSessionName = sanitized
     onFocusFrameSession?(sanitized)
   }
 
@@ -284,7 +296,7 @@ private struct RosterDiscovery: Sendable {
         displayName: binding.displayName ?? lease?.identity.displayName ?? audience,
         audience: audience, provider: binding.provider ?? lease?.identity.provider ?? "",
         providerSessionID: binding.sessionID ?? lease?.identity.sessionID ?? "",
-        leaseID: lease?.leaseID, busPath: binding.bus ?? lease?.identity.bus,
+        leaseID: active ? lease?.leaseID : nil, busPath: binding.bus ?? lease?.identity.bus,
         frameSessionName: lease?.session ?? fallback,
         isActive: active, hasUnread: active && (lease?.pendingCount ?? 0) > 0)
     }

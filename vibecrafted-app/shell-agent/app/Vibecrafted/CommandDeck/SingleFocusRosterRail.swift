@@ -5,6 +5,7 @@ import SwiftUI
 
 struct SingleFocusRosterRail: View {
   let roster: any CockpitRosterProviding
+  var onRevealFrame: (() -> Void)? = nil
 
   private enum Row: Hashable {
     case room(String), agent(String), session(String)
@@ -12,7 +13,9 @@ struct SingleFocusRosterRail: View {
 
   private var selection: Binding<Row?> {
     Binding {
-      roster.selectedAgent.map { Row.agent($0.id) } ?? .room(roster.selectedRoomSlug)
+      if let agent = roster.selectedAgent { return .agent(agent.id) }
+      if let session = roster.selectedFrameSessionName { return .session(session) }
+      return .room(roster.selectedRoomSlug)
     } set: { row in
       switch row {
       case .room(let slug): roster.selectRoom(slug)
@@ -63,12 +66,14 @@ struct SingleFocusRosterRail: View {
             Text("⌘\(agent.channel)").font(.caption).foregroundStyle(.secondary)
           }
           .tag(Row.agent(agent.id))
+          .simultaneousGesture(TapGesture().onEnded { onRevealFrame?() })
         }
       }
       if !roster.frameSessions.isEmpty {
         Section("Sessions") {
           ForEach(roster.frameSessions, id: \.self) { name in
             Label(name, systemImage: "terminal").tag(Row.session(name))
+              .simultaneousGesture(TapGesture().onEnded { onRevealFrame?() })
           }
         }
       }

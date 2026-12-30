@@ -70,6 +70,7 @@ struct CockpitRosterStoreTests {
 
     let lena = try requireNotNil(store.agents.first { $0.channel == 2 }, "Missing channel 2 agent")
     try require(lena.isActive == false, "Lena only has an inactive lease -> isActive must be false")
+    try require(lena.leaseID == nil, "Inactive lease must not expose a sendable leaseID, got \(String(describing: lena.leaseID))")
 
     // 3. Selecting an agent by channel (⌘1–9) and by ID updates selectedAgent and triggers onFocusFrameSession!
     store.selectAgent(channel: 6)
@@ -92,11 +93,21 @@ struct CockpitRosterStoreTests {
     try require(store.selectedAgent?.id == "others:4", "selectAgent(id:) failed")
     try require(focusedSessions.last == "others", "Expected room 'others' agent to focus 'others', got \(focusedSessions)")
 
-    // 5. Direct selectFrameSession(_:) works for raw vc-frame sessions with no x9bus channel.
+    // 5. Direct selectFrameSession(_:) clears selectedAgent, persists selectedFrameSessionName,
+    //    survives background refresh, and clears again when an agent is selected.
     store.selectFrameSession("vc-host")
     try require(focusedSessions.last == "vc-host", "selectFrameSession('vc-host') must focus 'vc-host', got \(focusedSessions)")
+    try require(store.selectedAgent == nil, "selectFrameSession must clear selectedAgent so dock stays in sync")
+    try require(store.selectedFrameSessionName == "vc-host", "selectFrameSession must record selectedFrameSessionName")
     store.selectFrameSession("../evil")
     try require(focusedSessions.last == "vc-host", "Unsafe session name must be ignored by selectFrameSession")
+    try require(store.selectedFrameSessionName == "vc-host", "Unsafe session name must not alter selectedFrameSessionName")
+    store.refresh()
+    try await Task.sleep(for: .milliseconds(200))
+    try require(store.selectedFrameSessionName == "vc-host", "Background refresh must preserve valid selectedFrameSessionName")
+    store.selectAgent(id: "others:4")
+    try require(store.selectedAgent?.id == "others:4", "Re-selecting agent after raw session failed")
+    try require(store.selectedFrameSessionName == nil, "Selecting an agent must clear selectedFrameSessionName")
 
     // 6. Missing/corrupt bridge directory degrades cleanly to empty local room without crashing.
     let missingRoot = bridgeRoot.deletingLastPathComponent().appendingPathComponent("does-not-exist", isDirectory: true)

@@ -14,6 +14,7 @@ final class StubRosterProvider: CockpitRosterProviding {
   var selectedRoomSlug: String
   var allAgents: [CockpitRosterAgent]
   var selectedAgentID: String?
+  var selectedFrameSessionName: String?
   var frameSessions: [String]
   @ObservationIgnored var onFocusFrameSession: (@MainActor (String) -> Void)?
 
@@ -36,6 +37,7 @@ final class StubRosterProvider: CockpitRosterProviding {
 
   func selectRoom(_ slug: String) {
     selectedRoomSlug = slug
+    selectedFrameSessionName = nil
     if let first = agents.first {
       selectAgent(id: first.id)
     } else {
@@ -52,12 +54,15 @@ final class StubRosterProvider: CockpitRosterProviding {
     guard let match = allAgents.first(where: { $0.id == id }) else { return }
     selectedRoomSlug = match.roomSlug
     selectedAgentID = match.id
+    selectedFrameSessionName = nil
     if let frameSession = match.frameSessionName {
       onFocusFrameSession?(frameSession)
     }
   }
 
   func selectFrameSession(_ name: String) {
+    selectedAgentID = nil
+    selectedFrameSessionName = name
     onFocusFrameSession?(name)
   }
 
@@ -132,7 +137,7 @@ struct CockpitLayoutAndX9BusDockTests {
     try require(roomArgs?.contains("--bridge-home") != true,
       "Project room agent must never combine --room with --bridge-home: \(String(describing: roomArgs))")
 
-    // Fail-closed validation: missing or malformed lease, invalid channel, or missing busPath -> nil.
+    // Fail-closed validation: missing/inactive/malformed lease, invalid channel, or missing busPath -> nil.
     let missingLease = CockpitRosterAgent(
       roomSlug: "local", channel: 6, displayName: "Beta", audience: "beta",
       provider: "agy", providerSessionID: "sess-beta-6", leaseID: nil,
@@ -140,6 +145,15 @@ struct CockpitLayoutAndX9BusDockTests {
     )
     try require(X9BusCommandBuilder.sendTextArguments(for: missingLease) == nil,
       "Unleased agent must fail closed")
+
+    let inactiveWithStaleLease = CockpitRosterAgent(
+      roomSlug: "local", channel: 6, displayName: "Beta", audience: "beta",
+      provider: "agy", providerSessionID: "sess-beta-6",
+      leaseID: "66666666666666666666666666666666",
+      busPath: ch6Bus, frameSessionName: nil, isActive: false, hasUnread: false
+    )
+    try require(X9BusCommandBuilder.sendTextArguments(for: inactiveWithStaleLease) == nil,
+      "Inactive agent with stale 32-hex lease ID must fail closed")
 
     let badLease = CockpitRosterAgent(
       roomSlug: "local", channel: 6, displayName: "Beta", audience: "beta",
@@ -183,6 +197,9 @@ struct CockpitLayoutAndX9BusDockTests {
     )
 
     let dock = X9BusDockModel(x9busExecutable: mockX9Bus, bridgeHome: bridgeHome)
+    var customEnv = ProcessInfo.processInfo.environment
+    customEnv["VC_DOCK_ENV_MARKER"] = "canonical-env-ok"
+    dock.updateRuntime(environment: customEnv)
     dock.focus(agent: alpha)
     try await waitFor { dock.messages.count == 2 }
     try require(dock.messages[0].role == .user && dock.messages[0].text.contains("Liquid Glass"),
@@ -195,7 +212,7 @@ struct CockpitLayoutAndX9BusDockTests {
     try await waitFor { dock.messages.count == 2 && dock.messages[1].senderName == "Beta" }
     try require(dock.activeAgent?.channel == 6, "Dock activeAgent did not update to ch6")
 
-    // Sending valid draft invokes mock x9bus --send-text and clears draftText.
+    // Sending valid draft invokes mock x9bus --send-text (carrying runtime env) and clears draftText.
     dock.draftText = "Przelaczamy sie na PR 3"
     await dock.sendDraft()
     try require(dock.sendState == .idle, "Expected .idle after successful send, got \(dock.sendState)")
@@ -208,6 +225,38 @@ struct CockpitLayoutAndX9BusDockTests {
       throw Failure(message: "Failed send must transition to .failed with non-empty reason, got \(dock.sendState)")
     }
     try require(dock.draftText == "FAIL_ME", "Failed send must preserve user draftText")
+
+    // Periodic 15s roster refresh updating metadata (e.g. hasUnread) for the SAME recipient
+    // must NOT wipe an active .failed banner or draft.
+    let betaRefreshed = CockpitRosterAgent(
+      roomSlug: "local", channel: 6, displayName: "Beta", audience: "beta",
+      provider: "agy", providerSessionID: "sess-beta-6",
+      leaseID: "66666666666666666666666666666666", busPath: ch6Bus,
+      frameSessionName: "vibecrafted", isActive: true, hasUnread: false
+    )
+    dock.focus(agent: betaRefreshed)
+    try require(dock.sendState == .failed(reason),
+      "Same-recipient refresh must preserve .failed banner, got \(dock.sendState)")
+    try require(dock.draftText == "FAIL_ME", "Same-recipient refresh must preserve draftText")
+
+    // Switching to another recipient clears the previous recipient's .failed banner.
+    dock.focus(agent: alpha)
+    try require(dock.sendState == .idle, "Switching recipient must reset .failed state to .idle")
+
+    // Focusing an inactive agent even with a stale 32-hex lease must fail closed without invoking x9bus.
+    let inactiveBeta = CockpitRosterAgent(
+      roomSlug: "local", channel: 6, displayName: "Beta", audience: "beta",
+      provider: "agy", providerSessionID: "sess-beta-6",
+      leaseID: "66666666666666666666666666666666", busPath: ch6Bus,
+      frameSessionName: "vibecrafted", isActive: false, hasUnread: false
+    )
+    dock.focus(agent: inactiveBeta)
+    dock.draftText = "SHOULD_NOT_SEND"
+    await dock.sendDraft()
+    guard case .failed = dock.sendState else {
+      throw Failure(message: "Inactive agent send must fail closed, got \(dock.sendState)")
+    }
+    try require(dock.draftText == "SHOULD_NOT_SEND", "Refused inactive send must preserve draftText")
   }
 
   static func unifiedCockpitLayoutAndSyncContract(
@@ -247,6 +296,7 @@ struct CockpitLayoutAndX9BusDockTests {
     }
     let actions = DummyActions()
 
+    var receivedShortcuts: [AppShellShortcut] = []
     let controller = MainWindowController(
       frameAutosaveName: nil,
       model: model,
@@ -254,7 +304,8 @@ struct CockpitLayoutAndX9BusDockTests {
       actions: actions,
       openSettings: { settingsOpened += 1 },
       roster: roster,
-      x9busDock: dock
+      x9busDock: dock,
+      onShellShortcut: { receivedShortcuts.append($0) }
     )
     defer { controller.close() }
     controller.showWindow(nil)
@@ -272,6 +323,31 @@ struct CockpitLayoutAndX9BusDockTests {
     try require(focusedFrameSessions.last == "vibecrafted",
       "Selecting 6 · Beta did not synchronize vc-frame session focus: \(focusedFrameSessions)")
     try await waitFor { dock.messages.contains { $0.senderName == "Beta" } }
+
+    // Selecting a raw vc-frame session clears selectedAgent and syncs dock to nil.
+    roster.selectFrameSession("vc-host")
+    try require(roster.selectedAgent == nil, "Selecting raw session must clear selectedAgent")
+    try require(roster.selectedFrameSessionName == "vc-host", "Selecting raw session must record selectedFrameSessionName")
+    try require(focusedFrameSessions.last == "vc-host", "Selecting raw session must focus vc-frame session")
+    try await waitFor { dock.activeAgent == nil }
+
+    // Re-focusing an already-active vc-frame session still bumps focusRequestCount so
+    // CommandDeckShell exits Dashboard back to Frame even when activeSessionName is unchanged.
+    let bootstrapper = FrameWebAuthBootstrapper(
+      websiteDataStore: .nonPersistent(),
+      mintToken: { FrameWebMintedToken(name: "test", secret: "test") },
+      versionProbeAttempts: 1,
+      versionProbeDelay: .milliseconds(10)
+    )
+    let surface = FrameWebSurfaceController(websiteDataStore: .nonPersistent(), bootstrapper: bootstrapper)
+    surface.connect(origin: URL(string: "http://127.0.0.1:1/")!, sessionName: "x9bus")
+    let countBefore = surface.focusRequestCount
+    surface.focusSession("x9bus")
+    surface.focusSession("x9bus")
+    try require(surface.activeSessionName == "x9bus", "Expected activeSessionName to remain x9bus")
+    try require(surface.focusRequestCount == countBefore + 2,
+      "Re-focusing same session must bump focusRequestCount every time, got \(surface.focusRequestCount)")
+    _ = receivedShortcuts
 
     // Liquid Glass + capture-safe flags remain intact in unified cockpit mode.
     try require(

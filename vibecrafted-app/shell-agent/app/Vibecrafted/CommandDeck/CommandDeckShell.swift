@@ -48,8 +48,10 @@ struct CommandDeckShell<Workspace: View>: View {
     Group {
       if let roster {
         NavigationSplitView(columnVisibility: $rosterVisibility) {
-          SingleFocusRosterRail(roster: roster)
-            .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 260)
+          SingleFocusRosterRail(roster: roster, onRevealFrame: {
+            if showingWebConsole { showingWebConsole = false }
+          })
+          .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 260)
         } detail: {
           cockpitDetail
         }
@@ -67,6 +69,7 @@ struct CommandDeckShell<Workspace: View>: View {
             systemImage: showingWebConsole ? "terminal" : "rectangle.grid.2x2") {
             showingWebConsole.toggle()
           }
+          .help("Toggle Dashboard and Terminal (⌃⌘J)")
         }
       }
       if x9busDock != nil {
@@ -86,6 +89,17 @@ struct CommandDeckShell<Workspace: View>: View {
     }
     .onChange(of: frameSurface?.activeSessionName) { _, newValue in
       if newValue != nil && showingWebConsole { showingWebConsole = false }
+    }
+    .onChange(of: frameSurface?.focusRequestCount) { _, _ in
+      if showingWebConsole { showingWebConsole = false }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { _ in
+      guard windowAnchor.window?.isKeyWindow == true, frameSurfaceActive else { return }
+      showingWebConsole.toggle()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { _ in
+      guard windowAnchor.window?.isKeyWindow == true, frameSurfaceActive else { return }
+      showingWebConsole = false
     }
     .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleSidebar)) { _ in
       guard windowAnchor.window?.isKeyWindow == true else { return }
@@ -115,6 +129,7 @@ struct CommandDeckShell<Workspace: View>: View {
     switch shortcut {
     case .switchAgent(let channel):
       roster?.selectAgent(channel: channel)
+      if frameSurfaceActive && showingWebConsole { showingWebConsole = false }
     case .toggleSidebar:
       rosterVisibility = rosterVisibility == .detailOnly ? .all : .detailOnly
     case .openSettings:

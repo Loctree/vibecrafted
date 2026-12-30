@@ -77,7 +77,7 @@ struct X9BusDockView: View {
 
   private var composer: some View {
     let name = model.activeAgent?.displayName ?? "agent"
-    let offline = model.activeAgent != nil && model.activeAgent?.leaseID == nil
+    let offline = model.activeAgent.map { !$0.isActive || $0.leaseID == nil } ?? false
     let sending = model.sendState == .sending
     return VStack(alignment: .leading, spacing: 8) {
       if case .failed(let reason) = model.sendState {

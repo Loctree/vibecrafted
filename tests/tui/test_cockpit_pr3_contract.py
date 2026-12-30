@@ -56,26 +56,46 @@ def test_cockpit_pr3_source_security_and_routing_invariants() -> None:
     assert "--lease" in dock_model
     assert "--hold-seconds" in dock_model
     assert "message_published" in dock_model
+    assert "agent.isActive" in dock_model
+    assert "func updateRuntime(environment:" in dock_model
+    assert "process.environment = environment" in dock_model
     # Zero direct JSONL writing in Swift: bus-demux owns all bus writes.
     assert "FileHandle(forWriting" not in dock_model
     assert ".write(to:" not in dock_model
     assert "createFile(" not in dock_model
 
+    contract = (COMMAND_DECK / "CockpitRosterContract.swift").read_text(
+        encoding="utf-8"
+    )
+    assert "var selectedFrameSessionName: String? { get }" in contract
+
     rail = (COMMAND_DECK / "SingleFocusRosterRail.swift").read_text(encoding="utf-8")
     assert ".listStyle(.sidebar)" in rail
     assert "selectAgent(" in rail
     assert "selectRoom(" in rail
+    assert "selectedFrameSessionName" in rail
+    assert "onRevealFrame" in rail
 
     dock_view = (COMMAND_DECK / "X9BusDockView.swift").read_text(encoding="utf-8")
-    assert "model.activeAgent != nil && model.activeAgent?.leaseID == nil" in dock_view
+    assert "!$0.isActive || $0.leaseID == nil" in dock_view
 
     assert "frameSurfaceActive" in shell
     assert "frameSurface.currentOrigin != nil || frameSurface.phase != .idle" in shell
+    assert "frameSurface?.focusRequestCount" in shell
+    assert "onRevealFrame:" in shell
+    cockpit_section = shell.split("private var cockpit: some View {", 1)[1].split(
+        "private var cockpitDetail: some View {", 1
+    )[0]
+    assert ".commandDeckToggleTerminal" in cockpit_section
+
+    main_window = (APP / "Views/MainWindowController.swift").read_text(encoding="utf-8")
+    assert "onShellShortcut:" in main_window
 
     roster_store = (COMMAND_DECK / "CockpitRosterStore.swift").read_text(
         encoding="utf-8"
     )
     assert "func updateRuntime(" in roster_store
+    assert "leaseID: active ? lease?.leaseID : nil" in roster_store
 
     delegate = (APP / "AppDelegate.swift").read_text(encoding="utf-8")
     assert "CockpitRosterStore(" in delegate
@@ -85,6 +105,8 @@ def test_cockpit_pr3_source_security_and_routing_invariants() -> None:
     assert "FrameWebAuthBootstrapper.defaultTokenLifecycle(" in delegate
     assert "onFocusFrameSession" in delegate
     assert "updateRuntime(frameExecutable:" in delegate
+    assert "x9busDock.updateRuntime(environment:" in delegate
+    assert "onShellShortcut:" in delegate
     assert "frameWebSurface.connect(" in delegate
     assert "roster: cockpitRoster" in delegate
     assert "frameSurface: frameWebSurface" in delegate
@@ -198,12 +220,12 @@ def test_cockpit_pr3_roster_sync_x9bus_dock_and_split_layout(tmp_path: Path) -> 
     mock_x9bus = tmp_path / "mock-x9bus"
     mock_x9bus.write_text(
         f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
+        "import json, os, pathlib, sys\n"
         f"log_path = pathlib.Path({str(invocations_log)!r})\n"
         "args = sys.argv[1:]\n"
         "stdin_text = sys.stdin.read()\n"
         "with log_path.open('a', encoding='utf-8') as f:\n"
-        "    f.write(json.dumps({'args': args, 'stdin': stdin_text}) + '\\n')\n"
+        "    f.write(json.dumps({'args': args, 'stdin': stdin_text, 'env_marker': os.environ.get('VC_DOCK_ENV_MARKER')}) + '\\n')\n"
         "if '--send-text' in args and stdin_text.strip() == 'FAIL_ME':\n"
         "    sys.stderr.write('lease_expired\\n')\n"
         "    sys.exit(2)\n"
@@ -254,3 +276,4 @@ def test_cockpit_pr3_roster_sync_x9bus_dock_and_split_layout(tmp_path: Path) -> 
     assert "--bus" in ok_call["args"] and str(ch6_bus) in ok_call["args"]
     assert "--hold-seconds" in ok_call["args"]
     assert ok_call["stdin"] == "Przelaczamy sie na PR 3"
+    assert ok_call["env_marker"] == "canonical-env-ok"

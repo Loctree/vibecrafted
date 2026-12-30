@@ -11,6 +11,7 @@ final class FrameWebSurfaceController: TerminalSurface {
   private(set) var phase: TerminalSurfacePhase = .idle
   private(set) var activeSessionName: String?
   private(set) var currentOrigin: URL?
+  private(set) var focusRequestCount: UInt64 = 0
 
   @ObservationIgnored private let bootstrapper: FrameWebAuthBootstrapper
   @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
@@ -79,6 +80,7 @@ final class FrameWebSurfaceController: TerminalSurface {
       phase = .failed(reason: "Invalid vc-frame session name.")
       return
     }
+    focusRequestCount &+= 1
     guard hasEndpoint(for: origin) else {
       connect(origin: origin, sessionName: sessionName)
       return

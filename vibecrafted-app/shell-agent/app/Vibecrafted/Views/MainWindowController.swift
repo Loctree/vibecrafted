@@ -138,7 +138,8 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
     openExternally: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) },
     roster: (any CockpitRosterProviding)? = nil,
     frameSurface: FrameWebSurfaceController? = nil,
-    x9busDock: X9BusDockModel? = nil
+    x9busDock: X9BusDockModel? = nil,
+    onShellShortcut: ((AppShellShortcut) -> Void)? = nil
   ) {
     self.session = session
     self.openSettings = openSettings
@@ -155,7 +156,8 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
         nativeFrameSpec: { [weak self] in self?.configuredNativeFrameSpec() },
         presentFrame: { [weak self] in self?.presentConfiguredFrame() ?? false },
         restoreFrame: { [weak self] in self?.restoreFromFrame() },
-        roster: roster, frameSurface: frameSurface, x9busDock: x9busDock),
+        roster: roster, frameSurface: frameSurface, x9busDock: x9busDock,
+        onShellShortcut: onShellShortcut),
       in: window)
   }
 
@@ -261,6 +263,7 @@ private struct CommandDeckRootView: View {
   var roster: (any CockpitRosterProviding)? = nil
   var frameSurface: FrameWebSurfaceController? = nil
   var x9busDock: X9BusDockModel? = nil
+  var onShellShortcut: ((AppShellShortcut) -> Void)? = nil
 
   var body: some View {
     CommandDeckView(
@@ -269,7 +272,8 @@ private struct CommandDeckRootView: View {
       openSettings: openSettings, frameOrigin: frameOrigin,
       nativeFrameSpec: nativeFrameSpec,
       presentFrame: presentFrame, restoreFrame: restoreFrame,
-      roster: roster, frameSurface: frameSurface, x9busDock: x9busDock
+      roster: roster, frameSurface: frameSurface, x9busDock: x9busDock,
+      onShellShortcut: onShellShortcut
     ) {
       WebConsoleHost(session: session)
     }
