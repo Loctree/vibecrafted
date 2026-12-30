@@ -58,14 +58,18 @@ enum X9BusCommandBuilder {
     return arguments + ["--hold-seconds", String(holdSeconds)]
   }
 
-  static func parsePublishedReceipt(_ stdout: Data) -> String? {
+  static func parsePublishedReceipt(_ stdout: Data, expectedMessageID: String? = nil) -> String? {
     let lines: [Data] = stdout.split(separator: 10)
     guard let line = lines.last(where: {
       !$0.allSatisfy { $0 == 32 || $0 == 9 || $0 == 13 }
     }), let json = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
       json["kind"] as? String == "message_published"
     else { return nil }
-    return (json["message_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "published"
+    let messageID = json["message_id"] as? String
+    if let expectedMessageID {
+      return messageID == expectedMessageID ? expectedMessageID : nil
+    }
+    return messageID.flatMap { $0.isEmpty ? nil : $0 } ?? "published"
   }
 }
 
@@ -334,7 +338,9 @@ final class X9BusDockModel {
     sendState = .sending
     let environment = self.environment
     let failure = await Task.detached(priority: .userInitiated) {
-      await Self.publish(text, executable: executable, arguments: arguments, environment: environment)
+      await Self.publish(
+        text, executable: executable, arguments: arguments, environment: environment,
+        expectedMessageID: messageID)
     }.value
     pending.remove(recipient)
     guard activeAgent.map(Recipient.init) == recipient else {
@@ -360,7 +366,8 @@ final class X9BusDockModel {
   }
 
   private nonisolated static func publish(
-    _ text: String, executable: URL, arguments: [String], environment: [String: String]
+    _ text: String, executable: URL, arguments: [String], environment: [String: String],
+    expectedMessageID: String
   ) async -> String? {
     let process = Process()
     process.executableURL = executable
@@ -406,7 +413,7 @@ final class X9BusDockModel {
       } else if !inputDelivered.withLock({ $0 }) {
         reason = "Could not deliver the full draft to x9bus."
       } else if result.pipeDrainTimedOut
-        || X9BusCommandBuilder.parsePublishedReceipt(result.stdout) == nil {
+        || X9BusCommandBuilder.parsePublishedReceipt(result.stdout, expectedMessageID: expectedMessageID) == nil {
         reason = "x9bus did not confirm publication."
       } else {
         return nil

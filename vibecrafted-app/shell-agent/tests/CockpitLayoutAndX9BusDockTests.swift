@@ -132,6 +132,23 @@ struct CockpitLayoutAndX9BusDockTests {
       "Malformed messageID must fail closed"
     )
 
+    // Receipt verification MUST compare returned message_id against the sent messageID.
+    let matchingReceipt = Data("{\"kind\":\"message_published\",\"message_id\":\"\(sampleID)\"}\n".utf8)
+    let mismatchedReceipt = Data("{\"kind\":\"message_published\",\"message_id\":\"\(sampleID2)\"}\n".utf8)
+    let missingIDReceipt = Data("{\"kind\":\"message_published\"}\n".utf8)
+    try require(
+      X9BusCommandBuilder.parsePublishedReceipt(matchingReceipt, expectedMessageID: sampleID) == sampleID,
+      "Matching receipt message_id must confirm publication"
+    )
+    try require(
+      X9BusCommandBuilder.parsePublishedReceipt(mismatchedReceipt, expectedMessageID: sampleID) == nil,
+      "Mismatched receipt message_id must be rejected"
+    )
+    try require(
+      X9BusCommandBuilder.parsePublishedReceipt(missingIDReceipt, expectedMessageID: sampleID) == nil,
+      "Receipt missing message_id must be rejected when expectedMessageID is provided"
+    )
+
     // Non-local room uses --room <slug> and MUST NOT combine --room with --bridge-home.
     let validRoom = CockpitRosterAgent(
       roomSlug: "others",
@@ -282,6 +299,14 @@ struct CockpitLayoutAndX9BusDockTests {
     try require(dock.sendState == .idle, "Second confirmed send must succeed, got \(dock.sendState)")
     try require(dock.draftText.isEmpty, "Second confirmed send must clear draftText")
 
+    // Receipt returning a different message_id than sent MUST fail and preserve the draft.
+    dock.draftText = "WRONG_RECEIPT_ID"
+    await dock.sendDraft()
+    guard case .failed = dock.sendState else {
+      throw Failure(message: "Mismatched receipt message_id must transition to .failed, got \(dock.sendState)")
+    }
+    try require(dock.draftText == "WRONG_RECEIPT_ID", "Mismatched receipt failure must preserve draftText")
+
     // Focusing an inactive agent even with a stale 32-hex lease must fail closed without invoking x9bus.
     let inactiveBeta = CockpitRosterAgent(
       roomSlug: "local", channel: 6, displayName: "Beta", audience: "beta",
@@ -377,17 +402,48 @@ struct CockpitLayoutAndX9BusDockTests {
     try await Task.sleep(for: .milliseconds(250))
 
     // Cockpit window WITH roster and NO [tools.vc-frame] URL (idleSurface):
-    // Ctrl+Cmd+J (.commandDeckToggleTerminal) MUST open the native terminal and toggle back!
+    // Ctrl+Cmd+J (.commandDeckToggleTerminal) MUST open the native terminal and keep the exact
+    // same mounted view alive even when the web frame surface becomes active in the background.
+    func findMountedNativeDeckView(in root: NSView?) -> NSView? {
+      guard let root else { return nil }
+      if root.identifier?.rawValue == "vc.native-frame-deck" { return root }
+      for child in root.subviews {
+        if let hit = findMountedNativeDeckView(in: child) { return hit }
+      }
+      return nil
+    }
+
     try require(nativeVisibilityHistory.last == false,
       "Native terminal should start hidden before Ctrl+Cmd+J, got \(nativeVisibilityHistory)")
     NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: window)
     try await waitFor { nativeVisibilityHistory.last == true }
+    try await waitFor { findMountedNativeDeckView(in: window.contentView) != nil }
+    guard let mountedBeforeWeb = findMountedNativeDeckView(in: window.contentView) else {
+      throw Failure(message: "NativeFrameDeckView mount anchor missing while native terminal is open")
+    }
+    let mountedNativeViewID = ObjectIdentifier(mountedBeforeWeb)
+
+    // Now activate the web frame surface while the native terminal is open!
+    // The visible native terminal MUST stay visible AND keep the exact same NSView instance.
+    idleSurface.connect(origin: URL(string: "http://127.0.0.1:1/")!, sessionName: "x9bus")
+    window.layoutIfNeeded()
+    try await Task.sleep(for: .milliseconds(250))
+    try require(nativeVisibilityHistory.last == true,
+      "Activating web frame must NOT hide an already-open native terminal, got \(nativeVisibilityHistory)")
+    guard let mountedAfterWeb = findMountedNativeDeckView(in: window.contentView) else {
+      throw Failure(message: "NativeFrameDeckView was torn down when web frame became active")
+    }
+    try require(ObjectIdentifier(mountedAfterWeb) == mountedNativeViewID,
+      "NativeFrameDeckView was recreated instead of staying mounted when web frame became active")
+
+    // Explicitly toggling off hides the native terminal while keeping the exact same view mounted.
     NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: window)
     try await waitFor { nativeVisibilityHistory.last == false }
-    NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: window)
-    try await waitFor { nativeVisibilityHistory.last == true }
-    NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: window)
-    try await waitFor { nativeVisibilityHistory.last == false }
+    guard let mountedWhileHidden = findMountedNativeDeckView(in: window.contentView) else {
+      throw Failure(message: "NativeFrameDeckView was unmounted when toggled hidden under active web frame")
+    }
+    try require(ObjectIdentifier(mountedWhileHidden) == mountedNativeViewID,
+      "NativeFrameDeckView identity changed when hidden under active web frame")
 
     // Initial focus syncs dock to Alpha (ch4).
     try await waitFor { dock.activeAgent?.channel == 4 }

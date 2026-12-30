@@ -239,8 +239,12 @@ def test_cockpit_pr3_roster_sync_x9bus_dock_and_split_layout(tmp_path: Path) -> 
         "if '--send-text' in args and stdin_text.strip() == 'FAIL_ME':\n"
         "    sys.stderr.write('lease_expired\\n')\n"
         "    sys.exit(2)\n"
+        "if '--send-text' in args and stdin_text.strip() == 'WRONG_RECEIPT_ID':\n"
+        "    print(json.dumps({'kind': 'message_published', 'message_id': 'ffffffffffffffffffffffff'}))\n"
+        "    sys.exit(0)\n"
         "if '--send-text' in args:\n"
-        "    print(json.dumps({'kind': 'message_published', 'message_id': 'a1b2c3d4e5f60718293a4b5c'}))\n"
+        "    mid = args[args.index('--message-id') + 1] if '--message-id' in args else 'a1b2c3d4e5f60718293a4b5c'\n"
+        "    print(json.dumps({'kind': 'message_published', 'message_id': mid}))\n"
         "    sys.exit(0)\n"
         "sys.exit(2)\n",
         encoding="utf-8",
@@ -272,8 +276,8 @@ def test_cockpit_pr3_roster_sync_x9bus_dock_and_split_layout(tmp_path: Path) -> 
         for line in invocations_log.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(logged) == 5, (
-        f"Expected 5 mock x9bus sends (1 ok + 2 identical-ID retries + 1 edited ok + 1 repeat ok), got {logged}"
+    assert len(logged) == 6, (
+        f"Expected 6 mock x9bus sends (1 ok + 2 identical-ID retries + 1 edited ok + 1 repeat ok + 1 mismatched receipt), got {logged}"
     )
 
     def _message_id(call: dict[str, object]) -> str:
@@ -304,6 +308,9 @@ def test_cockpit_pr3_roster_sync_x9bus_dock_and_split_layout(tmp_path: Path) -> 
     m2_retry = _message_id(logged[2])
     m3_edited = _message_id(logged[3])
     m4_second_confirmed = _message_id(logged[4])
+    m5_wrong_receipt = _message_id(logged[5])
+    assert logged[5]["stdin"] == "WRONG_RECEIPT_ID"
+    assert m5_wrong_receipt != "ffffffffffffffffffffffff"
 
     assert logged[1]["stdin"] == "FAIL_ME"
     assert logged[2]["stdin"] == "FAIL_ME"

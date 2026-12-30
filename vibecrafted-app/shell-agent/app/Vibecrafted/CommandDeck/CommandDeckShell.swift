@@ -65,7 +65,9 @@ struct CommandDeckShell<Workspace: View>: View {
     .navigationTitle("Vibecrafted")
     .toolbarRole(.editor)
     .toolbar {
-      if frameSurfaceActive {
+      if showingNativeFrame {
+        nativeFrameToolbar
+      } else if frameSurfaceActive {
         ToolbarItem(placement: .primaryAction) {
           Button(showingWebConsole ? "Frame" : "Dashboard",
             systemImage: showingWebConsole ? "terminal" : "rectangle.grid.2x2") {
@@ -102,7 +104,9 @@ struct CommandDeckShell<Workspace: View>: View {
     }
     .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { note in
       guard targetsThisWindow(note) else { return }
-      if frameSurfaceActive {
+      if showingNativeFrame {
+        restoreDashboardFromFrame()
+      } else if frameSurfaceActive {
         showingWebConsole.toggle()
       } else if nativeFrameSpec != nil {
         if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
@@ -110,7 +114,9 @@ struct CommandDeckShell<Workspace: View>: View {
     }
     .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
       guard targetsThisWindow(note) else { return }
-      if frameSurfaceActive {
+      if showingNativeFrame {
+        return
+      } else if frameSurfaceActive {
         showingWebConsole = false
       } else if !projectingFrame && nativeFrameSpec != nil {
         activateFrame()
@@ -130,17 +136,9 @@ struct CommandDeckShell<Workspace: View>: View {
 
   private var cockpitDetail: some View {
     HSplitView {
-      Group {
-        if frameSurfaceActive, let frameSurface, !showingWebConsole {
-          FrameWebDeckView(controller: frameSurface, onShellShortcut: handleShortcut)
-        } else if frameSurfaceActive {
-          workspace()
-        } else {
-          nativeWorkspace()
-        }
-      }
-      .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
-      .layoutPriority(1)
+      nativeWorkspace()
+        .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+        .layoutPriority(1)
       if let x9busDock, x9busDockVisible {
         X9BusDockView(model: x9busDock, onCollapse: { x9busDockVisible = false })
           .frame(minWidth: 260, idealWidth: 340, maxWidth: 480, maxHeight: .infinity)
@@ -151,19 +149,25 @@ struct CommandDeckShell<Workspace: View>: View {
   private func nativeWorkspace(showUnavailableMark: Bool = false) -> some View {
     // Keep the native surface mounted across dashboard route and visibility changes.
     ZStack {
-      VStack(spacing: 0) {
-        if projectingFrame && mountedNativeFrameSpec == nil {
-          FrameProjectionBar(onBack: restoreDashboardFromFrame)
-        }
-        workspace()
-          .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
-            if !projectingFrame && (showUnavailableMark || frameAvailable) {
-              FrameProjectionMarkButton(available: frameAvailable, present: activateFrame)
-                .padding(.trailing, 16)
-                .padding(.bottom, 12)
-                .padding(.top, 4)
+      Group {
+        if frameSurfaceActive, let frameSurface, !showingWebConsole {
+          FrameWebDeckView(controller: frameSurface, onShellShortcut: handleShortcut)
+        } else {
+          VStack(spacing: 0) {
+            if !frameSurfaceActive && projectingFrame && mountedNativeFrameSpec == nil {
+              FrameProjectionBar(onBack: restoreDashboardFromFrame)
             }
+            workspace()
+              .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+                if !frameSurfaceActive && !projectingFrame && (showUnavailableMark || frameAvailable) {
+                  FrameProjectionMarkButton(available: frameAvailable, present: activateFrame)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 12)
+                    .padding(.top, 4)
+                }
+              }
           }
+        }
       }
       .opacity(showingNativeFrame ? 0 : 1)
       .allowsHitTesting(!showingNativeFrame)
@@ -171,6 +175,7 @@ struct CommandDeckShell<Workspace: View>: View {
       if let spec = mountedNativeFrameSpec {
         NativeFrameDeckView(spec: spec, visible: showingNativeFrame,
           shellRequest: shellRequest, onBack: restoreDashboardFromFrame)
+          .background(NativeFrameMountAnchor())
           .opacity(showingNativeFrame ? 1 : 0)
           .allowsHitTesting(showingNativeFrame)
           .accessibilityHidden(!showingNativeFrame)
@@ -290,6 +295,16 @@ struct CommandDeckShell<Workspace: View>: View {
     if mountedNativeFrameSpec == nil { restoreFrame?() }
     projectingFrame = false
   }
+}
+
+private struct NativeFrameMountAnchor: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView(frame: .zero)
+    view.identifier = NSUserInterfaceItemIdentifier("vc.native-frame-deck")
+    return view
+  }
+
+  func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 /// Thin bar above the projected web view. The way back stays in this window.
