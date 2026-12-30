@@ -2280,6 +2280,61 @@ def test_config_repair_reports_managed_tree_drift_as_a_conflict(installed, capsy
     assert layout.read_text() == "// operator's own layout\n"
 
 
+def test_config_repair_heals_vc_frame_config_toml_mouse_mode_false(installed, capsys):
+    """Onboarding config.toml with mouse_mode = false is detected and repaired atomically."""
+    paths, _, _ = installed
+    config_toml = paths["product_config"] / "vc-frame/config.toml"
+    config_toml.write_text(
+        "[onboarding]\n"
+        "completed = true\n"
+        "version = 1\n\n"
+        "[preferences]\n"
+        "# user note preserved\n"
+        'theme = "monochrome"\n'
+        "mouse_mode = false\n"
+        "pane_frames = true\n",
+        encoding="utf-8",
+    )
+
+    home = _snapshot(Path.home())
+    plan = _repair(paths, capsys, plan=True, status="repairable")
+    entry = next(item for item in plan["files"] if item["path"] == str(config_toml))
+    assert entry["action"] == "repair"
+    assert "mouse_mode" in entry["reason"]
+    assert _snapshot(Path.home()) == home, "a plan must not touch config.toml"
+
+    envelope = _repair(paths, capsys, plan=False, status="repaired")
+    assert envelope["repaired"] == 1
+    assert envelope["conflicts"] == 0
+    healed = config_toml.read_text(encoding="utf-8")
+    assert "# user note preserved" in healed
+    assert "mouse_mode = true" in healed
+    assert 'theme = "monochrome"' in healed
+
+    # Second repair is a no-op and runtime resolves cleanly.
+    _repair(paths, capsys, plan=False, status="healthy")
+    _resolve(paths, capsys, status="ready")
+
+
+def test_config_repair_reports_invalid_vc_frame_config_toml_as_conflict(
+    installed, capsys
+):
+    """Corrupt vc-frame/config.toml is surfaced as a typed conflict, never clobbered."""
+    paths, _, _ = installed
+    config_toml = paths["product_config"] / "vc-frame/config.toml"
+    damaged = b"[preferences\nmouse_mode = false\n"
+    config_toml.write_bytes(damaged)
+
+    plan = _repair(paths, capsys, plan=True, status="conflict")
+    entry = next(item for item in plan["files"] if item["path"] == str(config_toml))
+    assert entry["action"] == "conflict"
+    assert "invalid" in entry["reason"]
+
+    envelope = _repair(paths, capsys, plan=False, status="conflict")
+    assert envelope["conflicts"] == 1
+    assert config_toml.read_bytes() == damaged
+
+
 def test_config_repair_rolls_back_an_interrupted_publication(
     installed, tmp_path, capsys
 ):
