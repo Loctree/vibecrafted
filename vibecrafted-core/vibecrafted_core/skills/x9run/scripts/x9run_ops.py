@@ -1306,7 +1306,7 @@ _FALLBACK_CATALOG: dict[str, Any] = {
             "models": [
                 "gemini-4-neon-high",
                 "gemini-4-carbon-high",
-                "gemini-helium-high",
+                "gemini-helium-xhigh",
             ]
         },
     },
@@ -1314,29 +1314,29 @@ _FALLBACK_CATALOG: dict[str, Any] = {
         "student": {
             "slots": [
                 "claude:claude-haiku-5-5",
-                "codex:gpt-6.1-terra",
+                "codex:gpt-6-luna",
                 "agy:gemini-helium-high",
             ]
         },
         "absolwent": {
             "slots": [
                 "claude:claude-sonnet-5-6",
-                "codex:gpt-6.2-sol",
-                "agy:gemini-4-carbon-high",
+                "codex:gpt-6.1-terra",
+                "agy:gemini-helium-high",
             ]
         },
         "magister": {
             "slots": [
-                "claude:claude-sonnet-5-6:high",
-                "codex:gpt-6.2-sol:high",
-                "agy:gemini-4-neon-high",
+                "claude:claude-sonnet-5-6:xhigh",
+                "codex:gpt-6.2-sol:medium",
+                "agy:gemini-helium-xhigh",
             ]
         },
         "doktor": {
             "slots": [
                 "claude:claude-opus-5-6",
                 "codex:gpt-6.3-astra:high",
-                "agy:gemini-4-neon-high",
+                "agy:gemini-4-carbon-high",
                 "grok:grok-4.7:high",
             ]
         },
@@ -1350,19 +1350,19 @@ _FALLBACK_CATALOG: dict[str, Any] = {
         },
         "x3": {
             "slots": [
-                "claude:claude-opus-5-6:high",
-                "codex:gpt-6.3-astra:high",
-                "agy:gemini-4-neon-high",
+                "claude:claude-sonnet-5-6:xhigh",
+                "codex:gpt-6.2-sol:medium",
+                "agy:gemini-helium-xhigh",
             ]
         },
         "x6": {
             "slots": [
-                "claude:claude-opus-5-6",
-                "claude:claude-sonnet-5-6",
-                "codex:gpt-6.3-astra",
-                "codex:gpt-6.2-sol",
+                "claude:claude-opus-5-6:high",
+                "claude:claude-sonnet-5-6:xhigh",
+                "codex:gpt-6.3-astra:high",
+                "codex:gpt-6.2-sol:medium",
                 "agy:gemini-4-neon-high",
-                "agy:gemini-4-carbon-high",
+                "agy:gemini-helium-xhigh",
             ]
         },
         "x9": {"slots": ["claude", "codex", "agy"]},
@@ -1400,6 +1400,26 @@ def _is_aux_credit_window(win: dict[str, Any]) -> bool:
     if any(tok in text for tok in ("prepaid", "extra usage", ":extra", "extra credit")):
         return True
     return (win.get("window_minutes") or 0) <= 0 and win.get("resets_at") is None
+
+
+INVALID_AGY_HELIUM_RE = re.compile(r"^gemini-4-helium", re.IGNORECASE)
+
+
+def _invalid_agy_helium_error(model: str) -> str | None:
+    stripped = model.strip()
+    if not INVALID_AGY_HELIUM_RE.match(stripped):
+        return None
+    suffix = stripped[len("gemini-4-helium") :]
+    if suffix.startswith("-") and len(suffix) > 1:
+        suggested = f"gemini-helium{suffix}"
+    elif clean_suffix := suffix.lstrip("-._:/"):
+        suggested = f"gemini-helium-{clean_suffix}"
+    else:
+        suggested = "gemini-helium-<tier>"
+    return (
+        f"Invalid AGY model '{stripped}': AGY CLI uses '{suggested}' "
+        f"(without '-4-'). Check 'agy models'."
+    )
 
 
 def _slot_string(agent: str, model: str, effort: str = "") -> str:
@@ -1509,6 +1529,10 @@ def _collect_all_catalog_candidates(cfg: dict[str, Any]) -> list[dict[str, str]]
         try:
             parsed = _parse_slot_spec(spec, src)
         except ValueError:
+            return
+        if parsed["agent"].strip().lower() == "agy" and _invalid_agy_helium_error(
+            parsed["model"]
+        ):
             return
         key = (parsed["agent"], parsed["model"], parsed["effort"])
         if key not in seen:
@@ -2417,6 +2441,8 @@ def evaluate_model_routing(
         if cap_info is not None and cap_info.get("available") is not True:
             reason_txt = str(cap_info.get("reason") or "unavailable")
             blocked_reasons.append(f"provider_unavailable:{agent}:{reason_txt}")
+        if agent == "agy" and (err := _invalid_agy_helium_error(model)):
+            blocked_reasons.append(f"invalid_agy_model:{err}")
 
         # Resolve most-specific quota window (model -> omp sub-provider -> agent)
         q_info: dict[str, Any] | None = None

@@ -615,3 +615,180 @@ def test_telemetry_route_subcommand_blocks_exhausted_slots(
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload["blocked_slots"] == ["claude:claude-fable-5-2"]
     assert payload["recommended_slots"][0].startswith("claude:claude-")
+
+
+def test_route_blocks_invalid_agy_helium_variants_and_excludes_from_reroute(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ops = _load_ops_module()
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    state_home = tmp_path / "vc-home"
+    state_home.mkdir()
+    monkeypatch.setenv("X9EVAL_HOME", str(state_home))
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(state_home))
+
+    invalid_models = (
+        "gemini-4-helium-xhigh.preview",
+        "gemini-4-helium",
+        "gemini-4-helium.preview",
+        "GEMINI-4-HELIUM-HIGH",
+        "gemini-4-helium_xhigh",
+    )
+    valid_models = (
+        "gemini-helium-xhigh",
+        "gemini-helium-high",
+        "gemini-4-neon-high",
+        "gemini-4-carbon-high",
+    )
+    for idx, model_id in enumerate(invalid_models):
+        rdir = state_home / "runs" / f"work-261229-120000-0000{idx}"
+        rdir.mkdir(parents=True)
+        (rdir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": f"work-261229-120000-0000{idx}",
+                    "agent": "agy",
+                    "model_effective": model_id,
+                    "status": "completed",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    caps = tmp_path / "caps.json"
+    caps.write_text(
+        json.dumps({"providers": {"agy": {"available": True}}}),
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "poisoned.toml"
+    cfg.write_text(
+        "[agents.agy]\n"
+        'models = ["gemini-4-neon-high", "gemini-4-helium-xhigh.preview", '
+        '"gemini-4-helium", "gemini-4-helium.preview", '
+        '"GEMINI-4-HELIUM-HIGH", "gemini-4-helium_xhigh"]\n',
+        encoding="utf-8",
+    )
+    snap = tmp_path / "snap.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "agy": {
+                        "remaining_ratio": 0.95,
+                        "stale": False,
+                        "window_id": "agy:w",
+                    },
+                    "claude": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "c:w",
+                    },
+                    "codex": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "o:w",
+                    },
+                    "grok": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "g:w",
+                    },
+                    "cursor": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "u:w",
+                    },
+                    "omp": {"remaining_ratio": 0.0, "stale": False, "window_id": "m:w"},
+                },
+                "models": {
+                    "agy:gemini-4-neon-high": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "n",
+                    },
+                    "agy:gemini-4-carbon-high": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "c",
+                    },
+                    "agy:gemini-helium-xhigh": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "hx",
+                    },
+                    "agy:gemini-helium-high": {
+                        "remaining_ratio": 0.0,
+                        "stale": False,
+                        "window_id": "hh",
+                    },
+                    "agy:gemini-4-helium-xhigh.preview": {
+                        "remaining_ratio": 1.0,
+                        "stale": False,
+                        "window_id": "bad",
+                    },
+                },
+                "runs": [
+                    {"agent": "agy", "model": m, "status": "completed"}
+                    for m in invalid_models
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for invalid_model in invalid_models:
+        dec = ops.evaluate_model_routing(
+            selection=f"agy:{invalid_model}",
+            config_path=str(cfg),
+            repo=str(repo),
+            state_home=str(state_home),
+            telemetry_snapshot=str(snap),
+            capabilities_file=str(caps),
+        )
+        assert dec["ready"] is False, invalid_model
+        assert dec["slots"][0]["status"] == "blocked", invalid_model
+        assert any(
+            r.startswith("invalid_agy_model:") for r in dec["slots"][0]["reasons"]
+        ), dec["slots"][0]["reasons"]
+        assert dec["slots"][0]["replacement"] is None
+        assert dec["recommended_slots"] == []
+
+    dec_exhausted = ops.evaluate_model_routing(
+        selection="agy:gemini-4-neon-high",
+        config_path=str(cfg),
+        repo=str(repo),
+        state_home=str(state_home),
+        telemetry_snapshot=str(snap),
+        capabilities_file=str(caps),
+    )
+    assert dec_exhausted["ready"] is False
+    assert dec_exhausted["slots"][0]["replacement"] is None
+    assert dec_exhausted["recommended_slots"] == []
+
+    healthy_snap = tmp_path / "healthy.json"
+    healthy_snap.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "agy": {
+                        "remaining_ratio": 0.90,
+                        "stale": False,
+                        "window_id": "agy:w",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    for valid_model in valid_models:
+        dec_ok = ops.evaluate_model_routing(
+            selection=f"agy:{valid_model}",
+            config_path=str(cfg),
+            repo=str(repo),
+            state_home=str(state_home),
+            telemetry_snapshot=str(healthy_snap),
+            capabilities_file=str(caps),
+        )
+        assert dec_ok["ready"] is True, valid_model
+        assert dec_ok["slots"][0]["status"] == "eligible", valid_model
