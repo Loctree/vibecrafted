@@ -13,18 +13,29 @@ enum CommandDeckWindowFactory {
   /// Windows sharing this identifier tab together. One product, one group.
   static let tabbingIdentifier = "io.vetcoders.vibecrafted.command-deck"
 
-  static func makeWindow(title: String, frameAutosaveName: String?) -> NSWindow {
+  static func makeWindow(
+    title: String, frameAutosaveName: String?, tabbingMode: NSWindow.TabbingMode = .preferred
+  ) -> NSWindow {
     let window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
-      styleMask: [.titled, .closable, .miniaturizable, .resizable],
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered, defer: false)
     window.title = title
     window.isReleasedWhenClosed = false
     window.minSize = NSSize(width: 800, height: 600)
-    window.tabbingIdentifier = tabbingIdentifier
-    window.tabbingMode = .preferred
+    if tabbingMode != .disallowed {
+      window.tabbingIdentifier = tabbingIdentifier
+    }
+    window.tabbingMode = tabbingMode
     window.toolbarStyle = .unified
     window.titleVisibility = .visible
+    window.titlebarAppearsTransparent = true
+    window.titlebarSeparatorStyle = .none
+    // Keep an opaque backing store under the transparent titlebar for window capture.
+    window.isOpaque = true
+    window.backgroundColor = .windowBackgroundColor
+    window.hasShadow = true
+    window.sharingType = .readOnly
     // Frame autosave is geometry only. AppKit window restoration is owned
     // here: titled windows default restorable; these two assignments are the
     // verified off switch (NSWindowRestoration.h). Loginwindow must not
@@ -69,14 +80,16 @@ enum CommandDeckWindowFactory {
     let hosting = CommandDeckHostingView(rootView: root)
     // The window factory owns minimum/saved geometry. SwiftUI's default
     // minSize/intrinsicContentSize publication can grow an ordered window
-    // beyond its screen when the ready shell and inspector finish mounting.
+    // beyond its screen when the toolbar finishes mounting.
     hosting.sizingOptions = []
     // The SwiftUI `.toolbar` becomes the window's toolbar. Title stays native
     // so the tab bar shows the window title the controller sets.
     hosting.sceneBridgingOptions = [.toolbars]
+    hosting.wantsLayer = true
     window.contentView = hosting
     window.layoutIfNeeded()
     fitToVisibleFrame(window)
+    window.invalidateShadow()
   }
 }
 
@@ -93,7 +106,10 @@ private final class CommandDeckHostingView<Content: View>: NSHostingView<Content
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       self.fitQueued = false
-      if let window = self.window { CommandDeckWindowFactory.fitToVisibleFrame(window) }
+      if let window = self.window {
+        CommandDeckWindowFactory.fitToVisibleFrame(window)
+        window.invalidateShadow()
+      }
     }
   }
 }
@@ -103,6 +119,7 @@ private final class CommandDeckHostingView<Content: View>: NSHostingView<Content
 @MainActor
 final class MainWindowController: NSWindowController, CommandDeckNavigationHandling, NSWindowDelegate {
   let session: WebConsoleSession
+  private let openSettings: (@MainActor () -> Void)?
   private let openExternally: @MainActor (URL) -> Void
   /// Configured `vc-frame web` origin, when `[tools.vc-frame]` names one.
   /// The corner mark projects it across this window. Absent, the mark stays
@@ -117,9 +134,11 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
   init(
     frameAutosaveName: String? = "VibecraftedCommandDeck",
     model: AppModel, session: WebConsoleSession, actions: any CommandDeckActionHandling,
+    openSettings: (@MainActor () -> Void)? = nil,
     openExternally: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
   ) {
     self.session = session
+    self.openSettings = openSettings
     self.openExternally = openExternally
     let window = CommandDeckWindowFactory.makeWindow(
       title: "Vibecrafted", frameAutosaveName: frameAutosaveName)
@@ -128,7 +147,7 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
     CommandDeckWindowFactory.mount(
       CommandDeckRootView(
         model: model, session: session, actions: actions, navigationHandler: self,
-        openPath: { [weak self] path in self?.openWorkspacePath(path) },
+        openSettings: { [weak self] in self?.openSettingsWindow() },
         frameOrigin: { [weak self] in self?.configuredFrameOrigin() },
         nativeFrameSpec: { [weak self] in self?.configuredNativeFrameSpec() },
         presentFrame: { [weak self] in self?.presentConfiguredFrame() ?? false },
@@ -136,7 +155,11 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
       in: window)
   }
 
-  /// Sidebar selection returns to the product console in this window.
+  func openSettingsWindow() {
+    openSettings?()
+  }
+
+  /// Workspace routes return to the product console in this window.
   /// The frame origin is not a destination; the corner mark presents it.
   func openWorkspacePath(_ path: String) {
     dashboardPath = path
@@ -226,7 +249,7 @@ private struct CommandDeckRootView: View {
   let session: WebConsoleSession
   let actions: any CommandDeckActionHandling
   let navigationHandler: any CommandDeckNavigationHandling
-  var openPath: (String) -> Void
+  var openSettings: () -> Void
   var frameOrigin: () -> URL?
   var nativeFrameSpec: () -> NativeFrameLaunchSpec?
   var presentFrame: () -> Bool
@@ -236,7 +259,7 @@ private struct CommandDeckRootView: View {
     CommandDeckView(
       presentation: model.presentation, actions: actions,
       navigation: session.navigation, navigationHandler: navigationHandler,
-      openPath: openPath, frameOrigin: frameOrigin,
+      openSettings: openSettings, frameOrigin: frameOrigin,
       nativeFrameSpec: nativeFrameSpec,
       presentFrame: presentFrame, restoreFrame: restoreFrame
     ) {

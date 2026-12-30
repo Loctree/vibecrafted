@@ -162,8 +162,18 @@ def test_single_native_host_source_contract() -> None:
     scaffold = (ROOT / "vibecrafted-server/web/src/scaffold/mod.rs").read_text()
     assert "window.isReleasedWhenClosed = false" in window
     assert "presentation: model.presentation" in window
-    # One chrome: the SwiftUI toolbar is bridged into the native titlebar and
-    # every tab window shares one tab group; no second content row exists.
+    # One chrome: macOS 27 Liquid Glass full-size content view with unified
+    # transparent titlebar, opaque capture-safe backing store, and no second
+    # chrome row or retired 260 px empty inspector.
+    assert ".fullSizeContentView" in window
+    assert "window.titlebarAppearsTransparent = true" in window
+    assert "window.titlebarSeparatorStyle = .none" in window
+    assert "window.isOpaque = true" in window
+    assert "window.backgroundColor = .windowBackgroundColor" in window
+    assert "window.hasShadow = true" in window
+    assert "window.sharingType = .readOnly" in window
+    assert "hosting.wantsLayer = true" in window
+    assert "window.invalidateShadow()" in window
     assert "hosting.sceneBridgingOptions = [.toolbars]" in window
     assert "window.tabbingIdentifier = tabbingIdentifier" in window
     assert "window.toolbarStyle = .unified" in window
@@ -171,6 +181,49 @@ def test_single_native_host_source_contract() -> None:
         "CommandDeckChromeBar"
         not in (APP / "CommandDeck/CommandDeckView.swift").read_text()
     )
+    shell = (APP / "CommandDeck/CommandDeckShell.swift").read_text()
+    admin_settings = (
+        APP / "CommandDeck/AdminSettingsWindowController.swift"
+    ).read_text()
+    assert not (APP / "CommandDeck/CommandDeckInspector.swift").exists()
+    for retired in ("CommandDeckInspector", "Hide Inspector", "Nothing selected"):
+        assert retired not in shell
+        assert retired not in delegate
+    assert "CommandDeckSidebar" not in shell
+    assert ".inspector(" not in shell
+    assert "CommandDeckSidebar" in admin_settings
+    assert "WebConsoleSession(role: .console" in admin_settings
+    assert "WebConsoleSession(role: .tool" not in admin_settings
+    assert "AdminSettingsWindowController" in delegate
+    assert 'keyEquivalent: ","' in delegate
+    assert "adminSettingsWindow?.apply(endpoint: endpoint)" in delegate
+    for event_name in (
+        "session.events.openInTab",
+        "session.events.navigationBlocked",
+        "session.events.downloadFinished",
+        "session.events.downloadFailed",
+    ):
+        assert event_name in admin_settings, (
+            f"AdminSettingsWindowController must wire {event_name}"
+        )
+    admin_factory = delegate.split("private func ensureAdminSettingsWindow()", 1)[
+        1
+    ].split("private func showAdminSettings(", 1)[0]
+    for callback in (
+        "openExternally:",
+        "openInTab:",
+        "navigationBlocked:",
+        "downloadFinished:",
+        "downloadFailed:",
+    ):
+        assert callback in admin_factory, (
+            f"AppDelegate.ensureAdminSettingsWindow must wire {callback}"
+        )
+    assert (
+        "private func showAdminSettings(destination: CommandDeckDestination? = nil)"
+        in delegate
+    )
+    assert "openSettings: { [weak self] in self?.showAdminSettings() }" in delegate
     # One WKWebView per tab: the coordinator adds native tabs and never a
     # WebKit-created view; the console session stays the App's single one.
     assert "addTabbedWindow" in coordinator
@@ -449,6 +502,13 @@ def test_native_session_state_routes_and_reopen(tmp_path: Path) -> None:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if self.path.startswith("/diagnostics"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"""<!doctype html><title>Diagnostics fixture</title>
+<main><a id="health-json" href="/api/scaffold/artifacts?org=o&repo=r&day=d&plan_id=p">Open server health</a></main>""")
                 return
             if self.path.startswith("/scaffold"):
                 self.send_response(200)
