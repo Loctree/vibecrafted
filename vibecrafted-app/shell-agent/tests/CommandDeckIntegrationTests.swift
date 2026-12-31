@@ -66,9 +66,12 @@ struct CommandDeckIntegrationTests {
     return nodes
   }
 
-  /// Sample opacity across the window's theme frame backing store so window
-  /// capture on macOS 27.4 never degenerates into an empty alpha layer.
-  static func windowOpacityMetrics(_ window: NSWindow) throws -> (total: Int, opaque: Int, zeroAlpha: Int) {
+  /// Sample opacity across the window's theme frame backing store (or a sub-rect
+  /// in frame coordinates) so window capture on macOS 27.4 never degenerates
+  /// into an empty alpha layer.
+  static func windowOpacityMetrics(
+    _ window: NSWindow, in sampleRect: NSRect? = nil
+  ) throws -> (total: Int, opaque: Int, zeroAlpha: Int) {
     guard let frameView = window.contentView?.superview ?? window.contentView else {
       throw Failure(message: "Window has no frame view to rasterize")
     }
@@ -76,11 +79,18 @@ struct CommandDeckIntegrationTests {
       throw Failure(message: "Cannot allocate window capture bitmap")
     }
     frameView.cacheDisplay(in: frameView.bounds, to: bitmap)
+    let scaleX = Double(bitmap.pixelsWide) / max(1.0, Double(frameView.bounds.width))
+    let scaleY = Double(bitmap.pixelsHigh) / max(1.0, Double(frameView.bounds.height))
+    let rect = (sampleRect ?? frameView.bounds).intersection(frameView.bounds)
+    let minX = max(8, Int((Double(rect.minX) * scaleX).rounded(.up)))
+    let maxX = min(bitmap.pixelsWide - 8, Int((Double(rect.maxX) * scaleX).rounded(.down)))
+    let minY = max(8, Int((Double(frameView.bounds.height - rect.maxY) * scaleY).rounded(.up)))
+    let maxY = min(bitmap.pixelsHigh - 8, Int((Double(frameView.bounds.height - rect.minY) * scaleY).rounded(.down)))
     var total = 0
     var opaque = 0
     var zeroAlpha = 0
-    for y in stride(from: 8, to: max(9, bitmap.pixelsHigh - 8), by: 12) {
-      for x in stride(from: 8, to: max(9, bitmap.pixelsWide - 8), by: 12) {
+    for y in stride(from: minY, to: max(minY + 1, maxY), by: 12) {
+      for x in stride(from: minX, to: max(minX + 1, maxX), by: 12) {
         guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
         total += 1
         if color.alphaComponent >= 0.95 { opaque += 1 }
@@ -90,7 +100,14 @@ struct CommandDeckIntegrationTests {
     return (total, opaque, zeroAlpha)
   }
 
-  static func cockpitWindowAndAdminSettingsContract(_ endpoint: URL) async throws {
+  static func liquidGlassSidebarWindowContract(_ endpoint: URL) async throws {
+    func assistiveClient(_ present: Bool) {
+      _ = NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+        with: NSNumber(value: present), with: "AXEnhancedUserInterface")
+    }
+    assistiveClient(true)
+    defer { assistiveClient(false) }
+
     let resolver = RuntimeEndpointResolver { _ in
       ServerNavigationState(server: endpoint, workspaces: endpoint, unavailableReason: nil)
     }
@@ -109,13 +126,11 @@ struct CommandDeckIntegrationTests {
     saved.close()
     defer { NSWindow.removeFrame(usingName: autosaveName) }
 
-    var settingsOpenRequests = 0
     let controller = MainWindowController(
       frameAutosaveName: autosaveName,
       model: model,
       session: session,
-      actions: Actions(),
-      openSettings: { settingsOpenRequests += 1 }
+      actions: Actions()
     )
     controller.showWindow(nil)
     defer { controller.close() }
@@ -138,7 +153,7 @@ struct CommandDeckIntegrationTests {
     try require(window.contentView?.superview?.wantsLayer == true,
       "Main window NSThemeFrame is not layer-backed (macOS 27.4 transparent capture hazard)")
 
-    func requireMountedFullWidthWorkspace(_ checkpoint: String) async throws {
+    func requireMountedDetailWorkspace(_ checkpoint: String, sidebarVisible: Bool) async throws {
       try await Task.sleep(for: .milliseconds(250))
       try require(session.webView.window === window,
         "Web document detached from its native window at \(checkpoint)")
@@ -146,8 +161,14 @@ struct CommandDeckIntegrationTests {
         "Web document left the visible content hierarchy at \(checkpoint)")
       let contentBounds = window.contentView!.bounds
       let rect = window.contentView!.convert(session.webView.bounds, from: session.webView)
-      try require(rect.width >= contentBounds.width - 2,
-        "Permanent sidebar or inspector squeezed the main workspace at \(checkpoint): web=\(rect.width), window=\(contentBounds.width)")
+      if sidebarVisible {
+        // Sidebar occupies 180-280pt; detail canvas takes the remaining width.
+        try require(rect.width >= contentBounds.width - 300 && rect.width <= contentBounds.width - 150,
+          "Main window sidebar/detail split geometry drifted at \(checkpoint): web=\(rect.width), window=\(contentBounds.width)")
+      } else {
+        try require(rect.width >= contentBounds.width - 2,
+          "Collapsed sidebar left workspace squeezed at \(checkpoint): web=\(rect.width), window=\(contentBounds.width)")
+      }
       try require(rect.height > 200 && contentBounds.contains(rect)
         && !session.webView.isHiddenOrHasHiddenAncestor,
         "Web document has no visible native viewport at \(checkpoint): \(rect) in \(contentBounds)")
@@ -168,20 +189,49 @@ struct CommandDeckIntegrationTests {
       window.setContentSize(size)
       try await tick()
       let splits = accessibilityNodes(window.contentView!).compactMap { $0 as? NSSplitView }
-      try require(splits.isEmpty, "Main cockpit window still hosts an admin sidebar or inspector split at \(size)")
+      try require(!splits.isEmpty, "Main window is missing its restored CommandDeckSidebar split at \(size)")
       try require(window.toolbar?.items.contains { $0.label.contains("Inspector") } != true,
-        "Main cockpit toolbar still exposes retired Inspector chrome at \(size)")
-      try require(window.toolbar?.items.contains { $0.label == "Settings" } == true,
-        "Main cockpit toolbar is missing the Settings (⌘,) affordance at \(size)")
-      try require(!visibleTexts(window).contains { $0.contains("Nothing selected") },
+        "Main window toolbar still exposes retired Inspector chrome at \(size)")
+      let texts = visibleTexts(window)
+      try require(!texts.contains { $0.contains("Nothing selected") },
         "Empty inspector copy remained in main window at \(size)")
-      try await requireMountedFullWidthWorkspace("resize \(size)")
+      for destination in CommandDeckDestination.allCases {
+        try require(texts.contains { $0 == destination.title },
+          "Restored main window sidebar is missing '\(destination.title)' at \(size)")
+      }
+      try await requireMountedDetailWorkspace("resize \(size)", sidebarVisible: true)
       try require(visible.contains(window.frame), "Resized ready shell escaped the screen")
     }
 
-    let metrics = try windowOpacityMetrics(window)
-    try require(metrics.total > 100 && metrics.zeroAlpha == 0 && Double(metrics.opaque) / Double(metrics.total) > 0.95,
-      "Window backing-store raster contains transparent holes: \(metrics)")
+    // Toggle sidebar (⌃⌘S) collapses to full-width detail and restores cleanly.
+    window.setContentSize(NSSize(width: 1200, height: 800))
+    try await tick()
+    NotificationCenter.default.post(name: .commandDeckToggleSidebar, object: nil)
+    try await requireMountedDetailWorkspace("sidebar collapsed", sidebarVisible: false)
+    let collapsedMetrics = try windowOpacityMetrics(window)
+    try require(collapsedMetrics.total > 100 && collapsedMetrics.zeroAlpha == 0
+      && Double(collapsedMetrics.opaque) / Double(collapsedMetrics.total) > 0.95,
+      "Full-window backing-store raster contains transparent holes when sidebar is collapsed: \(collapsedMetrics)")
+
+    NotificationCenter.default.post(name: .commandDeckToggleSidebar, object: nil)
+    try await requireMountedDetailWorkspace("sidebar restored", sidebarVisible: true)
+    // With Liquid Glass NavigationSplitView sidebar expanded, the sidebar column uses
+    // system behind-window vibrancy while the full-height detail column (including the
+    // transparent unified titlebar above it) must remain 100% opaque.
+    guard let frameView = window.contentView?.superview ?? window.contentView else {
+      throw Failure(message: "Window frame view missing")
+    }
+    let detailInFrame = frameView.convert(session.webView.bounds, from: session.webView)
+    let detailColumnFullHeight = NSRect(
+      x: detailInFrame.minX + 4,
+      y: frameView.bounds.minY,
+      width: max(0, frameView.bounds.maxX - detailInFrame.minX - 4),
+      height: frameView.bounds.height
+    )
+    let detailMetrics = try windowOpacityMetrics(window, in: detailColumnFullHeight)
+    try require(detailMetrics.total > 100 && detailMetrics.zeroAlpha == 0
+      && Double(detailMetrics.opaque) / Double(detailMetrics.total) > 0.95,
+      "Detail column backing-store raster contains transparent holes with sidebar visible: \(detailMetrics)")
 
     let userWidth = min(CGFloat(1000), floor(visible.width) - 24)
     let userHeight = min(CGFloat(700), floor(visible.height) - 20)
@@ -190,9 +240,15 @@ struct CommandDeckIntegrationTests {
     window.saveFrame(usingName: autosaveName)
     try await Task.sleep(for: .milliseconds(300))
     try require(window.frame == userFrame, "Mounted layout replaced a valid user-sized frame: \(window.frame), requested \(userFrame)")
-    print("Witness: Liquid Glass main window is opaque, layer-backed, full-width, and retains user geometry")
+    print("Witness: Liquid Glass main window hosts restored 10-item sidebar, is opaque/layer-backed, and retains user geometry")
 
-    // Main window retains its session across routes and close/reopen.
+    // Main window navigates all core destinations including /settings and retains its session across close/reopen.
+    for destination in [CommandDeckDestination.usage, .diagnostics, .runs, .settings, .overview] {
+      controller.openWorkspacePath(destination.path)
+      try await waitFor {
+        session.navigation.currentURL?.path == destination.path && !session.webView.isLoading
+      }
+    }
     controller.openWorkspacePath("/scaffold")
     try await waitFor { session.navigation.currentURL?.path == "/scaffold" }
     try await waitForDocumentElement("draft", onPath: "/scaffold", in: session.webView)
@@ -200,140 +256,11 @@ struct CommandDeckIntegrationTests {
     let retainedWebView = session.webView
     controller.close()
     controller.showWindow(nil)
-    try await requireMountedFullWidthWorkspace("window reopen")
+    try await requireMountedDetailWorkspace("window reopen", sidebarVisible: true)
     try require(session.webView === retainedWebView && controller.window === window,
       "Window reopen recreated the native document session")
-
-    // Triggering the Settings callback hooks into the ⌘, Admin window path.
-    controller.openSettingsWindow()
-    try require(settingsOpenRequests == 1, "MainWindowController did not forward Settings trigger")
-
-    // 2. Dedicated ⌘, Admin & Settings window: hosts all 10 admin views + footer
-    //    on its own independent WebConsoleSession without disturbing the main cockpit.
-    var adminExternals: [URL] = []
-    var adminTabs: [(URL, WebTabRole)] = []
-    var adminBlocked: [String] = []
-    var adminDownloads: [URL] = []
-    var adminDownloadFailures: [String] = []
-    let admin = AdminSettingsWindowController(
-      frameAutosaveName: nil,
-      websiteDataStore: .nonPersistent(),
-      openExternally: { adminExternals.append($0) },
-      openInTab: { url, role in adminTabs.append((url, role)) },
-      navigationBlocked: { _, reason in adminBlocked.append(reason) },
-      downloadFinished: { adminDownloads.append($0) },
-      downloadFailed: { adminDownloadFailures.append($0) }
-    )
-    defer { admin.close() }
-    // Opening ⌘, before the runtime ever connects stays in `.connecting`
-    // rather than claiming the endpoint is "no longer available".
-    admin.apply(endpoint: nil)
-    try require(admin.model.presentation.phase == .connecting && admin.model.unavailableReason == nil,
-      "Admin settings reported endpoint loss before any server connected: \(admin.model.unavailableReason ?? "nil")")
-    admin.apply(endpoint: endpoint)
-    admin.present(destination: .settings)
-    guard let adminWindow = admin.window else { throw Failure(message: "Admin settings window missing") }
-    try require(adminWindow !== window, "Admin settings reused the main window")
-    try require(adminWindow.tabbingMode == .disallowed,
-      "Admin settings window should not merge into the main cockpit tab group")
-    try require(adminWindow.styleMask.contains(.fullSizeContentView)
-      && adminWindow.titlebarAppearsTransparent
-      && adminWindow.isOpaque
-      && adminWindow.sharingType == .readOnly,
-      "Admin settings window lost Liquid Glass or capture-safe window flags")
-    try require(admin.session.webView !== session.webView,
-      "Admin settings shared the main cockpit WKWebView")
-    try await waitFor { admin.model.presentation.exposesCanvas }
-    try await waitFor { admin.session.navigation.currentURL?.path == "/settings" }
-    let adminSplits = accessibilityNodes(adminWindow.contentView!).compactMap { $0 as? NSSplitView }
-    try require(!adminSplits.isEmpty, "Admin settings window is missing its Liquid Glass sidebar split")
-    try require(adminWindow.toolbar?.items.contains { $0.label.contains("Inspector") } != true,
-      "Admin settings window kept the retired empty inspector")
-
-    for destination in [CommandDeckDestination.usage, .diagnostics, .runs, .overview, .settings] {
-      admin.present(destination: destination)
-      try await waitFor {
-        admin.session.navigation.currentURL?.path == destination.path && !admin.session.webView.isLoading
-      }
-      try require(admin.model.selectedDestination == destination,
-        "Admin settings selection drifted for \(destination.path)")
-    }
-    // Clicking a regular JSON link (no target=_blank) in Diagnostics must divert
-    // to a .reference tab and leave /diagnostics mounted in the Admin window.
-    admin.present(destination: .diagnostics)
-    try await waitFor { admin.session.navigation.currentURL?.path == "/diagnostics" }
-    try await waitForDocumentElement("health-json", onPath: "/diagnostics", in: admin.session.webView)
-    adminTabs.removeAll()
-    try await evaluate("document.getElementById('health-json').click()", in: admin.session.webView)
-    try await waitFor {
-      adminTabs.contains { $0.0.path == "/api/scaffold/artifacts" && $0.1 == .reference }
-    }
-    try await Task.sleep(for: .milliseconds(150))
-    try require(admin.session.webView.url?.path == "/diagnostics",
-      "JSON link replaced /diagnostics inside Admin Settings instead of opening a .reference tab")
-
-    // Opening a target=_blank / artifact link or download from Admin must route
-    // through wired WebConsoleSession callbacks instead of hitting empty no-ops.
-    admin.openAdminPath("/scaffold")
-    try await waitFor { admin.session.navigation.currentURL?.path == "/scaffold" }
-    try await waitForDocumentElement("api-blank", onPath: "/scaffold", in: admin.session.webView)
-    adminTabs.removeAll()
-    try await evaluate("document.getElementById('api-blank').click()", in: admin.session.webView)
-    try await waitFor { adminTabs.contains { $0.0.path == "/api/scaffold/artifacts" } }
-    admin.session.events.navigationBlocked(nil, "blocked-by-policy")
-    admin.session.events.downloadFinished(URL(fileURLWithPath: "/tmp/admin-report.txt"))
-    admin.session.events.downloadFailed("download-error")
-    try require(adminBlocked == ["blocked-by-policy"], "Admin settings dropped navigationBlocked event")
-    try require(adminDownloads.map(\.lastPathComponent) == ["admin-report.txt"],
-      "Admin settings dropped downloadFinished event")
-    try require(adminDownloadFailures == ["download-error"], "Admin settings dropped downloadFailed event")
-
-    // Main cockpit stayed untouched while navigating all admin views in ⌘,.
-    try require(session.webView === retainedWebView && session.webView.url?.path == "/scaffold",
-      "Navigating ⌘, Admin Settings disturbed the main cockpit route")
     try require(try await evaluateString("document.getElementById('draft').value", in: session.webView) == "cockpit-draft",
-      "Navigating ⌘, Admin Settings lost main cockpit DOM state")
-
-    // Close and reopen ⌘, without an explicit destination preserves the current route,
-    // retains its session, and preserves sub-routes (/run/<id>) & query filters (/usage?...)
-    // across runtime endpoint loss and reconnect.
-    let retainedAdminWebView = admin.session.webView
-    admin.present(destination: .diagnostics)
-    try await waitFor { admin.session.navigation.currentURL?.path == "/diagnostics" && !admin.session.webView.isLoading }
-    admin.close()
-    admin.present()
-    try await Task.sleep(for: .milliseconds(150))
-    try require(admin.model.selectedDestination == .diagnostics
-      && admin.session.navigation.currentURL?.path == "/diagnostics",
-      "Reopening ⌘, Admin Settings reset the active destination instead of preserving /diagnostics")
-    try require(admin.session.webView === retainedAdminWebView && admin.window === adminWindow,
-      "Reopening ⌘, Admin Settings recreated its session")
-
-    admin.present(destination: .runs)
-    try await waitFor { admin.session.navigation.currentURL?.path == "/runs" && !admin.session.webView.isLoading }
-    admin.openAdminPath("/run/42")
-    try await waitFor { admin.session.webView.url?.path == "/run/42" && !admin.session.webView.isLoading }
-    admin.apply(endpoint: nil)
-    try require(admin.model.presentation.phase == .recovering
-      && !admin.model.presentation.exposesCanvas
-      && admin.model.unavailableReason != nil,
-      "Admin settings kept a stale page after runtime endpoint loss")
-    admin.apply(endpoint: endpoint)
-    try await waitFor { admin.model.presentation.exposesCanvas && !admin.session.webView.isLoading }
-    try require(admin.session.webView.url?.path == "/run/42",
-      "Admin settings lost sub-route /run/42 on runtime reconnect (got \(admin.session.webView.url?.path ?? "nil"))")
-
-    admin.openAdminPath("/usage?days=7")
-    try await waitFor {
-      admin.session.webView.url?.path == "/usage" && admin.session.webView.url?.query == "days=7"
-        && !admin.session.webView.isLoading
-    }
-    admin.apply(endpoint: nil)
-    admin.apply(endpoint: endpoint)
-    try await waitFor { admin.model.presentation.exposesCanvas && !admin.session.webView.isLoading }
-    try require(admin.session.webView.url?.path == "/usage" && admin.session.webView.url?.query == "days=7",
-      "Admin settings lost query filter /usage?days=7 on runtime reconnect (got \(admin.session.webView.url?.absoluteString ?? "nil"))")
-    print("Witness: ⌘, Admin Settings hosts all 10 admin views independently without disturbing the main cockpit")
+      "Window reopen lost main window DOM state")
   }
 
   static func windowGeometryContract() throws {
@@ -632,24 +559,23 @@ struct CommandDeckIntegrationTests {
     try require(identified("command-deck-upgrade", in: window) == nil && !shows("Blocked")
       && !shows("Update Available"), "A running upgrade still shows the offer")
 
-    // The upgrade succeeded: the clean cockpit shell comes back complete.
+    // The upgrade succeeded: the main Liquid Glass deck comes back with its sidebar.
     window.setContentSize(sizes[0])
     model.runtimeWork = nil
     model.beginConnecting()
     try await Task.sleep(for: .milliseconds(300))
-    try require(!hasSplit(), "Cockpit shell resurrected the retired sidebar/inspector split")
+    try require(hasSplit(), "Main deck did not restore its CommandDeckSidebar split after upgrade")
     try requireChromeInsideWindow(window, "connecting after upgrade")
     model.refreshEndpoint(caretakerData: nil, runtimeReady: true)
     try await waitFor { model.presentation.exposesCanvas }
-    try await waitFor { window.toolbar?.items.contains { $0.label == "Settings" } == true }
     try await Task.sleep(for: .milliseconds(300))
     try require(window.toolbar?.items.contains { $0.label.contains("Inspector") } != true,
-      "Online cockpit exposed retired Inspector button after upgrade")
+      "Online deck exposed retired Inspector button after upgrade")
     try requireChromeInsideWindow(window, "online after upgrade")
     try require(session.webView.window === window
       && session.webView.bounds.height > 200
-      && session.webView.bounds.width >= window.contentView!.bounds.width - 2,
-      "The full-width web document did not return after the upgrade")
+      && session.webView.bounds.width >= 400,
+      "The web document did not return after the upgrade")
 
     // A genuine failure keeps its own words and verb, and long copy may not
     // push the repair button out of the window.
@@ -684,9 +610,9 @@ struct CommandDeckIntegrationTests {
     model.block(reason: runtimeOutdatedReason(installed: installed, carrier: nightly),
       upgrade: CommandDeckUpgrade.offer(installed: installed, carrier: nightly))
     try await waitFor { shows("Nightly requires runtime 4.7.1") }
-    try require(!hasSplit() && model.presentation.pendingUpgrade == nil
+    try require(hasSplit() && model.presentation.pendingUpgrade == nil
       && identified("command-deck-upgrade", in: window) == nil && !shows("Reinitialize"),
-      "Nightly offered to install a bundled runtime")
+      "Nightly offered to install a bundled runtime or dropped its sidebar")
     print("Upgrade welcome passed")
   }
 
@@ -1527,11 +1453,13 @@ struct CommandDeckIntegrationTests {
       "Runtime tabs did not reconnect to the replacement endpoint")
     print("Witness: destinations resolve honestly, report and service tabs are isolated, local document confined, runtime loss and same/new endpoint reconnect shown")
 
-    // 8. One chrome: the bridged Liquid Glass toolbar exists at compact and regular widths; no admin sidebar or inspector chrome.
+    // 8. One chrome: the bridged Liquid Glass toolbar exists at compact and regular widths; Settings lives in the restored sidebar, with no retired inspector chrome.
     try await waitFor { controller.window?.toolbar != nil }
     let toolbar = controller.window!.toolbar!
-    try require(toolbar.items.contains { $0.label == "Settings" },
-      "Main cockpit toolbar is missing the bridged Settings item")
+    try require(toolbar.items.contains { $0.label == "Open in Browser" },
+      "Main cockpit toolbar is missing the bridged Open in Browser item")
+    try require(!toolbar.items.contains { $0.label == "Settings" },
+      "Main cockpit toolbar duplicates Settings from the restored sidebar")
     try require(!toolbar.items.contains { $0.label.contains("Inspector") },
       "Main cockpit toolbar exposed retired Inspector item")
     try require(!toolbar.items.contains { $0.label == "Diagnostics" || $0.label == "Reinitialize" },
@@ -2092,7 +2020,7 @@ struct CommandDeckIntegrationTests {
     try destinationContract(endpoint)
     try frameProjectionContract(endpoint)
     try nativeFrameContract()
-    try await cockpitWindowAndAdminSettingsContract(endpoint)
+    try await liquidGlassSidebarWindowContract(endpoint)
     try await webContract(endpoint)
     try await inlineScriptSuccessContract(endpoint)
     try await firstLoadTimeoutContract(endpoint, reconnectEndpoint: reconnectEndpoint)

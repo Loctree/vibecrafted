@@ -205,10 +205,15 @@ def test_vibecrafted_ivory_theme_file_exists_and_is_warm_paper() -> None:
 
 def test_vc_frame_config_session_resilience() -> None:
     payload = VC_FRAME_CONFIG.read_text(encoding="utf-8")
+    active = "\n".join(line.split("//", 1)[0].strip() for line in payload.splitlines())
 
-    assert 'on_force_close "detach"' in payload
-    assert "session_serialization true" in payload
-    assert "serialize_pane_viewport true" in payload
+    assert 'on_force_close "detach"' in active
+    assert "session_serialization true" in active
+    assert "serialize_pane_viewport true" in active
+    # Loopback web clients (127.0.0.1) must be allowed to attach to existing sessions.
+    assert 'web_sharing "on"' in active
+    assert 'web_sharing "off"' not in active
+    assert 'web_sharing "disabled"' not in active
 
 
 def test_host_chrome_is_not_a_product_configuration_asset() -> None:

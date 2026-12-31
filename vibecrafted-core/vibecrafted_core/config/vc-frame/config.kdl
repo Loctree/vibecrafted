@@ -87,6 +87,8 @@ support_kitty_keyboard_protocol true
 // ─── Session Resilience ─────────────────────────────────────────────────────────
 // The session survives terminal closure by detaching instead of killing.
 // Serialization allows resurrection after restart.
+// Let local web clients attach to existing sessions via the loopback-only bind (127.0.0.1).
+web_sharing "on"
 on_force_close "detach"
 session_serialization true
 serialize_pane_viewport true

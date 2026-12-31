@@ -131,7 +131,7 @@ struct CommandDeckView<Canvas: View>: View {
   var actions: (any CommandDeckActionHandling)?
   var navigation: WebTabNavigation?
   var navigationHandler: (any CommandDeckNavigationHandling)?
-  var openSettings: (() -> Void)? = nil
+  var openPath: ((String) -> Void)?
   var frameOrigin: (() -> URL?)?
   var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
@@ -144,9 +144,7 @@ struct CommandDeckView<Canvas: View>: View {
     actions: (any CommandDeckActionHandling)? = nil,
     navigation: WebTabNavigation? = nil,
     navigationHandler: (any CommandDeckNavigationHandling)? = nil,
-    // Existing tool tabs still pass this label. Only Settings owns sidebar navigation.
-    openPath _: ((String) -> Void)? = nil,
-    openSettings: (() -> Void)? = nil,
+    openPath: ((String) -> Void)? = nil,
     frameOrigin: (() -> URL?)? = nil,
     nativeFrameSpec: (() -> NativeFrameLaunchSpec?)? = nil,
     presentFrame: (() -> Bool)? = nil,
@@ -157,7 +155,7 @@ struct CommandDeckView<Canvas: View>: View {
     self.actions = actions
     self.navigation = navigation
     self.navigationHandler = navigationHandler
-    self.openSettings = openSettings
+    self.openPath = openPath
     self.frameOrigin = frameOrigin
     self.nativeFrameSpec = nativeFrameSpec
     self.presentFrame = presentFrame
@@ -185,7 +183,8 @@ struct CommandDeckView<Canvas: View>: View {
 
   private var shell: some View {
     CommandDeckShell(
-      openSettings: openSettings, frameOrigin: frameOrigin,
+      phase: presentation.phase, navigation: navigation, openPath: openPath,
+      frameOrigin: frameOrigin,
       nativeFrameSpec: nativeFrameSpec,
       presentFrame: presentFrame, restoreFrame: restoreFrame
     ) {
