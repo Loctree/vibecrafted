@@ -77,32 +77,59 @@ struct CommandDeckShell<Workspace: View>: View {
     }
   }
 
+  private var showNativeFrameToolbar: Bool {
+    showingNativeFrame || (!frameSurfaceActive && nativeFrameSupported && nativeFrameSpec != nil)
+  }
+
   @ToolbarContentBuilder
   private var cockpitToolbar: some ToolbarContent {
-    if showingNativeFrame {
+    cockpitFrameToolbar
+    x9busToolbar
+    settingsToolbar
+  }
+
+  @ToolbarContentBuilder
+  private var cockpitFrameToolbar: some ToolbarContent {
+    if showNativeFrameToolbar {
       nativeFrameToolbar
     } else if frameSurfaceActive {
-      ToolbarItem(placement: .primaryAction) {
-        Button(showingWebConsole ? "Frame" : "Dashboard",
-          systemImage: showingWebConsole ? "terminal" : "rectangle.grid.2x2") {
-          showingWebConsole.toggle()
-        }
-        .help("Toggle Dashboard and Terminal (⌃⌘J)")
-      }
-    } else if nativeFrameSupported && nativeFrameSpec != nil {
-      nativeFrameToolbar
+      webConsoleToolbar
     }
+  }
+
+  @ToolbarContentBuilder
+  private var webConsoleToolbar: some ToolbarContent {
+    ToolbarItem(placement: .primaryAction) {
+      webConsoleToggleButton
+    }
+  }
+
+  @ToolbarContentBuilder
+  private var x9busToolbar: some ToolbarContent {
     if x9busDock != nil {
       ToolbarItem(placement: .primaryAction) {
-        Button("Toggle x9bus", systemImage: "bubble.left.and.bubble.right") {
-          x9busDockVisible.toggle()
-        }
-        .labelStyle(.iconOnly)
-        .help(x9busDockVisible ? "Hide x9bus" : "Show x9bus")
-        .accessibilityIdentifier("cockpit-toggle-x9bus-button")
+        x9busToggleButton
       }
     }
-    settingsToolbar
+  }
+
+  private var webConsoleToggleButton: some View {
+    let title: LocalizedStringKey = showingWebConsole ? "Frame" : "Dashboard"
+    let icon = showingWebConsole ? "terminal" : "rectangle.grid.2x2"
+    return Button(title, systemImage: icon) {
+      showingWebConsole.toggle()
+    }
+    .help("Toggle Dashboard and Terminal (⌃⌘J)")
+  }
+
+  private var x9busToggleButton: some View {
+    let helpText: LocalizedStringKey = x9busDockVisible ? "Hide x9bus" : "Show x9bus"
+    return Button("Toggle x9bus", systemImage: "bubble.left.and.bubble.right") {
+      x9busDockVisible.toggle()
+    }
+    .labelStyle(.iconOnly)
+    .help(helpText)
+    .accessibilityIdentifier("cockpit-toggle-x9bus-button")
   }
 
   private var cockpitChrome: some View {
@@ -260,34 +287,47 @@ struct CommandDeckShell<Workspace: View>: View {
   @ToolbarContentBuilder
   private var nativeFrameToolbar: some ToolbarContent {
     ToolbarItem(placement: .primaryAction) {
-      Button(projectingFrame ? "Dashboard" : "Terminal",
-        systemImage: projectingFrame ? "rectangle.grid.2x2" : "terminal") {
-        if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
-      }
-      .disabled(!projectingFrame && !frameAvailable)
-      .help("Toggle Dashboard and Terminal (⌃⌘J)")
+      nativeFramePrimaryButton
     }
     if !projectingFrame {
       ToolbarItem(placement: .primaryAction) {
-        Button("New Shell", systemImage: "plus.rectangle") {
-          shellRequest += 1
-          activateFrame()
-        }
-        .disabled(nativeFrameSpec?() == nil)
-        .help("Open a login shell directly, without starting vc-frame")
+        nativeFrameNewShellButton
       }
     }
+  }
+
+  private var nativeFramePrimaryButton: some View {
+    let title: LocalizedStringKey = projectingFrame ? "Dashboard" : "Terminal"
+    let icon = projectingFrame ? "rectangle.grid.2x2" : "terminal"
+    return Button(title, systemImage: icon) {
+      if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
+    }
+    .disabled(!projectingFrame && !frameAvailable)
+    .help("Toggle Dashboard and Terminal (⌃⌘J)")
+  }
+
+  private var nativeFrameNewShellButton: some View {
+    Button("New Shell", systemImage: "plus.rectangle") {
+      shellRequest += 1
+      activateFrame()
+    }
+    .disabled(nativeFrameSpec?() == nil)
+    .help("Open a login shell directly, without starting vc-frame")
   }
 
   @ToolbarContentBuilder
   private var settingsToolbar: some ToolbarContent {
     if openSettings != nil {
       ToolbarItem(placement: .primaryAction) {
-        Button("Settings", systemImage: "gearshape") { openSettings?() }
-          .help("Settings & Admin (⌘,)")
-          .accessibilityIdentifier("command-deck-settings-button")
+        settingsButton
       }
     }
+  }
+
+  private var settingsButton: some View {
+    Button("Settings", systemImage: "gearshape") { openSettings?() }
+      .help("Settings & Admin (⌘,)")
+      .accessibilityIdentifier("command-deck-settings-button")
   }
 
   private var frameAvailable: Bool {
