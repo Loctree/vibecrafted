@@ -62,6 +62,7 @@ struct FrameWebMintedToken: Equatable, Sendable {
 }
 
 struct FrameWebTokenLifecycle: Sendable {
+  let expectedVersion: @MainActor () async -> String?
   let mintToken: @MainActor () async throws -> FrameWebMintedToken
   let cleanupPriorTokens: @MainActor (String) async -> Void
   let revokeToken: @MainActor (String) async -> Void
@@ -87,6 +88,7 @@ private final class FrameWebDirectRequest: NSObject, URLSessionTaskDelegate {
 final class FrameWebAuthBootstrapper {
   private let websiteDataStore: WKWebsiteDataStore
   private let urlSession: URLSession
+  private let expectedVersion: @MainActor () async -> String?
   private let mintToken: @MainActor () async throws -> FrameWebMintedToken
   private let cleanupPriorTokens: (@MainActor (String) async -> Void)?
   private let revokeToken: (@MainActor (String) async -> Void)?
@@ -94,8 +96,14 @@ final class FrameWebAuthBootstrapper {
   private let versionProbeDelay: Duration
   private let directRequest = FrameWebDirectRequest()
 
+  static func persistentWebsiteDataStore(
+    identifier: UUID = FrameWebLaunch.frameWebsiteDataStoreIdentifier
+  ) -> WKWebsiteDataStore {
+    WKWebsiteDataStore(forIdentifier: identifier)
+  }
+
   init(
-    websiteDataStore: WKWebsiteDataStore = .default(),
+    websiteDataStore: WKWebsiteDataStore = FrameWebAuthBootstrapper.persistentWebsiteDataStore(),
     urlSession: URLSession = {
       let config = URLSessionConfiguration.ephemeral
       config.httpCookieAcceptPolicy = .never
@@ -103,6 +111,7 @@ final class FrameWebAuthBootstrapper {
       config.timeoutIntervalForRequest = 5
       return URLSession(configuration: config)
     }(),
+    expectedVersion: @MainActor @escaping () async -> String?,
     mintToken: @MainActor @escaping () async throws -> FrameWebMintedToken,
     cleanupPriorTokens: (@MainActor (String) async -> Void)? = nil,
     revokeToken: (@MainActor (String) async -> Void)? = nil,
@@ -111,6 +120,7 @@ final class FrameWebAuthBootstrapper {
   ) {
     self.websiteDataStore = websiteDataStore
     self.urlSession = urlSession
+    self.expectedVersion = expectedVersion
     self.mintToken = mintToken
     self.cleanupPriorTokens = cleanupPriorTokens
     self.revokeToken = revokeToken
@@ -129,9 +139,19 @@ final class FrameWebAuthBootstrapper {
       return .serviceUnreachable(reason: "Local vc-frame web authentication is restricted to loopback origins.")
     }
 
+    guard let binaryVersion = await expectedVersion(),
+      FrameWebLaunch.matchesVersionResponse(binaryVersion, expectedBinaryVersion: binaryVersion)
+    else { return .serviceUnreachable(reason: "Could not verify installed vc-frame version.") }
+
     let unreachable = FrameWebAuthBootstrapResult.serviceUnreachable(
       reason: "vc-frame web is not reachable at \(expected.scheme)://\(expected.host):\(expected.port).")
-    guard await waitForService(version), !Task.isCancelled else { return unreachable }
+    switch await waitForService(version, expectedBinaryVersion: binaryVersion) {
+    case .matched: break
+    case .mismatched:
+      return .serviceUnreachable(reason: "vc-frame web version does not match installed vc-frame.")
+    case .unreachable: return unreachable
+    }
+    guard !Task.isCancelled else { return unreachable }
 
     // GET /api/fleet/status proves that a stored cookie survived the service restart.
     let store = websiteDataStore.httpCookieStore
@@ -139,7 +159,7 @@ final class FrameWebAuthBootstrapper {
     if let cookie = cookies.first(where: { FrameWebCookieParser.isSessionCookie($0, for: expected) }) {
       var probe = URLRequest(url: status)
       probe.setValue("session_token=\(cookie.value)", forHTTPHeaderField: "Cookie")
-      if await send(probe)?.statusCode == 200 { return .alreadyAuthenticated }
+      if let (_, response) = await send(probe), response.statusCode == 200 { return .alreadyAuthenticated }
     }
 
     guard !Task.isCancelled else { return unreachable }
@@ -151,7 +171,9 @@ final class FrameWebAuthBootstrapper {
 
     let result = await logIn(secret: minted.secret, at: login, origin: origin)
     if case .authenticated = result {
-      await cleanupPriorTokens?(minted.name)
+      if !Task.isCancelled {
+        await cleanupPriorTokens?(minted.name)
+      }
     } else {
       await revokeToken?(minted.name)
     }
@@ -168,7 +190,7 @@ final class FrameWebAuthBootstrapper {
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try? JSONEncoder().encode(FrameWebLoginRequest(auth_token: token, remember_me: true))
-    guard request.httpBody != nil, let response = await send(request), !Task.isCancelled else {
+    guard request.httpBody != nil, let (_, response) = await send(request), !Task.isCancelled else {
       return .serviceUnreachable(reason: "Could not reach vc-frame web during login.")
     }
     let code = response.statusCode
@@ -187,38 +209,56 @@ final class FrameWebAuthBootstrapper {
     return .authenticated(cookieName: cookie.name)
   }
 
+  private enum ServiceProbe { case matched, mismatched, unreachable }
+
   /// GET /info/version may race the service launch owned by AppDelegate.
-  private func waitForService(_ url: URL) async -> Bool {
+  private func waitForService(_ url: URL, expectedBinaryVersion: String) async -> ServiceProbe {
     for attempt in 0..<max(0, versionProbeAttempts) {
       if attempt > 0 {
-        do { try await Task.sleep(for: versionProbeDelay) } catch { return false }
+        do { try await Task.sleep(for: versionProbeDelay) } catch { return .unreachable }
       }
-      guard !Task.isCancelled else { return false }
-      if let response = await send(URLRequest(url: url)), response.statusCode == 200 {
-        return true
-      }
+      guard !Task.isCancelled else { return .unreachable }
+      guard let (data, response) = await send(URLRequest(url: url)), response.statusCode == 200
+      else { continue }
+      guard data.count <= 256, let body = String(data: data, encoding: .utf8),
+        FrameWebLaunch.matchesVersionResponse(body, expectedBinaryVersion: expectedBinaryVersion)
+      else { return .mismatched }
+      return .matched
     }
-    return false
+    return .unreachable
   }
 
-  private func send(_ request: URLRequest) async -> HTTPURLResponse? {
+  private func send(_ request: URLRequest) async -> (Data, HTTPURLResponse)? {
     guard !Task.isCancelled else { return nil }
     var direct = request
     direct.cachePolicy = .reloadIgnoringLocalCacheData
     direct.httpShouldHandleCookies = false
-    guard let (_, response) = try? await urlSession.data(for: direct, delegate: directRequest)
+    guard let (data, response) = try? await urlSession.data(for: direct, delegate: directRequest),
+      let http = response as? HTTPURLResponse
     else { return nil }
-    return response as? HTTPURLResponse
+    return (data, http)
   }
 
   private enum MintError: Error { case unavailable }
 
-  static func defaultTokenMinter(
+  static func defaultExpectedVersion(
     frameBinary: URL, environment: [String: String]
+  ) -> @MainActor () async -> String? {
+    {
+      guard !Task.isCancelled, let stdout = try? await runTokenCommand(
+        frameBinary, environment: environment, arguments: FrameWebLaunch.versionArguments())
+      else { return nil }
+      return FrameWebLaunch.parseBinaryVersion(stdout)
+    }
+  }
+
+  static func defaultTokenMinter(
+    frameBinary: URL, environment: [String: String],
+    tokenPrefix: String = FrameWebLaunch.managedTokenPrefix()
   ) -> @MainActor () async throws -> FrameWebMintedToken {
     {
       try Task.checkCancellation()
-      let name = FrameWebLaunch.makeUniqueTokenName()
+      let name = FrameWebLaunch.makeUniqueTokenName(prefix: tokenPrefix)
       let stdout = try await runTokenCommand(
         frameBinary, environment: environment, arguments: FrameWebLaunch.createTokenArguments(tokenName: name))
       guard let secret = FrameWebLaunch.parseCreatedTokenOutput(stdout) else {
@@ -232,20 +272,23 @@ final class FrameWebAuthBootstrapper {
   }
 
   static func defaultTokenLifecycle(
-    frameBinary: URL, environment: [String: String]
+    frameBinary: URL, environment: [String: String],
+    tokenPrefix: String = FrameWebLaunch.managedTokenPrefix()
   ) -> FrameWebTokenLifecycle {
     let revoke: @MainActor (String) async -> Void = { name in
+      guard FrameWebLaunch.isManagedTokenName(name, prefix: tokenPrefix) else { return }
       _ = try? await runTokenCommand(
         frameBinary, environment: environment, arguments: FrameWebLaunch.revokeTokenArguments(tokenName: name))
     }
     return FrameWebTokenLifecycle(
-      mintToken: defaultTokenMinter(frameBinary: frameBinary, environment: environment),
+      expectedVersion: defaultExpectedVersion(frameBinary: frameBinary, environment: environment),
+      mintToken: defaultTokenMinter(frameBinary: frameBinary, environment: environment, tokenPrefix: tokenPrefix),
       cleanupPriorTokens: { keeping in
         guard let stdout = try? await runTokenCommand(
           frameBinary, environment: environment, arguments: FrameWebLaunch.listTokensArguments())
         else { return }
-        for name in FrameWebLaunch.parseListedTokenNames(stdout)
-        where FrameWebLaunch.isManagedTokenName(name) && name != keeping {
+        for name in FrameWebLaunch.parseListedTokenNames(stdout) where name != keeping {
+          guard !Task.isCancelled else { return }
           await revoke(name)
         }
       },

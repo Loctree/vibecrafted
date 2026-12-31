@@ -60,6 +60,56 @@ struct TerminalSurfaceTests {
     try require(FrameWebLaunch.isManagedTokenName(FrameWebLaunch.defaultTokenName), "Legacy default token name must be managed")
     try require(!FrameWebLaunch.isManagedTokenName("private-browser"), "Unrelated user token must not be managed")
 
+    // Dedicated persistent WKWebsiteDataStore identifier
+    let storeID = FrameWebLaunch.frameWebsiteDataStoreIdentifier
+    let dedicatedA = FrameWebAuthBootstrapper.persistentWebsiteDataStore()
+    let dedicatedB = FrameWebAuthBootstrapper.persistentWebsiteDataStore()
+    try require(dedicatedA !== WKWebsiteDataStore.default(), "Frame store must never be WKWebsiteDataStore.default()")
+    try require(dedicatedA.isPersistent, "Dedicated Frame store must be persistent")
+    try require(dedicatedA.identifier == storeID, "Dedicated Frame store identifier mismatch")
+    try require(dedicatedB.identifier == storeID, "Dedicated Frame store identifier must be deterministic")
+
+    // Per-app-copy managed token prefix + bidirectional isolation
+    try require(
+      FrameWebLaunch.managedTokenPrefix(forBundleIdentifier: nil) == "vibecrafted-app",
+      "Nil bundle ID must use stable prefix"
+    )
+    try require(
+      FrameWebLaunch.managedTokenPrefix(forBundleIdentifier: "io.vetcoders.vibecrafted") == "vibecrafted-app",
+      "Stable bundle ID must use vibecrafted-app prefix"
+    )
+    try require(
+      FrameWebLaunch.managedTokenPrefix(forBundleIdentifier: "io.vetcoders.vibecrafted.dev") == "vibecrafted-app-dev",
+      "Dev bundle ID must use vibecrafted-app-dev prefix"
+    )
+    try require(
+      FrameWebLaunch.managedTokenPrefix(forBundleIdentifier: "io.vetcoders.vibecrafted.nightly")
+        == "vibecrafted-app-nightly",
+      "Nightly bundle ID must use vibecrafted-app-nightly prefix"
+    )
+    let devToken = FrameWebLaunch.makeUniqueTokenName(prefix: "vibecrafted-app-dev")
+    let nightlyToken = FrameWebLaunch.makeUniqueTokenName(prefix: "vibecrafted-app-nightly")
+    try require(
+      FrameWebLaunch.isManagedTokenName(devToken, prefix: "vibecrafted-app-dev"),
+      "Dev token must match dev prefix"
+    )
+    try require(
+      !FrameWebLaunch.isManagedTokenName(devToken, prefix: "vibecrafted-app"),
+      "Stable prefix must NEVER match Dev token (would revoke Dev session!)"
+    )
+    try require(
+      !FrameWebLaunch.isManagedTokenName(nightlyToken, prefix: "vibecrafted-app"),
+      "Stable prefix must NEVER match Nightly token"
+    )
+    try require(
+      !FrameWebLaunch.isManagedTokenName(uniqueA, prefix: "vibecrafted-app-dev"),
+      "Dev prefix must NEVER match Stable token (would revoke Stable session!)"
+    )
+    try require(
+      !FrameWebLaunch.isManagedTokenName("vibecrafted-app", prefix: "vibecrafted-app-dev"),
+      "Dev prefix must NEVER match legacy Stable default token"
+    )
+
     let listed = FrameWebLaunch.parseListedTokenNames(
       "vibecrafted-app-aaa111: created at 2026-12-30 10:00:00\n"
         + "private-browser: created at 2026-12-30 09:00:00 [READ-ONLY]\n"
@@ -82,9 +132,10 @@ struct TerminalSurfaceTests {
     try require(FrameWebLaunch.parseCreatedTokenOutput("Created token successfully\n") == nil, "Header-only output must return nil")
     try require(FrameWebLaunch.parseCreatedTokenOutput("vibecrafted-app:   \n") == nil, "Blank token must return nil")
 
+    // Bare `/` causes vc-frame web to spawn random animal sessions; sessionURL must require a session name.
     try require(
-      FrameWebLaunch.sessionURL(origin: loopback, sessionName: nil)?.absoluteString == "http://127.0.0.1:8082/",
-      "Nil session URL mismatch"
+      FrameWebLaunch.sessionURL(origin: loopback, sessionName: nil) == nil,
+      "Nil sessionName must be rejected so vc-frame web never spawns random sessions at '/'"
     )
     try require(
       FrameWebLaunch.sessionURL(origin: loopback, sessionName: "x9bus")?.absoluteString == "http://127.0.0.1:8082/x9bus",
@@ -102,6 +153,42 @@ struct TerminalSurfaceTests {
     }
 
     try require(FrameWebLaunch.versionProbeURL(origin: loopback)?.absoluteString == "http://127.0.0.1:8082/info/version", "versionProbeURL mismatch")
+    try require(FrameWebLaunch.versionArguments() == ["--version"], "versionArguments mismatch")
+    try require(
+      FrameWebLaunch.parseBinaryVersion("vc-frame 4.7.0+gaa409839\n") == "4.7.0+gaa409839",
+      "parseBinaryVersion failed on real vc-frame --version output"
+    )
+    try require(
+      FrameWebLaunch.parseBinaryVersion("vc-frame 4.7.0\n") == "4.7.0",
+      "parseBinaryVersion failed on plain semver output"
+    )
+    for badVersion in ["", "nginx 1.25.0\n", "vc-frame\n", "vc-frame 4.7.0 extra\n", "<html>4.7.0</html>"] {
+      try require(
+        FrameWebLaunch.parseBinaryVersion(badVersion) == nil,
+        "parseBinaryVersion must reject '\(badVersion)'"
+      )
+    }
+    try require(
+      FrameWebLaunch.matchesVersionResponse("4.7.0\n", expectedBinaryVersion: "4.7.0+gaa409839"),
+      "Real vc-frame web /info/version (core semver) must match binary version with +build suffix"
+    )
+    try require(
+      FrameWebLaunch.matchesVersionResponse("4.7.0+fixture", expectedBinaryVersion: "4.7.0+fixture"),
+      "Exact binary version match must succeed"
+    )
+    for mismatched in [
+      "", "4.6.0", "9.9.9", "4.7.0+other", "<!doctype html><html>dev</html>",
+      #"{"version":"4.7.0"}"#, "4.7.0\nextra", "ok",
+    ] {
+      try require(
+        !FrameWebLaunch.matchesVersionResponse(mismatched, expectedBinaryVersion: "4.7.0+gaa409839"),
+        "matchesVersionResponse must reject '\(mismatched)'"
+      )
+    }
+    try require(
+      !FrameWebLaunch.matchesVersionResponse("4.7.0+other", expectedBinaryVersion: "4.7.0"),
+      "Plain binary version must not accept arbitrary +build metadata"
+    )
     try require(FrameWebLaunch.loginURL(origin: loopback)?.absoluteString == "http://127.0.0.1:8082/command/login", "loginURL mismatch")
     try require(FrameWebLaunch.authProbeURL(origin: loopback)?.absoluteString == "http://127.0.0.1:8082/api/fleet/status", "authProbeURL mismatch")
     try require(FrameWebLaunch.fleetURL(origin: loopback)?.absoluteString == "http://127.0.0.1:8082/fleet", "fleetURL mismatch")
@@ -270,6 +357,7 @@ struct TerminalSurfaceTests {
     var revokedNames: [String] = []
     let bootstrapper = FrameWebAuthBootstrapper(
       websiteDataStore: store,
+      expectedVersion: { "4.7.0+gfixture" },
       mintToken: {
         mintCalls += 1
         return FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42")
@@ -300,6 +388,26 @@ struct TerminalSurfaceTests {
       bootstrapper: bootstrapper
     )
     try require(controller.backendKind == .frameWeb, "Expected .frameWeb backendKind")
+    // Live UAT fix: Frame WKWebView disables opaque white drawsBackground to prevent
+    // white bottom strip under integer-row xterm.js, while console sessions keep drawsBackground == true.
+    try require(
+      (controller.session.webView.value(forKey: "drawsBackground") as? Bool) == false,
+      "FrameWebSurfaceController WKWebView must set drawsBackground = false"
+    )
+    let consoleSession = WebConsoleSession(role: .console, websiteDataStore: .nonPersistent())
+    try require(
+      (consoleSession.webView.value(forKey: "drawsBackground") as? Bool) == true,
+      "Console WebConsoleSession must preserve drawsBackground = true"
+    )
+
+    // 0b. Connecting with sessionName == nil records currentOrigin and stays .idle
+    //     without minting a token or loading bare '/' (which spawns random sessions).
+    controller.connect(origin: origin, sessionName: nil)
+    try require(controller.phase == .idle, "Nil sessionName must stay .idle, got \(controller.phase)")
+    try require(controller.currentOrigin == origin, "Nil sessionName must still record currentOrigin")
+    try require(controller.activeSessionName == nil, "Nil sessionName must clear activeSessionName")
+    try require(controller.session.webView.url == nil, "Nil sessionName must never navigate WKWebView to '/'")
+    try require(mintCalls == 0, "Nil sessionName must never mint a token (got \(mintCalls))")
 
     // Mount FrameWebDeckView inside a real NSWindow so WKWebView renders and persists.
     let window = NSWindow(
@@ -425,6 +533,7 @@ struct TerminalSurfaceTests {
     var orphanRevoked: [String] = []
     let badBootstrapper = FrameWebAuthBootstrapper(
       websiteDataStore: badStore,
+      expectedVersion: { "4.7.0+gfixture" },
       mintToken: { FrameWebMintedToken(name: "vibecrafted-app-orphan", secret: secretToken) },
       revokeToken: { orphanRevoked.append($0) },
       versionProbeAttempts: 2,
@@ -447,25 +556,217 @@ struct TerminalSurfaceTests {
       orphanRevoked == ["vibecrafted-app-orphan"],
       "Failed login must revoke newly minted orphan token, got \(orphanRevoked)"
     )
+
+    // 6. Default controller uses dedicated persistent store (never WKWebsiteDataStore.default()).
+    let defaultStoreBoot = FrameWebAuthBootstrapper(
+      expectedVersion: { "4.7.0+gfixture" },
+      mintToken: { FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42") }
+    )
+    let defaultStoreController = FrameWebSurfaceController(bootstrapper: defaultStoreBoot)
+    try require(
+      defaultStoreController.session.websiteDataStore !== WKWebsiteDataStore.default(),
+      "Default FrameWebSurfaceController must never share WKWebsiteDataStore.default()"
+    )
+    try require(
+      defaultStoreController.session.websiteDataStore.identifier == FrameWebLaunch.frameWebsiteDataStoreIdentifier,
+      "Default FrameWebSurfaceController must use FrameWebLaunch.frameWebsiteDataStoreIdentifier"
+    )
+
+    // 7. Retry recovery returns keyboard firstResponder to WKWebView.
+    let retryStore = WKWebsiteDataStore.nonPersistent()
+    var retryAttempt = 0
+    let retryBootstrapper = FrameWebAuthBootstrapper(
+      websiteDataStore: retryStore,
+      expectedVersion: { "4.7.0+gfixture" },
+      mintToken: {
+        retryAttempt += 1
+        if retryAttempt == 1 {
+          return FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_bad_first_attempt")
+        }
+        return FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42")
+      },
+      versionProbeAttempts: 5,
+      versionProbeDelay: .milliseconds(25)
+    )
+    let retryController = FrameWebSurfaceController(
+      websiteDataStore: retryStore,
+      bootstrapper: retryBootstrapper
+    )
+    let retryWindow = NSWindow(
+      contentRect: NSRect(x: 60, y: 60, width: 640, height: 420),
+      styleMask: [.titled, .closable, .resizable],
+      backing: .buffered,
+      defer: false
+    )
+    retryWindow.isReleasedWhenClosed = false
+    let splitContainer = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 420))
+    let siblingField = NSTextField(frame: NSRect(x: 10, y: 380, width: 200, height: 24))
+    let retryHosting = NSHostingView(
+      rootView: FrameWebDeckView(
+        controller: retryController,
+        onShellShortcut: { _ in }
+      )
+    )
+    retryHosting.frame = NSRect(x: 0, y: 0, width: 640, height: 370)
+    splitContainer.addSubview(siblingField)
+    splitContainer.addSubview(retryHosting)
+    retryWindow.contentView = splitContainer
+    retryWindow.orderFront(nil)
+    defer { retryWindow.close() }
+
+    retryController.connect(origin: origin, sessionName: "x9bus")
+    try await waitFor(timeout: 10) {
+      if case .failed = retryController.phase { return true }
+      return false
+    }
+    try require(retryWindow.makeFirstResponder(siblingField), "Expected sibling field to hold focus before Retry")
+    retryController.reconnect()
+    try await waitFor(timeout: 10) {
+      if case .ready = retryController.phase { return true }
+      return false
+    }
+    let recoveredResponder = retryWindow.firstResponder as? NSView
+    try require(
+      recoveredResponder === retryController.session.webView
+        || (recoveredResponder?.isDescendant(of: retryController.session.webView) ?? false),
+      "Retry recovery to .ready must return keyboard focus to WKWebView, got \(String(describing: retryWindow.firstResponder))"
+    )
+
+    // 8. Invalid sessionName on initial connect records currentOrigin without ever loading '/',
+    //    reconnect() with nil activeSessionName stays .idle, and focusSession(_:) recovers cleanly.
+    let invalidFirstStore = WKWebsiteDataStore.nonPersistent()
+    let invalidFirstBoot = FrameWebAuthBootstrapper(
+      websiteDataStore: invalidFirstStore,
+      expectedVersion: { "4.7.0+gfixture" },
+      mintToken: { FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42") },
+      versionProbeAttempts: 5,
+      versionProbeDelay: .milliseconds(25)
+    )
+    let invalidFirstController = FrameWebSurfaceController(
+      websiteDataStore: invalidFirstStore,
+      bootstrapper: invalidFirstBoot
+    )
+    invalidFirstController.connect(origin: origin, sessionName: "../bad")
+    if case .failed = invalidFirstController.phase {
+      // expected
+    } else {
+      throw Failure(message: "Invalid initial sessionName must enter .failed phase")
+    }
+    try require(
+      invalidFirstController.currentOrigin == origin,
+      "Invalid initial sessionName must still record currentOrigin so recovery works"
+    )
+    try require(invalidFirstController.activeSessionName == nil, "Invalid sessionName must clear activeSessionName")
+    invalidFirstController.reconnect()
+    try require(
+      invalidFirstController.phase == .idle && invalidFirstController.session.webView.url == nil,
+      "reconnect() without an activeSessionName must stay .idle and never navigate to '/'"
+    )
+    invalidFirstController.focusSession("x9bus")
+    try await waitFor(timeout: 10) {
+      if case .ready(let url) = invalidFirstController.phase {
+        return url.path == "/x9bus"
+      }
+      return false
+    }
+
+    // 9. Cancelled bootstrap task must not run cleanupPriorTokens.
+    let cancelStore = WKWebsiteDataStore.nonPersistent()
+    var cleanupCalledAfterCancel = false
+    let cancelBoot = FrameWebAuthBootstrapper(
+      websiteDataStore: cancelStore,
+      expectedVersion: { "4.7.0+gfixture" },
+      mintToken: { FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_live_fixture_42") },
+      cleanupPriorTokens: { _ in cleanupCalledAfterCancel = true },
+      versionProbeAttempts: 5,
+      versionProbeDelay: .milliseconds(25)
+    )
+    let cancelledTask = Task { @MainActor in
+      withUnsafeCurrentTask { $0?.cancel() }
+      return await cancelBoot.bootstrap(origin: origin)
+    }
+    _ = await cancelledTask.value
+    try require(!cleanupCalledAfterCancel, "Cancelled bootstrap task must never invoke cleanupPriorTokens")
+  }
+
+  static func foreignServerVersionRejectionContract(
+    foreignOrigin: URL, wrongVersionOrigin: URL, failingBinary: URL
+  ) async throws {
+    // Seed a valid-looking session_token cookie for BOTH foreign origins so a bug in
+    // version verification would leak the cookie to /api/fleet/status!
+    for target in [foreignOrigin, wrongVersionOrigin] {
+      let store = WKWebsiteDataStore.nonPersistent()
+      if let cookie = FrameWebCookieParser.extractSessionCookie(
+        headers: ["Set-Cookie": "session_token=sess_secret_must_not_leak; HttpOnly; Path=/"],
+        for: target
+      ) {
+        await store.httpCookieStore.setCookie(cookie)
+      }
+      var mintCalls = 0
+      let boot = FrameWebAuthBootstrapper(
+        websiteDataStore: store,
+        expectedVersion: { "4.7.0+gfixture" },
+        mintToken: {
+          mintCalls += 1
+          return FrameWebMintedToken(name: FrameWebLaunch.makeUniqueTokenName(), secret: "tok_must_not_leak")
+        },
+        versionProbeAttempts: 3,
+        versionProbeDelay: .milliseconds(25)
+      )
+      let res = await boot.bootstrap(origin: target)
+      if case .serviceUnreachable = res {
+        // expected
+      } else {
+        throw Failure(message: "Foreign/mismatched server \(target) must fail closed, got \(res)")
+      }
+      try require(mintCalls == 0, "Foreign/mismatched server \(target) must NEVER mint a token (got \(mintCalls))")
+    }
+
+    // If local vc-frame --version itself fails, bootstrap MUST fail closed without sending cookie or token.
+    let failingVersion = FrameWebAuthBootstrapper.defaultExpectedVersion(
+      frameBinary: failingBinary,
+      environment: ProcessInfo.processInfo.environment
+    )
+    try require(await failingVersion() == nil, "Failing binary --version must return nil")
+    var failVerMints = 0
+    let failVerBoot = FrameWebAuthBootstrapper(
+      websiteDataStore: .nonPersistent(),
+      expectedVersion: failingVersion,
+      mintToken: {
+        failVerMints += 1
+        return FrameWebMintedToken(name: "should-not-mint", secret: "tok_must_not_leak")
+      },
+      versionProbeAttempts: 2,
+      versionProbeDelay: .milliseconds(25)
+    )
+    let failRes = await failVerBoot.bootstrap(origin: foreignOrigin)
+    if case .serviceUnreachable = failRes {
+      // expected
+    } else {
+      throw Failure(message: "Unavailable local binary version must fail closed, got \(failRes)")
+    }
+    try require(failVerMints == 0, "Unavailable local binary version must never mint a token")
   }
 
   static func defaultTokenMinterAndLifecycleContract(
     origin: URL, mockBinary: URL, failingBinary: URL
   ) async throws {
     let env = ProcessInfo.processInfo.environment
-    let lifecycle = FrameWebAuthBootstrapper.defaultTokenLifecycle(
+    let stableLifecycle = FrameWebAuthBootstrapper.defaultTokenLifecycle(
       frameBinary: mockBinary,
-      environment: env
+      environment: env,
+      tokenPrefix: FrameWebLaunch.managedTokenPrefix(forBundleIdentifier: "io.vetcoders.vibecrafted")
     )
 
     // First cold bootstrap with unique-enforcing mock vc-frame:
-    // revokes legacy "vibecrafted-app", keeps newly minted unique token + preserves "private-browser".
+    // revokes legacy "vibecrafted-app", keeps newly minted unique token + preserves "private-browser" + dev token.
     let store1 = WKWebsiteDataStore.nonPersistent()
     let boot1 = FrameWebAuthBootstrapper(
       websiteDataStore: store1,
-      mintToken: lifecycle.mintToken,
-      cleanupPriorTokens: lifecycle.cleanupPriorTokens,
-      revokeToken: lifecycle.revokeToken,
+      expectedVersion: stableLifecycle.expectedVersion,
+      mintToken: stableLifecycle.mintToken,
+      cleanupPriorTokens: stableLifecycle.cleanupPriorTokens,
+      revokeToken: stableLifecycle.revokeToken,
       versionProbeAttempts: 5,
       versionProbeDelay: .milliseconds(25)
     )
@@ -477,14 +778,34 @@ struct TerminalSurfaceTests {
     let store2 = WKWebsiteDataStore.nonPersistent()
     let boot2 = FrameWebAuthBootstrapper(
       websiteDataStore: store2,
-      mintToken: lifecycle.mintToken,
-      cleanupPriorTokens: lifecycle.cleanupPriorTokens,
-      revokeToken: lifecycle.revokeToken,
+      expectedVersion: stableLifecycle.expectedVersion,
+      mintToken: stableLifecycle.mintToken,
+      cleanupPriorTokens: stableLifecycle.cleanupPriorTokens,
+      revokeToken: stableLifecycle.revokeToken,
       versionProbeAttempts: 5,
       versionProbeDelay: .milliseconds(25)
     )
     let r2 = await boot2.bootstrap(origin: origin)
     try require(r2 == .authenticated(cookieName: "session_token"), "Cycle 2 re-login after cookie expiry failed: \(r2)")
+
+    // Dev copy bootstrap MUST only revoke prior Dev tokens and NEVER revoke Stable's live token!
+    let devLifecycle = FrameWebAuthBootstrapper.defaultTokenLifecycle(
+      frameBinary: mockBinary,
+      environment: env,
+      tokenPrefix: FrameWebLaunch.managedTokenPrefix(forBundleIdentifier: "io.vetcoders.vibecrafted.dev")
+    )
+    let devStore = WKWebsiteDataStore.nonPersistent()
+    let devBoot = FrameWebAuthBootstrapper(
+      websiteDataStore: devStore,
+      expectedVersion: devLifecycle.expectedVersion,
+      mintToken: devLifecycle.mintToken,
+      cleanupPriorTokens: devLifecycle.cleanupPriorTokens,
+      revokeToken: devLifecycle.revokeToken,
+      versionProbeAttempts: 5,
+      versionProbeDelay: .milliseconds(25)
+    )
+    let rDev = await devBoot.bootstrap(origin: origin)
+    try require(rDev == .authenticated(cookieName: "session_token"), "Dev copy real-CLI bootstrap failed: \(rDev)")
 
     let failingMinter = FrameWebAuthBootstrapper.defaultTokenMinter(
       frameBinary: failingBinary,
@@ -504,6 +825,8 @@ struct TerminalSurfaceTests {
     let origin = URL(string: CommandLine.arguments[1])!
     let mockBinary = URL(fileURLWithPath: CommandLine.arguments[2])
     let failingBinary = URL(fileURLWithPath: CommandLine.arguments[3])
+    let foreignOrigin = URL(string: CommandLine.arguments[4])!
+    let wrongVersionOrigin = URL(string: CommandLine.arguments[5])!
     try require(
       origin.scheme == "http" && origin.host == "127.0.0.1" && origin.port != nil,
       "Fixture origin must be loopback HTTP"
@@ -511,6 +834,11 @@ struct TerminalSurfaceTests {
     try launchHelpersContract()
     try keyboardFocusPolicyContract()
     try cookieParserContract(origin)
+    try await foreignServerVersionRejectionContract(
+      foreignOrigin: foreignOrigin,
+      wrongVersionOrigin: wrongVersionOrigin,
+      failingBinary: failingBinary
+    )
     try await defaultTokenMinterAndLifecycleContract(
       origin: origin, mockBinary: mockBinary, failingBinary: failingBinary
     )

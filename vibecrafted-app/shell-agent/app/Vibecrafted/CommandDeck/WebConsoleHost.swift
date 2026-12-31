@@ -160,6 +160,7 @@ final class WebConsoleSession: NSObject {
     role: WebTabRole = .console,
     events: WebConsoleEvents = WebConsoleEvents(),
     websiteDataStore: WKWebsiteDataStore = .default(),
+    drawsBackground: Bool = true,
     initialLoadTimeout: Duration = .seconds(15),
     downloadDestinationProvider: @escaping WebDownloadDestinationProvider = WebDownloadCoordinator.savePanelDestinationProvider
   ) {
@@ -176,7 +177,12 @@ final class WebConsoleSession: NSObject {
     // The page theme follows this appearance. A light web view inside a
     // dark window is how Cost & usage lost its dark tokens.
     webView.appearance = nil
-    webView.underPageBackgroundColor = .windowBackgroundColor
+    if drawsBackground {
+      webView.underPageBackgroundColor = .windowBackgroundColor
+    } else {
+      webView.setValue(false, forKey: "drawsBackground")
+      webView.underPageBackgroundColor = .clear
+    }
     webView.setAccessibilityLabel(role == .console ? "Vibecrafted server console" : "Vibecrafted \(role.rawValue) view")
     #if DEBUG
       // macOS 13.3+, and the repository targets macOS 14, so no gate is needed.

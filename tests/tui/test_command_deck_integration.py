@@ -182,48 +182,22 @@ def test_single_native_host_source_contract() -> None:
         not in (APP / "CommandDeck/CommandDeckView.swift").read_text()
     )
     shell = (APP / "CommandDeck/CommandDeckShell.swift").read_text()
-    admin_settings = (
-        APP / "CommandDeck/AdminSettingsWindowController.swift"
-    ).read_text()
     assert not (APP / "CommandDeck/CommandDeckInspector.swift").exists()
+    assert not (APP / "CommandDeck/AdminSettingsWindowController.swift").exists()
     for retired in ("CommandDeckInspector", "Hide Inspector", "Nothing selected"):
         assert retired not in shell
         assert retired not in delegate
-    assert "CommandDeckSidebar" not in shell
+    assert "AdminSettingsWindowController" not in delegate
+    assert "CommandDeckSidebar" in shell
+    assert "NavigationSplitView" in shell
     assert ".inspector(" not in shell
-    assert "CommandDeckSidebar" in admin_settings
-    assert "WebConsoleSession(role: .console" in admin_settings
-    assert "WebConsoleSession(role: .tool" not in admin_settings
-    assert "AdminSettingsWindowController" in delegate
     assert 'keyEquivalent: ","' in delegate
-    assert "adminSettingsWindow?.apply(endpoint: endpoint)" in delegate
-    for event_name in (
-        "session.events.openInTab",
-        "session.events.navigationBlocked",
-        "session.events.downloadFinished",
-        "session.events.downloadFailed",
-    ):
-        assert event_name in admin_settings, (
-            f"AdminSettingsWindowController must wire {event_name}"
-        )
-    admin_factory = delegate.split("private func ensureAdminSettingsWindow()", 1)[
-        1
-    ].split("private func showAdminSettings(", 1)[0]
-    for callback in (
-        "openExternally:",
-        "openInTab:",
-        "navigationBlocked:",
-        "downloadFinished:",
-        "downloadFailed:",
-    ):
-        assert callback in admin_factory, (
-            f"AppDelegate.ensureAdminSettingsWindow must wire {callback}"
-        )
+    assert "CommandDeckDestination.settings.path" in delegate
+    assert "openPath: { [weak self] path in self?.openWorkspacePath(path) }" in window
     assert (
-        "private func showAdminSettings(destination: CommandDeckDestination? = nil)"
+        "case #selector(toggleCommandDeckSidebar): return selectedSession() != nil"
         in delegate
     )
-    assert "openSettings: { [weak self] in self?.showAdminSettings() }" in delegate
     # One WKWebView per tab: the coordinator adds native tabs and never a
     # WebKit-created view; the console session stays the App's single one.
     assert "addTabbedWindow" in coordinator
@@ -281,6 +255,8 @@ def test_single_native_host_source_contract() -> None:
     assert 'id="api-blank"' not in editor
     assert host.count("WKWebView(frame:") == 1
     assert "websiteDataStore: WKWebsiteDataStore = .default()" in host
+    assert "drawsBackground: Bool = true" in host
+    assert 'webView.setValue(false, forKey: "drawsBackground")' in host
     assert "configuration.websiteDataStore = websiteDataStore" in host
     assert "WKScriptMessageHandler" not in bridge
     assert "func receive(" not in bridge and "func decode(" not in bridge

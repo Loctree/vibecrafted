@@ -116,7 +116,6 @@ private let activityTruthTimeout: TimeInterval = 15
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, CommandDeckActionHandling {
   var mainWindow: MainWindowController?
-  private var adminSettingsWindow: AdminSettingsWindowController?
   private let model = AppModel()
   private lazy var webSession = WebConsoleSession()
   /// Tool and reference tabs. Owns windows and their web sessions only; the
@@ -213,7 +212,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   func showMainWindowIfNeeded() {
     if mainWindow == nil {
       mainWindow = MainWindowController(model: model, session: webSession, actions: self,
-        openSettings: { [weak self] in self?.showAdminSettings() },
         openExternally: { [unowned self] url in self.openExternalURL(url) })
       mainWindow?.frameWebURL = { [weak self] in
         guard let self, let destination = ToolDestination.named("vc-frame"),
@@ -230,39 +228,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     NSApp.activate(ignoringOtherApps: true)
   }
 
-  private func ensureAdminSettingsWindow() -> AdminSettingsWindowController {
-    if let adminSettingsWindow { return adminSettingsWindow }
-    let controller = AdminSettingsWindowController(
-      openExternally: { [weak self] url in self?.openExternalURL(url) },
-      openInTab: { [weak self] url, role in
-        guard let self else { return }
-        if case .unavailable(let reason) = self.tabs.open(.url(url, role)) {
-          self.showNativeMessage("Cannot open in a tab", reason)
-        }
-      },
-      navigationBlocked: { [weak self] _, reason in
-        self?.showNativeMessage("Navigation blocked", reason)
-      },
-      downloadFinished: { url in NSWorkspace.shared.activateFileViewerSelecting([url]) },
-      downloadFailed: { [weak self] reason in self?.showNativeMessage("Download failed", reason) })
-    adminSettingsWindow = controller
-    return controller
-  }
-
-  private func showAdminSettings(destination: CommandDeckDestination? = nil) {
-    let controller = ensureAdminSettingsWindow()
-    if controller.session.appliedEndpoint == nil {
-      if let destination { controller.model.selectedDestination = destination }
-      controller.apply(endpoint: model.endpoint)
-      controller.present()
-    } else {
-      controller.present(destination: destination)
-    }
-    NSApp.activate(ignoringOtherApps: true)
-  }
-
-  @objc private func openAdminSettings(_ sender: Any?) {
-    showAdminSettings()
+  @objc private func openSettingsFromMenu(_ sender: Any?) {
+    openRoute(CommandDeckDestination.settings.path)
   }
 
   private func buildNativeFrameLaunchSpec() -> NativeFrameLaunchSpec? {
@@ -486,7 +453,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     model.endpointDidChange = { [weak self] endpoint in
       self?.webSession.apply(endpoint: endpoint)
       self?.tabs.apply(runtimeEndpoint: endpoint)
-      self?.adminSettingsWindow?.apply(endpoint: endpoint)
     }
     model.setStateChangeHandler { [weak self] _ in self?.updateDeckPresentation() }
     webSession.events.stateDidChange = { [weak self] state in self?.model.receiveWebState(state) }
@@ -712,7 +678,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   /// The navigation owner of the key window: the console or one tool tab.
   private func selectedNavigationHandler() -> (any CommandDeckNavigationHandling)? {
     let key = NSApp.keyWindow
-    if let adminSettingsWindow, adminSettingsWindow.window === key { return adminSettingsWindow }
     if let mainWindow, mainWindow.window === key { return mainWindow }
     if let tab = tabs.controller(for: key) { return tab }
     return mainWindow
@@ -720,7 +685,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
 
   private func selectedSession() -> WebConsoleSession? {
     let key = NSApp.keyWindow
-    if let adminSettingsWindow, adminSettingsWindow.window === key { return adminSettingsWindow.session }
     if let mainWindow, mainWindow.window === key { return webSession }
     return tabs.controller(for: key)?.session ?? (mainWindow == nil ? nil : webSession)
   }
@@ -731,7 +695,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: nil)
   }
   @objc private func toggleCommandDeckSidebar() {
-    NotificationCenter.default.post(name: .commandDeckToggleSidebar, object: nil)
+    NotificationCenter.default.post(name: .commandDeckToggleSidebar, object: selectedSession()?.navigation)
   }
   @objc private func goBack() { selectedNavigationHandler()?.navigate(.back) }
   @objc private func goForward() { selectedNavigationHandler()?.navigate(.forward) }
@@ -758,7 +722,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     case #selector(goBack): return selectedSession()?.navigation.canGoBack ?? false
     case #selector(goForward): return selectedSession()?.navigation.canGoForward ?? false
     case #selector(goHome): return selectedSession() != nil
-    case #selector(toggleCommandDeckSidebar): return adminSettingsWindow?.window?.isKeyWindow == true
+    case #selector(toggleCommandDeckSidebar): return selectedSession() != nil
     case #selector(toggleCommandDeckTerminal): return canonicalInstall != nil
     case #selector(openSelectedPageInBrowser):
       guard let url = selectedSession()?.navigation.currentURL else { return false }
@@ -2512,7 +2476,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
 
   private func openRoute(_ path: String) {
     showMainWindowIfNeeded()
-    webSession.navigate(path: path)
+    if let mainWindow {
+      mainWindow.openWorkspacePath(path)
+    } else {
+      webSession.navigate(path: path)
+    }
     refreshServerStatus()
   }
 
@@ -3598,7 +3566,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       action: #selector(showRuntimeAbout), keyEquivalent: "")
     appMenu.addItem(.separator())
     let settings = appMenu.addItem(
-      withTitle: "Settings…", action: #selector(openAdminSettings(_:)), keyEquivalent: ",")
+      withTitle: "Settings…", action: #selector(openSettingsFromMenu(_:)), keyEquivalent: ",")
     settings.target = self
     let republish = appMenu.addItem(withTitle: "Republish anyway…", action: #selector(republishRuntimeAnyway), keyEquivalent: "")
     republish.target = self

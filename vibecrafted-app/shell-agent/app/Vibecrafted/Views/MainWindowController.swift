@@ -119,7 +119,6 @@ private final class CommandDeckHostingView<Content: View>: NSHostingView<Content
 @MainActor
 final class MainWindowController: NSWindowController, CommandDeckNavigationHandling, NSWindowDelegate {
   let session: WebConsoleSession
-  private let openSettings: (@MainActor () -> Void)?
   private let openExternally: @MainActor (URL) -> Void
   /// Configured `vc-frame web` origin, when `[tools.vc-frame]` names one.
   /// The corner mark projects it across this window. Absent, the mark stays
@@ -134,11 +133,9 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
   init(
     frameAutosaveName: String? = "VibecraftedCommandDeck",
     model: AppModel, session: WebConsoleSession, actions: any CommandDeckActionHandling,
-    openSettings: (@MainActor () -> Void)? = nil,
     openExternally: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
   ) {
     self.session = session
-    self.openSettings = openSettings
     self.openExternally = openExternally
     let window = CommandDeckWindowFactory.makeWindow(
       title: "Vibecrafted", frameAutosaveName: frameAutosaveName)
@@ -147,7 +144,7 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
     CommandDeckWindowFactory.mount(
       CommandDeckRootView(
         model: model, session: session, actions: actions, navigationHandler: self,
-        openSettings: { [weak self] in self?.openSettingsWindow() },
+        openPath: { [weak self] path in self?.openWorkspacePath(path) },
         frameOrigin: { [weak self] in self?.configuredFrameOrigin() },
         nativeFrameSpec: { [weak self] in self?.configuredNativeFrameSpec() },
         presentFrame: { [weak self] in self?.presentConfiguredFrame() ?? false },
@@ -155,13 +152,10 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
       in: window)
   }
 
-  func openSettingsWindow() {
-    openSettings?()
-  }
-
   /// Workspace routes return to the product console in this window.
   /// The frame origin is not a destination; the corner mark presents it.
   func openWorkspacePath(_ path: String) {
+    NotificationCenter.default.post(name: .commandDeckOpenWorkspace, object: session.navigation)
     dashboardPath = path
     if session.restoreProduct(route: path) { return }
     session.navigate(path: path)
@@ -249,7 +243,7 @@ private struct CommandDeckRootView: View {
   let session: WebConsoleSession
   let actions: any CommandDeckActionHandling
   let navigationHandler: any CommandDeckNavigationHandling
-  var openSettings: () -> Void
+  var openPath: (String) -> Void
   var frameOrigin: () -> URL?
   var nativeFrameSpec: () -> NativeFrameLaunchSpec?
   var presentFrame: () -> Bool
@@ -259,7 +253,7 @@ private struct CommandDeckRootView: View {
     CommandDeckView(
       presentation: model.presentation, actions: actions,
       navigation: session.navigation, navigationHandler: navigationHandler,
-      openSettings: openSettings, frameOrigin: frameOrigin,
+      openPath: openPath, frameOrigin: frameOrigin,
       nativeFrameSpec: nativeFrameSpec,
       presentFrame: presentFrame, restoreFrame: restoreFrame
     ) {
