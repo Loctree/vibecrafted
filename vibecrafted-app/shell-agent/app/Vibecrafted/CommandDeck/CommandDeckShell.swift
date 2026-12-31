@@ -47,6 +47,20 @@ struct CommandDeckShell<Workspace: View>: View {
   }
 
   private var cockpit: some View {
+    cockpitObserved
+      .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { note in
+        handleToggleTerminal(note)
+      }
+      .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
+        handleOpenTerminal(note)
+      }
+      .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleSidebar)) { note in
+        guard targetsThisWindow(note) else { return }
+        handleShortcut(.toggleSidebar)
+      }
+  }
+
+  private var cockpitContent: some View {
     Group {
       if let roster {
         NavigationSplitView(columnVisibility: $rosterVisibility) {
@@ -61,70 +75,79 @@ struct CommandDeckShell<Workspace: View>: View {
         cockpitDetail
       }
     }
-    .background(BrowserToolbarStripper(anchor: windowAnchor))
-    .navigationTitle("Vibecrafted")
-    .toolbarRole(.editor)
-    .toolbar {
-      if showingNativeFrame {
-        nativeFrameToolbar
-      } else if frameSurfaceActive {
-        ToolbarItem(placement: .primaryAction) {
-          Button(showingWebConsole ? "Frame" : "Dashboard",
-            systemImage: showingWebConsole ? "terminal" : "rectangle.grid.2x2") {
-            showingWebConsole.toggle()
-          }
-          .help("Toggle Dashboard and Terminal (⌃⌘J)")
+  }
+
+  @ToolbarContentBuilder
+  private var cockpitToolbar: some ToolbarContent {
+    if showingNativeFrame {
+      nativeFrameToolbar
+    } else if frameSurfaceActive {
+      ToolbarItem(placement: .primaryAction) {
+        Button(showingWebConsole ? "Frame" : "Dashboard",
+          systemImage: showingWebConsole ? "terminal" : "rectangle.grid.2x2") {
+          showingWebConsole.toggle()
         }
-      } else if nativeFrameSupported && nativeFrameSpec != nil {
-        nativeFrameToolbar
+        .help("Toggle Dashboard and Terminal (⌃⌘J)")
       }
-      if x9busDock != nil {
-        ToolbarItem(placement: .primaryAction) {
-          Button("Toggle x9bus", systemImage: "bubble.left.and.bubble.right") {
-            x9busDockVisible.toggle()
-          }
-          .labelStyle(.iconOnly)
-          .help(x9busDockVisible ? "Hide x9bus" : "Show x9bus")
-          .accessibilityIdentifier("cockpit-toggle-x9bus-button")
+    } else if nativeFrameSupported && nativeFrameSpec != nil {
+      nativeFrameToolbar
+    }
+    if x9busDock != nil {
+      ToolbarItem(placement: .primaryAction) {
+        Button("Toggle x9bus", systemImage: "bubble.left.and.bubble.right") {
+          x9busDockVisible.toggle()
         }
-      }
-      settingsToolbar
-    }
-    .onChange(of: roster?.selectedAgent, initial: true) { _, agent in
-      if roster != nil { x9busDock?.focus(agent: agent) }
-    }
-    .onChange(of: frameSurface?.activeSessionName) { _, newValue in
-      if newValue != nil && showingWebConsole { showingWebConsole = false }
-    }
-    .onChange(of: frameSurface?.focusRequestCount) { _, _ in
-      if showingWebConsole { showingWebConsole = false }
-    }
-    .onChange(of: showingNativeFrame, initial: true) { _, visible in
-      onNativeFrameVisibilityChange?(visible)
-    }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { note in
-      guard targetsThisWindow(note) else { return }
-      if showingNativeFrame {
-        restoreDashboardFromFrame()
-      } else if frameSurfaceActive {
-        showingWebConsole.toggle()
-      } else if nativeFrameSpec != nil {
-        if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
+        .labelStyle(.iconOnly)
+        .help(x9busDockVisible ? "Hide x9bus" : "Show x9bus")
+        .accessibilityIdentifier("cockpit-toggle-x9bus-button")
       }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
-      guard targetsThisWindow(note) else { return }
-      if showingNativeFrame {
-        return
-      } else if frameSurfaceActive {
-        showingWebConsole = false
-      } else if !projectingFrame && nativeFrameSpec != nil {
-        activateFrame()
+    settingsToolbar
+  }
+
+  private var cockpitChrome: some View {
+    cockpitContent
+      .background(BrowserToolbarStripper(anchor: windowAnchor))
+      .navigationTitle("Vibecrafted")
+      .toolbarRole(.editor)
+      .toolbar { cockpitToolbar }
+  }
+
+  private var cockpitObserved: some View {
+    cockpitChrome
+      .onChange(of: roster?.selectedAgent, initial: true) { _, agent in
+        if roster != nil { x9busDock?.focus(agent: agent) }
       }
+      .onChange(of: frameSurface?.activeSessionName) { _, newValue in
+        if newValue != nil && showingWebConsole { showingWebConsole = false }
+      }
+      .onChange(of: frameSurface?.focusRequestCount) { _, _ in
+        if showingWebConsole { showingWebConsole = false }
+      }
+      .onChange(of: showingNativeFrame, initial: true) { _, visible in
+        onNativeFrameVisibilityChange?(visible)
+      }
+  }
+
+  private func handleToggleTerminal(_ note: Notification) {
+    guard targetsThisWindow(note) else { return }
+    if showingNativeFrame {
+      restoreDashboardFromFrame()
+    } else if frameSurfaceActive {
+      showingWebConsole.toggle()
+    } else if nativeFrameSpec != nil {
+      if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleSidebar)) { note in
-      guard targetsThisWindow(note) else { return }
-      handleShortcut(.toggleSidebar)
+  }
+
+  private func handleOpenTerminal(_ note: Notification) {
+    guard targetsThisWindow(note) else { return }
+    if showingNativeFrame {
+      return
+    } else if frameSurfaceActive {
+      showingWebConsole = false
+    } else if !projectingFrame && nativeFrameSpec != nil {
+      activateFrame()
     }
   }
 
