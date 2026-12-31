@@ -554,10 +554,15 @@ def test_a_different_hash_of_the_same_version_is_not_an_upgrade(
 CONTROLLER_FIXTURE = r"""
 import Foundation
 
-struct CanonicalRuntimeInstall { let root: URL }
+struct CanonicalRuntimeInstall {
+  let root: URL
+  var frame: URL { root.appendingPathComponent("bin/vc-frame") }
+}
 typealias RuntimeContract = RuntimeResolution<CanonicalRuntimeInstall>
 func lifecycleLog(_ text: String) {}
 final class FakeWebSession { func retry() {} }
+final class FakeCockpitRoster { func updateRuntime(frameExecutable: URL?, environment: [String: String]) {} }
+final class FakeX9BusDock { func updateRuntime(environment: [String: String]) {} }
 enum FakeAlertResponse { case alertFirstButtonReturn, alertSecondButtonReturn }
 final class NSAlert {
   enum Style { case warning, critical }
@@ -590,6 +595,8 @@ final class ControllerFixture {
   var runtimeAdvisory: String?
   var workspaceLaunchFailureReported = false
   let webSession = FakeWebSession()
+  let cockpitRoster = FakeCockpitRoster()
+  let x9busDock = FakeX9BusDock()
   var pendingReconcile: (() -> Void)?
   var installCalls = 0
   var forceRefreshCalls = 0

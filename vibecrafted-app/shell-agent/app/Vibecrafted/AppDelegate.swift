@@ -109,6 +109,8 @@ extension RuntimeIdentityProbe {
 /// The App only ever resolves one thing: the owner's launch contract.
 private typealias RuntimeContract = RuntimeResolution<CanonicalRuntimeInstall>
 
+private enum CockpitFrameBootstrapError: Error { case runtimeUnavailable }
+
 /// How long the quit path waits for the lifecycle launcher to describe active
 /// work before treating its silence as an answer.
 private let activityTruthTimeout: TimeInterval = 15
@@ -119,6 +121,38 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   private var adminSettingsWindow: AdminSettingsWindowController?
   private let model = AppModel()
   private lazy var webSession = WebConsoleSession()
+  private lazy var x9busDock = X9BusDockModel()
+  private lazy var cockpitRoster: CockpitRosterStore = {
+    let store = CockpitRosterStore(x9busExecutable: X9BusDockModel.resolveDefaultExecutable())
+    store.onFocusFrameSession = { [weak self] sessionName in
+      self?.frameWebSurface.focusSession(sessionName)
+    }
+    return store
+  }()
+  private lazy var frameWebSurface: FrameWebSurfaceController = {
+    let dataStore = FrameWebAuthBootstrapper.persistentWebsiteDataStore()
+    let lifecycle: @MainActor () -> FrameWebTokenLifecycle? = { [weak self] in
+      guard let install = self?.canonicalInstall, let env = self?.canonicalRuntimeEnvironment
+      else { return nil }
+      return FrameWebAuthBootstrapper.defaultTokenLifecycle(frameBinary: install.frame, environment: env)
+    }
+    let bootstrapper = FrameWebAuthBootstrapper(
+      websiteDataStore: dataStore,
+      expectedVersion: { @MainActor in await lifecycle()?.expectedVersion() },
+      mintToken: { @MainActor in
+        guard let tokens = lifecycle() else { throw CockpitFrameBootstrapError.runtimeUnavailable }
+        return try await tokens.mintToken()
+      },
+      cleanupPriorTokens: { @MainActor keeping in
+        await lifecycle()?.cleanupPriorTokens(keeping)
+      },
+      revokeToken: { @MainActor name in
+        await lifecycle()?.revokeToken(name)
+      })
+    return FrameWebSurfaceController(websiteDataStore: dataStore, bootstrapper: bootstrapper)
+  }()
+  private var rosterRefreshTick = 0
+
   /// Tool and reference tabs. Owns windows and their web sessions only; the
   /// runtime, supervisor and terminal stay here.
   private lazy var tabs = NativeTabCoordinator(
@@ -214,7 +248,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     if mainWindow == nil {
       mainWindow = MainWindowController(model: model, session: webSession, actions: self,
         openSettings: { [weak self] in self?.showAdminSettings() },
-        openExternally: { [unowned self] url in self.openExternalURL(url) })
+        openExternally: { [unowned self] url in self.openExternalURL(url) },
+        roster: cockpitRoster, frameSurface: frameWebSurface, x9busDock: x9busDock,
+        onShellShortcut: { [weak self] shortcut in self?.handleCockpitShortcut(shortcut) })
       mainWindow?.frameWebURL = { [weak self] in
         guard let self, let destination = ToolDestination.named("vc-frame"),
           case .available(let url, .service) = self.tabs.resolve(destination)
@@ -225,9 +261,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         self?.buildNativeFrameLaunchSpec()
       }
     }
+    cockpitRoster.refresh()
     mainWindow?.showWindow(nil)
     mainWindow?.window?.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+  }
+
+  private func handleCockpitShortcut(_ shortcut: AppShellShortcut) {
+    switch shortcut {
+    case .toggleCodeDiff:
+      if adminSettingsWindow?.window?.isVisible == true {
+        adminSettingsWindow?.close()
+      } else {
+        showAdminSettings(destination: .structure)
+      }
+    case .newTab:
+      NSApp.sendAction(#selector(NSResponder.newWindowForTab(_:)), to: nil, from: nil)
+    case .nextTab:
+      NSApp.keyWindow?.selectNextTab(nil)
+    case .previousTab:
+      NSApp.keyWindow?.selectPreviousTab(nil)
+    case .switchAgent, .openSettings, .closeWindow, .toggleSidebar:
+      break
+    }
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    guard mainWindow?.window?.isVisible == true else { return }
+    cockpitRoster.refresh()
+    x9busDock.reloadMessages()
   }
 
   private func ensureAdminSettingsWindow() -> AdminSettingsWindowController {
@@ -519,6 +581,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       guard let self else { return }
       if self.isNightly {
         self.applyResolution(resolution)
+        if let install = self.canonicalInstall, let env = self.canonicalRuntimeEnvironment {
+          self.cockpitRoster.updateRuntime(frameExecutable: install.frame, environment: env)
+          self.x9busDock.updateRuntime(environment: env)
+          self.ensureFrameWebClient(install: install, environment: env)
+        }
         self.renderServerStatus()
         if self.canonicalInstall != nil { self.refreshServerStatus() }
         return
@@ -572,6 +639,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
           serviceFailure: serviceFailure, startup: true)
       }
       self.inspectConfigurationAtLaunch()
+      self.cockpitRoster.updateRuntime(frameExecutable: install.frame, environment: environment)
+      self.x9busDock.updateRuntime(environment: environment)
       self.ensureFrameWebClient(install: install, environment: environment)
       self.refreshServerStatus()
   }
@@ -586,19 +655,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     guard case .available(let url, .service) = tabs.resolve(destination),
       let bind = FrameWebLaunch.bind(url: url)
     else { return }
-    if let running = frameWebProcess, running.isRunning { return }
-    let process = Process()
-    process.executableURL = install.frame
-    process.arguments = bind.startArguments
-    process.environment = environment
-    process.standardInput = FileHandle.nullDevice
-    process.standardOutput = FileHandle.nullDevice
-    process.standardError = FileHandle.nullDevice
-    do {
-      try process.run()
-      frameWebProcess = process
-    } catch {
-      frameWebProcess = nil
+    if !(frameWebProcess?.isRunning ?? false) {
+      let process = Process()
+      process.executableURL = install.frame
+      process.arguments = bind.startArguments
+      process.environment = environment
+      process.standardInput = FileHandle.nullDevice
+      process.standardOutput = FileHandle.nullDevice
+      process.standardError = FileHandle.nullDevice
+      do {
+        try process.run()
+        frameWebProcess = process
+      } catch {
+        frameWebProcess = nil
+      }
+    }
+    if frameWebSurface.currentOrigin != url {
+      frameWebSurface.connect(origin: url, sessionName: cockpitRoster.selectedAgent?.frameSessionName)
     }
   }
 
@@ -682,9 +755,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       openTerminal: { [unowned self] directory in
         guard self.canonicalInstall != nil else { throw NativeCommandError.pathNotAllowed }
         self.terminalWorkingDirectory = directory
-        if NativeFrameRuntimeCapability.hasGhosttyKit {
+        if self.frameWebSurface.currentOrigin != nil || self.frameWebSurface.phase != .idle
+          || NativeFrameRuntimeCapability.hasGhosttyKit {
           self.showMainWindowIfNeeded()
-          NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: nil)
+          NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: self.mainWindow?.window)
         } else {
           self.launchWorkspaceTerminal()
         }
@@ -728,10 +802,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   @objc private func goHome() { selectedNavigationHandler()?.navigate(.home) }
   @objc private func toggleCommandDeckTerminal() {
     showMainWindowIfNeeded()
-    NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: nil)
+    NotificationCenter.default.post(name: .commandDeckToggleTerminal, object: mainWindow?.window)
   }
   @objc private func toggleCommandDeckSidebar() {
     NotificationCenter.default.post(name: .commandDeckToggleSidebar, object: nil)
+  }
+  @objc private func selectCockpitAgentFromMenu(_ sender: NSMenuItem) {
+    guard (1...9).contains(sender.tag) else { return }
+    showMainWindowIfNeeded()
+    cockpitRoster.selectAgent(channel: sender.tag)
   }
   @objc private func goBack() { selectedNavigationHandler()?.navigate(.back) }
   @objc private func goForward() { selectedNavigationHandler()?.navigate(.forward) }
@@ -758,8 +837,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     case #selector(goBack): return selectedSession()?.navigation.canGoBack ?? false
     case #selector(goForward): return selectedSession()?.navigation.canGoForward ?? false
     case #selector(goHome): return selectedSession() != nil
-    case #selector(toggleCommandDeckSidebar): return adminSettingsWindow?.window?.isKeyWindow == true
-    case #selector(toggleCommandDeckTerminal): return canonicalInstall != nil
+    case #selector(toggleCommandDeckSidebar):
+      return adminSettingsWindow?.window?.isKeyWindow == true || mainWindow?.window?.isKeyWindow == true
+    case #selector(selectCockpitAgentFromMenu(_:)):
+      return cockpitRoster.agents.contains { $0.channel == item.tag }
+    case #selector(toggleCommandDeckTerminal):
+      return frameWebSurface.currentOrigin != nil || frameWebSurface.phase != .idle
+        || (NativeFrameRuntimeCapability.hasGhosttyKit && buildNativeFrameLaunchSpec() != nil)
     case #selector(openSelectedPageInBrowser):
       guard let url = selectedSession()?.navigation.currentURL else { return false }
       return url.scheme == "http" || url.scheme == "https"
@@ -1907,6 +1991,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   }
 
   private func refreshServerStatus() {
+    rosterRefreshTick &+= 1
+    if rosterRefreshTick % 3 == 0, mainWindow?.window?.isVisible == true {
+      cockpitRoster.refresh()
+    }
     if let launch = terminalLaunch, !launch.isRunning {
       terminalRegistrationTimer?.invalidate()
       terminalRegistration = nil
@@ -3645,21 +3733,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     mainMenu.addItem(fileMenuItem)
 
     let viewMenu = NSMenu(title: "View")
-    for (title, selector, key) in [
-      ("Console", #selector(openConsoleFromStatusItem), "1"),
-      ("Server", #selector(openServerFromStatusItem), "2"),
-      ("Workspaces", #selector(openWorkspacesFromStatusItem), "3")
+    for (title, selector) in [
+      ("Console", #selector(openConsoleFromStatusItem)),
+      ("Server", #selector(openServerFromStatusItem)),
+      ("Workspaces", #selector(openWorkspacesFromStatusItem))
     ] {
-      let item = viewMenu.addItem(withTitle: title, action: selector, keyEquivalent: key)
+      let item = viewMenu.addItem(withTitle: title, action: selector, keyEquivalent: "")
       item.target = self
     }
-    viewMenu.addItem(.separator())
-    if NativeFrameRuntimeCapability.hasGhosttyKit {
-      let terminal = viewMenu.addItem(withTitle: "Toggle Dashboard and Terminal",
-        action: #selector(toggleCommandDeckTerminal), keyEquivalent: "j")
-      terminal.keyEquivalentModifierMask = [.control, .command]
-      terminal.target = self
+    let switchAgent = NSMenu(title: "Switch Agent")
+    for channel in 1...9 {
+      let item = NSMenuItem(title: "Agent \(channel)",
+        action: #selector(selectCockpitAgentFromMenu(_:)), keyEquivalent: "\(channel)")
+      item.tag = channel
+      item.target = self
+      switchAgent.addItem(item)
     }
+    viewMenu.addItem(withTitle: "Switch Agent", action: nil, keyEquivalent: "").submenu = switchAgent
+    viewMenu.addItem(.separator())
+    let terminal = viewMenu.addItem(withTitle: "Toggle Dashboard and Terminal",
+      action: #selector(toggleCommandDeckTerminal), keyEquivalent: "j")
+    terminal.keyEquivalentModifierMask = [.control, .command]
+    terminal.target = self
     let toggleSidebar = viewMenu.addItem(
       withTitle: "Toggle Sidebar", action: #selector(toggleCommandDeckSidebar), keyEquivalent: "s")
     toggleSidebar.keyEquivalentModifierMask = [.command, .control]

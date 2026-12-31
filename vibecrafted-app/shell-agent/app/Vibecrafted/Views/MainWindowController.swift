@@ -135,7 +135,13 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
     frameAutosaveName: String? = "VibecraftedCommandDeck",
     model: AppModel, session: WebConsoleSession, actions: any CommandDeckActionHandling,
     openSettings: (@MainActor () -> Void)? = nil,
-    openExternally: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
+    openExternally: @escaping @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) },
+    roster: (any CockpitRosterProviding)? = nil,
+    frameSurface: FrameWebSurfaceController? = nil,
+    x9busDock: X9BusDockModel? = nil,
+    onShellShortcut: ((AppShellShortcut) -> Void)? = nil,
+    nativeFrameSupported: Bool = NativeFrameRuntimeCapability.hasGhosttyKit,
+    onNativeFrameVisibilityChange: ((Bool) -> Void)? = nil
   ) {
     self.session = session
     self.openSettings = openSettings
@@ -151,7 +157,11 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
         frameOrigin: { [weak self] in self?.configuredFrameOrigin() },
         nativeFrameSpec: { [weak self] in self?.configuredNativeFrameSpec() },
         presentFrame: { [weak self] in self?.presentConfiguredFrame() ?? false },
-        restoreFrame: { [weak self] in self?.restoreFromFrame() }),
+        restoreFrame: { [weak self] in self?.restoreFromFrame() },
+        roster: roster, frameSurface: frameSurface, x9busDock: x9busDock,
+        onShellShortcut: onShellShortcut,
+        nativeFrameSupported: nativeFrameSupported,
+        onNativeFrameVisibilityChange: onNativeFrameVisibilityChange),
       in: window)
   }
 
@@ -254,6 +264,12 @@ private struct CommandDeckRootView: View {
   var nativeFrameSpec: () -> NativeFrameLaunchSpec?
   var presentFrame: () -> Bool
   var restoreFrame: () -> Void
+  var roster: (any CockpitRosterProviding)? = nil
+  var frameSurface: FrameWebSurfaceController? = nil
+  var x9busDock: X9BusDockModel? = nil
+  var onShellShortcut: ((AppShellShortcut) -> Void)? = nil
+  var nativeFrameSupported: Bool = NativeFrameRuntimeCapability.hasGhosttyKit
+  var onNativeFrameVisibilityChange: ((Bool) -> Void)? = nil
 
   var body: some View {
     CommandDeckView(
@@ -261,7 +277,11 @@ private struct CommandDeckRootView: View {
       navigation: session.navigation, navigationHandler: navigationHandler,
       openSettings: openSettings, frameOrigin: frameOrigin,
       nativeFrameSpec: nativeFrameSpec,
-      presentFrame: presentFrame, restoreFrame: restoreFrame
+      presentFrame: presentFrame, restoreFrame: restoreFrame,
+      roster: roster, frameSurface: frameSurface, x9busDock: x9busDock,
+      onShellShortcut: onShellShortcut,
+      nativeFrameSupported: nativeFrameSupported,
+      onNativeFrameVisibilityChange: onNativeFrameVisibilityChange
     ) {
       WebConsoleHost(session: session)
     }

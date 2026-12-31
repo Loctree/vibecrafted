@@ -137,6 +137,13 @@ struct CommandDeckView<Canvas: View>: View {
   var presentFrame: (() -> Bool)?
   var restoreFrame: (() -> Void)?
 
+  var roster: (any CockpitRosterProviding)? = nil
+  var frameSurface: FrameWebSurfaceController? = nil
+  var x9busDock: X9BusDockModel? = nil
+  var onShellShortcut: ((AppShellShortcut) -> Void)? = nil
+  var nativeFrameSupported: Bool = NativeFrameRuntimeCapability.hasGhosttyKit
+  var onNativeFrameVisibilityChange: ((Bool) -> Void)? = nil
+
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   init(
@@ -151,6 +158,12 @@ struct CommandDeckView<Canvas: View>: View {
     nativeFrameSpec: (() -> NativeFrameLaunchSpec?)? = nil,
     presentFrame: (() -> Bool)? = nil,
     restoreFrame: (() -> Void)? = nil,
+    roster: (any CockpitRosterProviding)? = nil,
+    frameSurface: FrameWebSurfaceController? = nil,
+    x9busDock: X9BusDockModel? = nil,
+    onShellShortcut: ((AppShellShortcut) -> Void)? = nil,
+    nativeFrameSupported: Bool = NativeFrameRuntimeCapability.hasGhosttyKit,
+    onNativeFrameVisibilityChange: ((Bool) -> Void)? = nil,
     @ViewBuilder canvas: () -> Canvas
   ) {
     self.presentation = presentation
@@ -162,6 +175,12 @@ struct CommandDeckView<Canvas: View>: View {
     self.nativeFrameSpec = nativeFrameSpec
     self.presentFrame = presentFrame
     self.restoreFrame = restoreFrame
+    self.roster = roster
+    self.frameSurface = frameSurface
+    self.x9busDock = x9busDock
+    self.onShellShortcut = onShellShortcut
+    self.nativeFrameSupported = nativeFrameSupported
+    self.onNativeFrameVisibilityChange = onNativeFrameVisibilityChange
     self.canvas = canvas()
   }
 
@@ -187,7 +206,11 @@ struct CommandDeckView<Canvas: View>: View {
     CommandDeckShell(
       openSettings: openSettings, frameOrigin: frameOrigin,
       nativeFrameSpec: nativeFrameSpec,
-      presentFrame: presentFrame, restoreFrame: restoreFrame
+      presentFrame: presentFrame, restoreFrame: restoreFrame,
+      roster: roster, frameSurface: frameSurface, x9busDock: x9busDock,
+      onShellShortcut: onShellShortcut,
+      nativeFrameSupported: nativeFrameSupported,
+      onNativeFrameVisibilityChange: onNativeFrameVisibilityChange
     ) {
       CommandDeckCanvasStage(
         phase: presentation.phase,
