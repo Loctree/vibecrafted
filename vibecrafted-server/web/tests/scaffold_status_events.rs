@@ -433,3 +433,121 @@ async fn post_scaffold_status_enforces_optimistic_concurrency_and_if_match() {
     assert!(final_tracker.contains("- [x] T1 First item"));
     assert!(final_tracker.contains("- [~] T2 Second item"));
 }
+
+#[tokio::test]
+async fn post_scaffold_artifact_prefers_content_json_to_preserve_exact_line_endings() {
+    let home = TempHome::new("scaffold-artifact-content-json");
+    let plan_dir = home.setup_scaffold_plan("vetcoders", "vibecrafted", "2026_0728", "plan-eol");
+    let app = test_app(&home.path);
+    let store = control_core::ScaffoldArtifactStore::new(&home.path);
+    let tracker_path = plan_dir.join("tracker.md");
+
+    // 1. Simulate real browser form submission where HTML urlencoded serialization
+    //    normalized every LF in `content` to CRLF, while `content_json` carries the
+    //    exact JSON-encoded raw string (zero raw CR/LF bytes in transit).
+    let h0 = store
+        .workspace("vetcoders", "vibecrafted", "2026_0728", Some("plan-eol"))
+        .expect("workspace")
+        .artifacts[0]
+        .content_hash
+        .clone();
+    let exact_raw = "\n# Title\n- [ ] LF line\r\n- [ ] CRLF line\n";
+    let browser_mangled_content = exact_raw.replace("\r\n", "\n").replace('\n', "\r\n");
+    let content_json = serde_json::to_string(exact_raw).expect("json string");
+    assert!(!content_json.contains('\n') && !content_json.contains('\r'));
+
+    let encoded = serde_urlencoded::to_string([
+        ("org", "vetcoders"),
+        ("repo", "vibecrafted"),
+        ("day", "2026_0728"),
+        ("plan_id", "plan-eol"),
+        ("artifact_id", "tracker"),
+        ("expected_hash", h0.as_str()),
+        ("content", browser_mangled_content.as_str()),
+        ("content_json", content_json.as_str()),
+    ])
+    .expect("urlencode");
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/scaffold/artifact")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(encoded))
+                .unwrap(),
+        )
+        .await
+        .expect("post artifact");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        fs::read(&tracker_path).expect("read exact bytes"),
+        exact_raw.as_bytes(),
+        "save_artifact must persist exact LF/CRLF bytes from content_json, not browser-mangled content"
+    );
+
+    // 2. Malformed content_json must fail closed with 400 Bad Request and leave disk untouched.
+    let h1 = store
+        .workspace("vetcoders", "vibecrafted", "2026_0728", Some("plan-eol"))
+        .expect("workspace")
+        .artifacts[0]
+        .content_hash
+        .clone();
+    let bad_encoded = serde_urlencoded::to_string([
+        ("org", "vetcoders"),
+        ("repo", "vibecrafted"),
+        ("day", "2026_0728"),
+        ("plan_id", "plan-eol"),
+        ("artifact_id", "tracker"),
+        ("expected_hash", h1.as_str()),
+        ("content", "fallback should not be written"),
+        ("content_json", "{not-a-json-string"),
+    ])
+    .expect("urlencode bad");
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/scaffold/artifact")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(bad_encoded))
+                .unwrap(),
+        )
+        .await
+        .expect("post bad content_json");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        fs::read(&tracker_path).expect("disk unchanged after 400"),
+        exact_raw.as_bytes()
+    );
+
+    // 3. No-JS fallback (no content_json field) still writes `content` normally.
+    let no_js_encoded = serde_urlencoded::to_string([
+        ("org", "vetcoders"),
+        ("repo", "vibecrafted"),
+        ("day", "2026_0728"),
+        ("plan_id", "plan-eol"),
+        ("artifact_id", "tracker"),
+        ("expected_hash", h1.as_str()),
+        ("content", "# Plain fallback\n"),
+    ])
+    .expect("urlencode fallback");
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/scaffold/artifact")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(no_js_encoded))
+                .unwrap(),
+        )
+        .await
+        .expect("post no-js fallback");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        fs::read_to_string(&tracker_path).expect("read fallback"),
+        "# Plain fallback\n"
+    );
+}

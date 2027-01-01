@@ -1447,3 +1447,154 @@ fn write_status_requires_matching_expected_hash_and_rejects_stale_with_conflict(
 
     fs::remove_dir_all(home).ok();
 }
+
+#[test]
+fn write_status_and_write_artifact_serialize_concurrent_writers_with_exactly_one_winner() {
+    use control_core::{ScaffoldArtifactPatch, ScaffoldStatusPatch};
+    use std::sync::{Arc, Barrier};
+
+    let home = temp_home("status-concurrent-lock");
+    let plan_id = "plan-concurrent-lock";
+    let root = write_plan(
+        &home,
+        plan_id,
+        json!([
+            {"id":"tracker","role":"tracker","path":"tracker.md","editable":true,"required":true}
+        ]),
+    );
+    let tracker_path = root.join("tracker.md");
+
+    // 1. Multiple rounds of 8 concurrent status writers sharing the same expected_hash:
+    //    exactly ONE writer must succeed and the other 7 must fail with Conflict.
+    for round in 0..8 {
+        let initial = format!("- [ ] R{round} First\n- [ ] R{round} Second\n");
+        fs::write(&tracker_path, &initial).expect("tracker");
+        let store = ScaffoldArtifactStore::new(&home);
+        let h0 = store
+            .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+            .expect("workspace")
+            .artifacts[0]
+            .content_hash
+            .clone();
+
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let statuses = ["~", "?", "!", "x", "~", "?", "!", "x"];
+        let handles: Vec<_> = (0..workers)
+            .map(|idx| {
+                let home = home.clone();
+                let barrier = Arc::clone(&barrier);
+                let h0 = h0.clone();
+                let status = statuses[idx].to_string();
+                std::thread::spawn(move || {
+                    let store = ScaffoldArtifactStore::new(&home);
+                    barrier.wait();
+                    store.write_status(
+                        "vetcoders",
+                        "vibecrafted",
+                        "2026_0720",
+                        plan_id,
+                        ScaffoldStatusPatch {
+                            artifact_id: "tracker".into(),
+                            item_id: None,
+                            item_index: Some(idx % 2),
+                            status,
+                            note: None,
+                            expected_hash: h0,
+                        },
+                    )
+                })
+            })
+            .collect();
+
+        let mut winners = Vec::new();
+        let mut conflicts = 0usize;
+        for handle in handles {
+            match handle.join().expect("thread join") {
+                Ok(artifact) => winners.push(artifact),
+                Err(ScaffoldError::Conflict { .. }) => conflicts += 1,
+                Err(other) => panic!("round {round}: unexpected error {other:?}"),
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "round {round}: expected exactly 1 winning status write, got {} winners and {conflicts} conflicts",
+            winners.len()
+        );
+        assert_eq!(conflicts, workers - 1);
+        let disk = fs::read_to_string(&tracker_path).expect("read disk");
+        assert_eq!(
+            winners[0].content, disk,
+            "round {round}: returned canonical content must match disk"
+        );
+    }
+
+    // 2. Concurrent write_artifact vs write_status racing on the same expected_hash:
+    //    exactly ONE wins and the other gets Conflict.
+    for round in 0..8 {
+        let initial = format!("- [ ] Race {round}\n");
+        fs::write(&tracker_path, &initial).expect("tracker");
+        let store = ScaffoldArtifactStore::new(&home);
+        let h0 = store
+            .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+            .expect("workspace")
+            .artifacts[0]
+            .content_hash
+            .clone();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let h_a = {
+            let home = home.clone();
+            let barrier = Arc::clone(&barrier);
+            let h0 = h0.clone();
+            std::thread::spawn(move || {
+                let store = ScaffoldArtifactStore::new(&home);
+                barrier.wait();
+                store.write_artifact(
+                    "vetcoders",
+                    "vibecrafted",
+                    "2026_0720",
+                    plan_id,
+                    ScaffoldArtifactPatch {
+                        artifact_id: "tracker".into(),
+                        content: format!("- [ ] Edited {round}\n"),
+                        expected_hash: h0,
+                    },
+                )
+            })
+        };
+        let h_b = {
+            let home = home.clone();
+            let barrier = Arc::clone(&barrier);
+            let h0 = h0.clone();
+            std::thread::spawn(move || {
+                let store = ScaffoldArtifactStore::new(&home);
+                barrier.wait();
+                store.write_status(
+                    "vetcoders",
+                    "vibecrafted",
+                    "2026_0720",
+                    plan_id,
+                    ScaffoldStatusPatch {
+                        artifact_id: "tracker".into(),
+                        item_id: None,
+                        item_index: Some(0),
+                        status: "x".into(),
+                        note: None,
+                        expected_hash: h0,
+                    },
+                )
+            })
+        };
+        let r_a = h_a.join().expect("join artifact");
+        let r_b = h_b.join().expect("join status");
+        let ok_count = usize::from(r_a.is_ok()) + usize::from(r_b.is_ok());
+        let conflict_count = usize::from(matches!(r_a, Err(ScaffoldError::Conflict { .. })))
+            + usize::from(matches!(r_b, Err(ScaffoldError::Conflict { .. })));
+        assert_eq!(ok_count, 1, "round {round}: r_a={r_a:?}, r_b={r_b:?}");
+        assert_eq!(conflict_count, 1, "round {round}: r_a={r_a:?}, r_b={r_b:?}");
+    }
+
+    fs::remove_dir_all(home).ok();
+}

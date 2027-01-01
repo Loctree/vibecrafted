@@ -37,6 +37,8 @@ pub mod api {
         plan_id: String,
         artifact_id: String,
         content: String,
+        #[serde(default)]
+        content_json: Option<String>,
         expected_hash: String,
     }
 
@@ -244,6 +246,19 @@ pub mod api {
     }
 
     async fn save_artifact(Form(form): Form<SaveArtifactForm>) -> impl IntoResponse {
+        let content = if let Some(raw_json) = form.content_json.as_deref().filter(|s| !s.is_empty())
+        {
+            let Ok(decoded) = serde_json::from_str::<String>(raw_json) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid content_json" })),
+                )
+                    .into_response();
+            };
+            decoded
+        } else {
+            form.content
+        };
         let store = ScaffoldArtifactStore::new(vibecrafted_home());
         let result = store.write_artifact(
             &form.org,
@@ -252,7 +267,7 @@ pub mod api {
             &form.plan_id,
             ScaffoldArtifactPatch {
                 artifact_id: form.artifact_id,
-                content: form.content,
+                content,
                 expected_hash: form.expected_hash,
             },
         );
@@ -330,6 +345,7 @@ pub mod api {
         if values.next().is_some() || tag.contains(',') {
             return Err("multiple If-Match entity-tags are not supported");
         }
+        // Proxies may weaken ETags. We still compare the exact SHA-256 content digest.
         let tag = tag
             .strip_prefix("W/")
             .or_else(|| tag.strip_prefix("w/"))
@@ -1578,8 +1594,18 @@ pub mod api {
     }
     function commitBaseline() {
       baselineRaw = getRaw();
+      buffer = createSkillBuffer(baselineRaw);
+      pendingInput = null;
+      pastedText = null;
       form.dataset.baseline = ta.value;
       form.dataset.dirty = "";
+      form.dataset.conflict = "";
+      var panel = form.closest && form.closest(".artifact-panel");
+      var notice = panel && panel.querySelector("[data-status-notice]");
+      if (notice) {
+        notice.hidden = true;
+        notice.textContent = "";
+      }
     }
     function resetRaw(nextRaw, markAsBaseline) {
       buffer = createSkillBuffer(nextRaw);
@@ -1614,7 +1640,10 @@ pub mod api {
       syncDirty();
     });
     form.addEventListener("formdata", function (ev) {
-      if (!buffer.failed()) ev.formData.set("content", buffer.raw());
+      var raw = getRaw();
+      ev.formData.set("content", raw);
+      // JSON escapes line endings before native form encoding normalizes them.
+      ev.formData.set("content_json", JSON.stringify(raw));
     });
     form.addEventListener("submit", commitBaseline);
   });
@@ -1622,7 +1651,7 @@ pub mod api {
   function flush() {
     if (!navigator.sendBeacon) return;
     forms.forEach(function (form) {
-      if (form.dataset.dirty !== "1") return;
+      if (form.dataset.dirty !== "1" || form.dataset.conflict === "1") return;
       try {
         var body = new URLSearchParams(new FormData(form));
         // sendBeacon serializes a URLSearchParams body as text/plain, which the
@@ -1814,6 +1843,20 @@ pub mod api {
     }
   }
 
+  function setStatusNotice(panel, message) {
+    var el = panel.querySelector("[data-status-notice]");
+    if (!el) {
+      if (!message) return;
+      el = document.createElement("div");
+      el.className = "editor-status-notice";
+      el.setAttribute("data-status-notice", "1");
+      el.setAttribute("role", "alert");
+      panel.prepend(el);
+    }
+    el.hidden = !message;
+    el.textContent = message;
+  }
+
   document.querySelectorAll(".artifact-panel").forEach(function (panel) {
     var statusChain = Promise.resolve();
     var btn = panel.querySelector(".render-mode-btn");
@@ -1895,9 +1938,20 @@ pub mod api {
                 expected_hash: currentHash
               })
             }).then(function (res) {
-              if (!res.ok) throw new Error("status update failed");
+              if (res.status === 409) {
+                form.dataset.conflict = "1";
+                form.dataset.dirty = "1";
+                setStatusNotice(panel, "Conflict (409): artifact changed on disk — reload before saving.");
+                throw new Error("status conflict");
+              }
+              if (!res.ok) {
+                setStatusNotice(panel, "Status update failed (" + res.status + ").");
+                throw new Error("status update failed");
+              }
               return res.json();
             }).then(function (payload) {
+              form.dataset.conflict = "";
+              setStatusNotice(panel, "");
               // The next queued write needs this revision even after another click.
               var nextHash = (payload && payload.artifact && payload.artifact.content_hash) ||
                 (payload && payload.etag) || "";
@@ -1905,8 +1959,14 @@ pub mod api {
               if (Number(form.dataset.statusRequestSeq || "0") !== requestSeq ||
                   ta.value !== requestedValue) return;
               var canonical = payload && payload.artifact && payload.artifact.content;
-              if (raw && typeof canonical === "string") {
-                raw.resetRaw(canonical, true);
+              if (typeof canonical === "string") {
+                if (raw) {
+                  raw.resetRaw(canonical, true);
+                } else {
+                  ta.value = canonical;
+                  form.dataset.baseline = canonical;
+                  form.dataset.dirty = "";
+                }
                 renderRich(panel);
               }
             });
@@ -3229,6 +3289,9 @@ class FakeElement {
     this.hidden = false;
     this.classList = { contains: () => false, toggle() {} };
     this.attributes = new Map();
+    this.children = [];
+    this.textContent = "";
+    this.className = "";
   }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
@@ -3241,6 +3304,8 @@ class FakeElement {
   }
   setAttribute(k, v) { this.attributes.set(k, String(v)); }
   getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  appendChild(child) { this.children.push(child); return child; }
+  prepend(child) { this.children.unshift(child); }
   contains() { return true; }
   focus() {}
 }
@@ -3283,13 +3348,29 @@ form.querySelector = (sel) => {
 form.requestSubmit = () => {};
 
 const panel = new FakeElement("article");
+let statusNoticeEl = null;
 panel.querySelector = (sel) => {
   if (sel === "form.editor-form") return form;
   if (sel === "textarea.raw-pane") return ta;
   if (sel === ".rich-pane") return rich;
   if (sel === ".render-mode-btn") return btn;
   if (sel === ".save-artifact-btn") return saveBtn;
+  if (sel === "[data-status-notice]" || sel === ".editor-status-notice") return statusNoticeEl;
   return null;
+};
+const origPrepend = panel.prepend.bind(panel);
+panel.prepend = (child) => {
+  if (child && (child.attributes.get("data-status-notice") !== undefined || String(child.className).includes("editor-status-notice"))) {
+    statusNoticeEl = child;
+  }
+  return origPrepend(child);
+};
+const origAppend = panel.appendChild.bind(panel);
+panel.appendChild = (child) => {
+  if (child && (child.attributes.get("data-status-notice") !== undefined || String(child.className).includes("editor-status-notice"))) {
+    statusNoticeEl = child;
+  }
+  return origAppend(child);
 };
 
 class FakeFormData {
@@ -3351,6 +3432,7 @@ const sandbox = {
     },
   },
   document: {
+    createElement(tag) { return new FakeElement(tag); },
     querySelectorAll(sel) {
       if (sel === "form.editor-form") return [form];
       if (sel === ".artifact-panel") return [panel];
@@ -3370,13 +3452,16 @@ vm.runInContext(guardScript, ctx);
 vm.runInContext(modeScript, ctx);
 
 (async () => {
-  // 1. Untouched form preserves exact leading LF + CRLF via FormData ("formdata" event).
+  // 1. Untouched form preserves exact leading LF + CRLF via FormData ("formdata" event)
+  //    AND emits byte-exact `content_json` with zero raw CR/LF bytes (immune to browser form CRLF normalization).
   const fd0 = new FakeFormData(form);
   assert.equal(fd0.get("content"), "\n# Leading blank\r\n- [ ] T1\r\n- [ ] T2\r\n");
+  assert.equal(fd0.get("content_json"), JSON.stringify("\n# Leading blank\r\n- [ ] T1\r\n- [ ] T2\r\n"));
+  assert.ok(!fd0.get("content_json").includes("\n") && !fd0.get("content_json").includes("\r"));
   assert.equal(form.dataset.dirty || "", "");
 
   // 2. Typing a character via beforeinput+input preserves leading LF + untouched CRLF,
-  //    and pagehide sendBeacon flushes exact raw bytes.
+  //    and pagehide sendBeacon flushes exact raw bytes + content_json.
   const insertAt = "\n# Leading blank".length;
   ta.selectionStart = insertAt;
   ta.selectionEnd = insertAt;
@@ -3386,11 +3471,13 @@ vm.runInContext(modeScript, ctx);
   assert.equal(form.dataset.dirty, "1");
   const fd1 = new FakeFormData(form);
   assert.equal(fd1.get("content"), "\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n");
+  assert.equal(fd1.get("content_json"), JSON.stringify("\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n"));
   for (const fn of windowListeners.get("pagehide") || []) fn();
   assert.equal(beacons.length, 1);
   const beaconText = await beacons[0].blob.text();
   const beaconParams = new URLSearchParams(beaconText);
   assert.equal(beaconParams.get("content"), "\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n");
+  assert.equal(beaconParams.get("content_json"), JSON.stringify("\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n"));
   assert.equal(form.dataset.dirty, "");
 
   // 3. Rapid double chip click: serialized strictly (maxInFlight === 1),
@@ -3466,7 +3553,9 @@ vm.runInContext(modeScript, ctx);
     "\n# Leading blank!\r\n- [~] T1\r\n- [~] T2\r\n"
   );
 
-  // 4. 409 Conflict leaves expected_hash unchanged and keeps dirty="1".
+  // 4. 409 Conflict leaves expected_hash unchanged, keeps dirty="1", marks conflict="1",
+  //    shows a visible conflict notice, and prevents beforeunload sendBeacon from falsely
+  //    clearing dirty so the browser warns before closing.
   const chip0AfterSave = {
     getAttribute(k) { return k === "data-task-occ" ? "0" : k === "data-mark" ? "~" : null; },
     closest(s) { return s === ".md-status" ? this : null; },
@@ -3480,6 +3569,35 @@ vm.runInContext(modeScript, ctx);
   await new Promise((r) => setImmediate(r));
   assert.equal(inputs.expected_hash.value, "sha256:h2");
   assert.equal(form.dataset.dirty, "1");
+  assert.equal(form.dataset.conflict, "1");
+  assert.ok(
+    statusNoticeEl && /409|conflict/i.test(statusNoticeEl.textContent),
+    "409 Conflict must display a visible notice to the user"
+  );
+  const beaconsBeforeConflictUnload = beacons.length;
+  const beforeUnloadEv = { defaultPrevented: false, returnValue: undefined, preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of windowListeners.get("beforeunload") || []) fn(beforeUnloadEv);
+  assert.equal(
+    beacons.length,
+    beaconsBeforeConflictUnload,
+    "beforeunload flush must NOT sendBeacon for a conflicted form with stale expected_hash"
+  );
+  assert.equal(form.dataset.dirty, "1", "conflicted form must remain dirty on beforeunload");
+  assert.equal(beforeUnloadEv.defaultPrevented, true, "beforeunload must warn user when conflicted");
+
+  // 5. commitBaseline resets sticky buffer.failed() (e.g. IME/dictation input without beforeinput).
+  ta.value = ta.value + "ime";
+  ta.dispatchEvent({ type: "input" });
+  assert.equal(form.dataset.dirty, "1");
+  form._scaffoldRaw.commitBaseline();
+  assert.equal(form.dataset.dirty, "");
+  assert.equal(form.dataset.conflict || "", "");
+  form._scaffoldRaw.syncDirty();
+  assert.equal(
+    form.dataset.dirty,
+    "",
+    "commitBaseline must reset sticky buffer.failed() so syncDirty does not re-dirty an unchanged form"
+  );
 })().catch((err) => {
   console.error(err);
   process.exit(1);
