@@ -2253,6 +2253,24 @@ def test_vc_frame_delivery_host_path_does_not_redefine_installed_defaults(
     assert all(f.level == "ok" for f in findings), findings
 
 
+def test_vc_frame_delivery_ignores_config_kdl_backup_snapshots(tmp_path, monkeypatch):
+    """Issue #94: config.kdl.bak-* snapshots inside vc-frame do not fail doctor."""
+    home = tmp_path / "home"
+    home.mkdir()
+    tools = home / ".local/share/vibecrafted/tools"
+    _seed_complete_vibecrafted_runtime(tools)
+    _clear_ambient_vc_frame_authority(monkeypatch)
+    backup = home / ".config/vibecrafted/vc-frame/config.kdl.bak-20261229"
+    backup.write_text("// previous preference backup\n", encoding="utf-8")
+
+    findings = _vc_frame_delivery_findings(
+        home=home, tools_home=tools, path_env=str(tmp_path / "empty")
+    )
+    assert findings
+    assert all(f.level == "ok" for f in findings), findings
+    assert backup.read_text(encoding="utf-8") == "// previous preference backup\n"
+
+
 def test_write_start_here_guide_reports_cli_wrappers_and_run_follow_hints(
     tmp_path: Path, monkeypatch
 ) -> None:

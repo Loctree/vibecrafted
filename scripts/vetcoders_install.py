@@ -22242,6 +22242,25 @@ def _runtime_frame_managed_leaves(
     return {name: installed.get(name) for name in owned}, owned
 
 
+def _runtime_config_diff_summary(
+    installed: Mapping[str, Any], defaults: Mapping[str, Any], *, limit: int = 5
+) -> str:
+    """Summarize offending relative leaf paths for a managed-tree mismatch."""
+    diff = sorted(
+        name
+        for name in set(installed) | set(defaults)
+        if installed.get(name) != defaults.get(name)
+    )
+    if len(diff) > 1 and "." in diff:
+        diff = [name for name in diff if name != "."]
+    if not diff:
+        return ""
+    shown = ", ".join(diff[:limit])
+    if len(diff) > limit:
+        return f"{shown} (+{len(diff) - limit} more)"
+    return shown
+
+
 def _runtime_config_digest(path: Path) -> str | None:
     inventory = _runtime_config_inventory(path)
     if inventory is None:
@@ -25456,7 +25475,9 @@ def _stage_runtime_product_config(
                 )
         # Reconcile only managed leaves. Unknown files and empty directories
         # belong to the Founder and remain in the transaction's staged copy.
-        for name in (set(previous_frame) | managed_frame) - {"config.kdl"}:
+        conflicts: list[str] = []
+        scripts_to_back_up: list[str] = []
+        for name in sorted((set(previous_frame) | managed_frame) - {"config.kdl"}):
             occupant = current.get(name)
             incoming = incoming_frame.get(name)
             old_digest = previous_frame.get(name)
@@ -25477,23 +25498,30 @@ def _stage_runtime_product_config(
                     and (occupant is None or occupant[0] == "file")
                 ):
                     if occupant is not None:
-                        _backup_runtime_drift(
-                            frame / name,
-                            runtime_home=paths["runtime_home"],
-                            receipt=receipt,
-                            reason="restoring managed Frame script",
-                        )
+                        scripts_to_back_up.append(name)
                     continue
-                _backup_runtime_drift(
-                    frame,
-                    runtime_home=paths["runtime_home"],
-                    receipt=receipt,
-                    reason="frame assets conflict with shipped defaults",
-                )
-                raise RuntimeInstallRefusal(
-                    "frame layouts/themes/scripts changed; restore or resolve the "
-                    "preserved frame tree before retrying the Runtime Pack installer"
-                )
+                conflicts.append(name)
+        if conflicts:
+            _backup_runtime_drift(
+                frame,
+                runtime_home=paths["runtime_home"],
+                receipt=receipt,
+                reason="frame assets conflict with shipped defaults",
+            )
+            shown = ", ".join(conflicts[:5])
+            if len(conflicts) > 5:
+                shown += f" (+{len(conflicts) - 5} more)"
+            raise RuntimeInstallRefusal(
+                f"frame layouts/themes/scripts changed ({shown}); restore or resolve "
+                "the preserved frame tree before retrying the Runtime Pack installer"
+            )
+        for name in scripts_to_back_up:
+            _backup_runtime_drift(
+                frame / name,
+                runtime_home=paths["runtime_home"],
+                receipt=receipt,
+                reason="restoring managed Frame script",
+            )
     for relative, source in (
         ("vc-frame", generation / generated_relative),
         ("shell", generation / "vibecrafted-core/vibecrafted_core/runtime/shell"),
@@ -27293,8 +27321,11 @@ def cmd_runtime_resolve(args: argparse.Namespace) -> int:
                         installed, defaults
                     )
                 if installed != defaults:
+                    detail = _runtime_config_diff_summary(installed, defaults)
+                    suffix = f" ({detail})" if detail else ""
                     raise RuntimeError(
-                        f"managed product config differs from selected generation: {relative}"
+                        "managed product config differs from selected generation: "
+                        f"{relative}{suffix}"
                     )
             required_owned = (
                 active_path,
@@ -27531,13 +27562,15 @@ def _runtime_managed_config_plan(
                     installed[name] = expected
 
         if installed != defaults:
+            detail = _runtime_config_diff_summary(installed, defaults)
+            suffix = f" ({detail})" if detail else ""
             entries.append(
                 {
                     "path": str(destination),
                     "action": "conflict",
                     "reason": (
                         "managed product config differs from the selected "
-                        "generation; restore or resolve the preserved tree"
+                        f"generation{suffix}; restore or resolve the preserved tree"
                     ),
                     "backup": "",
                 }
