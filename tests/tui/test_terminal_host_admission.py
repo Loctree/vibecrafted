@@ -1341,3 +1341,151 @@ def test_standalone_terminal_host_admission_and_no_main_owner(
     )
     with pytest.raises(module.Refusal, match="older than 0.18.0"):
         module.admitted_code_identity(str(exe))
+
+
+@pytest.mark.parametrize(
+    ("app_name", "bundle_id", "executable_name", "attr_name"),
+    [
+        (
+            "Vibecrafted Nightly.app",
+            "io.vetcoders.vibecrafted.nightly",
+            "Vibecrafted Nightly",
+            "EMBEDDED_APP_NIGHTLY_HOST",
+        ),
+        (
+            "Vibecrafted.app",
+            "io.vetcoders.vibecrafted",
+            "Vibecrafted",
+            "EMBEDDED_APP_STABLE_HOST",
+        ),
+    ],
+)
+def test_embedded_app_hosts_are_admitted_for_ancestry_only_never_as_fixed_spawn_hosts(
+    tmp_path: Path,
+    monkeypatch,
+    app_name: str,
+    bundle_id: str,
+    executable_name: str,
+    attr_name: str,
+) -> None:
+    import plistlib
+
+    module = _helper_module()
+    assert getattr(module, attr_name) not in module.FIXED_HOSTS
+    assert not module.production_policy(getattr(module, attr_name))
+    assert getattr(module, attr_name) in module.EMBEDDED_APP_HOSTS
+
+    app = tmp_path / app_name
+    exe = app / "Contents/MacOS" / executable_name
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"embedded-app-fixture")
+    plist = app / "Contents/Info.plist"
+    plist.write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": bundle_id,
+                "CFBundleExecutable": executable_name,
+                "CFBundleShortVersionString": "4.7.2-dev",
+            }
+        )
+    )
+    monkeypatch.setattr(module, attr_name, str(exe))
+    monkeypatch.setattr(module, "EMBEDDED_APP_HOSTS", (str(exe),))
+    monkeypatch.setattr(
+        module,
+        "EMBEDDED_APP_BUNDLE_IDENTITIES",
+        {str(exe): (bundle_id, executable_name)},
+    )
+    code = module.CodeIdentity("ab" * 20, "MW223P3NPX", False)
+    identities = {
+        40: module.ProcessIdentity(40, os.getuid(), "4.000000", "/bin/zsh", 41),
+        41: module.ProcessIdentity(41, os.getuid(), "5.000000", str(exe), 1),
+    }
+    monkeypatch.setattr(module, "process_identity", identities.get)
+    monkeypatch.setattr(module, "static_code_identity", lambda _path, basic=False: code)
+    monkeypatch.setattr(
+        module, "live_code_hash", lambda pid: code.cdhash if pid == 41 else None
+    )
+
+    assert module.admitted_embedded_app_identity(str(exe)) == code
+    assert module.owns_fixed_terminal_ancestor(40) is True
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "wrong-bundle-id",
+        "wrong-executable",
+        "adhoc-signature",
+        "foreign-team",
+        "bundle-team-mismatch",
+        "live-cdhash-mismatch",
+    ],
+)
+def test_embedded_app_ancestry_refuses_tampered_metadata_or_signature(
+    tmp_path: Path, monkeypatch, tamper: str
+) -> None:
+    import plistlib
+
+    module = _helper_module()
+    app = tmp_path / "Vibecrafted Nightly.app"
+    exe = app / "Contents/MacOS/Vibecrafted Nightly"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"embedded-app-fixture")
+    plist = app / "Contents/Info.plist"
+    bundle_id = "io.vetcoders.vibecrafted.nightly"
+    executable_name = "Vibecrafted Nightly"
+    plist.write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "io.other.app"
+                if tamper == "wrong-bundle-id"
+                else bundle_id,
+                "CFBundleExecutable": "OtherBin"
+                if tamper == "wrong-executable"
+                else executable_name,
+                "CFBundleShortVersionString": "4.7.2-dev",
+            }
+        )
+    )
+    monkeypatch.setattr(module, "EMBEDDED_APP_NIGHTLY_HOST", str(exe))
+    monkeypatch.setattr(module, "EMBEDDED_APP_HOSTS", (str(exe),))
+    monkeypatch.setattr(
+        module,
+        "EMBEDDED_APP_BUNDLE_IDENTITIES",
+        {str(exe): (bundle_id, executable_name)},
+    )
+    identities = {
+        40: module.ProcessIdentity(40, os.getuid(), "4.000000", "/bin/zsh", 41),
+        41: module.ProcessIdentity(41, os.getuid(), "5.000000", str(exe), 1),
+    }
+    monkeypatch.setattr(module, "process_identity", identities.get)
+
+    if tamper == "adhoc-signature":
+        exe_code = module.CodeIdentity("cd" * 20, None, True)
+        bundle_code = exe_code
+    elif tamper == "foreign-team":
+        exe_code = module.CodeIdentity("cd" * 20, "OTHERTEAM1", False)
+        bundle_code = exe_code
+    elif tamper == "bundle-team-mismatch":
+        exe_code = module.CodeIdentity("cd" * 20, "MW223P3NPX", False)
+        bundle_code = module.CodeIdentity("cd" * 20, "OTHERTEAM1", False)
+    else:
+        exe_code = module.CodeIdentity("cd" * 20, "MW223P3NPX", False)
+        bundle_code = exe_code
+
+    monkeypatch.setattr(
+        module,
+        "static_code_identity",
+        lambda _path, basic=False: bundle_code if basic else exe_code,
+    )
+    monkeypatch.setattr(
+        module,
+        "live_code_hash",
+        lambda _pid: (
+            ("00" * 20) if tamper == "live-cdhash-mismatch" else exe_code.cdhash
+        ),
+    )
+
+    with pytest.raises(module.Refusal):
+        module.owns_fixed_terminal_ancestor(40)

@@ -17,6 +17,7 @@ struct NativeFrameDeckView: View {
   let spec: NativeFrameLaunchSpec
   let visible: Bool
   let shellRequest: Int
+  let sessionRequest: NativeFrameSessionRequest?
   let onBack: () -> Void
 
   @Environment(\.commandDeckTheme) private var theme
@@ -33,6 +34,7 @@ struct NativeFrameDeckView: View {
   @State private var selectedShell: UUID?
   @State private var shellNumber = 0
   @State private var lastShellRequest = 0
+  @State private var lastSessionRequestToken: UInt64
   @State private var frameMounted: Bool
   @State private var closingShell: UUID?
   @State private var renamingShell: UUID?
@@ -52,13 +54,24 @@ struct NativeFrameDeckView: View {
   @State private var surfaceHandle = NativeFrameSurfaceHandle()
   @State private var tabFailure: String?
 
-  init(spec: NativeFrameLaunchSpec, visible: Bool, shellRequest: Int, onBack: @escaping () -> Void) {
+  init(
+    spec: NativeFrameLaunchSpec, visible: Bool, shellRequest: Int,
+    sessionRequest: NativeFrameSessionRequest? = nil, onBack: @escaping () -> Void
+  ) {
     self.spec = spec
     self.visible = visible
     self.shellRequest = shellRequest
-    _frameMounted = State(initialValue: shellRequest == 0)
+    self.sessionRequest = sessionRequest
     self.onBack = onBack
-    _activeSession = State(initialValue: spec.defaultSessionName)
+    _lastSessionRequestToken = State(initialValue: sessionRequest?.token ?? 0)
+    if let requested = sessionRequest.flatMap({ NativeFrameLaunchSpec.sanitizeSessionName($0.name) }) {
+      _activeSession = State(initialValue: requested)
+      _frameMounted = State(initialValue: true)
+      _lastShellRequest = State(initialValue: shellRequest)
+    } else {
+      _activeSession = State(initialValue: spec.defaultSessionName)
+      _frameMounted = State(initialValue: shellRequest == 0)
+    }
   }
 
   var body: some View {
@@ -76,8 +89,14 @@ struct NativeFrameDeckView: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(theme.palette.surface)
     .onChange(of: shellRequest, initial: true) { _, value in
+      guard value != lastShellRequest else { return }
       lastShellRequest = value
       if value > 0 { addShell() }
+    }
+    .onChange(of: sessionRequest) { _, request in
+      guard let request, request.token != lastSessionRequestToken else { return }
+      lastSessionRequestToken = request.token
+      switchSession(to: request.name)
     }
     .onChange(of: visible) { _, shown in
       if shown && shells.isEmpty && shellRequest == lastShellRequest { frameMounted = true }
@@ -477,6 +496,10 @@ struct NativeFrameDeckView: View {
 
   private func switchSession(to name: String) {
     guard let sanitized = NativeFrameLaunchSpec.sanitizeSessionName(name) else { return }
+    if selectedShell == nil && frameMounted && !surfaceDetached && activeSession == sanitized {
+      surfaceHandle.focus()
+      return
+    }
     frameMounted = true
     selectShell(nil)
     tabs = []

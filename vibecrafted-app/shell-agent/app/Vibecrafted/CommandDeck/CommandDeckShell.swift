@@ -20,6 +20,8 @@ struct CommandDeckShell<Workspace: View>: View {
 
   @State private var projectingFrame = false
   @State private var shellRequest = 0
+  @State private var requestedSession: NativeFrameSessionRequest?
+  @State private var sessionRequestToken: UInt64 = 0
   @State private var mountedNativeFrameSpec: NativeFrameLaunchSpec?
   @Environment(\.commandDeckTheme) private var theme
 
@@ -45,7 +47,8 @@ struct CommandDeckShell<Workspace: View>: View {
       .accessibilityHidden(showingNativeFrame)
       if let spec = mountedNativeFrameSpec {
         NativeFrameDeckView(spec: spec, visible: showingNativeFrame,
-          shellRequest: shellRequest, onBack: restoreDashboardFromFrame)
+          shellRequest: shellRequest, sessionRequest: requestedSession,
+          onBack: restoreDashboardFromFrame)
           .opacity(showingNativeFrame ? 1 : 0)
           .allowsHitTesting(showingNativeFrame)
           .accessibilityHidden(!showingNativeFrame)
@@ -56,8 +59,13 @@ struct CommandDeckShell<Workspace: View>: View {
       guard nativeFrameSpec != nil else { return }
       if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { _ in
-      if !projectingFrame && nativeFrameSpec != nil { activateFrame() }
+    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
+      if let rawSession = note.object as? String,
+        let safeSession = NativeFrameLaunchSpec.sanitizeSessionName(rawSession) {
+        sessionRequestToken &+= 1
+        requestedSession = NativeFrameSessionRequest(token: sessionRequestToken, name: safeSession)
+      }
+      if nativeFrameSpec != nil { activateFrame() }
     }
     .background(BrowserToolbarStripper())
     .background(theme.palette.surface, ignoresSafeAreaEdges: .top)

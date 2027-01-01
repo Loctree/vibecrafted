@@ -1080,6 +1080,44 @@ struct CommandDeckIntegrationTests {
 
     let parsedTabs = NativeFrameTabSummary.parseTabNamesOutput("1 · Operator · vc-frame\n2 · Centrala\n")
     try require(parsedTabs.count == 2 && parsedTabs[0].id == 1 && parsedTabs[0].name == "1 · Operator · vc-frame", "Tab parse mismatch")
+
+    try require(
+      NativeFrameProjectOpen.arguments(repoPath: "/tmp/demo", embeddedNative: true)
+        == ["start", "resume", "--no-terminal", "--repo", "/tmp/demo"],
+      "Embedded native openProject must pass --no-terminal"
+    )
+    try require(
+      NativeFrameProjectOpen.arguments(repoPath: "/tmp/demo", embeddedNative: false)
+        == ["start", "resume", "--repo", "/tmp/demo"],
+      "External terminal openProject must keep standard resume arguments"
+    )
+    let cleanPrepared = Data("{\"schema\":\"vibecrafted.start-prepared.v1\",\"session\":\"demo-1\",\"root\":\"/tmp/demo\"}\n".utf8)
+    try require(
+      NativeFrameProjectOpen.parsePreparedSession(from: cleanPrepared) == "demo-1",
+      "Prepared session JSON was not parsed"
+    )
+    let noisyPrepared = Data("vc-start: preparing workspace...\n{\"schema\":\"vibecrafted.start-prepared.v1\",\"session\":\"demo_2.ok\",\"root\":\"/tmp/demo\"}\n".utf8)
+    try require(
+      NativeFrameProjectOpen.parsePreparedSession(from: noisyPrepared) == "demo_2.ok",
+      "Prepared session JSON after leading lines was not parsed"
+    )
+    for badPayload in [
+      "",
+      "not json\n",
+      "{\"schema\":\"other.v1\",\"session\":\"demo\"}\n",
+      "{\"schema\":\"vibecrafted.start-prepared.v1\",\"session\":\"-bad\"}\n",
+      "{\"schema\":\"vibecrafted.start-prepared.v1\",\"session\":\"a;rm -rf /\"}\n",
+    ] {
+      try require(
+        NativeFrameProjectOpen.parsePreparedSession(from: Data(badPayload.utf8)) == nil,
+        "Invalid prepared payload was accepted: \(badPayload)"
+      )
+    }
+    try require(
+      NativeFrameSessionRequest(token: 1, name: "demo") == NativeFrameSessionRequest(token: 1, name: "demo")
+        && NativeFrameSessionRequest(token: 1, name: "demo") != NativeFrameSessionRequest(token: 2, name: "demo"),
+      "NativeFrameSessionRequest equality contract failed"
+    )
     print("Witness: native frame contract enforces UTF-8, chromeless quoting, and session/tab parsing")
   }
 
