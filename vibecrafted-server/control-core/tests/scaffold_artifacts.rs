@@ -750,6 +750,12 @@ fn typed_status_update_and_control_event_bridge_holds() {
     .expect("tracker");
 
     let store = ScaffoldArtifactStore::new(&home);
+    let initial_hash = store
+        .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+        .expect("workspace")
+        .artifacts[0]
+        .content_hash
+        .clone();
 
     // 1. Update W1-01 to done ([x])
     let updated = store
@@ -764,6 +770,7 @@ fn typed_status_update_and_control_event_bridge_holds() {
                 item_index: None,
                 status: "done".into(),
                 note: Some("verified in test".into()),
+                expected_hash: initial_hash,
             },
         )
         .expect("write status");
@@ -798,6 +805,7 @@ fn typed_status_update_and_control_event_bridge_holds() {
                 item_index: None,
                 status: "running".into(),
                 note: None,
+                expected_hash: updated.content_hash.clone(),
             },
         )
         .expect("write running status");
@@ -848,6 +856,12 @@ fn typed_status_update_ignores_frontmatter_comments_fences_and_opaque_inline_cod
     fs::write(&tracker_path, initial).expect("tracker");
 
     let store = ScaffoldArtifactStore::new(&home);
+    let initial_hash = store
+        .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+        .expect("workspace")
+        .artifacts[0]
+        .content_hash
+        .clone();
     let updated = store
         .write_status(
             "vetcoders",
@@ -860,6 +874,7 @@ fn typed_status_update_ignores_frontmatter_comments_fences_and_opaque_inline_cod
                 item_index: Some(0),
                 status: "x".into(),
                 note: None,
+                expected_hash: initial_hash,
             },
         )
         .expect("write status");
@@ -994,6 +1009,12 @@ fn write_status_gfm_table_escaped_pipe_mutates_first_task() {
     fs::write(root.join("tracker.md"), initial).expect("tracker");
 
     let store = ScaffoldArtifactStore::new(&home);
+    let initial_hash = store
+        .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+        .expect("workspace")
+        .artifacts[0]
+        .content_hash
+        .clone();
     let updated = store
         .write_status(
             "vetcoders",
@@ -1006,6 +1027,7 @@ fn write_status_gfm_table_escaped_pipe_mutates_first_task() {
                 item_index: Some(0),
                 status: "x".into(),
                 note: None,
+                expected_hash: initial_hash,
             },
         )
         .expect("write status");
@@ -1027,6 +1049,12 @@ fn write_status_gfm_table_escaped_pipe_mutates_first_task() {
         "- [ ] Second\n",
     );
     fs::write(root.join("tracker.md"), with_cell_status).expect("tracker rewrite");
+    let second_hash = store
+        .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+        .expect("workspace")
+        .artifacts[0]
+        .content_hash
+        .clone();
     let updated2 = store
         .write_status(
             "vetcoders",
@@ -1039,6 +1067,7 @@ fn write_status_gfm_table_escaped_pipe_mutates_first_task() {
                 item_index: Some(1),
                 status: "x".into(),
                 note: None,
+                expected_hash: second_hash,
             },
         )
         .expect("write status");
@@ -1064,6 +1093,12 @@ fn write_status_done_to_todo_space_preserves_brackets_and_index() {
 
     for todo_payload in [" ", "   ", "", "todo", "[ ]"] {
         fs::write(root.join("tracker.md"), "- [x] First\n- [ ] Second\n").expect("tracker");
+        let h0 = store
+            .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+            .expect("workspace")
+            .artifacts[0]
+            .content_hash
+            .clone();
 
         let to_todo = store
             .write_status(
@@ -1077,6 +1112,7 @@ fn write_status_done_to_todo_space_preserves_brackets_and_index() {
                     item_index: Some(0),
                     status: todo_payload.into(),
                     note: None,
+                    expected_hash: h0,
                 },
             )
             .expect("toggle to todo");
@@ -1097,6 +1133,7 @@ fn write_status_done_to_todo_space_preserves_brackets_and_index() {
                     item_index: Some(0),
                     status: "~".into(),
                     note: None,
+                    expected_hash: to_todo.content_hash.clone(),
                 },
             )
             .expect("toggle to running");
@@ -1168,6 +1205,12 @@ fn write_status_handles_comment_split_u2028_fences_and_commented_fences() {
 
     for (initial, expected) in fixtures {
         fs::write(root.join("tracker.md"), initial).expect("tracker");
+        let h0 = store
+            .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+            .expect("workspace")
+            .artifacts[0]
+            .content_hash
+            .clone();
         let updated = store
             .write_status(
                 "vetcoders",
@@ -1180,6 +1223,7 @@ fn write_status_handles_comment_split_u2028_fences_and_commented_fences() {
                     item_index: Some(0),
                     status: "x".into(),
                     note: None,
+                    expected_hash: h0,
                 },
             )
             .expect("write status");
@@ -1209,6 +1253,12 @@ fn write_status_preserves_nested_bracket_link_label_and_href() {
     .expect("tracker");
 
     let store = ScaffoldArtifactStore::new(&home);
+    let h0 = store
+        .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+        .expect("workspace")
+        .artifacts[0]
+        .content_hash
+        .clone();
     let updated = store
         .write_status(
             "vetcoders",
@@ -1221,6 +1271,7 @@ fn write_status_preserves_nested_bracket_link_label_and_href() {
                 item_index: Some(0),
                 status: "x".into(),
                 note: None,
+                expected_hash: h0,
             },
         )
         .expect("write status");
@@ -1245,6 +1296,12 @@ fn write_status_preserves_root_slash_link_with_status_label() {
     fs::write(root.join("tracker.md"), "[x](/)\n- [ ] Next\n").expect("tracker");
 
     let store = ScaffoldArtifactStore::new(&home);
+    let h0 = store
+        .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+        .expect("workspace")
+        .artifacts[0]
+        .content_hash
+        .clone();
     let updated = store
         .write_status(
             "vetcoders",
@@ -1257,10 +1314,136 @@ fn write_status_preserves_root_slash_link_with_status_label() {
                 item_index: Some(0),
                 status: "x".into(),
                 note: None,
+                expected_hash: h0,
             },
         )
         .expect("write status");
     assert_eq!(updated.content, "[x](/)\n- [x] Next\n");
+
+    fs::remove_dir_all(home).ok();
+}
+
+#[test]
+fn write_status_requires_matching_expected_hash_and_rejects_stale_with_conflict() {
+    use control_core::ScaffoldStatusPatch;
+
+    let home = temp_home("status-optimistic-lock");
+    let plan_id = "plan-status-lock";
+    let root = write_plan(
+        &home,
+        plan_id,
+        json!([
+            {"id":"tracker","role":"tracker","path":"tracker.md","editable":true,"required":true}
+        ]),
+    );
+    let tracker_path = root.join("tracker.md");
+    let initial = "- [ ] First\n- [ ] Second\n";
+    fs::write(&tracker_path, initial).expect("tracker");
+
+    let store = ScaffoldArtifactStore::new(&home);
+    let h0 = store
+        .workspace("vetcoders", "vibecrafted", "2026_0720", Some(plan_id))
+        .expect("workspace")
+        .artifacts[0]
+        .content_hash
+        .clone();
+
+    // Missing/empty expected_hash must fail closed with Conflict and leave disk untouched.
+    let err_empty = store
+        .write_status(
+            "vetcoders",
+            "vibecrafted",
+            "2026_0720",
+            plan_id,
+            ScaffoldStatusPatch {
+                artifact_id: "tracker".into(),
+                item_id: None,
+                item_index: Some(0),
+                status: "x".into(),
+                note: None,
+                expected_hash: String::new(),
+            },
+        )
+        .expect_err("empty expected_hash must fail with Conflict");
+    assert!(
+        matches!(err_empty, ScaffoldError::Conflict { ref actual, .. } if actual == &h0),
+        "expected Conflict with actual={h0}, got {err_empty:?}"
+    );
+    assert_eq!(fs::read_to_string(&tracker_path).expect("read"), initial);
+    assert!(
+        store
+            .changes("vetcoders", "vibecrafted", "2026_0720", plan_id)
+            .expect("changes")
+            .is_empty()
+    );
+    assert!(!home.join("control_plane/events.jsonl").exists());
+
+    // Valid H0 -> H1 mutation succeeds.
+    let h1_artifact = store
+        .write_status(
+            "vetcoders",
+            "vibecrafted",
+            "2026_0720",
+            plan_id,
+            ScaffoldStatusPatch {
+                artifact_id: "tracker".into(),
+                item_id: None,
+                item_index: Some(0),
+                status: "x".into(),
+                note: None,
+                expected_hash: h0.clone(),
+            },
+        )
+        .expect("H0 -> H1");
+    assert_ne!(h1_artifact.content_hash, h0);
+    assert_eq!(h1_artifact.content, "- [x] First\n- [ ] Second\n");
+
+    // Replaying stale H0 after H1 landed (e.g. concurrent tab or external edit) must return Conflict.
+    let err_stale = store
+        .write_status(
+            "vetcoders",
+            "vibecrafted",
+            "2026_0720",
+            plan_id,
+            ScaffoldStatusPatch {
+                artifact_id: "tracker".into(),
+                item_id: None,
+                item_index: Some(1),
+                status: "~".into(),
+                note: None,
+                expected_hash: h0,
+            },
+        )
+        .expect_err("stale H0 must fail with Conflict");
+    assert!(
+        matches!(err_stale, ScaffoldError::Conflict { ref actual, .. } if actual == &h1_artifact.content_hash),
+        "expected Conflict with actual={}, got {err_stale:?}",
+        h1_artifact.content_hash
+    );
+    assert_eq!(
+        fs::read_to_string(&tracker_path).expect("read"),
+        "- [x] First\n- [ ] Second\n"
+    );
+
+    // Chaining H1 -> H2 succeeds.
+    let h2_artifact = store
+        .write_status(
+            "vetcoders",
+            "vibecrafted",
+            "2026_0720",
+            plan_id,
+            ScaffoldStatusPatch {
+                artifact_id: "tracker".into(),
+                item_id: None,
+                item_index: Some(1),
+                status: "~".into(),
+                note: None,
+                expected_hash: h1_artifact.content_hash.clone(),
+            },
+        )
+        .expect("H1 -> H2");
+    assert_ne!(h2_artifact.content_hash, h1_artifact.content_hash);
+    assert_eq!(h2_artifact.content, "- [x] First\n- [~] Second\n");
 
     fs::remove_dir_all(home).ok();
 }

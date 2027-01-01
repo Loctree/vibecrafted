@@ -225,6 +225,7 @@ pub struct ScaffoldCheckpointPatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScaffoldStatusPatch {
     pub artifact_id: String,
+    pub expected_hash: String,
     #[serde(default)]
     pub item_id: Option<String>,
     #[serde(default)]
@@ -907,7 +908,16 @@ impl ScaffoldArtifactStore {
         let path = root.join(validate_relative_markdown_path(&artifact.relative_path)?);
         reject_symlink_path(&root, &path)?;
 
-        let current_content = fs::read_to_string(&path)?;
+        let current_bytes = fs::read(&path)?;
+        let actual = content_hash(&current_bytes);
+        if patch.expected_hash != actual {
+            return Err(ScaffoldError::Conflict {
+                expected: patch.expected_hash,
+                actual,
+            });
+        }
+        let current_content = String::from_utf8(current_bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let updated_content = update_markdown_status(
             &current_content,
             patch.item_id.as_deref(),
@@ -2958,7 +2968,7 @@ fn find_closing_backticks(
     run_len: usize,
     cache: Option<&mut LineLinkCache>,
 ) -> Option<usize> {
-    let mut cache = cache.filter(|c| c.limit == end);
+    let cache = cache.filter(|c| c.limit == end);
     if let Some(c) = cache.as_deref()
         && let Some(&no_from) = c.no_backtick_from.get(&run_len)
         && from >= no_from
@@ -2984,7 +2994,7 @@ fn find_closing_backticks(
         }
         k += 1;
     }
-    if let Some(c) = cache.as_deref_mut() {
+    if let Some(c) = cache {
         c.no_backtick_from
             .entry(run_len)
             .and_modify(|existing| *existing = (*existing).min(from))
@@ -3015,9 +3025,7 @@ fn match_safe_href_prefix(bytes: &[u8], pos: usize, end: usize) -> usize {
     let slice = &bytes[pos..end];
     if slice.starts_with(b"https://") {
         8
-    } else if slice.starts_with(b"http://") {
-        7
-    } else if slice.starts_with(b"mailto:") {
+    } else if slice.starts_with(b"http://") || slice.starts_with(b"mailto:") {
         7
     } else if slice.starts_with(b"../") {
         3
