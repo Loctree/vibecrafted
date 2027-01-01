@@ -1641,8 +1641,9 @@ pub mod api {
     });
     form.addEventListener("formdata", function (ev) {
       var raw = getRaw();
-      ev.formData.set("content", raw);
-      // JSON escapes line endings before native form encoding normalizes them.
+      // Send exact bytes once via content_json (escaped before form CRLF
+      // normalization) and clear `content` so sendBeacon stays within its 64 KiB budget.
+      ev.formData.set("content", "");
       ev.formData.set("content_json", JSON.stringify(raw));
     });
     form.addEventListener("submit", commitBaseline);
@@ -3452,16 +3453,16 @@ vm.runInContext(guardScript, ctx);
 vm.runInContext(modeScript, ctx);
 
 (async () => {
-  // 1. Untouched form preserves exact leading LF + CRLF via FormData ("formdata" event)
-  //    AND emits byte-exact `content_json` with zero raw CR/LF bytes (immune to browser form CRLF normalization).
+  // 1. Untouched form emits byte-exact `content_json` with zero raw CR/LF bytes
+  //    (immune to browser form CRLF normalization) and clears `content` so payload is not doubled.
   const fd0 = new FakeFormData(form);
-  assert.equal(fd0.get("content"), "\n# Leading blank\r\n- [ ] T1\r\n- [ ] T2\r\n");
+  assert.equal(fd0.get("content"), "");
   assert.equal(fd0.get("content_json"), JSON.stringify("\n# Leading blank\r\n- [ ] T1\r\n- [ ] T2\r\n"));
   assert.ok(!fd0.get("content_json").includes("\n") && !fd0.get("content_json").includes("\r"));
   assert.equal(form.dataset.dirty || "", "");
 
   // 2. Typing a character via beforeinput+input preserves leading LF + untouched CRLF,
-  //    and pagehide sendBeacon flushes exact raw bytes + content_json.
+  //    and pagehide sendBeacon flushes exact raw bytes via content_json without doubling.
   const insertAt = "\n# Leading blank".length;
   ta.selectionStart = insertAt;
   ta.selectionEnd = insertAt;
@@ -3470,13 +3471,13 @@ vm.runInContext(modeScript, ctx);
   ta.dispatchEvent({ type: "input" });
   assert.equal(form.dataset.dirty, "1");
   const fd1 = new FakeFormData(form);
-  assert.equal(fd1.get("content"), "\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n");
+  assert.equal(fd1.get("content"), "");
   assert.equal(fd1.get("content_json"), JSON.stringify("\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n"));
   for (const fn of windowListeners.get("pagehide") || []) fn();
   assert.equal(beacons.length, 1);
   const beaconText = await beacons[0].blob.text();
   const beaconParams = new URLSearchParams(beaconText);
-  assert.equal(beaconParams.get("content"), "\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n");
+  assert.equal(beaconParams.get("content"), "");
   assert.equal(beaconParams.get("content_json"), JSON.stringify("\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n"));
   assert.equal(form.dataset.dirty, "");
 
@@ -3549,7 +3550,7 @@ vm.runInContext(modeScript, ctx);
   assert.equal(inputs.expected_hash.value, "sha256:h2");
   assert.equal(form.dataset.dirty, "");
   assert.equal(
-    new FakeFormData(form).get("content"),
+    JSON.parse(new FakeFormData(form).get("content_json")),
     "\n# Leading blank!\r\n- [~] T1\r\n- [~] T2\r\n"
   );
 
@@ -3598,6 +3599,23 @@ vm.runInContext(modeScript, ctx);
     "",
     "commitBaseline must reset sticky buffer.failed() so syncDirty does not re-dirty an unchanged form"
   );
+
+  // 6. A 35 KiB plan flushes via sendBeacon strictly below the browser 64 KiB beacon cap
+  //    because `content` is cleared when `content_json` carries the payload.
+  const largePlan = "\n# Large plan\n" + "- [ ] Line item with steady ascii content\n".repeat(860);
+  assert.ok(Buffer.byteLength(largePlan, "utf8") > 35000, "fixture must exceed 35 KB");
+  form._scaffoldRaw.resetRaw(largePlan, false);
+  const beaconsBeforeLarge = beacons.length;
+  for (const fn of windowListeners.get("pagehide") || []) fn();
+  assert.equal(beacons.length, beaconsBeforeLarge + 1);
+  const largeBeaconBytes = Buffer.byteLength(await beacons[beacons.length - 1].blob.text(), "utf8");
+  assert.ok(
+    largeBeaconBytes < 64 * 1024,
+    `35 KB plan sendBeacon payload (${largeBeaconBytes} B) must stay below 64 KiB browser cap`
+  );
+  const largeBeaconParams = new URLSearchParams(await beacons[beacons.length - 1].blob.text());
+  assert.equal(largeBeaconParams.get("content"), "");
+  assert.equal(JSON.parse(largeBeaconParams.get("content_json")), largePlan);
 })().catch((err) => {
   console.error(err);
   process.exit(1);

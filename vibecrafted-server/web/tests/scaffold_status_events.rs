@@ -442,8 +442,8 @@ async fn post_scaffold_artifact_prefers_content_json_to_preserve_exact_line_endi
     let store = control_core::ScaffoldArtifactStore::new(&home.path);
     let tracker_path = plan_dir.join("tracker.md");
 
-    // 1. Simulate real browser form submission where HTML urlencoded serialization
-    //    normalized every LF in `content` to CRLF, while `content_json` carries the
+    // 1. Simulate real browser form submission where `content` is cleared to avoid
+    //    doubling the 64 KiB sendBeacon payload, while `content_json` carries the
     //    exact JSON-encoded raw string (zero raw CR/LF bytes in transit).
     let h0 = store
         .workspace("vetcoders", "vibecrafted", "2026_0728", Some("plan-eol"))
@@ -452,7 +452,6 @@ async fn post_scaffold_artifact_prefers_content_json_to_preserve_exact_line_endi
         .content_hash
         .clone();
     let exact_raw = "\n# Title\n- [ ] LF line\r\n- [ ] CRLF line\n";
-    let browser_mangled_content = exact_raw.replace("\r\n", "\n").replace('\n', "\r\n");
     let content_json = serde_json::to_string(exact_raw).expect("json string");
     assert!(!content_json.contains('\n') && !content_json.contains('\r'));
 
@@ -463,7 +462,7 @@ async fn post_scaffold_artifact_prefers_content_json_to_preserve_exact_line_endi
         ("plan_id", "plan-eol"),
         ("artifact_id", "tracker"),
         ("expected_hash", h0.as_str()),
-        ("content", browser_mangled_content.as_str()),
+        ("content", ""),
         ("content_json", content_json.as_str()),
     ])
     .expect("urlencode");
