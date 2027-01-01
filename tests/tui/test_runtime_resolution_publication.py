@@ -2277,7 +2277,92 @@ def test_config_repair_reports_managed_tree_drift_as_a_conflict(installed, capsy
     )
     assert entry["action"] == "conflict"
     assert "selected generation" in entry["reason"]
+    assert "layouts/operator.kdl" in entry["reason"]
     assert layout.read_text() == "// operator's own layout\n"
+
+
+def test_vc_frame_config_kdl_backups_do_not_trigger_false_conflict(
+    installed, tmp_path, capsys
+):
+    """Issue #94: config.kdl.bak-* snapshots inside vc-frame never trigger repair conflicts."""
+    paths, _, _ = installed
+    frame = paths["product_config"] / "vc-frame"
+    backups = {
+        frame / "config.kdl.bak-20261229": b"// older backup snapshot\n",
+        frame / "config.kdl.bak-20261229-140500": b"// second backup snapshot\n",
+    }
+    for path, content in backups.items():
+        path.write_bytes(content)
+
+    # First-launch resolution and config repair must treat the installation as healthy.
+    _resolve(paths, capsys, status="ready")
+    plan = _repair(paths, capsys, plan=True, status="healthy")
+    assert plan["conflicts"] == 0
+    applied = _repair(paths, capsys, plan=False, status="healthy")
+    assert applied["conflicts"] == 0
+
+    # Upgrading to a newer Runtime Pack must succeed and leave user backup snapshots untouched.
+    newer = seed_runtime_pack(tmp_path / "pack-b", version="9.9.10+b")
+    _install(newer, capsys)
+    _resolve(paths, capsys, status="ready")
+    receipt = json.loads(
+        (paths["runtime_home"] / installer.RUNTIME_INSTALL_RECEIPT).read_text(
+            encoding="utf-8"
+        )
+    )
+    for path, content in backups.items():
+        assert path.read_bytes() == content
+        assert str(path) not in receipt.get("owned_files", {})
+
+
+def test_managed_config_conflict_exposes_offending_leaf_path(
+    installed, tmp_path, capsys
+):
+    """Issue #94: resolve, repair, and install conflicts name the offending leaf path."""
+    paths, _, _ = installed
+    layout = paths["product_config"] / "vc-frame/layouts/operator.kdl"
+    original_layout = layout.read_bytes()
+    layout.write_text("// user-modified shipped layout\n", encoding="utf-8")
+
+    resolution = _resolve(paths, capsys, status="unusable")
+    assert "managed product config differs" in resolution["reason"]
+    assert "layouts/operator.kdl" in resolution["reason"]
+
+    plan = _repair(paths, capsys, plan=True, status="conflict")
+    entry = next(
+        item
+        for item in plan["files"]
+        if item["path"] == str(paths["product_config"] / "vc-frame")
+    )
+    assert entry["action"] == "conflict"
+    assert "layouts/operator.kdl" in entry["reason"]
+
+    newer = seed_runtime_pack(tmp_path / "pack-b", version="9.9.10+b")
+    with pytest.raises(installer.RuntimeInstallRefusal) as caught:
+        installer.cmd_runtime_install(
+            Namespace(
+                payload_root=str(newer),
+                app_root=None,
+                terminal_host=None,
+                frame_helper=None,
+            )
+        )
+    assert "layouts/operator.kdl" in str(caught.value), str(caught.value)
+
+    # Restoring vc-frame and adding an unexpected file under shell/ names the shell leaf too.
+    layout.write_bytes(original_layout)
+    stray_shell = paths["product_config"] / "shell/personal.zsh"
+    stray_shell.write_text("# stray file\n", encoding="utf-8")
+    shell_res = _resolve(paths, capsys, status="unusable")
+    assert "personal.zsh" in shell_res["reason"]
+    shell_plan = _repair(paths, capsys, plan=True, status="conflict")
+    shell_entry = next(
+        item
+        for item in shell_plan["files"]
+        if item["path"] == str(paths["product_config"] / "shell")
+    )
+    assert shell_entry["action"] == "conflict"
+    assert "personal.zsh" in shell_entry["reason"]
 
 
 def test_config_repair_heals_vc_frame_config_toml_mouse_mode_false(installed, capsys):
