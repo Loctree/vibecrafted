@@ -606,21 +606,17 @@ def owns_fixed_terminal_ancestor(
 _FRAME_SESSION = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,63}")
 
 
-def _matches_frame_session_socket(name: str, session_name: str, uid: int) -> bool:
-    sock_dir = os.environ.get("VC_FRAME_SOCKET_DIR") or os.environ.get(
-        "ZELLIJ_SOCKET_DIR"
-    )
-    if sock_dir and name in (
-        os.path.join(sock_dir, session_name),
-        os.path.join(os.path.realpath(sock_dir), session_name),
-    ):
+def _matches_frame_session_socket(
+    name: str, session_name: str, roots: set[str]
+) -> bool:
+    parent, leaf = os.path.split(os.path.normpath(name))
+    if leaf != session_name:
+        return False
+    if parent in roots:
         return True
-    return (
-        re.fullmatch(
-            rf"(?:/private)?/tmp/vc-frame-{uid}/contract_version_[0-9]+/{re.escape(session_name)}",
-            name,
-        )
-        is not None
+    root, version_dir = os.path.split(parent)
+    return root in roots and (
+        re.fullmatch(r"contract_version_[0-9]+", version_dir) is not None
     )
 
 
@@ -655,11 +651,22 @@ def attached_frame_client_pids(session_name: str) -> list[int]:
         elif line.startswith("n") and current_pid is not None:
             entries.append((current_pid, current_dev, line[1:]))
 
+    raw = (
+        os.environ.get("VC_FRAME_SOCKET_DIR")
+        or os.environ.get("ZELLIJ_SOCKET_DIR")
+        or f"/tmp/vc-frame-{uid}"
+    )
+    roots = {os.path.normpath(raw)}
+    try:
+        roots.add(os.path.normpath(os.path.realpath(raw)))
+    except OSError:
+        pass  # The configured spelling remains authoritative.
+
     server_pids: set[int] = set()
     server_addrs: set[str] = set()
     try:
         for pid, dev, name in entries:
-            if _matches_frame_session_socket(name, session_name, uid):
+            if _matches_frame_session_socket(name, session_name, roots):
                 server_pids.add(pid)
                 if dev:
                     server_addrs.add(dev)

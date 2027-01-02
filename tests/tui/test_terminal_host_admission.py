@@ -1679,7 +1679,7 @@ def test_attached_frame_client_pids_uses_kernel_unix_socket_pairing(monkeypatch)
             "f53",
             "d0x134e7224e0990e65",
             f"n/tmp/vc-frame-{uid}/contract_version_5/x9bus",
-            # Server for mixed session under socket dir containing spaces.
+            # Server for mixed session under socket dir containing spaces (flat layout).
             "p44000",
             "cvc-frame",
             "f5",
@@ -1688,6 +1688,29 @@ def test_attached_frame_client_pids_uses_kernel_unix_socket_pairing(monkeypatch)
             "f6",
             "d0xbbbb000000000004",
             "n/Volumes/Work Disk/vc-frame-sock/mixed",
+            # Versioned custom socket dir with same-named session as default dir:
+            # - Embedded client 50001 connected to default dir session "shared"
+            # - Foreign client 50002 connected to custom versioned dir session "shared"
+            "p50001",
+            "cvc-frame",
+            "f4",
+            "d0xcccc000000000001",
+            "n->0xcccc000000000002",
+            "p50002",
+            "cvc-frame",
+            "f4",
+            "d0xdddd000000000001",
+            "n->0xdddd000000000002",
+            "p51001",
+            "cvc-frame",
+            "f5",
+            "d0xcccc000000000002",
+            f"n/tmp/vc-frame-{uid}/contract_version_5/shared",
+            "p51002",
+            "cvc-frame",
+            "f5",
+            "d0xdddd000000000002",
+            "n/Volumes/Work Disk/vc-frame-sock/contract_version_5/shared",
         ]
     )
 
@@ -1699,16 +1722,45 @@ def test_attached_frame_client_pids_uses_kernel_unix_socket_pairing(monkeypatch)
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     monkeypatch.delenv("VC_FRAME_SOCKET_DIR", raising=False)
+    monkeypatch.delenv("ZELLIJ_SOCKET_DIR", raising=False)
 
     assert module.attached_frame_client_pids("x9bus") == [13608]
     assert module.attached_frame_client_pids("lbrx-services") == []
+    assert module.attached_frame_client_pids("shared") == [50001]
     assert calls and calls[0][0].endswith("lsof")
 
-    # Custom socket dir with spaces resolves both attached clients regardless of comm name.
+    # Custom socket dir with spaces resolves both flat and contract_version_N layouts
+    # and NEVER matches same-named sessions from the default /tmp/vc-frame-<uid> dir.
     monkeypatch.setenv("VC_FRAME_SOCKET_DIR", "/Volumes/Work Disk/vc-frame-sock")
     assert module.attached_frame_client_pids("mixed") == [10001, 20001]
+    assert module.attached_frame_client_pids("shared") == [50002]
+    assert module.attached_frame_client_pids("x9bus") == []
+
+    # Same-name cross-directory ownership isolation: foreign client in custom dir
+    # must NOT be allowed just because a same-named embedded session exists in default dir.
+    monkeypatch.setattr(
+        module,
+        "owns_fixed_terminal_ancestor",
+        lambda pid, *, embedded_only=False: pid == 50001,
+    )
+    assert module.owns_attached_frame_session("shared") is False
+
+    # When only the custom versioned dir is active and its client IS embedded, allow.
+    monkeypatch.setattr(
+        module,
+        "owns_fixed_terminal_ancestor",
+        lambda pid, *, embedded_only=False: pid == 50002,
+    )
+    assert module.owns_attached_frame_session("shared") is True
+
+    # ZELLIJ_SOCKET_DIR is authoritative when VC_FRAME_SOCKET_DIR is unset.
+    monkeypatch.delenv("VC_FRAME_SOCKET_DIR", raising=False)
+    monkeypatch.setenv("ZELLIJ_SOCKET_DIR", "/Volumes/Work Disk/vc-frame-sock")
+    assert module.attached_frame_client_pids("shared") == [50002]
+    assert module.attached_frame_client_pids("x9bus") == []
 
     # Fail closed if lsof returns non-zero.
+    monkeypatch.delenv("ZELLIJ_SOCKET_DIR", raising=False)
     monkeypatch.setattr(
         module.subprocess,
         "run",
