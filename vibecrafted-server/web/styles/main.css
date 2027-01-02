@@ -731,6 +731,12 @@ button:hover > .icon-box {
   margin: 0;
 }
 
+.usage-filter-bar button[type="submit"] {
+  min-width: 4.75rem;
+  text-align: center;
+  justify-content: center;
+}
+
 .usage-filter-bar label {
   display: grid;
   gap: 4px;
@@ -1234,6 +1240,7 @@ button:hover > .icon-box {
 
 .usage-chart-plot {
   position: relative;
+  min-height: 170px;
 }
 
 .usage-chart svg {
@@ -1245,6 +1252,9 @@ button:hover > .icon-box {
 
 .usage-chart-tooltip {
   position: absolute;
+  box-sizing: border-box;
+  white-space: normal;
+  overflow-wrap: anywhere;
   top: 6px;
   right: 8px;
   max-width: calc(100% - 16px);
@@ -4664,9 +4674,9 @@ html[data-native-shell] .overview-open-project {
   .usage-stage {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
-    /* The quota board takes what its cards need; the panes below keep a
-       usable floor and scroll on their own. */
-    grid-template-rows: minmax(0, max-content) minmax(8rem, 1fr);
+    /* Reserve the lower row even when every provider has live windows.
+       Let both panes shrink on short screens and scroll independently. */
+    grid-template-rows: minmax(min(12rem, 44%), 44%) minmax(min(14rem, 56% - 12px), 1fr);
     grid-template-areas:
       "quota quota"
       "charts detail";
@@ -4684,6 +4694,10 @@ html[data-native-shell] .overview-open-project {
 
   .usage-stage > .quota-board {
     grid-area: quota;
+    align-content: start;
+    grid-auto-rows: max-content;
+    overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
     margin: 0;
@@ -4737,6 +4751,13 @@ html[data-native-shell] .overview-open-project {
   gap: 6px;
   padding: 10px;
   border-radius: var(--radius-surface);
+}
+
+.quota-card-quiet {
+  gap: 3px;
+  padding: 6px 8px;
+  border-color: var(--border-subtle);
+  opacity: 0.82;
 }
 
 .quota-card-head {

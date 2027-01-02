@@ -1435,6 +1435,83 @@ def _attach_native_quota(agent: str, snapshot: dict, cache: dict) -> dict:
     return snapshot
 
 
+def _set_quota_observation(agent: str, snapshot: dict, observation: dict) -> None:
+    previous = snapshot.get("quota")
+    snapshot["quota"] = {
+        key: previous[key]
+        for key in ("fleet_native", "fleet_stale")
+        if isinstance(previous, dict) and key in previous
+    }
+    snapshot["quota"].update(observation)
+    windows = snapshot["quota"].get("windows")
+    snapshot["quota"]["drain"] = native_quota.compute_drain_metrics(
+        agent,
+        windows if isinstance(windows, list) else [],
+        tokens_recent_24h=_recent_tokens_24h(snapshot),
+    )
+
+
+def publish_live_quota_observation(
+    agent: str, observation: dict, quota_root: Path
+) -> bool:
+    """Replace only the quota observation, retaining the local usage projection."""
+    if agent not in FLEET_AGENTS or not observation.get("windows"):
+        return False
+    with publication_lease(quota_root):
+        path = _quota_path(quota_root)
+        snapshot = _load_json(path)
+        snapshot["agent"] = agent
+        snapshot.setdefault("cache_semantics", cache_semantics(agent))
+        _set_quota_observation(agent, snapshot, observation)
+        snapshot["generated_at"] = _now_iso()
+        atomic_write_json(path, snapshot)
+    return True
+
+
+def _retained_live_quota(previous: dict, current: dict) -> dict | None:
+    saved = previous.get("quota")
+    if not isinstance(saved, dict):
+        return None
+    if saved.get("source") not in native_quota.LIVE_CLI_SOURCES:
+        return None
+    windows = saved.get("windows")
+    if not isinstance(windows, list):
+        return None
+    now = time.time()
+    fresh = [
+        window
+        for window in windows
+        if isinstance(window, dict)
+        and not native_quota.is_window_stale(window, now=now)
+    ]
+    if not fresh:
+        return None
+    observed = max(
+        native_quota._window_epoch(window.get("observed_at")) or 0 for window in fresh
+    )
+    local = current.get("quota")
+    candidates = local.get("windows") if isinstance(local, dict) else None
+    if isinstance(candidates, list) and any(
+        isinstance(window, dict)
+        and (native_quota._window_epoch(window.get("observed_at")) or 0) > observed
+        for window in candidates
+    ):
+        return None
+    return {
+        key: saved[key]
+        for key in ("source", "provenance", "observed_at", "scope", "windows")
+        if key in saved
+    }
+
+
+def _write_local_snapshot(agent: str, quota_root: Path, snapshot: dict) -> None:
+    path = _quota_path(quota_root)
+    retained = _retained_live_quota(_load_json(path), snapshot)
+    if retained:
+        _set_quota_observation(agent, snapshot, retained)
+    atomic_write_json(path, snapshot)
+
+
 def refresh_native_quota(agent: str, store: Path, quota_root: Path) -> bool:
     """Nonblocking quota publication; busy is distinct from unavailable."""
     if agent not in FLEET_AGENTS:
@@ -1469,19 +1546,7 @@ def _refresh_native_quota_locked(agent: str, store: Path, quota_root: Path) -> b
             "last_session": None,
             "cache_semantics": cache_semantics(agent),
         }
-    previous = snapshot.get("quota")
-    snapshot["quota"] = {
-        key: previous[key]
-        for key in ("fleet_native", "fleet_stale")
-        if isinstance(previous, dict) and key in previous
-    }
-    snapshot["quota"].update(observation)
-    windows = snapshot["quota"].get("windows")
-    snapshot["quota"]["drain"] = native_quota.compute_drain_metrics(
-        agent,
-        windows if isinstance(windows, list) else [],
-        tokens_recent_24h=_recent_tokens_24h(snapshot),
-    )
+    _set_quota_observation(agent, snapshot, observation)
     snapshot["generated_at"] = _now_iso()
     _write_cache(agent, quota_root, cache)
     atomic_write_json(_quota_path(quota_root), snapshot)
@@ -1783,7 +1848,7 @@ def _run_locked(
             agent, snapshot, records, cache, quota_root, mode=mode
         )
         _write_cache(agent, quota_root, cache)
-        atomic_write_json(_quota_path(quota_root), snapshot)
+        _write_local_snapshot(agent, quota_root, snapshot)
         if mode == "archive":
             print(render_archive_summary(snapshot))
             return 0
@@ -1796,7 +1861,7 @@ def _run_locked(
     snapshot, records, cache = snapshot_for(agent, store, mode="once", cache=cache)
     snapshot = annotate_archive(agent, snapshot, records, cache, quota_root, mode=mode)
     _write_cache(agent, quota_root, cache)
-    atomic_write_json(_quota_path(quota_root), snapshot)
+    _write_local_snapshot(agent, quota_root, snapshot)
     if mode == "line":
         print(render_statusline(snapshot))
         return 0
@@ -1828,7 +1893,7 @@ def _daemon(agent: str, store: Path, quota_root: Path, interval: int) -> int:
                     agent, snapshot, records, cache, quota_root, mode="daemon"
                 )
                 _write_cache(agent, quota_root, cache)
-                atomic_write_json(_quota_path(quota_root), snapshot)
+                _write_local_snapshot(agent, quota_root, snapshot)
                 print(
                     f"[{agent}-monitor] {snapshot['generated_at']} {render_statusline(snapshot)}",
                     flush=True,
@@ -1883,6 +1948,7 @@ __all__ = [
     "omp_processed",
     "parse_codex_tail",
     "parse_grok_document",
+    "publish_live_quota_observation",
     "refresh_native_quota",
     "render_statusline",
     "run",

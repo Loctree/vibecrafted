@@ -851,3 +851,218 @@ async fn normalized_refresh_targets_are_collected_once() {
         assert_eq!(outcomes[0]["status"], "unavailable");
     }
 }
+
+#[tokio::test]
+async fn live_cli_quota_windows_stay_fresh_for_30_min_and_agy_uses_window_observed_at() {
+    let home = TestHome::new();
+    let fifteen_min_ago = chrono::DateTime::from_timestamp((now_s() - 900) as i64, 0)
+        .expect("15m ago")
+        .to_rfc3339();
+    let future_reset = now_s() + 3 * 86400;
+
+    // 1. tokscale.cli.usage for claude (15m old -> fresh under 30m TTL)
+    home.write_json(
+        "claude",
+        &json!({
+            "agent": "claude",
+            "generated_at": fifteen_min_ago,
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "provenance": "tokscale.cli.usage",
+                "observed_at": fifteen_min_ago,
+                "scope": {"pool": "anthropic", "plan_type": "Max 20x"},
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "label": "Weekly",
+                        "used_ratio": 0.55,
+                        "remaining_ratio": 0.45,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": fifteen_min_ago,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "anthropic", "plan_type": "Max 20x"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    // 2. agy.cli.usage for agy (including window with no resets_at like untouched 5h bucket)
+    home.write_json(
+        "agy",
+        &json!({
+            "ts": now_s(),
+            "quota": {
+                "status": "OK",
+                "source": "agy.cli.usage",
+                "provenance": "agy.cli.usage",
+                "observed_at": fifteen_min_ago,
+                "scope": {"pool": "google"},
+                "windows": [
+                    {
+                        "id": "gemini-weekly",
+                        "label": "Gemini Weekly",
+                        "used_ratio": 0.02,
+                        "remaining_ratio": 0.98,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": fifteen_min_ago,
+                        "source": "agy.cli.usage",
+                        "scope": {"pool": "google"}
+                    },
+                    {
+                        "id": "3p-5h",
+                        "label": "Claude/GPT 5h",
+                        "used_ratio": 0.0,
+                        "remaining_ratio": 1.0,
+                        "window_minutes": 300,
+                        "resets_at": Value::Null,
+                        "observed_at": fifteen_min_ago,
+                        "source": "agy.cli.usage",
+                        "scope": {"pool": "google"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    // 3. 35m-old live CLI window becomes stale
+    let thirty_five_min_ago = chrono::DateTime::from_timestamp((now_s() - 2100) as i64, 0)
+        .expect("35m ago")
+        .to_rfc3339();
+    home.write_json(
+        "grok",
+        &json!({
+            "agent": "grok",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "provenance": "tokscale.cli.usage",
+                "observed_at": thirty_five_min_ago,
+                "scope": {"pool": "xai"},
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "label": "Weekly",
+                        "used_ratio": 0.42,
+                        "remaining_ratio": 0.58,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": thirty_five_min_ago,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "xai"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    let (_, _, claude) = get(&home.0, "/api/usage/quota?agent=claude").await;
+    assert_eq!(claude["agents"][0]["state"], "ok");
+    assert_eq!(claude["agents"][0]["stale"], false);
+    assert_eq!(claude["agents"][0]["bars"].as_array().unwrap().len(), 1);
+
+    let (_, _, agy) = get(&home.0, "/api/usage/quota?agent=agy").await;
+    assert_eq!(agy["agents"][0]["state"], "ok");
+    assert_eq!(agy["agents"][0]["stale"], false);
+    assert_eq!(agy["agents"][0]["bars"].as_array().unwrap().len(), 2);
+
+    let (_, _, grok) = get(&home.0, "/api/usage/quota?agent=grok").await;
+    assert_eq!(grok["agents"][0]["state"], "stale");
+    assert_eq!(grok["agents"][0]["stale"], true);
+}
+
+#[tokio::test]
+async fn stale_quota_never_overrides_routing_advisor_as_fresh_idle() {
+    let home = TestHome::new();
+    let old_iso = chrono::DateTime::from_timestamp((now_s() - 7200) as i64, 0)
+        .expect("2h ago")
+        .to_rfc3339();
+    let fresh_iso = chrono::DateTime::from_timestamp((now_s() - 60) as i64, 0)
+        .expect("1m ago")
+        .to_rfc3339();
+    let future_reset = now_s() + 3 * 86400;
+
+    // Stale codex snapshot carrying an outdated serialized drain claiming score 98 / idle.
+    home.write_json(
+        "codex",
+        &json!({
+            "agent": "codex",
+            "quota": {
+                "source": "codex.native.token_count.rate_limits",
+                "observed_at": old_iso,
+                "windows": [
+                    {
+                        "id": "primary",
+                        "label": "5h",
+                        "used_ratio": 0.01,
+                        "remaining_ratio": 0.99,
+                        "window_minutes": 300,
+                        "resets_at": future_reset,
+                        "observed_at": old_iso,
+                        "source": "codex.native.token_count.rate_limits",
+                        "scope": {"pool": "openai"}
+                    }
+                ],
+                "drain": {
+                    "state": "idle",
+                    "routable": true,
+                    "routing_score": 98,
+                    "recommended_action": "use",
+                    "reason": "1% used · stale serialized blob"
+                }
+            }
+        }),
+    );
+
+    // Fresh healthy claude snapshot.
+    home.write_json(
+        "claude",
+        &json!({
+            "agent": "claude",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "observed_at": fresh_iso,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "label": "Weekly",
+                        "used_ratio": 0.10,
+                        "remaining_ratio": 0.90,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": fresh_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "anthropic"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    let (_, _, codex) = get(&home.0, "/api/usage/quota?agent=codex").await;
+    assert_eq!(codex["agents"][0]["stale"], true);
+    assert_eq!(codex["agents"][0]["drain"]["state"], "stale");
+    assert!(
+        codex["agents"][0]["drain"]["routing_score"]
+            .as_u64()
+            .unwrap()
+            <= 65,
+        "stale card must not report high idle routing_score: {}",
+        codex["agents"][0]["drain"]
+    );
+    assert_eq!(
+        codex["agents"][0]["drain"]["recommended_action"],
+        "verify_or_use"
+    );
+
+    let (_, _, routing) = get(
+        &home.0,
+        "/api/usage/routing?task_class=medium&candidates=codex,claude",
+    )
+    .await;
+    assert_eq!(
+        routing["recommended_agent"], "claude",
+        "fresh healthy agent must beat stale agent in Routing Advisor: {routing}"
+    );
+}

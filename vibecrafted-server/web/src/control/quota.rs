@@ -32,6 +32,7 @@ use serde_json::Value;
 const SCHEMA: &str = "vibecrafted.quota-dashboard.v1";
 const ROUTING_SCHEMA: &str = "vibecrafted.quota-routing.v1";
 const STALE_SECS: u64 = 300;
+const LIVE_CLI_QUOTA_STALE_SECS: u64 = 1800;
 const OMP_HISTORY_STALE_SECS: u64 = 24 * 3600;
 const NEAR_LIMIT: f64 = 0.85;
 const BLOCKED_LIMIT: f64 = 1.0;
@@ -433,7 +434,8 @@ pub async fn routing(
             let adjusted = if !agent.drain.routable || agent.state == "exhausted" {
                 0u8
             } else {
-                (i16::from(agent.drain.routing_score) + bonus).clamp(1, 100) as u8
+                let ceiling = if agent.stale { 65 } else { 100 };
+                (i16::from(agent.drain.routing_score) + bonus).clamp(1, ceiling) as u8
             };
             let tightest = agent
                 .bars
@@ -626,6 +628,20 @@ fn observation_state(status: &str, stale: bool, timed: bool) -> &'static str {
     }
 }
 
+fn is_live_cli_source(source: Option<&str>) -> bool {
+    matches!(source, Some("tokscale.cli.usage" | "agy.cli.usage"))
+}
+
+fn quota_max_age(is_omp_history: bool, is_live_cli: bool) -> u64 {
+    if is_omp_history {
+        OMP_HISTORY_STALE_SECS
+    } else if is_live_cli {
+        LIVE_CLI_QUOTA_STALE_SECS
+    } else {
+        STALE_SECS
+    }
+}
+
 fn project(
     id: &'static str,
     name: &'static str,
@@ -702,11 +718,9 @@ fn project(
             let is_omp_history = fields.provenance.as_deref() == Some("omp_local_usage_history")
                 || value.pointer("/quota/source").and_then(Value::as_str)
                     == Some("omp.agent_db.usage_history");
-            let max_age = if is_omp_history {
-                OMP_HISTORY_STALE_SECS
-            } else {
-                STALE_SECS
-            };
+            let is_live_cli = is_live_cli_source(fields.provenance.as_deref())
+                || is_live_cli_source(value.pointer("/quota/source").and_then(Value::as_str));
+            let max_age = quota_max_age(is_omp_history, is_live_cli);
             let stale = fields.force_stale || age_s.is_some_and(|age| age > max_age);
             let state = observation_state(fields.status, stale, observed_ts.is_some());
             if stale || observed_ts.is_none() {
@@ -724,8 +738,12 @@ fn project(
                     fields.detail.push_str(tag);
                 }
             }
-            let drain = parse_drain_json(&value)
-                .unwrap_or_else(|| derive_drain(&fields.bars, fields.tokens, state, stale));
+            let drain = if stale {
+                derive_drain(&fields.bars, fields.tokens, state, true)
+            } else {
+                parse_drain_json(&value)
+                    .unwrap_or_else(|| derive_drain(&fields.bars, fields.tokens, state, false))
+            };
             let pool = fields.pool.or_else(|| default_pool_for(id));
             QuotaAgent {
                 native_windows: native,
@@ -960,6 +978,24 @@ fn derive_drain(bars: &[QuotaBar], tokens: Option<u64>, state: &str, stale: bool
         })
         .or_else(|| bars.iter().find(|b| b.remaining_ratio.is_some()));
 
+    if let Some(bar) = tightest
+        && stale
+    {
+        let remaining = bar.remaining_ratio.unwrap_or_default().clamp(0.0, 1.0);
+        let score = (remaining * 100.0) as u8;
+        let used_pct = (1.0 - remaining) * 100.0;
+        return DrainSnapshot {
+            state: "stale".to_string(),
+            burn_rate_tokens_per_hour: burn_tokens,
+            routable: true,
+            routing_score: score.saturating_sub(25).clamp(10, 60),
+            recommended_action: "verify_or_use".to_string(),
+            reason: format!("{used_pct:.0}% used ({}) · stale", bar.label),
+            burn_rate_pct_per_hour: None,
+            eta_exhaustion_seconds: None,
+        };
+    }
+
     if state == "exhausted" {
         return DrainSnapshot {
             state: "exhausted".to_string(),
@@ -993,18 +1029,13 @@ fn derive_drain(bars: &[QuotaBar], tokens: Option<u64>, state: &str, stale: bool
         } else {
             ("idle", 98u8, "use")
         };
-        let adj_score = if stale {
-            score.saturating_sub(15).max(10)
-        } else {
-            score
-        };
         return DrainSnapshot {
             state: d_state.to_string(),
             burn_rate_tokens_per_hour: burn_tokens,
             burn_rate_pct_per_hour: None,
             eta_exhaustion_seconds: None,
             routable: d_state != "exhausted",
-            routing_score: adj_score,
+            routing_score: score,
             recommended_action: action.to_string(),
             reason: format!("{used_pct:.0}% used ({})", bar.label),
         };
@@ -1420,14 +1451,12 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
         let (Some(ratio), Some(timestamp)) = (ratio, timestamp) else {
             continue;
         };
-        if !is_omp_history {
-            let (Some(_), Some(reset_val)) = (minutes, reset) else {
-                continue;
-            };
-            if reset_val <= timestamp {
-                continue;
-            }
-        } else if reset.is_some_and(|reset_val| reset_val <= timestamp) {
+        let is_live_cli = is_live_cli_source(source.as_deref())
+            || is_live_cli_source(quota.get("provenance").and_then(Value::as_str));
+        if !is_omp_history && !is_live_cli && (minutes.is_none() || reset.is_none()) {
+            continue;
+        }
+        if reset.is_some_and(|reset_val| reset_val <= timestamp) {
             continue;
         }
         let remaining = window
@@ -1437,11 +1466,7 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
         if remaining.is_some_and(|remaining| (remaining + ratio - 1.0).abs() > 0.02) {
             continue;
         }
-        let max_age = if is_omp_history {
-            OMP_HISTORY_STALE_SECS
-        } else {
-            STALE_SECS
-        };
+        let max_age = quota_max_age(is_omp_history, is_live_cli);
         let stale = window.get("stale").and_then(Value::as_bool) == Some(true)
             || now.saturating_sub(timestamp) > max_age
             || reset.is_some_and(|reset_val| reset_val <= now);
@@ -1507,7 +1532,9 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
             limit_id: scope.and_then(|scope| scope.limit_id.clone()),
             plan_type: scope.and_then(|scope| scope.plan_type.clone()),
             pool,
-            provenance: text_field(quota, "provenance").or_else(|| text_field(quota, "source")),
+            provenance: text_field(quota, "provenance")
+                .or_else(|| text_field(quota, "source"))
+                .or_else(|| first.and_then(|bar| bar.source.clone())),
             observed_ts: first
                 .and_then(|bar| bar.observed_at.as_deref())
                 .and_then(iso_to_ts),
