@@ -2363,4 +2363,102 @@ mod tests {
 
         fs::remove_dir_all(root).ok();
     }
+
+    #[test]
+    fn tokscale_store_digest_ignores_antigravity_cli_brain_and_tracks_conversations() {
+        let root = temp_dir("tokscale-gemini-scope");
+        let host = root.join("host");
+        let brain_dir = host
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-huge")
+            .join(".system_generated");
+        let conv_dir = host
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("conversations");
+        let gemini_tmp = host.join(".gemini").join("tmp").join("proj").join("chats");
+        fs::create_dir_all(&brain_dir).unwrap();
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&gemini_tmp).unwrap();
+
+        let env_map = BTreeMap::from([("HOME".to_string(), host.to_string_lossy().into_owned())]);
+        let (baseline, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+
+        // Brain logs/artifacts under ~/.gemini/antigravity-cli/brain must NEVER be walked.
+        fs::write(brain_dir.join("step-output.json"), "{\"blob\":1}\n").unwrap();
+        let (after_brain, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_eq!(
+            baseline, after_brain,
+            "tokscale_store_digest must ignore ~/.gemini/antigravity-cli/brain artifacts"
+        );
+
+        // Real Antigravity conversation DBs and Gemini CLI tmp sessions MUST affect the digest.
+        fs::write(conv_dir.join("live.db"), b"sqlite-bytes").unwrap();
+        let (after_conv, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_ne!(
+            after_brain, after_conv,
+            "tokscale_store_digest must track ~/.gemini/antigravity-cli/conversations/*.db"
+        );
+
+        fs::write(gemini_tmp.join("session-1.json"), "{}\n").unwrap();
+        let (after_tmp, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_ne!(
+            after_conv, after_tmp,
+            "tokscale_store_digest must track ~/.gemini/tmp sessions"
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tokscale_timeout_backoff_skips_store_digest_before_cooldown_expires() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("tokscale-timeout-skips-digest");
+        let home = root.join("vc-home");
+        let host = root.join("host");
+        let projects = host.join(".claude").join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+        let bin = root.join("slow-tokscale");
+        fs::write(&bin, "#!/bin/sh\nsleep 2\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("VIBECRAFTED_TOKSCALE_TIMEOUT_S", "1".to_string()),
+        ];
+
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        TOKSCALE_DIGEST_COUNT.with(|c| c.set(0));
+        let first = collect_with_lookup_trust(&home, env.clone(), Duration::ZERO);
+        assert_eq!(first.reason, "models_timeout");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+        assert_eq!(TOKSCALE_DIGEST_COUNT.with(std::cell::Cell::get), 1);
+
+        // Second call during TIMEOUT_RETRY_COOLDOWN must return cached timeout WITHOUT
+        // re-walking session stores via tokscale_store_digest.
+        let second = collect_with_lookup_trust(&home, env, Duration::ZERO);
+        assert_eq!(second.reason, "models_timeout");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+        assert_eq!(
+            TOKSCALE_DIGEST_COUNT.with(std::cell::Cell::get),
+            1,
+            "steady_timeout_backoff must short-circuit BEFORE tokscale_store_digest"
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
 }

@@ -3809,3 +3809,249 @@ fn antigravity_adding_nullable_status_column_then_backfilling_null_step_keeps_ex
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn write_file(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, body).expect("write test fixture");
+}
+
+#[test]
+fn claude_stream_reducer_matches_finalize_in_reverse_shard_order_with_sidechains_and_cross_session()
+{
+    let root = private_dir("claude-stream-reducer-parity");
+    let proj_dir = root.join("projects").join("demo-proj");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+
+    // File 0 (sess-a): streaming duplicate msg_1+req_1 (partial then complete with Fast speed),
+    // parent msg_2 for sidechain replay, cross-session msg_3+req_3 (non-sidechain),
+    // equal-timestamp tie pair, and stored costUSD.
+    let f0 = proj_dir.join("sess-a.jsonl");
+    write_file(
+        &f0,
+        &[
+            r#"{"timestamp":"2027-01-01T10:00:01.000Z","sessionId":"sess-a","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":100,"output_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:02.000Z","sessionId":"sess-a","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"speed":"fast"}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:05.000Z","sessionId":"sess-a","requestId":"req_2","message":{"id":"msg_2","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":200,"output_tokens":40,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:08.000Z","sessionId":"sess-a","requestId":"req_3","costUSD":0.0123,"message":{"id":"msg_3","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":150,"output_tokens":30,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:10.000Z","sessionId":"sess-a","requestId":"req_tie_1","message":{"id":"msg_tie_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:10.000Z","sessionId":"sess-a","requestId":"req_tie_2","message":{"id":"msg_tie_2","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":20,"output_tokens":6,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+        ]
+        .join("\n"),
+    );
+
+    // File 1 (sess-a-side): sidechain replay of msg_2 with DIFFERENT requestId at same timestamp,
+    // plus cross-session duplicate of msg_3+req_3 (higher tokens as sidechain -> must LOSE to non-sidechain!).
+    let f1 = proj_dir.join("sess-a-side.jsonl");
+    write_file(
+        &f1,
+        &[
+            r#"{"timestamp":"2027-01-01T10:00:05.000Z","sessionId":"sess-a","isSidechain":true,"requestId":"req_2_side","message":{"id":"msg_2","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":200,"output_tokens":40,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:08.000Z","sessionId":"sess-b","isSidechain":true,"requestId":"req_3","message":{"id":"msg_3","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":999,"output_tokens":999,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:12.000Z","sessionId":"sess-b","requestId":"req_4","message":{"id":"msg_4","model":"claude-opus-4-5-20251101","usage":{"input_tokens":80,"output_tokens":25,"cache_creation_input_tokens":5,"cache_read_input_tokens":15}}}"#,
+        ]
+        .join("\n"),
+    );
+
+    let parsed0 = ccusage_adapter_claude::parse_claude_file(&f0).expect("parse f0");
+    let parsed1 = ccusage_adapter_claude::parse_claude_file(&f1).expect("parse f1");
+    let (shared, pricing) = agy_test_shared_and_pricing();
+
+    let expected = ccusage_adapter_claude::finalize_claude_files(
+        &[parsed0.clone(), parsed1.clone()],
+        &shared,
+        &pricing,
+    )
+    .expect("finalize expected");
+    let expected_tuples: Vec<_> = expected
+        .iter()
+        .map(|e| {
+            let u = e.data.message.usage;
+            (
+                e.session_id.to_string(),
+                e.model.clone().or_else(|| e.data.message.model.clone()),
+                e.timestamp.as_millis(),
+                e.data.timestamp.clone(),
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_creation_token_count(),
+                u.cache_read_input_tokens,
+                (e.cost * 1e9).round() as i64,
+                e.stored_cost.map(|c| (c * 1e9).round() as i64),
+                e.missing_pricing_model.clone(),
+            )
+        })
+        .collect();
+
+    // Feed in REVERSE discovery order (file_order 1 before file_order 0)!
+    let mut reducer = ccusage_adapter_claude::ClaudeStreamReducer::new(&shared, &pricing);
+    reducer.push_file(1, parsed1);
+    reducer.push_file(0, parsed0);
+    let mut actual_tuples = Vec::new();
+    reducer.finish_for_each(|ev| {
+        actual_tuples.push((
+            ev.session_id.to_string(),
+            ev.model.map(str::to_string),
+            ev.timestamp.as_millis(),
+            ev.timestamp_text.to_string(),
+            ev.input_tokens,
+            ev.output_tokens,
+            ev.cache_creation_tokens,
+            ev.cache_read_tokens,
+            (ev.cost * 1e9).round() as i64,
+            ev.stored_cost.map(|c| (c * 1e9).round() as i64),
+            ev.missing_pricing_model.map(str::to_string),
+        ));
+    });
+
+    assert_eq!(
+        actual_tuples, expected_tuples,
+        "ClaudeStreamReducer in reverse file order must match finalize_claude_files bit-for-bit"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn codex_stream_reducer_matches_aggregate_in_reverse_shard_order_with_parents_and_compaction() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-stream-reducer-parity");
+    // Ensure embedded pricing snapshots are installed against an empty isolated rig.
+    let _ = collect_with_stats(&rig.home);
+    let root = rig.root.join("direct");
+    let sessions_dir = root.join("sessions");
+    fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+    let parent_id = "11111111-2222-3333-4444-555555555555";
+    let child_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let root_path = sessions_dir.join(format!("rollout-2027-01-01T10-00-00-{parent_id}.jsonl"));
+    let child_path = sessions_dir.join(format!("rollout-2027-01-01T10-05-00-{child_id}.jsonl"));
+
+    write_file(
+        &root_path,
+        &[
+            format!(
+                r#"{{"timestamp":"2027-01-01T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","timestamp":"2027-01-01T10:00:00.000Z"}}}}"#
+            ),
+            r#"{"timestamp":"2027-01-01T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T10:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":580},"total_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":580}}}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T10:02:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300,"cached_input_tokens":50,"output_tokens":40,"reasoning_output_tokens":10,"total_tokens":340},"total_token_usage":{"input_tokens":800,"cached_input_tokens":150,"output_tokens":120,"reasoning_output_tokens":30,"total_tokens":920}}}}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+
+    // Forked child replays parent's first event before adding its own new event.
+    write_file(
+        &child_path,
+        &[
+            format!(
+                r#"{{"timestamp":"2027-01-01T10:05:00.000Z","type":"session_meta","payload":{{"id":"{child_id}","forked_from_id":"{parent_id}","timestamp":"2027-01-01T10:05:00.000Z"}}}}"#
+            ),
+            r#"{"timestamp":"2027-01-01T10:05:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T10:05:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":580},"total_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":580}}}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T10:06:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":700,"cached_input_tokens":200,"output_tokens":90,"reasoning_output_tokens":15,"total_tokens":790},"total_token_usage":{"input_tokens":1200,"cached_input_tokens":300,"output_tokens":170,"reasoning_output_tokens":35,"total_tokens":1370}}}}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+
+    let root_cached = ccusage_adapter_codex::parse_codex_file(&root_path).expect("parse root");
+    let child_cached = ccusage_adapter_codex::parse_codex_file(&child_path).expect("parse child");
+    assert_eq!(child_cached.parent_id.as_deref(), Some(parent_id));
+
+    let (shared, _) = agy_test_shared_and_pricing();
+    let expected = ccusage_adapter_codex::aggregate_cached_files(
+        &[root_cached.clone(), child_cached.clone()],
+        &shared,
+        ccusage_core::cli::AgentReportKind::Session,
+    )
+    .expect("aggregate expected");
+
+    let mut reducer = ccusage_adapter_codex::CodexStreamReducer::new(
+        &shared,
+        ccusage_core::cli::AgentReportKind::Session,
+    );
+    reducer.push_root_file(0, &root_cached).expect("push root");
+    reducer.register_parent_file(0, &root_cached);
+    reducer
+        .push_child_file(1, Some(0), &child_cached)
+        .expect("push child");
+    let actual = reducer.finish();
+
+    let norm = |groups: &std::collections::BTreeMap<String, ccusage_adapter_codex::CodexGroup>| {
+        groups
+            .iter()
+            .map(|(k, g)| {
+                (
+                    k.clone(),
+                    g.input_tokens,
+                    g.cached_input_tokens,
+                    g.cache_creation_tokens,
+                    g.output_tokens,
+                    g.reasoning_output_tokens,
+                    g.total_tokens,
+                    g.last_activity.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        norm(&actual),
+        norm(&expected),
+        "CodexStreamReducer must match aggregate_cached_files bit-for-bit across forked parent replay"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn codex_streaming_collector_handles_volatile_parent_and_child_with_exact_parity() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-streaming-volatile-parent-child");
+
+    let parent_id = "22222222-3333-4444-5555-666666666666";
+    let child_id = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+    let parent_path = rig
+        .store
+        .join("codex/sessions/2027/01/01")
+        .join(format!("rollout-2027-01-01T11-00-00-{parent_id}.jsonl"));
+    let child_path = rig
+        .store
+        .join("codex/sessions/2027/01/01")
+        .join(format!("rollout-2027-01-01T11-05-00-{child_id}.jsonl"));
+
+    write_file(
+        &parent_path,
+        &[
+            format!(
+                r#"{{"timestamp":"2027-01-01T11:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","timestamp":"2027-01-01T11:00:00.000Z"}}}}"#
+            ),
+            r#"{"timestamp":"2027-01-01T11:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T11:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":400,"cached_input_tokens":50,"output_tokens":60,"reasoning_output_tokens":10,"total_tokens":460},"total_token_usage":{"input_tokens":400,"cached_input_tokens":50,"output_tokens":60,"reasoning_output_tokens":10,"total_tokens":460}}}}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+    write_file(
+        &child_path,
+        &[
+            format!(
+                r#"{{"timestamp":"2027-01-01T11:05:00.000Z","type":"session_meta","payload":{{"id":"{child_id}","forked_from_id":"{parent_id}","timestamp":"2027-01-01T11:05:00.000Z"}}}}"#
+            ),
+            r#"{"timestamp":"2027-01-01T11:05:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T11:05:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":400,"cached_input_tokens":50,"output_tokens":60,"reasoning_output_tokens":10,"total_tokens":460},"total_token_usage":{"input_tokens":400,"cached_input_tokens":50,"output_tokens":60,"reasoning_output_tokens":10,"total_tokens":460}}}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T11:06:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":900,"cached_input_tokens":100,"output_tokens":120,"reasoning_output_tokens":30,"total_tokens":1020},"total_token_usage":{"input_tokens":1300,"cached_input_tokens":150,"output_tokens":180,"reasoning_output_tokens":40,"total_tokens":1480}}}}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+
+    // Deliberately DO NOT age parent_path or child_path -> BOTH are volatile (<2s mtime)!
+    let collected = collect_with_stats(&rig.home);
+    let codex_stat = stat_for(&collected.stats, Provider::Codex);
+    assert_eq!(codex_stat.files_discovered, 2, "{codex_stat:?}");
+    assert_eq!(codex_stat.files_volatile, 2, "{codex_stat:?}");
+    assert_exact_parity(
+        &rig.home,
+        Provider::Codex,
+        "codex streaming with volatile parent and child",
+    );
+}
