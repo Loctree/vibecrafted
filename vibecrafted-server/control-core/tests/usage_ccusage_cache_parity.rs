@@ -3726,3 +3726,86 @@ fn antigravity_backfilling_interior_null_step_without_status_keeps_exact_parity(
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn antigravity_adding_nullable_status_column_then_backfilling_null_step_keeps_exact_parity() {
+    let root = private_dir("agy-add-nullable-status-backfill");
+    let db_path = root.join("add-nullable-status.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "gen-add-st-1", 1_778_740_000, 100, 0, 20),
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, NULL)")
+            .expect("ins null");
+        for idx in 1..=400_i64 {
+            ins.bind((1, idx)).expect("bind");
+            ins.next().expect("insert");
+            ins.reset().expect("reset");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("state1");
+
+    // Add nullable `status INTEGER` column (existing rows have status IS NULL, metadata IS NULL).
+    conn.execute("ALTER TABLE steps ADD COLUMN status INTEGER;")
+        .expect("add nullable status");
+
+    let (state2, _) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("state2");
+
+    // Backfill interior step 10 with completed status=3 and token-bearing metadata.
+    let step_10 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-add-st-10"),
+        1_778_740_010,
+        777,
+        22,
+        88,
+    );
+    {
+        let mut upd = conn
+            .prepare("UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 10")
+            .expect("upd 10");
+        upd.bind((1, step_10.as_slice())).expect("bind");
+        upd.next().expect("update 10");
+    }
+    drop(conn);
+
+    let (state3, _) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state2),
+        true,
+    )
+    .expect("state3");
+    let state3 = state3.expect("state3");
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state3)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries),
+        "backfilling interior NULL-status step after adding nullable status column must preserve exact parity"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

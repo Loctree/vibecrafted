@@ -263,6 +263,17 @@ fn matches_fp(
     Ok(false)
 }
 
+fn count_sealed_step_nonnull(db: &sqlite::Connection, watermark: i64) -> Result<Option<i64>> {
+    let mut count = db
+        .prepare("SELECT COUNT(metadata) FROM steps WHERE idx <= ?1")
+        .map_err(sqlite_error)?;
+    count.bind((1, watermark)).map_err(sqlite_error)?;
+    if let sqlite::State::Row = count.next().map_err(sqlite_error)? {
+        return count.read::<Option<i64>, _>(0).map_err(sqlite_error);
+    }
+    Ok(None)
+}
+
 struct Snapshot<'a> {
     db: &'a sqlite::Connection,
     session: &'a str,
@@ -282,8 +293,8 @@ impl Snapshot<'_> {
         {
             return Ok(false);
         }
-        // Boundary checks assume append-only sealed history. Without status,
-        // count non-NULL metadata in the sealed prefix to catch backfills.
+        // Boundary checks assume append-only sealed history. Keep checking
+        // for backfills after a nullable status column is added.
         let gen_sql = "SELECT data FROM gen_metadata WHERE idx = ?1";
         let step_sql = "SELECT metadata FROM steps WHERE idx = ?1";
         if let Some(idx) = prev.sealed_gen_idx
@@ -308,24 +319,13 @@ impl Snapshot<'_> {
             {
                 return Ok(false);
             }
-            if self.has_steps_status {
-                if prev.sealed_step_nonnull_count.is_some() {
-                    return Ok(false);
-                }
-            } else {
-                let Some(expected) = prev.sealed_step_nonnull_count else {
-                    return Ok(false);
-                };
-                let mut count = self
-                    .db
-                    .prepare("SELECT COUNT(metadata) FROM steps WHERE idx <= ?1")
-                    .map_err(sqlite_error)?;
-                count.bind((1, idx)).map_err(sqlite_error)?;
-                if !matches!(count.next().map_err(sqlite_error)?, sqlite::State::Row)
-                    || count.read::<Option<i64>, _>(0).map_err(sqlite_error)? != Some(expected)
-                {
-                    return Ok(false);
-                }
+            if !self.has_steps_status && prev.sealed_step_nonnull_count.is_none() {
+                return Ok(false);
+            }
+            if let Some(expected) = prev.sealed_step_nonnull_count
+                && count_sealed_step_nonnull(self.db, idx)? != Some(expected)
+            {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -401,7 +401,7 @@ impl Snapshot<'_> {
         stats: &mut IncrementalParseStats,
     ) -> Result<()> {
         let status = self.has_steps_status;
-        let mut sealed_nonnull = state.sealed_step_nonnull_count.unwrap_or(0);
+        let mut track_nonnull_count = !status || state.sealed_step_nonnull_count.is_some();
         let start = state.sealed_step_idx;
         let target = self
             .max_step
@@ -409,47 +409,50 @@ impl Snapshot<'_> {
             .max(start);
         let mut boundary = None;
         let tracked = std::mem::take(&mut state.open_running_step_idxs);
-        let mut process = |idx: i64, running: bool, blob: Option<Vec<u8>>| -> Result<()> {
-            if Some(idx) == state.min_step_idx {
-                state.min_step_boundary_fp = Some(boundary_fingerprint(blob.as_deref()));
-            }
-            let sealed = !running && Some(idx) <= target;
-            if running && Some(idx) <= target {
-                state.open_running_step_idxs.push(idx);
-            }
-            let row = blob
-                .as_deref()
-                .map(parse_step_metadata)
-                .transpose()
-                .map_err(|e| cli_error(format!("Invalid Antigravity step {idx}: {e}")))?;
-            if !status && sealed && blob.is_some() {
-                sealed_nonnull += 1;
-            }
-            if sealed && Some(idx) > start {
-                state.sealed_step_idx = Some(idx);
-                boundary = Some(blob);
-            }
-            let Some(row) = row else { return Ok(()) };
-            stats.step_rows_scanned += 1;
-            let model = explicit_model(row.model.as_deref(), row.model_id);
-            let context = EventContext {
-                model: model.as_deref().or(generation_model),
-                provider: row.provider,
-                timestamp: row.timestamp.map(|t| (t, 3)),
-                trajectory_timestamp: state.trajectory_timestamp,
-                fallback_timestamp: state.fallback_timestamp,
-                session_id: self.session,
-                order: (false, idx, 0),
+        let mut process =
+            |idx: i64, status_val: Option<i64>, blob: Option<Vec<u8>>| -> Result<()> {
+                let running = status_val == Some(STEP_STATUS_RUNNING);
+                let null_status = status && status_val.is_none();
+                if Some(idx) == state.min_step_idx {
+                    state.min_step_boundary_fp = Some(boundary_fingerprint(blob.as_deref()));
+                }
+                let sealed = !running && Some(idx) <= target;
+                if running && Some(idx) <= target {
+                    state.open_running_step_idxs.push(idx);
+                }
+                let row = blob
+                    .as_deref()
+                    .map(parse_step_metadata)
+                    .transpose()
+                    .map_err(|e| cli_error(format!("Invalid Antigravity step {idx}: {e}")))?;
+                if sealed && null_status && blob.is_none() {
+                    track_nonnull_count = true;
+                }
+                if sealed && Some(idx) > start {
+                    state.sealed_step_idx = Some(idx);
+                    boundary = Some(blob);
+                }
+                let Some(row) = row else { return Ok(()) };
+                stats.step_rows_scanned += 1;
+                let model = explicit_model(row.model.as_deref(), row.model_id);
+                let context = EventContext {
+                    model: model.as_deref().or(generation_model),
+                    provider: row.provider,
+                    timestamp: row.timestamp.map(|t| (t, 3)),
+                    trajectory_timestamp: state.trajectory_timestamp,
+                    fallback_timestamp: state.fallback_timestamp,
+                    session_id: self.session,
+                    order: (false, idx, 0),
+                };
+                state.emit(
+                    sealed,
+                    context,
+                    row.usage,
+                    row.retry_usages,
+                    model.is_none(),
+                );
+                Ok(())
             };
-            state.emit(
-                sealed,
-                context,
-                row.usage,
-                row.retry_usages,
-                model.is_none(),
-            );
-            Ok(())
-        };
         if !tracked.is_empty() {
             let sql = if status {
                 "SELECT status, metadata FROM steps WHERE idx = ?1"
@@ -460,13 +463,15 @@ impl Snapshot<'_> {
             for idx in tracked {
                 row.bind((1, idx)).map_err(sqlite_error)?;
                 if let sqlite::State::Row = row.next().map_err(sqlite_error)? {
-                    let running = status
-                        && row.read::<Option<i64>, _>(0).map_err(sqlite_error)?
-                            == Some(STEP_STATUS_RUNNING);
+                    let status_val = if status {
+                        row.read::<Option<i64>, _>(0).map_err(sqlite_error)?
+                    } else {
+                        None
+                    };
                     let blob = row
                         .read::<Option<Vec<u8>>, _>(if status { 1 } else { 0 })
                         .map_err(sqlite_error)?;
-                    process(idx, running, blob)?;
+                    process(idx, status_val, blob)?;
                 }
                 row.reset().map_err(sqlite_error)?;
             }
@@ -485,21 +490,30 @@ impl Snapshot<'_> {
         }
         while let sqlite::State::Row = rows.next().map_err(sqlite_error)? {
             let idx = rows.read::<i64, _>(0).map_err(sqlite_error)?;
-            let running = status
-                && rows.read::<Option<i64>, _>(1).map_err(sqlite_error)?
-                    == Some(STEP_STATUS_RUNNING);
+            let status_val = if status {
+                rows.read::<Option<i64>, _>(1).map_err(sqlite_error)?
+            } else {
+                None
+            };
             let blob = rows
                 .read::<Option<Vec<u8>>, _>(if status { 2 } else { 1 })
                 .map_err(sqlite_error)?;
-            process(idx, running, blob)?;
+            process(idx, status_val, blob)?;
         }
         if let Some(blob) = boundary {
             state.sealed_step_boundary_fp = Some(boundary_fingerprint(blob.as_deref()));
         }
-        // Running rows beyond the watermark are already covered by the range scan.
         let watermark = state.sealed_step_idx;
-        state.sealed_step_nonnull_count =
-            (!status && watermark.is_some()).then_some(sealed_nonnull);
+        // Tracking can start mid-resume, so include the previously sealed prefix.
+        state.sealed_step_nonnull_count = if track_nonnull_count {
+            match watermark {
+                Some(idx) => count_sealed_step_nonnull(self.db, idx)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        // Running rows beyond the watermark are already covered by the range scan.
         state
             .open_running_step_idxs
             .retain(|&idx| Some(idx) <= watermark);
