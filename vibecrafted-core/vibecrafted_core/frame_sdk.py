@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -198,8 +199,39 @@ def list_frame_sessions() -> dict[str, Any]:
     }
 
 
+def _running_unified_vibecrafted_app() -> tuple[str, str] | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-axo", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None
+    if result.returncode:
+        return None
+    processes = result.stdout.splitlines()
+    for name, bundle_id, scheme in (
+        (
+            "Vibecrafted Nightly",
+            "io.vetcoders.vibecrafted.nightly",
+            "vibecrafted-nightly",
+        ),
+        ("Vibecrafted", "io.vetcoders.vibecrafted", "vibecrafted"),
+    ):
+        if any(
+            path.endswith(f"/{name}.app/Contents/MacOS/{name}") for path in processes
+        ):
+            return bundle_id, scheme
+    return None
+
+
 def open_frame_session(session: str, *, cwd: str = "") -> tuple[int, dict[str, Any]]:
-    """Focus, switch, or open a single admitted vc-terminal host for `session`."""
+    """Prefer a running unified app, then focus, switch, or open vc-terminal."""
     target = session.strip()
     if not _valid_frame_session_name(target):
         return 2, {
@@ -217,6 +249,30 @@ def open_frame_session(session: str, *, cwd: str = "") -> tuple[int, dict[str, A
             "session": target,
             "error": str(exc),
         }
+    unified = _running_unified_vibecrafted_app()
+    if unified is not None:
+        bundle_id, scheme = unified
+        url = f"{scheme}://frame/open?session={urllib.parse.quote(target, safe='')}"
+        try:
+            opened = subprocess.run(
+                ["/usr/bin/open", "-b", bundle_id, url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            if opened.returncode == 0:
+                return 0, {
+                    "schema": FRAME_OPEN_SCHEMA,
+                    "ok": True,
+                    "action": "focused",
+                    "host": bundle_id,
+                    "session": target,
+                }
+
     env = _frame_env()
     listing = list_frame_sessions()
     live_sessions: list[str] = list(listing.get("sessions") or [])

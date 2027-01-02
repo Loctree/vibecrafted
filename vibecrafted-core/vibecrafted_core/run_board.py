@@ -121,7 +121,9 @@ def collect_lifecycle_activity() -> dict[str, Any]:
     this every 5 s, so the settlement orphan scan of artifacts/ (an rglob over
     every report file) stays with the human board.
     """
-    board = sync_state(include_orphans=False)
+    board = sync_state(
+        include_orphans=False, run_maintenance=False, scan_launcher_metas=False
+    )
     seen: set[str] = set()
     lanes: list[dict[str, Any]] = []
     for bucket in ("active_runs", "stalled_runs"):

@@ -133,6 +133,8 @@ struct CommandDeckView<Canvas: View>: View {
   var navigationHandler: (any CommandDeckNavigationHandling)?
   var openSettings: (() -> Void)? = nil
   var frameOrigin: (() -> URL?)?
+  var frameWebController: (() -> FrameWebSurfaceController?)? = nil
+  var frameDefaultSession: (() -> String)? = nil
   var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
   var restoreFrame: (() -> Void)?
@@ -148,6 +150,8 @@ struct CommandDeckView<Canvas: View>: View {
     openPath _: ((String) -> Void)? = nil,
     openSettings: (() -> Void)? = nil,
     frameOrigin: (() -> URL?)? = nil,
+    frameWebController: (() -> FrameWebSurfaceController?)? = nil,
+    frameDefaultSession: (() -> String)? = nil,
     nativeFrameSpec: (() -> NativeFrameLaunchSpec?)? = nil,
     presentFrame: (() -> Bool)? = nil,
     restoreFrame: (() -> Void)? = nil,
@@ -159,6 +163,8 @@ struct CommandDeckView<Canvas: View>: View {
     self.navigationHandler = navigationHandler
     self.openSettings = openSettings
     self.frameOrigin = frameOrigin
+    self.frameWebController = frameWebController
+    self.frameDefaultSession = frameDefaultSession
     self.nativeFrameSpec = nativeFrameSpec
     self.presentFrame = presentFrame
     self.restoreFrame = restoreFrame
@@ -186,6 +192,7 @@ struct CommandDeckView<Canvas: View>: View {
   private var shell: some View {
     CommandDeckShell(
       openSettings: openSettings, frameOrigin: frameOrigin,
+      frameWebController: frameWebController, frameDefaultSession: frameDefaultSession,
       nativeFrameSpec: nativeFrameSpec,
       presentFrame: presentFrame, restoreFrame: restoreFrame
     ) {

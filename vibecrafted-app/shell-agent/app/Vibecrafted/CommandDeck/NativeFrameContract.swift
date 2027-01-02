@@ -47,11 +47,20 @@ struct NativeFrameLaunchSpec: Equatable, Sendable {
     self.chromeless = chromeless
   }
 
-  /// Environment passed to the embedded PTY surface. Preserves every owner
-  /// variable and guarantees UTF-8 locale defaults so Polish diacritics and
-  /// Unicode TUI chrome never fall back to ASCII/C locale.
+  static let scrubbedParentEnvironmentKeys: [String] = [
+    "VC_FRAME", "VC_FRAME_SESSION_NAME", "VC_FRAME_PANE_ID",
+    "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID",
+  ]
+
+  @MainActor
+  static func scrubProcessEnvironment() {
+    for key in scrubbedParentEnvironmentKeys { unsetenv(key) }
+  }
+
+  /// Keep the generation environment and locale, without inheriting a parent attachment.
   func resolvedEnvironment() -> [String: String] {
     var merged = environment
+    for key in Self.scrubbedParentEnvironmentKeys { merged.removeValue(forKey: key) }
     if merged["LANG"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
       merged["LANG"] = "en_US.UTF-8"
     }
@@ -75,7 +84,8 @@ struct NativeFrameLaunchSpec: Equatable, Sendable {
     guard let session = Self.sanitizeSessionName(rawSession) else {
       throw ValidationError.invalidSessionName
     }
-    var argv: [String] = [
+    var argv = ["/usr/bin/env"] + Self.scrubbedParentEnvironmentKeys.flatMap { ["-u", $0] }
+    argv.append(contentsOf: [
       frameExecutable.path,
       "attach",
       "--create",
@@ -83,7 +93,7 @@ struct NativeFrameLaunchSpec: Equatable, Sendable {
       "options",
       "--support-kitty-keyboard-protocol",
       "true",
-    ]
+    ])
     if chromeless {
       argv.append(contentsOf: [
         "--default-layout",

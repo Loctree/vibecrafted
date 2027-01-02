@@ -13,6 +13,8 @@ extension Notification.Name {
 struct CommandDeckShell<Workspace: View>: View {
   var openSettings: (() -> Void)?
   var frameOrigin: (() -> URL?)?
+  var frameWebController: (() -> FrameWebSurfaceController?)? = nil
+  var frameDefaultSession: (() -> String)? = nil
   var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
   var restoreFrame: (() -> Void)?
@@ -20,6 +22,8 @@ struct CommandDeckShell<Workspace: View>: View {
 
   @State private var projectingFrame = false
   @State private var shellRequest = 0
+  @State private var requestedSession: String?
+  @State private var mountedWebController: FrameWebSurfaceController?
   @State private var mountedNativeFrameSpec: NativeFrameLaunchSpec?
   @Environment(\.commandDeckTheme) private var theme
 
@@ -27,25 +31,31 @@ struct CommandDeckShell<Workspace: View>: View {
     // Keep the native surface mounted across dashboard route and visibility changes.
     ZStack {
       VStack(spacing: 0) {
-        if projectingFrame && mountedNativeFrameSpec == nil {
+        if projectingFrame && mountedNativeFrameSpec == nil && mountedWebController == nil {
           FrameProjectionBar(onBack: restoreDashboardFromFrame)
         }
         workspace()
           .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
             if !projectingFrame {
-              FrameProjectionMarkButton(available: frameAvailable, present: activateFrame)
+              FrameProjectionMarkButton(available: frameAvailable, present: { activateFrame() })
                 .padding(.trailing, 16)
                 .padding(.bottom, 12)
                 .padding(.top, 4)
             }
           }
       }
-      .opacity(showingNativeFrame ? 0 : 1)
-      .allowsHitTesting(!showingNativeFrame)
-      .accessibilityHidden(showingNativeFrame)
+      .opacity(showingOverlay ? 0 : 1)
+      .allowsHitTesting(!showingOverlay)
+      .accessibilityHidden(showingOverlay)
+      if let controller = mountedWebController {
+        VStack(spacing: 0) {
+          FrameProjectionBar(onBack: restoreDashboardFromFrame)
+          FrameWebDeckView(controller: controller, onShellShortcut: handleShellShortcut)
+        }
+      }
       if let spec = mountedNativeFrameSpec {
         NativeFrameDeckView(spec: spec, visible: showingNativeFrame,
-          shellRequest: shellRequest, onBack: restoreDashboardFromFrame)
+          shellRequest: shellRequest, requestedSession: $requestedSession, onBack: restoreDashboardFromFrame)
           .opacity(showingNativeFrame ? 1 : 0)
           .allowsHitTesting(showingNativeFrame)
           .accessibilityHidden(!showingNativeFrame)
@@ -56,8 +66,10 @@ struct CommandDeckShell<Workspace: View>: View {
       guard nativeFrameSpec != nil else { return }
       if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { _ in
-      if !projectingFrame && nativeFrameSpec != nil { activateFrame() }
+    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
+      guard nativeFrameSpec != nil || frameWebController != nil else { return }
+      let session = note.object as? String
+      if !projectingFrame || session != nil { activateFrame(session: session) }
     }
     .background(BrowserToolbarStripper())
     .background(theme.palette.surface, ignoresSafeAreaEdges: .top)
@@ -103,9 +115,29 @@ struct CommandDeckShell<Workspace: View>: View {
     projectingFrame && mountedNativeFrameSpec != nil
   }
 
-  private func activateFrame() {
+  private var showingOverlay: Bool {
+    showingNativeFrame || mountedWebController != nil
+  }
+
+  private func handleShellShortcut(_ shortcut: AppShellShortcut) {
+    switch shortcut {
+    case .openSettings: openSettings?()
+    case .closeWindow: NSApp.keyWindow?.performClose(nil)
+    case .nextTab: NSApp.keyWindow?.selectNextTab(nil)
+    case .previousTab: NSApp.keyWindow?.selectPreviousTab(nil)
+    case .toggleSidebar:
+      NotificationCenter.default.post(name: .commandDeckToggleSidebar, object: nil)
+    case .newTab, .switchAgent, .toggleCodeDiff:
+      if let event = NSApp.currentEvent { _ = NSApp.mainMenu?.performKeyEquivalent(with: event) }
+    }
+  }
+
+  private func activateFrame(session: String? = nil) {
+    let target = session.flatMap(NativeFrameLaunchSpec.sanitizeSessionName)
+    guard session == nil || target != nil else { return }
     if NativeFrameRuntimeCapability.hasGhosttyKit {
       guard let spec = nativeFrameSpec?() else { return }
+      requestedSession = target
       if mountedNativeFrameSpec != spec {
         mountedNativeFrameSpec = spec
       }
@@ -113,13 +145,24 @@ struct CommandDeckShell<Workspace: View>: View {
       return
     }
 
-    guard frameOrigin?() != nil else { return }
-    guard presentFrame?() == true else { return }
+    guard let origin = frameOrigin?() else { return }
+    if let controller = frameWebController?() {
+      let targetSession = target ?? frameDefaultSession?() ?? "vibecrafted"
+      mountedWebController = controller
+      if controller.currentOrigin == origin, case .ready = controller.phase {
+        if controller.activeSessionName != targetSession { controller.focusSession(targetSession) }
+      } else {
+        controller.connect(origin: origin, sessionName: targetSession)
+      }
+    } else {
+      guard presentFrame?() == true else { return }
+    }
     projectingFrame = true
   }
 
   private func restoreDashboardFromFrame() {
-    if mountedNativeFrameSpec == nil { restoreFrame?() }
+    if mountedNativeFrameSpec == nil && mountedWebController == nil { restoreFrame?() }
+    mountedWebController = nil
     projectingFrame = false
   }
 }

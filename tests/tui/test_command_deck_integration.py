@@ -695,3 +695,30 @@ def test_tray_poll_is_bounded_generation_owned_and_asynchronous() -> None:
     assert "activityFrame.reset()" in uninstall
     assert "accessibilityDisplayShouldReduceMotion" in tray
     assert "accessibilityDisplayOptionsDidChangeNotification" in tray
+
+
+def test_stable_frame_web_auth_bootstrap_and_nightly_url_routing_wired() -> None:
+    """Stable web fallback must authenticate via FrameWebSurfaceController,
+    Nightly Ghostty runtime must scrub inherited frame env, and both apps must
+    accept frame/open?session=<name> deep links from x9run frame open."""
+    delegate = (APP / "AppDelegate.swift").read_text()
+    shell = (APP / "CommandDeck/CommandDeckShell.swift").read_text()
+    ghostty = (APP / "CommandDeck/NativeFrameGhostty.swift").read_text()
+    notify = (APP / "NotificationManager.swift").read_text()
+    makefile = (SHELL / "Makefile").read_text()
+
+    # 1. Stable web fallback uses FrameWebSurfaceController + FrameWebAuthBootstrapper.
+    assert "FrameWebAuthBootstrapper.defaultTokenLifecycle(" in delegate
+    assert "FrameWebSurfaceController(" in delegate
+    assert "FrameWebDeckView(" in shell
+
+    # 2. Ghostty runtime scrubs parent process VC_FRAME*/ZELLIJ* before init.
+    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" in ghostty
+
+    # 3. Unified window accepts vibecrafted:// and vibecrafted-nightly:// frame/open?session=...
+    assert "parseFrameOpenURL" in notify
+    assert "vibecrafted-nightly" in notify
+    assert "presentFrameSession" in notify
+    assert "presentFrameSession" in delegate
+    assert "vibecrafted-nightly" in makefile
+    assert "plutil -remove CFBundleURLTypes" not in makefile

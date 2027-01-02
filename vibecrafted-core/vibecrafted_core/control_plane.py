@@ -737,33 +737,28 @@ def _maintain_runtime_run_storage() -> dict[str, int]:
         return counts
 
     now = time.time()
-    for temp in root.rglob("*.tmp.*"):
-        try:
-            if (
-                temp.is_file()
-                and now - temp.stat().st_mtime >= RUNTIME_TMP_MAX_AGE_SECONDS
-            ):
-                temp.unlink()
-                counts["orphan_temps_removed"] += 1
-        except OSError:
-            continue
-    for temp in run_snapshot_dir().glob("*.tmp.*"):
-        try:
-            if (
-                temp.is_file()
-                and now - temp.stat().st_mtime >= RUNTIME_TMP_MAX_AGE_SECONDS
-            ):
-                temp.unlink()
-                counts["orphan_temps_removed"] += 1
-        except OSError:
-            continue
 
+    def remove_stale_temps(directory: Path) -> None:
+        for temp in directory.glob("*.tmp.*"):
+            try:
+                if (
+                    temp.is_file()
+                    and now - temp.stat().st_mtime >= RUNTIME_TMP_MAX_AGE_SECONDS
+                ):
+                    temp.unlink()
+                    counts["orphan_temps_removed"] += 1
+            except OSError:
+                continue
+
+    remove_stale_temps(root)
+    remove_stale_temps(run_snapshot_dir())
     max_bytes = _configured_runtime_transcript_max_bytes()
     cold_tail_bytes = _configured_runtime_transcript_cold_tail_bytes()
     retention = _configured_snapshot_retention_seconds()
     for run_dir in root.iterdir():
-        if not run_dir.is_dir() or run_dir.name == "archive":
+        if run_dir.name == "archive" or run_dir.is_symlink() or not run_dir.is_dir():
             continue
+        remove_stale_temps(run_dir)
         archive = run_dir / "transcript.log.archive.gz"
         try:
             if archive.is_file() and now - archive.stat().st_mtime >= retention:
@@ -773,14 +768,18 @@ def _maintain_runtime_run_storage() -> dict[str, int]:
             pass
         transcript = run_dir / "transcript.log"
         try:
-            if not transcript.is_file() or not _runtime_run_is_terminal(run_dir):
+            if not transcript.is_file():
                 continue
             transcript_stat = transcript.stat()
             size = transcript_stat.st_size
+            if size <= min(max_bytes, cold_tail_bytes):
+                continue
             target_bytes = max_bytes
             if retention <= 0 or now - transcript_stat.st_mtime >= retention:
                 target_bytes = min(target_bytes, cold_tail_bytes)
             if target_bytes <= 0 or size <= target_bytes:
+                continue
+            if not _runtime_run_is_terminal(run_dir):
                 continue
             prefix_bytes = size - target_bytes
             with transcript.open("rb") as source:
@@ -4044,6 +4043,9 @@ def _project_run_payload(
             "waived": settlement.waived,
             "tui": settlement.tui_key,
         }
+        revision = _coerce_int(payload.get("settlement_revision"))
+        if revision is not None:
+            payload["settlement"]["revision"] = revision
     return payload
 
 
@@ -4052,6 +4054,8 @@ def sync_state(
     *,
     include_orphans: bool = True,
     probe_processes: bool = True,
+    run_maintenance: bool = True,
+    scan_launcher_metas: bool = True,
 ) -> dict[str, Any]:
     """Project on-disk run artifacts into control-plane snapshots.
 
@@ -4072,7 +4076,7 @@ def sync_state(
     child_prefix = f"{scope}-" if scope else ""
     storage_maintenance = (
         {"orphan_temps_removed": 0, "transcripts_rotated": 0, "archives_removed": 0}
-        if scoped
+        if scoped or not run_maintenance
         else _maintain_runtime_run_storage()
     )
 
@@ -4086,17 +4090,17 @@ def sync_state(
         archived_ids = set() if scoped else _archived_run_ids()
         merged: dict[str, RunStatus] = {}
 
-        # The migraine was the exclusive GLOBAL LOCK, not the file walk: every
-        # per-run poll serialised on one flock while rebuilding the whole board.
-        # Scoped mode keeps the same on-disk reads (so a run seeded only via its
-        # meta/lock is still resolved) but folds ONLY the target + child rounds
-        # and writes only their snapshots. Different runs stay parallel; only
-        # writers for the same run meet at the final mutation CAS.
-        for path in _iter_meta_files():
-            status = _normalize_agent_meta(path)
-            if status is None or not _in_scope(status.run_id):
-                continue
-            merged[status.run_id] = _merge_status(merged.get(status.run_id), status)
+        def merge_launcher_metas() -> None:
+            for path in _iter_meta_files():
+                status = _normalize_agent_meta(path)
+                if status is not None and _in_scope(status.run_id):
+                    merged[status.run_id] = _merge_status(
+                        merged.get(status.run_id), status
+                    )
+
+        # Preserve source precedence for full rebuilds.
+        if not scoped and scan_launcher_metas:
+            merge_launcher_metas()
 
         for path in _iter_lock_files():
             status = _normalize_lock(path)
@@ -4115,6 +4119,14 @@ def sync_state(
             only_run_id=scope if scoped else None,
             snapshots=previous_snapshots,
         )
+
+        if (
+            scoped
+            and scan_launcher_metas
+            and scope not in merged
+            and scope not in previous_snapshots
+        ):
+            merge_launcher_metas()
 
         payload_runs = []
         run_snapshot_dir().mkdir(parents=True, exist_ok=True)
@@ -4139,6 +4151,13 @@ def sync_state(
                 previous,
                 probe_processes=probe_processes or run_id != scope,
             )
+            if (
+                previous is not None
+                and payload == previous
+                and "settlement_history" not in previous
+            ):
+                payload_runs.append(previous)
+                continue
             committed = _write_run_snapshot(
                 _snapshot_path(run_id),
                 previous,

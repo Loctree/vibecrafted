@@ -1035,7 +1035,15 @@ struct CommandDeckIntegrationTests {
     let spec = try NativeFrameLaunchSpec(
       frameExecutable: URL(fileURLWithPath: "/opt/vc/bin/vc-frame"),
       workingDirectory: URL(fileURLWithPath: "/tmp/work"),
-      environment: ["PATH": "/opt/vc/bin:/usr/bin"],
+      environment: [
+        "PATH": "/opt/vc/bin:/usr/bin",
+        "VC_FRAME": "0",
+        "VC_FRAME_SESSION_NAME": "x9bus",
+        "VC_FRAME_PANE_ID": "18",
+        "ZELLIJ": "0",
+        "ZELLIJ_SESSION_NAME": "x9bus",
+        "ZELLIJ_PANE_ID": "18",
+      ],
       defaultSessionName: "vc-frame",
       chromeless: true
     )
@@ -1053,14 +1061,25 @@ struct CommandDeckIntegrationTests {
     let env = spec.resolvedEnvironment()
     try require(attached.environment == env && attached.workingDirectory == spec.workingDirectory,
       "Frame surface must preserve generation environment and working directory")
+    for scrubbed in NativeFrameLaunchSpec.scrubbedParentEnvironmentKeys {
+      try require(env[scrubbed] == nil,
+        "Embedded frame attach must scrub inherited \(scrubbed) from resolvedEnvironment")
+    }
     try require(env["LANG"] == "en_US.UTF-8", "Native frame must default LANG to UTF-8")
     try require(env["LC_CTYPE"] == "UTF-8", "Native frame must default LC_CTYPE to UTF-8")
     try require(env["VC_FRAME_EMBEDDED_NATIVE"] == "1", "Embedded native marker missing")
 
+    // GhosttyKit overlays cfg.env_vars onto parent environ; scrubProcessEnvironment must unsetenv.
+    setenv("VC_FRAME_SESSION_NAME", "x9bus", 1)
+    setenv("ZELLIJ_SESSION_NAME", "x9bus", 1)
+    NativeFrameLaunchSpec.scrubProcessEnvironment()
+    try require(getenv("VC_FRAME_SESSION_NAME") == nil && getenv("ZELLIJ_SESSION_NAME") == nil,
+      "scrubProcessEnvironment must unset inherited frame session variables from parent environ")
+
     let cmd = try spec.attachShellCommand(session: "x9bus-2")
     try require(attached.command == cmd, "Embedded frame must use the attach command")
     try require(
-      cmd == "'/opt/vc/bin/vc-frame' 'attach' '--create' 'x9bus-2' 'options' '--support-kitty-keyboard-protocol' 'true' '--default-layout' 'no-plugins' '--pane-frames' 'false'",
+      cmd == "'/usr/bin/env' '-u' 'VC_FRAME' '-u' 'VC_FRAME_SESSION_NAME' '-u' 'VC_FRAME_PANE_ID' '-u' 'ZELLIJ' '-u' 'ZELLIJ_SESSION_NAME' '-u' 'ZELLIJ_PANE_ID' '/opt/vc/bin/vc-frame' 'attach' '--create' 'x9bus-2' 'options' '--support-kitty-keyboard-protocol' 'true' '--default-layout' 'no-plugins' '--pane-frames' 'false'",
       "Unexpected chromeless attach command: \(cmd)"
     )
 

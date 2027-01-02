@@ -208,6 +208,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   /// names a loopback origin. Tabs never own this process; closing a tab does
   /// not stop it, and workers are not in this process group.
   private var frameWebProcess: Process?
+  private var frameWebSurface: FrameWebSurfaceController?
+  private var pendingFrameSession: String?
   let eventObserver = EventObserver()
 
   func showMainWindowIfNeeded() {
@@ -221,6 +223,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         else { return nil }
         return url
       }
+      mainWindow?.frameWebController = { [weak self] in self?.buildFrameWebSurfaceController() }
+      mainWindow?.frameDefaultSession = { [weak self] in self?.preferredFrameSessionName() ?? "vibecrafted" }
       mainWindow?.nativeFrameSpec = { [weak self] in
         self?.buildNativeFrameLaunchSpec()
       }
@@ -265,17 +269,33 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     showAdminSettings()
   }
 
+  private func preferredFrameSessionName() -> String {
+    let session = canonicalRuntimeEnvironment?["VC_FRAME_SESSION_NAME"]
+    return session.flatMap(NativeFrameLaunchSpec.sanitizeSessionName) ?? "vibecrafted"
+  }
+
+  private func buildFrameWebSurfaceController() -> FrameWebSurfaceController? {
+    guard let install = canonicalInstall, let environment = canonicalRuntimeEnvironment else { return nil }
+    if let frameWebSurface { return frameWebSurface }
+    let lifecycle = FrameWebAuthBootstrapper.defaultTokenLifecycle(
+      frameBinary: install.frame, environment: environment)
+    let bootstrapper = FrameWebAuthBootstrapper(
+      mintToken: lifecycle.mintToken, cleanupPriorTokens: lifecycle.cleanupPriorTokens,
+      revokeToken: lifecycle.revokeToken)
+    let controller = FrameWebSurfaceController(bootstrapper: bootstrapper)
+    frameWebSurface = controller
+    return controller
+  }
+
   private func buildNativeFrameLaunchSpec() -> NativeFrameLaunchSpec? {
     guard let install = canonicalInstall, let environment = canonicalRuntimeEnvironment else {
       return nil
     }
-    let session = environment["VC_FRAME_SESSION_NAME"]
-      .flatMap(NativeFrameLaunchSpec.sanitizeSessionName) ?? "vibecrafted"
     return try? NativeFrameLaunchSpec(
       frameExecutable: install.frame,
       workingDirectory: install.craftedHome,
       environment: environment,
-      defaultSessionName: session,
+      defaultSessionName: preferredFrameSessionName(),
       chromeless: true
     )
   }
@@ -331,13 +351,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     configureCommandDeck()
     buildMainMenu()
     buildStatusItem()
+    startNativeNotifications()
     // Stable owns the notification heartbeat, update handoffs and external
     // terminal registration. Nightly only attaches to the installed runtime.
     if isNightly {
       launchNightlyCommandDeck()
       return
     }
-    startNativeNotifications()
 
     let socketPath = "/tmp/vibecrafted-mux.sock"
     do {
@@ -472,7 +492,33 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         catch { self?.showNativeMessage("Cannot reveal report", error.localizedDescription) }
       }
     }
-    NotificationManager.shared.start(craftedHome: craftedHomeURL())
+    NotificationManager.shared.presentFrameSession = { [weak self] session in
+      self?.openFrameSessionInUnifiedWindow(session)
+    }
+    if !isNightly { NotificationManager.shared.start(craftedHome: craftedHomeURL()) }
+  }
+
+  private func openFrameSessionInUnifiedWindow(_ session: String) {
+    pendingFrameSession = session
+    showMainWindowIfNeeded()
+    deliverPendingFrameSession()
+  }
+
+  private func deliverPendingFrameSession() {
+    guard pendingFrameSession != nil else { return }
+    // Let the hosting view subscribe after window creation or upgrade dismissal.
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let session = self.pendingFrameSession, let window = self.mainWindow,
+        self.model.presentation.pendingUpgrade == nil, self.canonicalRuntimeEnvironment != nil
+      else { return }
+      if NativeFrameRuntimeCapability.hasGhosttyKit {
+        guard window.nativeFrameSpec?() != nil else { return }
+      } else {
+        guard window.configuredFrameOrigin() != nil else { return }
+      }
+      self.pendingFrameSession = nil
+      NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: session)
+    }
   }
 
   private func craftedHomeURL() -> URL {
@@ -485,6 +531,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   private func configureCommandDeck() {
     model.endpointDidChange = { [weak self] endpoint in
       self?.webSession.apply(endpoint: endpoint)
+      self?.deliverPendingFrameSession()
       self?.tabs.apply(runtimeEndpoint: endpoint)
       self?.adminSettingsWindow?.apply(endpoint: endpoint)
     }
@@ -1404,7 +1451,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
         workspaceLaunchFailureReported = false
       }
       canonicalInstall = install
-      canonicalRuntimeEnvironment = composeRuntimeEnvironment(install: install)
+      let environment = composeRuntimeEnvironment(install: install)
+      if changed || canonicalRuntimeEnvironment != environment { frameWebSurface = nil }
+      canonicalRuntimeEnvironment = environment
+      deliverPendingFrameSession()
       runtimeResolutionFailure = nil
       outdatedRuntimeGeneration = nil
       if changed {
@@ -1444,6 +1494,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     if changed { runtimeResolveEpoch &+= 1 }
     canonicalInstall = nil
     canonicalRuntimeEnvironment = nil
+    frameWebSurface = nil
     lastCaretakerData = nil
     lastTrayWork = nil
     serverActionInFlight = nil
@@ -2036,6 +2087,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
     model.availableActions = actions
     model.runtimeWork = runtimeInstallInFlight ? .installing : (repairInFlight ? .inspecting : nil)
     let presentation = model.presentation
+    if presentation.pendingUpgrade == nil { deliverPendingFrameSession() }
     let carrier = carrierGeneration()
     let runtimePack = deriveRuntimePackMenuState(
       generation: canonicalInstall?.root.lastPathComponent,

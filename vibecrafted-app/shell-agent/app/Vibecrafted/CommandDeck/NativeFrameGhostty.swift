@@ -148,6 +148,7 @@ final class NativeFrameGhosttyRuntime {
     NativeFrameBundledResources.apply()
 
     // Pass argc=1 so Ghostty reads only argv[0] and never parses Vibecrafted.app flags.
+    NativeFrameLaunchSpec.scrubProcessEnvironment()
     guard ghostty_init(1, CommandLine.unsafeArgv) == GHOSTTY_SUCCESS else {
       lifecycleLog("native-frame.ghostty_init failed")
       return nil
