@@ -67,7 +67,7 @@ nightly: bindings
 	@VC_ENABLE_GHOSTTY_KIT=1 VC_REQUIRE_GHOSTTY_KIT=1 ./scripts/generate-xcode.sh --resources "$(NIGHTLY_APP)/Contents/Resources"
 	@test -d "$(NIGHTLY_APP)/Contents/Resources/ghostty" || { echo "ERROR: Nightly bundle missing ghostty directory" >&2; exit 1; }
 	@test -f "$(NIGHTLY_APP)/Contents/Resources/terminfo/78/xterm-ghostty" || { echo "ERROR: Nightly bundle missing terminfo/78/xterm-ghostty" >&2; exit 1; }
-	@../../scripts/build-vibecrafted-icon.sh ../../docs/presence/logo-master.png "$(NIGHTLY_APP)/Contents/Resources/Vibecrafted.icns"
+	@../../scripts/build-vibecrafted-icon.sh ../../docs/presence/logo-nightly-master.png "$(NIGHTLY_APP)/Contents/Resources/Vibecrafted.icns"
 	@# Ad-hoc code has no Team ID. Hardened library validation would reject
 	@# the embedded FFI dylib at launch even after a successful strict verify.
 	@codesign --force --sign - "$(NIGHTLY_APP)/Contents/Frameworks/libvibecrafted_shell_ffi.dylib"
