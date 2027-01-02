@@ -738,11 +738,16 @@ fn project(
                     fields.detail.push_str(tag);
                 }
             }
-            let drain = if stale {
-                derive_drain(&fields.bars, fields.tokens, state, true)
+            let drain = if stale || fields.bars.iter().any(|bar| bar.stale) {
+                derive_drain(id, &fields.bars, fields.tokens, state, stale)
             } else {
                 parse_drain_json(&value)
-                    .unwrap_or_else(|| derive_drain(&fields.bars, fields.tokens, state, false))
+                    .filter(|drain| {
+                        !native
+                            || fields.bars.is_empty()
+                            || (drain.state == "exhausted") == (state == "exhausted")
+                    })
+                    .unwrap_or_else(|| derive_drain(id, &fields.bars, fields.tokens, state, false))
             };
             let pool = fields.pool.or_else(|| default_pool_for(id));
             QuotaAgent {
@@ -965,18 +970,65 @@ fn parse_drain_json(value: &Value) -> Option<DrainSnapshot> {
     })
 }
 
-fn derive_drain(bars: &[QuotaBar], tokens: Option<u64>, state: &str, stale: bool) -> DrainSnapshot {
+fn bar_pool_key(agent: &str, bar: &QuotaBar) -> &'static str {
+    let text = format!("{} {}", bar.id, bar.label).to_ascii_lowercase();
+    match agent {
+        "agy" => {
+            if text.contains("gemini") {
+                "gemini"
+            } else if ["3p", "claude", "gpt", "anthropic"]
+                .iter()
+                .any(|token| text.contains(*token))
+            {
+                "claude_gpt"
+            } else {
+                "default"
+            }
+        }
+        "claude" => ["fable", "opus", "sonnet", "haiku", "extra"]
+            .into_iter()
+            .find(|pool| text.contains(*pool))
+            .unwrap_or("default"),
+        "copilot" if text.contains("premium") => "premium",
+        _ => "default",
+    }
+}
+
+fn governing_bar<'a>(agent: &str, bars: &'a [QuotaBar]) -> Option<&'a QuotaBar> {
+    // Each pool is limited by its most used window. Keep all bars for display.
+    let mut pools = std::collections::BTreeMap::new();
+    for bar in bars.iter().filter(|bar| !bar.stale && bar.ratio.is_some()) {
+        let limiting = pools.entry(bar_pool_key(agent, bar)).or_insert(bar);
+        if bar.ratio > limiting.ratio {
+            *limiting = bar;
+        }
+    }
+    let account = pools.remove("default");
+    let best_model = pools.into_values().min_by(|a, b| {
+        a.ratio
+            .unwrap_or_default()
+            .total_cmp(&b.ratio.unwrap_or_default())
+    });
+    match (agent, account, best_model) {
+        ("agy", Some(cap), Some(model)) if model.ratio > cap.ratio => Some(model),
+        _ => account.or(best_model),
+    }
+}
+
+fn derive_drain(
+    agent: &str,
+    bars: &[QuotaBar],
+    tokens: Option<u64>,
+    state: &str,
+    stale: bool,
+) -> DrainSnapshot {
     let burn_tokens = (tokens.unwrap_or(0) as f64 / 24.0 * 10.0).round() / 10.0;
-    let tightest = bars
-        .iter()
-        .filter(|b| !b.stale && b.remaining_ratio.is_some())
-        .min_by(|a, b| {
-            a.remaining_ratio
-                .unwrap_or(1.0)
-                .partial_cmp(&b.remaining_ratio.unwrap_or(1.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .or_else(|| bars.iter().find(|b| b.remaining_ratio.is_some()));
+    let tightest = governing_bar(agent, bars)
+        .filter(|bar| bar.remaining_ratio.is_some())
+        .or_else(|| {
+            bars.iter()
+                .find(|bar| stale && bar.remaining_ratio.is_some())
+        });
 
     if let Some(bar) = tightest
         && stale
@@ -1498,11 +1550,7 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
             stale,
         });
     }
-    let actionable = bars.iter().filter(|bar| !bar.stale).max_by(|left, right| {
-        left.ratio
-            .partial_cmp(&right.ratio)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let actionable = governing_bar(id, &bars);
     let status = actionable.map(|bar| bar.level).unwrap_or("unknown");
     let first = actionable.or_else(|| bars.first());
     let scope = first.and_then(|bar| bar.scope.as_ref());

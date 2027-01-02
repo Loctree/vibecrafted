@@ -679,7 +679,7 @@ def _is_auxiliary_credit_window(window: dict) -> bool:
     return (minutes is None or minutes <= 0) and window.get("resets_at") is None
 
 
-_CLAUDE_MODEL_POOLS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku")
+_CLAUDE_MODEL_POOLS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku", "extra")
 
 
 def window_pool_key(agent: str, window: dict) -> str:
@@ -693,8 +693,10 @@ def window_pool_key(agent: str, window: dict) -> str:
     if aid == "agy":
         if "gemini" in text:
             return "gemini"
-        if "claude" in text or "gpt" in text:
+        if any(token in text for token in ("3p", "claude", "gpt", "anthropic")):
             return "claude_gpt"
+    if aid == "copilot" and "premium" in text:
+        return "premium"
     return "default"
 
 
@@ -771,11 +773,23 @@ def parse_tokscale_usage_payload(
     }
     now_s = datetime.now(UTC).timestamp() if now is None else now
     observations = {}
+    active_seen: set[str] = set()
     for entry in _cli_rows(payload):
         agent = _cli_text(entry.get("provider")).lower()
         if agent not in pools:
             continue
+        account = entry.get("account")
+        is_active = not (
+            (isinstance(account, dict) and account.get("is_active") is False)
+            or entry.get("is_active") is False
+            or entry.get("active") is False
+        )
+        if agent in active_seen and not is_active:
+            continue
+        if is_active:
+            active_seen.add(agent)
         freshness = entry.get("freshness")
+        explicit_stale = isinstance(freshness, dict) and freshness.get("stale") is True
         fetched = (
             _number(freshness.get("fetched_at"))
             if isinstance(freshness, dict)
@@ -787,7 +801,6 @@ def parse_tokscale_usage_payload(
         except (OverflowError, OSError, ValueError):
             observed_at = datetime.fromtimestamp(now_s, UTC).isoformat()
         scope = {"pool": pools[agent]}
-        account = entry.get("account")
         identity = _cli_text(entry.get("email"))
         if not identity and isinstance(account, dict):
             identity = _cli_text(account.get("id"))
@@ -829,9 +842,14 @@ def parse_tokscale_usage_payload(
                 }
             )
         if windows:
-            observations[agent] = _cli_observation(
+            observation = _cli_observation(
                 TOKSCALE_USAGE_SOURCE, observed_at, scope, windows
             )
+            if explicit_stale:
+                observation["status"] = "stale"
+                for window in windows:
+                    window["stale"] = True
+            observations[agent] = observation
     return observations
 
 

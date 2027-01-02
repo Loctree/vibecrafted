@@ -700,3 +700,74 @@ def test_local_scan_preserves_fresh_live_cli_quota_windows(tmp_path):
     assert saved["quota"]["source"] == native_quota.TOKSCALE_USAGE_SOURCE
     assert len(saved["quota"]["windows"]) == 1
     assert saved["quota"]["windows"][0]["remaining_ratio"] == pytest.approx(0.55)
+
+
+def test_tokscale_inactive_account_never_overwrites_active_account():
+    now = NOW
+    reset = datetime.fromtimestamp(now + 3 * 86400, UTC).isoformat()
+    payload = [
+        {
+            "provider": "Codex",
+            "plan": "Pro",
+            "email": "active@example.com",
+            "account": {"id": "acct-active", "is_active": True},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 100.0,
+                    "remaining_percent": 0.0,
+                    "resets_at": reset,
+                }
+            ],
+        },
+        {
+            "provider": "Codex",
+            "plan": "Free",
+            "email": "inactive@example.com",
+            "account": {"id": "acct-inactive", "is_active": False},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 0.0,
+                    "remaining_percent": 100.0,
+                    "resets_at": reset,
+                }
+            ],
+        },
+    ]
+
+    parsed = native_quota.parse_tokscale_usage_payload(payload, now=now)
+    assert "codex" in parsed
+    assert parsed["codex"]["scope"]["account"] == "active@example.com"
+    assert parsed["codex"]["windows"][0]["used_ratio"] == pytest.approx(1.0)
+    drain = native_quota.compute_drain_metrics(
+        "codex", parsed["codex"]["windows"], now=now
+    )
+    assert drain["state"] == "exhausted"
+    assert drain["routing_score"] == 0
+
+
+def test_tokscale_explicit_freshness_stale_marks_windows_stale():
+    now = NOW
+    reset = datetime.fromtimestamp(now + 3 * 86400, UTC).isoformat()
+    payload = [
+        {
+            "provider": "Claude",
+            "plan": "Max 20x",
+            "freshness": {"fetched_at": now - 60, "stale": True},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 20.0,
+                    "remaining_percent": 80.0,
+                    "resets_at": reset,
+                }
+            ],
+        }
+    ]
+
+    parsed = native_quota.parse_tokscale_usage_payload(payload, now=now)
+    assert "claude" in parsed
+    win = parsed["claude"]["windows"][0]
+    assert win.get("stale") is True
+    assert native_quota.is_window_stale(win, now=now) is True

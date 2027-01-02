@@ -1066,3 +1066,215 @@ async fn stale_quota_never_overrides_routing_advisor_as_fresh_idle() {
         "fresh healthy agent must beat stale agent in Routing Advisor: {routing}"
     );
 }
+
+#[tokio::test]
+async fn secondary_exhausted_pool_never_exhausts_healthy_primary_agent() {
+    let home = TestHome::new();
+    let fresh_iso = chrono::DateTime::from_timestamp((now_s() - 60) as i64, 0)
+        .expect("1m ago")
+        .to_rfc3339();
+    let future_reset = now_s() + 3 * 86400;
+
+    // 1. AGY: Gemini 98% remaining, Claude/GPT 3p 0% remaining -> AGY stays healthy on Gemini.
+    home.write_json(
+        "agy",
+        &json!({
+            "agent": "agy",
+            "quota": {
+                "source": "agy.cli.usage",
+                "provenance": "agy.cli.usage",
+                "observed_at": fresh_iso,
+                "scope": {"pool": "google"},
+                "windows": [
+                    {
+                        "id": "gemini-weekly",
+                        "label": "Gemini Weekly",
+                        "used_ratio": 0.02,
+                        "remaining_ratio": 0.98,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": fresh_iso,
+                        "source": "agy.cli.usage",
+                        "scope": {"pool": "google"}
+                    },
+                    {
+                        "id": "3p-weekly",
+                        "label": "Claude/GPT Weekly",
+                        "used_ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": fresh_iso,
+                        "source": "agy.cli.usage",
+                        "scope": {"pool": "google"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    // 2. Claude: main Weekly 45% remaining, secondary Fable 0% remaining -> Claude stays ok/routable.
+    home.write_json(
+        "claude",
+        &json!({
+            "agent": "claude",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "provenance": "tokscale.cli.usage",
+                "observed_at": fresh_iso,
+                "scope": {"pool": "anthropic"},
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "label": "Weekly",
+                        "used_ratio": 0.55,
+                        "remaining_ratio": 0.45,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": fresh_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "anthropic"}
+                    },
+                    {
+                        "id": "fable",
+                        "label": "Fable",
+                        "used_ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": fresh_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "anthropic"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    // 3. Copilot: Chat + Completions 100% remaining, Premium 0% remaining -> Copilot stays ok/routable.
+    home.write_json(
+        "copilot",
+        &json!({
+            "agent": "copilot",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "provenance": "tokscale.cli.usage",
+                "observed_at": fresh_iso,
+                "scope": {"pool": "github"},
+                "windows": [
+                    {
+                        "id": "chat",
+                        "label": "Chat",
+                        "used_ratio": 0.0,
+                        "remaining_ratio": 1.0,
+                        "resets_at": future_reset,
+                        "observed_at": fresh_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "github"}
+                    },
+                    {
+                        "id": "premium",
+                        "label": "Premium",
+                        "used_ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "resets_at": future_reset,
+                        "observed_at": fresh_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "github"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    let (_, _, agy) = get(&home.0, "/api/usage/quota?agent=agy").await;
+    assert_eq!(agy["agents"][0]["state"], "ok", "AGY: {agy}");
+    assert!(agy["agents"][0]["drain"]["routing_score"].as_u64().unwrap() >= 90);
+
+    let (_, _, claude) = get(&home.0, "/api/usage/quota?agent=claude").await;
+    assert_eq!(claude["agents"][0]["state"], "ok", "Claude: {claude}");
+    assert!(
+        claude["agents"][0]["drain"]["routing_score"]
+            .as_u64()
+            .unwrap()
+            >= 50
+    );
+
+    let (_, _, copilot) = get(&home.0, "/api/usage/quota?agent=copilot").await;
+    assert_eq!(copilot["agents"][0]["state"], "ok", "Copilot: {copilot}");
+    assert!(
+        copilot["agents"][0]["drain"]["routing_score"]
+            .as_u64()
+            .unwrap()
+            >= 90
+    );
+}
+
+#[tokio::test]
+async fn expired_exhausted_5h_window_does_not_preserve_serialized_exhausted_drain() {
+    let home = TestHome::new();
+    let fresh_iso = chrono::DateTime::from_timestamp((now_s() - 120) as i64, 0)
+        .expect("2m ago")
+        .to_rfc3339();
+    let expired_reset = now_s() - 30;
+    let future_reset = now_s() + 3 * 86400;
+
+    home.write_json(
+        "codex",
+        &json!({
+            "agent": "codex",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "provenance": "tokscale.cli.usage",
+                "observed_at": fresh_iso,
+                "scope": {"pool": "openai"},
+                "windows": [
+                    {
+                        "id": "5h",
+                        "label": "5h",
+                        "used_ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 300,
+                        "resets_at": expired_reset,
+                        "observed_at": fresh_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "openai"}
+                    },
+                    {
+                        "id": "weekly",
+                        "label": "Weekly",
+                        "used_ratio": 0.04,
+                        "remaining_ratio": 0.96,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": fresh_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "openai"}
+                    }
+                ],
+                "drain": {
+                    "state": "exhausted",
+                    "routable": false,
+                    "routing_score": 0,
+                    "recommended_action": "hold_until_reset",
+                    "reason": "100% used (5h) · stale serialized drain"
+                }
+            }
+        }),
+    );
+
+    let (_, _, codex) = get(&home.0, "/api/usage/quota?agent=codex").await;
+    assert_eq!(codex["agents"][0]["state"], "ok", "Codex: {codex}");
+    assert_eq!(
+        codex["agents"][0]["drain"]["routable"], true,
+        "Codex: {codex}"
+    );
+    assert!(
+        codex["agents"][0]["drain"]["routing_score"]
+            .as_u64()
+            .unwrap()
+            >= 90,
+        "expired 5h bar must not let serialized exhausted drain survive: {}",
+        codex["agents"][0]["drain"]
+    );
+}
