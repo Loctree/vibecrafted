@@ -587,3 +587,83 @@ def test_refresh_local_quota_preserves_existing_non_codex_windows_when_local_obs
     after = json.loads((claude_root / "quota.json").read_text())
     assert after["generated_at"] == prior_generated_at
     assert after["quota"]["windows"] == [prior_window]
+
+
+def test_refresh_local_quota_updates_metrics_and_drain_from_ccusage_sessions(
+    tmp_path, monkeypatch
+):
+    engine = _engine()
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", "")
+    claude_store = tmp_path / "claude-store"
+    claude_root = tmp_path / "claude-projection"
+    claude_root.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now(UTC).isoformat()
+    old_iso = datetime.fromtimestamp(
+        datetime.now(UTC).timestamp() - 48 * 3600, UTC
+    ).isoformat()
+
+    # Seed existing quota.json with stale low metrics (2_000 tokens).
+    engine.atomic_write_json(
+        claude_root / "quota.json",
+        {
+            "agent": "claude",
+            "status": "ok",
+            "generated_at": "2027-01-01T10:00:00+00:00",
+            "metrics": {"processed_total": 2000},
+            "quota": {
+                "drain": {
+                    "state": "steady",
+                    "burn_rate_tokens_per_hour": 83.3,
+                    "routable": True,
+                    "routing_score": 72,
+                    "recommended_action": "use",
+                    "reason": "stale",
+                }
+            },
+        },
+    )
+
+    # Fresh ccusage-sessions.json has a new recent 1_000_000-token session + an old 48h session.
+    engine.atomic_write_json(
+        claude_root / "ccusage-sessions.json",
+        {
+            "schema": "vibecrafted.ccusage-sessions.v1",
+            "sessions": [
+                {
+                    "id": "s-recent",
+                    "model": "claude-opus-4-6",
+                    "recorded_at": now_iso,
+                    "events": 10,
+                    "input": 800000,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "output": 200000,
+                    "total": 1000000,
+                    "cost_amount": 12.5,
+                    "cost_source": "litellm",
+                    "unpriced_models": [],
+                },
+                {
+                    "id": "s-old",
+                    "model": "claude-opus-4-6",
+                    "recorded_at": old_iso,
+                    "events": 5,
+                    "input": 500000,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "output": 100000,
+                    "total": 600000,
+                    "cost_amount": 5.0,
+                    "cost_source": "litellm",
+                    "unpriced_models": [],
+                },
+            ],
+        },
+    )
+
+    assert engine.refresh_local_quota("claude", claude_store, claude_root) == 0
+    after = json.loads((claude_root / "quota.json").read_text())
+    assert after["metrics"]["processed_total"] == 1000000
+    assert after["quota"]["drain"]["burn_rate_tokens_per_hour"] == pytest.approx(
+        round(1000000 / 24.0, 1)
+    )

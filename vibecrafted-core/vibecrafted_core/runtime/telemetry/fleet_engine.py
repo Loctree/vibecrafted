@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import math
 import os
 import re
 import signal
@@ -75,6 +76,7 @@ TAIL_BYTES = 400 * 1024
 # misses it when a later oversized event (tool output) pushes the last
 # token_count further back. Walk backward in chunks and stop at the cap.
 CODEX_TAIL_CAP = 32 * 1024 * 1024
+CCUSAGE_SESSIONS_CAP = 32 * 1024 * 1024
 # 3: scan-cache entries carry per-file day buckets for the archive.
 PARSER_VERSION = 3
 _CODEX_DAY_IN_PATH = re.compile(r"sessions/(\d{4})/(\d{2})/(\d{2})/")
@@ -1412,6 +1414,63 @@ def snapshot_for(
     return snapshot, records, cache
 
 
+def _ccusage_recent_metrics(quota_root: Path) -> dict | None:
+    """Aggregate the local session projection without scanning the archive."""
+    path = quota_root / "ccusage-sessions.json"
+    try:
+        if not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            data = stream.read(CCUSAGE_SESSIONS_CAP + 1)
+        if len(data) > CCUSAGE_SESSIONS_CAP:
+            return None
+        payload = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        return None
+    sessions = payload.get("sessions") if isinstance(payload, dict) else None
+    if not isinstance(sessions, list):
+        return None
+
+    fields = {
+        "total": "processed_total",
+        "input": "input_tokens",
+        "output": "output_tokens",
+        "cache_read": "cache_read_tokens",
+        "cache_write": "cache_write_tokens",
+        "events": "events",
+    }
+    metrics: dict[str, int | float] = dict.fromkeys(fields.values(), 0)
+    now = time.time()
+    for session in sessions:
+        if not isinstance(session, dict):
+            return None
+        recorded_at = session.get("recorded_at")
+        if not isinstance(recorded_at, str):
+            continue
+        try:
+            recorded = datetime.fromisoformat(recorded_at)
+            if recorded.tzinfo is None:
+                recorded = recorded.replace(tzinfo=UTC)
+            ts = recorded.timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+        if not now - 86400 <= ts <= now + 300:
+            continue
+        for field, key in fields.items():
+            value = session.get(field)
+            if isinstance(value, int) and not isinstance(value, bool):
+                metrics[key] += value
+        cost = session.get("cost_amount")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            try:
+                total_cost = metrics.get("cost_usd", 0.0) + cost
+            except OverflowError:
+                continue
+            if math.isfinite(total_cost):
+                metrics["cost_usd"] = total_cost
+    return metrics
+
+
 def _recent_tokens_24h(snapshot: dict) -> int:
     metrics = snapshot.get("metrics")
     if isinstance(metrics, dict):
@@ -1494,14 +1553,9 @@ def _refresh_native_quota_locked(
             # Explicit refreshes must not restamp a stale projection.
             return False
     snapshot = _load_json(_quota_path(quota_root))
-    if (
-        agent != "codex"
-        and not observation.get("windows")
-        and snapshot.get("agent") == agent
-    ):
-        # A local refresh without windows may only bootstrap a missing snapshot.
-        return False
-    if snapshot.get("agent") != agent:
+    ccusage_metrics = _ccusage_recent_metrics(quota_root) if local else None
+    existing = snapshot.get("agent") == agent
+    if not existing:
         available = local or bool(observation.get("windows"))
         snapshot = {
             "agent": agent,
@@ -1511,14 +1565,29 @@ def _refresh_native_quota_locked(
             "last_session": None,
             "cache_semantics": cache_semantics(agent),
         }
+    metrics = snapshot.get("metrics")
+    metrics_changed = ccusage_metrics is not None and (
+        not isinstance(metrics, dict)
+        or metrics.get("processed_total") != ccusage_metrics["processed_total"]
+    )
     previous = snapshot.get("quota")
-    snapshot["quota"] = {
-        key: previous[key]
-        for key in ("fleet_native", "fleet_stale")
-        if isinstance(previous, dict) and key in previous
-    }
     if agent == "codex" or observation.get("windows"):
+        snapshot["quota"] = {
+            key: previous[key]
+            for key in ("fleet_native", "fleet_stale")
+            if isinstance(previous, dict) and key in previous
+        }
         snapshot["quota"].update(observation)
+    elif existing and not metrics_changed:
+        return False
+    else:
+        # A metrics-only refresh must retain the last native observation.
+        snapshot["quota"] = previous if isinstance(previous, dict) else {}
+    if ccusage_metrics is not None:
+        snapshot["metrics"] = {
+            **(metrics if isinstance(metrics, dict) else {}),
+            **ccusage_metrics,
+        }
     windows = snapshot["quota"].get("windows")
     snapshot["quota"]["drain"] = native_quota.compute_drain_metrics(
         agent,
