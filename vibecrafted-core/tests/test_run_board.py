@@ -134,7 +134,8 @@ def test_work_count_requires_current_owner_execution_state(monkeypatch) -> None:
 
 def test_lifecycle_activity_skips_the_orphan_artifact_scan(monkeypatch) -> None:
     # The App polls `status --activity` every 5 s and kills it after 3 s; the
-    # settlement orphan scan rglobs every report file under artifacts/.
+    # settlement orphan scan, storage maintenance, and legacy artifacts walk
+    # must stay off this hot path.
     seen: list[dict] = []
 
     def fake_sync_state(**kwargs):
@@ -145,4 +146,10 @@ def test_lifecycle_activity_skips_the_orphan_artifact_scan(monkeypatch) -> None:
 
     run_board.collect_lifecycle_activity()
 
-    assert seen == [{"include_orphans": False}]
+    assert seen == [
+        {
+            "include_orphans": False,
+            "run_maintenance": False,
+            "recent_launcher_days": 3,
+        }
+    ]

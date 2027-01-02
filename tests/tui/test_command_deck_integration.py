@@ -695,3 +695,49 @@ def test_tray_poll_is_bounded_generation_owned_and_asynchronous() -> None:
     assert "activityFrame.reset()" in uninstall
     assert "accessibilityDisplayShouldReduceMotion" in tray
     assert "accessibilityDisplayOptionsDidChangeNotification" in tray
+
+
+def test_stable_frame_web_auth_bootstrap_and_nightly_url_routing_wired() -> None:
+    """Stable web fallback must authenticate via FrameWebSurfaceController,
+    Nightly Ghostty runtime must scrub inherited frame env, and both apps must
+    accept frame/open?session=<name> deep links from x9run frame open."""
+    delegate = (APP / "AppDelegate.swift").read_text()
+    shell = (APP / "CommandDeck/CommandDeckShell.swift").read_text()
+    ghostty = (APP / "CommandDeck/NativeFrameGhostty.swift").read_text()
+    notify = (APP / "NotificationManager.swift").read_text()
+    makefile = (SHELL / "Makefile").read_text()
+
+    # 1. Stable web fallback uses FrameWebSurfaceController + FrameWebAuthBootstrapper
+    #    and cancels in-flight auth when dismissing the overlay back to dashboard.
+    frame_web_deck = (APP / "CommandDeck/FrameWebDeckView.swift").read_text()
+    plist = (APP / "Info.plist").read_text()
+    assert "FrameWebAuthBootstrapper.defaultTokenLifecycle(" in delegate
+    assert "FrameWebSurfaceController(" in delegate
+    assert "FrameWebDeckView(" in shell
+    assert "func cancelPendingAuthentication()" in frame_web_deck
+    assert "cancelPendingAuthentication()" in shell
+
+    # 2. Parent process VC_FRAME*/ZELLIJ* scrubbing happens in main.swift BEFORE
+    #    NSApplication.shared (guaranteed single-threaded startup, avoiding POSIX
+    #    unsetenv data races), never lazily inside Ghostty init or after AppKit init.
+    main_swift = (APP / "main.swift").read_text()
+    bootstrap_swift = (APP / "CommandDeck/FrameWebAuthBootstrap.swift").read_text()
+    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" not in ghostty
+    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" not in delegate
+    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" in main_swift
+    assert main_swift.index(
+        "NativeFrameLaunchSpec.scrubProcessEnvironment()"
+    ) < main_swift.index("NSApplication.shared")
+    assert "httpCookieStore.delete(cookie)" in bootstrap_swift
+
+    # 3. Unified window advertises VCFrameOpenURLSupported, accepts vibecrafted:// and
+    #    vibecrafted-nightly:// frame/open?session=..., and validates session existence
+    #    against live vc-frame sessions before focusing from an external URL.
+    assert "<key>VCFrameOpenURLSupported</key>" in plist
+    assert "parseFrameOpenURL" in notify
+    assert "vibecrafted-nightly" in notify
+    assert "presentFrameSession" in notify
+    assert "presentFrameSession" in delegate
+    assert "NativeFrameSessionCLI.listSessions(" in delegate
+    assert "vibecrafted-nightly" in makefile
+    assert "plutil -remove CFBundleURLTypes" not in makefile

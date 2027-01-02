@@ -18,6 +18,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate, @un
   static let actionOpenRun = "OPEN_RUN"
   static let actionOpenReport = "OPEN_REPORT"
   static let urlScheme = "vibecrafted"
+  static let nightlyURLScheme = "vibecrafted-nightly"
   static let pidFileName = "native_app.pid"
 
   static let terminalStates: Set<String> = [
@@ -26,6 +27,14 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate, @un
 
   var presentRun: ((String, String?, Bool) -> Void)?
   var presentWindow: (() -> Void)?
+  @MainActor private var pendingFrameSession: String?
+  @MainActor var presentFrameSession: ((String) -> Void)? {
+    didSet {
+      guard let session = pendingFrameSession, let presentFrameSession else { return }
+      pendingFrameSession = nil
+      presentFrameSession(session)
+    }
+  }
 
   private let log = Logger(subsystem: "io.vetcoders.vibecrafted", category: "notify")
   private var started = false
@@ -62,8 +71,14 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate, @un
     try? FileManager.default.removeItem(at: url)
   }
 
+  @MainActor
   func handleOpenURLs(_ urls: [URL]) {
     for url in urls {
+      if let session = Self.parseFrameOpenURL(url) {
+        if let presentFrameSession { presentFrameSession(session) }
+        else { pendingFrameSession = session }
+        continue
+      }
       if Self.isConsoleURL(url) {
         presentWindow?()
         continue
@@ -73,13 +88,28 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate, @un
     }
   }
 
+  static func isSupportedScheme(_ scheme: String?) -> Bool {
+    scheme == urlScheme || scheme == nightlyURLScheme
+  }
+
+  static func parseFrameOpenURL(_ url: URL) -> String? {
+    guard isSupportedScheme(url.scheme),
+      let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      parts.host == "frame", parts.path == "/open",
+      parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil,
+      let items = parts.queryItems, items.count == 1, items[0].name == "session",
+      let name = items[0].value, NativeFrameLaunchSpec.sanitizeSessionName(name) == name
+    else { return nil }
+    return name
+  }
+
   static func isConsoleURL(_ url: URL) -> Bool {
-    guard url.scheme == urlScheme else { return false }
+    guard isSupportedScheme(url.scheme) else { return false }
     return url.host == "console" && url.path == "/open"
   }
 
   static func parseVibecraftedURL(_ url: URL) -> (kind: String, runId: String)? {
-    guard url.scheme == urlScheme else { return nil }
+    guard isSupportedScheme(url.scheme) else { return nil }
     var parts: [String] = []
     if let host = url.host, !host.isEmpty {
       parts.append(host)

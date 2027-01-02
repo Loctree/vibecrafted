@@ -63,7 +63,8 @@ nightly: bindings
 	@rm -rf "$(NIGHTLY_APP)"
 	@ditto "$(NIGHTLY_DATA)/Build/Products/Release/$(NIGHTLY_NAME).app" "$(NIGHTLY_APP)"
 	@plutil -replace CFBundleDisplayName -string "$(NIGHTLY_NAME)" "$(NIGHTLY_APP)/Contents/Info.plist"
-	@plutil -remove CFBundleURLTypes "$(NIGHTLY_APP)/Contents/Info.plist"
+	@plutil -replace CFBundleURLTypes.0.CFBundleURLName -string "io.vetcoders.vibecrafted.nightly.run" "$(NIGHTLY_APP)/Contents/Info.plist"
+	@plutil -replace CFBundleURLTypes.0.CFBundleURLSchemes.0 -string "vibecrafted-nightly" "$(NIGHTLY_APP)/Contents/Info.plist"
 	@VC_ENABLE_GHOSTTY_KIT=1 VC_REQUIRE_GHOSTTY_KIT=1 ./scripts/generate-xcode.sh --resources "$(NIGHTLY_APP)/Contents/Resources"
 	@test -d "$(NIGHTLY_APP)/Contents/Resources/ghostty" || { echo "ERROR: Nightly bundle missing ghostty directory" >&2; exit 1; }
 	@test -f "$(NIGHTLY_APP)/Contents/Resources/terminfo/78/xterm-ghostty" || { echo "ERROR: Nightly bundle missing terminfo/78/xterm-ghostty" >&2; exit 1; }

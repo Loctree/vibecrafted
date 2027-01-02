@@ -17,6 +17,7 @@ struct NativeFrameDeckView: View {
   let spec: NativeFrameLaunchSpec
   let visible: Bool
   let shellRequest: Int
+  @Binding var requestedSession: String?
   let onBack: () -> Void
 
   @Environment(\.commandDeckTheme) private var theme
@@ -52,13 +53,17 @@ struct NativeFrameDeckView: View {
   @State private var surfaceHandle = NativeFrameSurfaceHandle()
   @State private var tabFailure: String?
 
-  init(spec: NativeFrameLaunchSpec, visible: Bool, shellRequest: Int, onBack: @escaping () -> Void) {
+  init(
+    spec: NativeFrameLaunchSpec, visible: Bool, shellRequest: Int,
+    requestedSession: Binding<String?> = .constant(nil), onBack: @escaping () -> Void
+  ) {
+    _requestedSession = requestedSession
     self.spec = spec
     self.visible = visible
     self.shellRequest = shellRequest
     _frameMounted = State(initialValue: shellRequest == 0)
     self.onBack = onBack
-    _activeSession = State(initialValue: spec.defaultSessionName)
+    _activeSession = State(initialValue: requestedSession.wrappedValue ?? spec.defaultSessionName)
   }
 
   var body: some View {
@@ -78,6 +83,16 @@ struct NativeFrameDeckView: View {
     .onChange(of: shellRequest, initial: true) { _, value in
       lastShellRequest = value
       if value > 0 { addShell() }
+    }
+    .onChange(of: requestedSession, initial: true) { _, session in
+      guard let session else { return }
+      requestedSession = nil
+      if session == activeSession && !surfaceDetached {
+        frameMounted = true
+        selectShell(nil)
+      } else {
+        switchSession(to: session)
+      }
     }
     .onChange(of: visible) { _, shown in
       if shown && shells.isEmpty && shellRequest == lastShellRequest { frameMounted = true }

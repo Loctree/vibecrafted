@@ -162,6 +162,7 @@ def test_cli_frame_open_switches_single_client_before_opening_terminal(
 ) -> None:
     fake_frame = tmp_path / "vc-frame"
     monkeypatch.setattr(frame_sdk, "resolve_frame", lambda: fake_frame)
+    monkeypatch.setattr(frame_sdk, "_running_unified_vibecrafted_app", lambda: None)
     monkeypatch.setattr(frame_sdk, "_activate_vc_terminal_app", lambda: None)
     calls: list[list[str]] = []
 

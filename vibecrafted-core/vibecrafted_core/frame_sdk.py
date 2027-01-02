@@ -16,20 +16,26 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
 import sys
+import unicodedata
+import urllib.parse
 from pathlib import Path
 from typing import Any
+from xml.parsers.expat import ExpatError
 
 from .control_plane import control_plane_home
 from .external_products import ProductUnavailable, resolve_frame, resolve_terminal
+from .server_config import config_path
 
 FRAME_SESSIONS_SCHEMA = "vibecrafted.frame_sessions.v1"
 FRAME_OPEN_SCHEMA = "vibecrafted.frame_open.v1"
 SESSIONS_SCHEMA = "vibecrafted.sessions.v1"
 
+_UNIFIED_URL_SESSION_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _SESSION_NAME_RESERVED = frozenset({"operator", "vibecrafted", "resume"})
 
@@ -198,8 +204,140 @@ def list_frame_sessions() -> dict[str, Any]:
     }
 
 
+def _stable_frame_web_origin_configured() -> bool:
+    """Mirror ToolDestinationConfiguration.parse, including errors in other tools."""
+
+    def unquote(value: str) -> str:
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            return value[1:-1]
+        return value
+
+    destinations: dict[str, urllib.parse.SplitResult] = {}
+    current_key = None
+    inside_tools = False
+    try:
+        for line in config_path().read_text(encoding="utf-8").splitlines():
+            quoted = False
+            for index, char in enumerate(line):
+                if char == '"':
+                    quoted = not quoted
+                elif char == "#" and not quoted:
+                    line = line[:index]
+                    break
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("["):
+                if not line.endswith("]"):
+                    return False
+                header = line[1:-1].strip()
+                if header.startswith("[") and header.endswith("]"):
+                    return False
+                current_key = None
+                inside_tools = header == "tools"
+                if header.startswith("tools."):
+                    current_key = unquote(header.removeprefix("tools.").strip())
+                    if current_key not in {"slack-console", "vc-frame"}:
+                        return False
+                continue
+
+            name, equals, value = line.partition("=")
+            if not equals or inside_tools:
+                return False
+            if current_key is None:
+                continue
+            value = value.strip()
+            if (
+                unquote(name.strip()) != "url"
+                or len(value) < 2
+                or not (value.startswith('"') and value.endswith('"'))
+            ):
+                return False
+            raw = value[1:-1]
+            if not raw:
+                continue
+            if any(
+                ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf"} for ch in raw
+            ):
+                return False
+            origin = urllib.parse.urlsplit(raw)
+            if (
+                origin.scheme not in {"http", "https"}
+                or not origin.hostname
+                or origin.username is not None
+                or origin.password is not None
+                or origin.port == 0
+                or "?" in raw
+                or "#" in raw
+            ):
+                return False
+            destinations[current_key] = origin
+    except (OSError, ValueError):
+        return False
+
+    frame = destinations.get("vc-frame")
+    return frame is not None and frame.hostname in {"localhost", "127.0.0.1", "::1"}
+
+
+def _supports_frame_open(plist_path: Path, scheme: str) -> bool:
+    try:
+        plist = plistlib.loads(plist_path.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError, ExpatError):
+        return False
+    if not isinstance(plist, dict) or plist.get("VCFrameOpenURLSupported") is not True:
+        return False
+    types = plist.get("CFBundleURLTypes")
+    return isinstance(types, list) and any(
+        isinstance(entry, dict)
+        and isinstance(entry.get("CFBundleURLSchemes"), list)
+        and scheme in entry["CFBundleURLSchemes"]
+        for entry in types
+    )
+
+
+def _running_unified_vibecrafted_app() -> tuple[str, str] | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-axo", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None
+    if result.returncode:
+        return None
+    processes = result.stdout.splitlines()
+    for name, bundle_id, scheme in (
+        (
+            "Vibecrafted Nightly",
+            "io.vetcoders.vibecrafted.nightly",
+            "vibecrafted-nightly",
+        ),
+        ("Vibecrafted", "io.vetcoders.vibecrafted", "vibecrafted"),
+    ):
+        for path in processes:
+            path = path.strip()
+            if not path.endswith(f"/{name}.app/Contents/MacOS/{name}"):
+                continue
+            if not _supports_frame_open(
+                Path(path).parent.parent / "Info.plist", scheme
+            ):
+                continue
+            if (
+                bundle_id == "io.vetcoders.vibecrafted"
+                and not _stable_frame_web_origin_configured()
+            ):
+                continue
+            return bundle_id, scheme
+    return None
+
+
 def open_frame_session(session: str, *, cwd: str = "") -> tuple[int, dict[str, Any]]:
-    """Focus, switch, or open a single admitted vc-terminal host for `session`."""
+    """Prefer a running unified app, then focus, switch, or open vc-terminal."""
     target = session.strip()
     if not _valid_frame_session_name(target):
         return 2, {
@@ -208,6 +346,38 @@ def open_frame_session(session: str, *, cwd: str = "") -> tuple[int, dict[str, A
             "session": target,
             "error": f"invalid vc-frame session name: {session!r}",
         }
+    listing = list_frame_sessions()
+    live_sessions: list[str] = list(listing.get("sessions") or [])
+    unified = (
+        _running_unified_vibecrafted_app()
+        if target not in {".", ".."}
+        and _UNIFIED_URL_SESSION_RE.fullmatch(target)
+        and target in live_sessions
+        else None
+    )
+    if unified is not None:
+        bundle_id, scheme = unified
+        url = f"{scheme}://frame/open?session={urllib.parse.quote(target, safe='')}"
+        try:
+            opened = subprocess.run(
+                ["/usr/bin/open", "-b", bundle_id, url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            if opened.returncode == 0:
+                return 0, {
+                    "schema": FRAME_OPEN_SCHEMA,
+                    "ok": True,
+                    "action": "focused",
+                    "host": bundle_id,
+                    "session": target,
+                }
+
     try:
         vc_frame = resolve_frame()
     except ProductUnavailable as exc:
@@ -218,8 +388,6 @@ def open_frame_session(session: str, *, cwd: str = "") -> tuple[int, dict[str, A
             "error": str(exc),
         }
     env = _frame_env()
-    listing = list_frame_sessions()
-    live_sessions: list[str] = list(listing.get("sessions") or [])
 
     # 1. If target session already has an attached viewer client -> focus host.
     if target in live_sessions:

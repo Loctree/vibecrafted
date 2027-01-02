@@ -737,33 +737,28 @@ def _maintain_runtime_run_storage() -> dict[str, int]:
         return counts
 
     now = time.time()
-    for temp in root.rglob("*.tmp.*"):
-        try:
-            if (
-                temp.is_file()
-                and now - temp.stat().st_mtime >= RUNTIME_TMP_MAX_AGE_SECONDS
-            ):
-                temp.unlink()
-                counts["orphan_temps_removed"] += 1
-        except OSError:
-            continue
-    for temp in run_snapshot_dir().glob("*.tmp.*"):
-        try:
-            if (
-                temp.is_file()
-                and now - temp.stat().st_mtime >= RUNTIME_TMP_MAX_AGE_SECONDS
-            ):
-                temp.unlink()
-                counts["orphan_temps_removed"] += 1
-        except OSError:
-            continue
 
+    def remove_stale_temps(directory: Path) -> None:
+        for temp in directory.glob("*.tmp.*"):
+            try:
+                if (
+                    temp.is_file()
+                    and now - temp.stat().st_mtime >= RUNTIME_TMP_MAX_AGE_SECONDS
+                ):
+                    temp.unlink()
+                    counts["orphan_temps_removed"] += 1
+            except OSError:
+                continue
+
+    remove_stale_temps(root)
+    remove_stale_temps(run_snapshot_dir())
     max_bytes = _configured_runtime_transcript_max_bytes()
     cold_tail_bytes = _configured_runtime_transcript_cold_tail_bytes()
     retention = _configured_snapshot_retention_seconds()
     for run_dir in root.iterdir():
-        if not run_dir.is_dir() or run_dir.name == "archive":
+        if run_dir.name == "archive" or run_dir.is_symlink() or not run_dir.is_dir():
             continue
+        remove_stale_temps(run_dir)
         archive = run_dir / "transcript.log.archive.gz"
         try:
             if archive.is_file() and now - archive.stat().st_mtime >= retention:
@@ -773,14 +768,18 @@ def _maintain_runtime_run_storage() -> dict[str, int]:
             pass
         transcript = run_dir / "transcript.log"
         try:
-            if not transcript.is_file() or not _runtime_run_is_terminal(run_dir):
+            if not transcript.is_file():
                 continue
             transcript_stat = transcript.stat()
             size = transcript_stat.st_size
+            if size <= min(max_bytes, cold_tail_bytes):
+                continue
             target_bytes = max_bytes
             if retention <= 0 or now - transcript_stat.st_mtime >= retention:
                 target_bytes = min(target_bytes, cold_tail_bytes)
             if target_bytes <= 0 or size <= target_bytes:
+                continue
+            if not _runtime_run_is_terminal(run_dir):
                 continue
             prefix_bytes = size - target_bytes
             with transcript.open("rb") as source:
@@ -2118,19 +2117,36 @@ def _append_event(event: dict[str, Any]) -> None:
 _LAUNCHER_META_MAX_DEPTH = 7
 
 
-def _iter_meta_files() -> Iterator[Path]:
+def _iter_meta_files(*, recent_days: int | None = None) -> Iterator[Path]:
     """Launcher ``*.meta.json`` files under artifacts/, at launcher depth."""
     artifacts_root = vibecrafted_home() / "artifacts"
     if not artifacts_root.is_dir():
         return iter(())
-    return _walk_launcher_metas(artifacts_root)
+    return _walk_launcher_metas(artifacts_root, recent_days=recent_days)
 
 
-def _walk_launcher_metas(root: Path) -> Iterator[Path]:
+def _walk_launcher_metas(
+    root: Path, *, recent_days: int | None = None
+) -> Iterator[Path]:
+    min_day = (
+        (dt.datetime.now() - dt.timedelta(days=recent_days)).strftime("%Y_%m%d")
+        if recent_days is not None
+        else None
+    )
     base_depth = len(root.parts)
     for current, dirs, files in os.walk(root):
-        if len(Path(current).parts) - base_depth >= _LAUNCHER_META_MAX_DEPTH - 1:
-            dirs[:] = []
+        directory = Path(current)
+        rel_depth = len(directory.parts) - base_depth
+        if rel_depth >= _LAUNCHER_META_MAX_DEPTH - 1:
+            dirs.clear()
+        elif rel_depth == 2 and min_day is not None:
+            dirs[:] = [
+                d for d in dirs if d >= min_day or not re.fullmatch(r"\d{4}_\d{4}", d)
+            ]
+        elif "reports" in dirs and (
+            rel_depth == 3 or (rel_depth == 1 and directory.name == "marbles")
+        ):
+            dirs[:] = ["reports"]
         for name in files:
             if name.endswith(".meta.json"):
                 yield Path(current) / name
@@ -2169,7 +2185,8 @@ def _normalize_agent_meta(path: Path) -> RunStatus | None:
         if exit_code is not None or liveness == "terminal"
         else _state_health(state, updated_at)
     )
-    extra: dict[str, Any] = {}
+    # Legacy launcher files need not contain their own path.
+    extra: dict[str, Any] = {"meta": str(path)}
     for key in (
         "runtime",
         "source_dir",
@@ -2200,7 +2217,6 @@ def _normalize_agent_meta(path: Path) -> RunStatus | None:
         "terminal_reason",
         "exit_signal",
         "heartbeat_at",
-        "meta",
         "artifact_ok",
         "artifact_errors",
         "artifact_warnings",
@@ -4044,6 +4060,9 @@ def _project_run_payload(
             "waived": settlement.waived,
             "tui": settlement.tui_key,
         }
+        revision = _coerce_int(payload.get("settlement_revision"))
+        if revision is not None and revision > 0:
+            payload["settlement"]["revision"] = revision
     return payload
 
 
@@ -4052,6 +4071,9 @@ def sync_state(
     *,
     include_orphans: bool = True,
     probe_processes: bool = True,
+    run_maintenance: bool = True,
+    recent_launcher_days: int | None = None,
+    scan_launcher_metas: bool = True,
 ) -> dict[str, Any]:
     """Project on-disk run artifacts into control-plane snapshots.
 
@@ -4072,7 +4094,7 @@ def sync_state(
     child_prefix = f"{scope}-" if scope else ""
     storage_maintenance = (
         {"orphan_temps_removed": 0, "transcripts_rotated": 0, "archives_removed": 0}
-        if scoped
+        if scoped or not run_maintenance
         else _maintain_runtime_run_storage()
     )
 
@@ -4086,35 +4108,153 @@ def sync_state(
         archived_ids = set() if scoped else _archived_run_ids()
         merged: dict[str, RunStatus] = {}
 
-        # The migraine was the exclusive GLOBAL LOCK, not the file walk: every
-        # per-run poll serialised on one flock while rebuilding the whole board.
-        # Scoped mode keeps the same on-disk reads (so a run seeded only via its
-        # meta/lock is still resolved) but folds ONLY the target + child rounds
-        # and writes only their snapshots. Different runs stay parallel; only
-        # writers for the same run meet at the final mutation CAS.
-        for path in _iter_meta_files():
+        def merge_launcher_meta(
+            path: Path,
+            *,
+            into: dict[str, RunStatus] | None = None,
+        ) -> None:
             status = _normalize_agent_meta(path)
-            if status is None or not _in_scope(status.run_id):
-                continue
-            merged[status.run_id] = _merge_status(merged.get(status.run_id), status)
+            if status is not None and _in_scope(status.run_id):
+                target = merged if into is None else into
+                existing = target.get(status.run_id)
+                if (
+                    existing is not None
+                    and existing.source == "lock"
+                    and (status.state in FINAL_STATES or status.exit_code is not None)
+                ):
+                    lock_started = _parse_iso(existing.started_at)
+                    meta_started = _parse_iso(status.started_at)
+                    if (
+                        not lock_started
+                        or not meta_started
+                        or lock_started.astimezone(dt.UTC)
+                        <= meta_started.astimezone(dt.UTC)
+                    ):
+                        target[status.run_id] = status
+                        return
+                target[status.run_id] = _merge_status(existing, status)
 
-        for path in _iter_lock_files():
-            status = _normalize_lock(path)
-            if status is None or not _in_scope(status.run_id):
-                continue
-            merged[status.run_id] = _merge_status(merged.get(status.run_id), status)
+        def _fold_non_meta_sources(
+            target: dict[str, RunStatus],
+        ) -> dict[str, RunStatus]:
+            for path in _iter_lock_files():
+                status = _normalize_lock(path)
+                if status is None or not _in_scope(status.run_id):
+                    continue
+                prev = previous_snapshots.get(status.run_id)
+                existing = target.get(status.run_id)
+                terminal_starts = []
+                if prev and _run_is_terminal(prev):
+                    terminal_starts.append(_parse_iso(prev.get("started_at")))
+                if (
+                    scoped
+                    and scan_launcher_metas
+                    and existing is not None
+                    and (
+                        existing.state in FINAL_STATES or existing.exit_code is not None
+                    )
+                ):
+                    terminal_starts.append(_parse_iso(existing.started_at))
+                if terminal_starts:
+                    # Cleanup can lag completion. Only a proven later start
+                    # permits a lock to represent a new incarnation of the run.
+                    started = _parse_iso(status.started_at)
+                    if not started or any(
+                        not prior
+                        or started.astimezone(dt.UTC) <= prior.astimezone(dt.UTC)
+                        for prior in terminal_starts
+                    ):
+                        continue
+                target[status.run_id] = _merge_status(existing, status)
 
-        for path in _iter_marbles_state_files():
-            status = _normalize_marbles_state(path)
-            if status is None or not _in_scope(status.run_id):
-                continue
-            merged[status.run_id] = _merge_status(merged.get(status.run_id), status)
+            for path in _iter_marbles_state_files():
+                status = _normalize_marbles_state(path)
+                if status is None or not _in_scope(status.run_id):
+                    continue
+                target[status.run_id] = _merge_status(target.get(status.run_id), status)
 
-        merged = _merge_event_stream(
-            merged,
-            only_run_id=scope if scoped else None,
-            snapshots=previous_snapshots,
-        )
+            return _merge_event_stream(
+                target,
+                only_run_id=scope if scoped else None,
+                snapshots=previous_snapshots,
+            )
+
+        def _refresh_known_launcher_metas() -> None:
+            # Only launcher snapshots establish a discovery root. A runtime
+            # meta.json alone is not evidence that a scoped run exists.
+            reports = None
+            refreshed: set[Path] = set()
+            for run_id, prev in previous_snapshots.items():
+                if not _in_scope(run_id) or run_id in merged:
+                    continue
+                meta = prev.get("meta")
+                if not isinstance(meta, str) or not meta.endswith(".meta.json"):
+                    continue
+                path = Path(meta)
+                if path.is_file():
+                    merge_launcher_meta(path)
+                    refreshed.add(path)
+                if scoped and run_id == scope:
+                    reports = path.parent
+
+            if reports is not None and reports.is_dir():
+                for current, dirs, files in os.walk(reports):
+                    directory = Path(current)
+                    if len(directory.parts) - len(reports.parts) >= 2:
+                        dirs.clear()
+                    for name in files:
+                        if not name.endswith(".meta.json"):
+                            continue
+                        candidate = directory / name
+                        if candidate not in refreshed:
+                            merge_launcher_meta(candidate)
+
+        if not scoped and scan_launcher_metas:
+            for path in _iter_meta_files(recent_days=recent_launcher_days):
+                merge_launcher_meta(path)
+        if scoped or scan_launcher_metas:
+            _refresh_known_launcher_metas()
+
+        known_launcher_metas = dict(merged) if scoped else {}
+        merged = _fold_non_meta_sources(merged)
+
+        if scoped and scan_launcher_metas:
+            current = merged.get(scope)
+            loaded_launcher = scope in known_launcher_metas
+            event_meta = (
+                current.extra.get("meta")
+                if current is not None and isinstance(current.extra.get("meta"), str)
+                else None
+            )
+            if (
+                not loaded_launcher
+                and isinstance(event_meta, str)
+                and event_meta.endswith(".meta.json")
+            ):
+                event_meta_path = Path(event_meta)
+                if event_meta_path.is_file():
+                    # Load only the event-referenced launcher meta directly to
+                    # preserve canonical precedence without walking artifacts/.
+                    discovered = dict(known_launcher_metas)
+                    merge_launcher_meta(event_meta_path, into=discovered)
+                    if scope in discovered:
+                        loaded_launcher = True
+                        merged = _fold_non_meta_sources(discovered)
+                        current = merged.get(scope)
+
+            needs_launcher_discovery = (
+                current is None
+                or current.source == "lock"
+                or current.state == "unknown"
+            )
+            if needs_launcher_discovery and not loaded_launcher:
+                discovered = dict(known_launcher_metas)
+                for path in _iter_meta_files():
+                    merge_launcher_meta(path, into=discovered)
+                if discovered != known_launcher_metas:
+                    # Replay non-meta sources after launcher discovery so
+                    # precedence matches unscoped sync.
+                    merged = _fold_non_meta_sources(discovered)
 
         payload_runs = []
         run_snapshot_dir().mkdir(parents=True, exist_ok=True)
@@ -4139,6 +4279,21 @@ def sync_state(
                 previous,
                 probe_processes=probe_processes or run_id != scope,
             )
+            settlement = payload.get("settlement")
+            if (
+                previous is not None
+                and payload == previous
+                and (
+                    not isinstance(settlement, dict)
+                    or (
+                        isinstance(settlement.get("revision"), int)
+                        and settlement["revision"] > 0
+                    )
+                )
+                and "settlement_history" not in previous
+            ):
+                payload_runs.append(previous)
+                continue
             committed = _write_run_snapshot(
                 _snapshot_path(run_id),
                 previous,
