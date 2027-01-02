@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SHELL_AGENT = REPO_ROOT / "vibecrafted-app/shell-agent"
 GENERATE_XCODE = SHELL_AGENT / "scripts/generate-xcode.sh"
 PROJECT_YML = SHELL_AGENT / "app/project.yml"
+THEMES_DIR = SHELL_AGENT / "app/Vibecrafted/CommandDeck/Themes"
 MAKEFILE = SHELL_AGENT / "Makefile"
 RELEASE_SCRIPT = REPO_ROOT / "scripts/build-vibecrafted-release.sh"
 GHOSTTY_SWIFT = SHELL_AGENT / "app/Vibecrafted/CommandDeck/NativeFrameGhostty.swift"
@@ -31,6 +32,7 @@ def _make_synthetic_checkout(
     shutil.copy2(GENERATE_XCODE, script)
     script.chmod(0o755)
     shutil.copy2(PROJECT_YML, app_dir / "project.yml")
+    shutil.copytree(THEMES_DIR, app_dir / "Vibecrafted/CommandDeck/Themes")
 
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
@@ -214,6 +216,42 @@ def test_required_resources_fail_closed(tmp_path: Path, missing: str) -> None:
 
 
 @pytest.mark.parametrize("flag", ["VC_ENABLE_GHOSTTY_KIT", "VC_REQUIRE_GHOSTTY_KIT"])
+def test_required_theme_directory_fail_closed(tmp_path: Path, flag: str) -> None:
+    script, fake_bin, _ = _make_synthetic_checkout(
+        tmp_path, with_donor=True, with_resources=True
+    )
+    ditto = fake_bin / "ditto"
+    ditto.write_text(
+        """#!/usr/bin/env python3
+import pathlib, shutil, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+dst.parent.mkdir(parents=True, exist_ok=True)
+shutil.copytree(src, dst, dirs_exist_ok=True)
+""",
+        encoding="utf-8",
+    )
+    ditto.chmod(0o755)
+    themes = (
+        tmp_path
+        / "vibecrafted/vibecrafted-app/shell-agent/app/Vibecrafted/CommandDeck/Themes"
+    )
+    shutil.rmtree(themes)
+    dest = tmp_path / "resources"
+    env = _base_env(fake_bin)
+    env[flag] = "1"
+    result = subprocess.run(
+        [str(script), "--resources", str(dest)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "ERROR:" in result.stderr and "CommandDeck/Themes" in result.stderr
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("flag", ["VC_ENABLE_GHOSTTY_KIT", "VC_REQUIRE_GHOSTTY_KIT"])
 def test_resources_flag_respects_opt_in_and_copies_when_enabled(
     tmp_path: Path,
     flag: str,
@@ -257,6 +295,8 @@ shutil.copytree(src, dst, dirs_exist_ok=True)
     assert enabled.returncode == 0, enabled.stderr
     assert (enabled_dest / "terminfo/78/xterm-ghostty").is_file()
     assert (enabled_dest / "ghostty/shell-integration/zsh/.zshenv").is_file()
+    assert (enabled_dest / "ghostty/themes/vibecrafted-dark").is_file()
+    assert (enabled_dest / "ghostty/themes/vibecrafted-light").is_file()
 
 
 def test_makefile_and_release_script_isolate_stable_from_ghostty() -> None:
