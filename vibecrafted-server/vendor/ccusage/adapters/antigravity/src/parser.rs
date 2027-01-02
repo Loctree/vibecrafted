@@ -160,6 +160,8 @@ const STEP_STATUS_RUNNING: i64 = 2;
 pub struct AntigravityDbState {
     pub sealed_gen_idx: Option<i64>,
     pub sealed_step_idx: Option<i64>,
+    #[serde(default)]
+    pub sealed_step_nonnull_count: Option<i64>,
     pub min_gen_idx: Option<i64>,
     pub min_step_idx: Option<i64>,
     pub sealed_gen_boundary_fp: Option<(i64, u64, u64)>,
@@ -189,6 +191,7 @@ impl Default for AntigravityDbState {
         Self {
             sealed_gen_idx: None,
             sealed_step_idx: None,
+            sealed_step_nonnull_count: None,
             min_gen_idx: None,
             min_step_idx: None,
             sealed_gen_boundary_fp: None,
@@ -264,6 +267,7 @@ struct Snapshot<'a> {
     db: &'a sqlite::Connection,
     session: &'a str,
     has_steps: bool,
+    has_steps_status: bool,
     max_gen: Option<i64>,
     max_step: Option<i64>,
 }
@@ -278,8 +282,8 @@ impl Snapshot<'_> {
         {
             return Ok(false);
         }
-        // O(log N) extrema and prefix/boundary checks assume append-only sealed
-        // history. Interior rows are not rescanned except for tracked running steps.
+        // Boundary checks assume append-only sealed history. Without status,
+        // count non-NULL metadata in the sealed prefix to catch backfills.
         let gen_sql = "SELECT data FROM gen_metadata WHERE idx = ?1";
         let step_sql = "SELECT metadata FROM steps WHERE idx = ?1";
         if let Some(idx) = prev.sealed_gen_idx
@@ -290,8 +294,8 @@ impl Snapshot<'_> {
         {
             return Ok(false);
         }
-        if let Some(idx) = prev.sealed_step_idx
-            && (!self.has_steps
+        if let Some(idx) = prev.sealed_step_idx {
+            if !self.has_steps
                 || state.min_step_idx != prev.min_step_idx
                 || self.max_step < Some(idx)
                 || !matches_fp(self.db, step_sql, Some(idx), prev.sealed_step_boundary_fp)?
@@ -300,9 +304,29 @@ impl Snapshot<'_> {
                     step_sql,
                     prev.min_step_idx,
                     prev.min_step_boundary_fp,
-                )?)
-        {
-            return Ok(false);
+                )?
+            {
+                return Ok(false);
+            }
+            if self.has_steps_status {
+                if prev.sealed_step_nonnull_count.is_some() {
+                    return Ok(false);
+                }
+            } else {
+                let Some(expected) = prev.sealed_step_nonnull_count else {
+                    return Ok(false);
+                };
+                let mut count = self
+                    .db
+                    .prepare("SELECT COUNT(metadata) FROM steps WHERE idx <= ?1")
+                    .map_err(sqlite_error)?;
+                count.bind((1, idx)).map_err(sqlite_error)?;
+                if !matches!(count.next().map_err(sqlite_error)?, sqlite::State::Row)
+                    || count.read::<Option<i64>, _>(0).map_err(sqlite_error)? != Some(expected)
+                {
+                    return Ok(false);
+                }
+            }
         }
         Ok(true)
     }
@@ -376,19 +400,8 @@ impl Snapshot<'_> {
         generation_model: Option<&str>,
         stats: &mut IncrementalParseStats,
     ) -> Result<()> {
-        let mut columns = self
-            .db
-            .prepare("PRAGMA table_info(steps)")
-            .map_err(sqlite_error)?;
-        let mut status = false;
-        while let sqlite::State::Row = columns.next().map_err(sqlite_error)? {
-            let name = columns.read::<String, _>(1).map_err(sqlite_error)?;
-            if name.eq_ignore_ascii_case("status") {
-                status = true;
-                break;
-            }
-        }
-        drop(columns);
+        let status = self.has_steps_status;
+        let mut sealed_nonnull = state.sealed_step_nonnull_count.unwrap_or(0);
         let start = state.sealed_step_idx;
         let target = self
             .max_step
@@ -409,6 +422,9 @@ impl Snapshot<'_> {
                 .map(parse_step_metadata)
                 .transpose()
                 .map_err(|e| cli_error(format!("Invalid Antigravity step {idx}: {e}")))?;
+            if !status && sealed && blob.is_some() {
+                sealed_nonnull += 1;
+            }
             if sealed && Some(idx) > start {
                 state.sealed_step_idx = Some(idx);
                 boundary = Some(blob);
@@ -434,17 +450,23 @@ impl Snapshot<'_> {
             );
             Ok(())
         };
-        if status && !tracked.is_empty() {
-            let mut row = self
-                .db
-                .prepare("SELECT status, metadata FROM steps WHERE idx = ?1")
-                .map_err(sqlite_error)?;
+        if !tracked.is_empty() {
+            let sql = if status {
+                "SELECT status, metadata FROM steps WHERE idx = ?1"
+            } else {
+                "SELECT metadata FROM steps WHERE idx = ?1"
+            };
+            let mut row = self.db.prepare(sql).map_err(sqlite_error)?;
             for idx in tracked {
                 row.bind((1, idx)).map_err(sqlite_error)?;
                 if let sqlite::State::Row = row.next().map_err(sqlite_error)? {
-                    let value = row.read::<Option<i64>, _>(0).map_err(sqlite_error)?;
-                    let blob = row.read::<Option<Vec<u8>>, _>(1).map_err(sqlite_error)?;
-                    process(idx, value == Some(STEP_STATUS_RUNNING), blob)?;
+                    let running = status
+                        && row.read::<Option<i64>, _>(0).map_err(sqlite_error)?
+                            == Some(STEP_STATUS_RUNNING);
+                    let blob = row
+                        .read::<Option<Vec<u8>>, _>(if status { 1 } else { 0 })
+                        .map_err(sqlite_error)?;
+                    process(idx, running, blob)?;
                 }
                 row.reset().map_err(sqlite_error)?;
             }
@@ -476,6 +498,8 @@ impl Snapshot<'_> {
         }
         // Running rows beyond the watermark are already covered by the range scan.
         let watermark = state.sealed_step_idx;
+        state.sealed_step_nonnull_count =
+            (!status && watermark.is_some()).then_some(sealed_nonnull);
         state
             .open_running_step_idxs
             .retain(|&idx| Some(idx) <= watermark);
@@ -539,6 +563,19 @@ pub fn parse_sqlite_file_incremental_with_stats(
         return Ok((None, stats));
     }
     let has_steps = table_exists(&db, "steps")?;
+    let mut has_steps_status = false;
+    if has_steps {
+        let mut columns = db
+            .prepare("PRAGMA table_info(steps)")
+            .map_err(sqlite_error)?;
+        while let sqlite::State::Row = columns.next().map_err(sqlite_error)? {
+            let name = columns.read::<String, _>(1).map_err(sqlite_error)?;
+            if name.eq_ignore_ascii_case("status") {
+                has_steps_status = true;
+                break;
+            }
+        }
+    }
     // Separate extrema let SQLite seek both ends of each index.
     let base = AntigravityDbState {
         min_gen_idx: scalar(&db, "SELECT MIN(idx) FROM gen_metadata")?,
@@ -558,6 +595,7 @@ pub fn parse_sqlite_file_incremental_with_stats(
             .and_then(|s| s.to_str())
             .unwrap_or("unknown"),
         has_steps,
+        has_steps_status,
         max_gen: scalar(&db, "SELECT MAX(idx) FROM gen_metadata")?,
         max_step: if has_steps {
             scalar(&db, "SELECT MAX(idx) FROM steps")?
@@ -573,6 +611,7 @@ pub fn parse_sqlite_file_incremental_with_stats(
     {
         state.sealed_gen_idx = old.sealed_gen_idx;
         state.sealed_step_idx = old.sealed_step_idx;
+        state.sealed_step_nonnull_count = old.sealed_step_nonnull_count;
         state.sealed_gen_boundary_fp = old.sealed_gen_boundary_fp;
         state.sealed_step_boundary_fp = old.sealed_step_boundary_fp;
         state.min_gen_boundary_fp = old.min_gen_boundary_fp;

@@ -3466,3 +3466,263 @@ fn antigravity_lossless_intra_db_dedup_omits_originals_payload_in_serialized_sta
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn antigravity_v2_stale_shard_is_invalidated_by_parser_version_bump() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-v2-stale-shard-invalidation");
+
+    let agy_db = rig.store.join("agy/conversations/agy-v2-bridge.db");
+    let conn = init_agy_db(&agy_db, false);
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob_opt(None, Some("resp-x"), None, 1_778_710_001, 100, 0, 20),
+    );
+    insert_agy_row(
+        &conn,
+        2,
+        &agy_metadata_blob_opt(
+            Some("gemini-2.5-flash"),
+            None,
+            Some("msg-y"),
+            1_778_710_002,
+            100,
+            0,
+            20,
+        ),
+    );
+    insert_agy_row(
+        &conn,
+        3,
+        &agy_metadata_blob_opt(
+            Some("gemini-3-pro"),
+            Some("resp-x"),
+            None,
+            1_778_710_003,
+            100,
+            0,
+            20,
+        ),
+    );
+    insert_agy_row(
+        &conn,
+        4,
+        &agy_metadata_blob_opt(
+            Some("gemini-2.5-pro"),
+            Some("resp-x"),
+            Some("msg-y"),
+            1_778_710_004,
+            100,
+            0,
+            20,
+        ),
+    );
+    drop(conn);
+    age_file(&agy_db, 60);
+
+    let _cold = collect_with_stats(&rig.home);
+
+    // Overwrite the Antigravity shard with a stale parser_version=2 envelope (as written by
+    // pre-fix commit 9ebc10820 without boundary fingerprints / originals).
+    let agy_shard_dir = rig.home.join("telemetry/agy").join(CACHE_DIR_NAME);
+    fs::remove_dir_all(&agy_shard_dir).expect("clear agy shards");
+    fs::create_dir_all(&agy_shard_dir).expect("recreate agy shard dir");
+    let key = path_cache_key(&agy_db);
+    let stale_v2_envelope = json!({
+        "schema_version": 2,
+        "parser_version": 2,
+        "entries": {
+            key.clone(): {
+                "stamp": control_core::usage_ccusage_cache::SqliteStamp::capture(&agy_db).expect("stamp"),
+                "value": ccusage_adapter_antigravity::AntigravityDbState::default()
+            }
+        }
+    });
+    let encoded = zstd::stream::encode_all(
+        serde_json::to_vec(&stale_v2_envelope)
+            .expect("serialize stale v2")
+            .as_slice(),
+        3,
+    )
+    .expect("compress stale v2");
+    fs::write(
+        agy_shard_dir.join(shard_file_name(shard_index(&key))),
+        encoded,
+    )
+    .expect("write stale v2 shard");
+
+    clear_in_memory_cache(&rig.home);
+    let upgraded = collect_with_stats(&rig.home);
+    let agy_stat = stat_for(&upgraded.stats, Provider::Agy);
+    assert_eq!(
+        agy_stat.files_parsed, 1,
+        "stale parser_version=2 agy shard must be invalidated and reparsed: {agy_stat:?}"
+    );
+    assert_exact_parity(&rig.home, Provider::Agy, "agy v2 stale shard invalidation");
+}
+
+#[test]
+fn antigravity_dropping_steps_status_column_preserves_tracked_running_step() {
+    let root = private_dir("agy-drop-steps-status-tracked");
+    let db_path = root.join("drop-status.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("DROP TABLE steps;").expect("drop steps");
+    conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB);")
+        .expect("create steps with status");
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "gen-drop-1", 1_778_720_000, 100, 0, 20),
+    );
+    let running_step_10 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-drop-10"),
+        1_778_720_010,
+        333,
+        11,
+        44,
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, status, metadata) VALUES (?1, ?2, ?3)")
+            .expect("ins");
+        for idx in 1..=400_i64 {
+            ins.bind((1, idx)).expect("bind idx");
+            if idx == 10 {
+                ins.bind((2, 2_i64)).expect("bind running");
+                ins.bind((3, running_step_10.as_slice()))
+                    .expect("bind blob");
+            } else {
+                ins.bind((2, 3_i64)).expect("bind done");
+                ins.bind((3, ())).expect("bind null");
+            }
+            ins.next().expect("insert");
+            ins.reset().expect("reset");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("state1");
+    assert!(
+        state1.open_running_step_idxs.contains(&10),
+        "step 10 must be tracked while status=2: {:?}",
+        state1.open_running_step_idxs
+    );
+
+    // Schema migration drops `status` column while keeping all rows (including step 10).
+    conn.execute("BEGIN TRANSACTION;").expect("begin migrate");
+    conn.execute("CREATE TABLE steps_new (idx INTEGER PRIMARY KEY, metadata BLOB);")
+        .expect("create steps_new");
+    conn.execute("INSERT INTO steps_new (idx, metadata) SELECT idx, metadata FROM steps;")
+        .expect("copy steps");
+    conn.execute("DROP TABLE steps;").expect("drop old steps");
+    conn.execute("ALTER TABLE steps_new RENAME TO steps;")
+        .expect("rename steps");
+    conn.execute("COMMIT;").expect("commit migrate");
+    drop(conn);
+
+    let (state2, _) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("state2");
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries),
+        "dropping steps.status column must never lose previously tracked running step 10"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_backfilling_interior_null_step_without_status_keeps_exact_parity() {
+    let root = private_dir("agy-backfill-null-step-no-status");
+    let db_path = root.join("backfill-null.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "gen-bf-1", 1_778_730_000, 100, 0, 20),
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, NULL)")
+            .expect("ins null");
+        for idx in 1..=400_i64 {
+            ins.bind((1, idx)).expect("bind");
+            ins.next().expect("insert");
+            ins.reset().expect("reset");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("state1");
+    assert!(
+        state1.sealed_step_idx.is_some_and(|s| s >= 380),
+        "NULL steps without status must advance watermark: {:?}",
+        state1.sealed_step_idx
+    );
+
+    // Backfill interior step 10 with real token-bearing metadata (min=1 and boundary=384 stay NULL).
+    let step_10 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-bf-10"),
+        1_778_730_010,
+        777,
+        22,
+        88,
+    );
+    {
+        let mut upd = conn
+            .prepare("UPDATE steps SET metadata = ?1 WHERE idx = 10")
+            .expect("upd 10");
+        upd.bind((1, step_10.as_slice())).expect("bind");
+        upd.next().expect("update 10");
+    }
+    drop(conn);
+
+    let (state2, _) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("state2");
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries),
+        "backfilling interior NULL metadata without status column must preserve exact parity"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

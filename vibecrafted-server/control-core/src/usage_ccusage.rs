@@ -38,7 +38,8 @@ const CODEX_EVENTS: u64 = 1;
 // Bump Kimi parser version independently so existing Kimi shards written before
 // `KimiCachedFile::{Wire, Config}` rebuild cleanly without invalidating other providers.
 const KIMI_CACHE_PARSER_VERSION: u32 = 2;
-const AGY_CACHE_PARSER_VERSION: u32 = 2;
+// Invalidate v2 shards that lack boundary fingerprints or deduplication originals.
+const AGY_CACHE_PARSER_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Provider {
