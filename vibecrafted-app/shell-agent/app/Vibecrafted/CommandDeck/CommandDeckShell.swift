@@ -16,6 +16,9 @@ struct CommandDeckShell<Workspace: View>: View {
   var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
   var restoreFrame: (() -> Void)?
+  var pendingTerminalSessionRequest: NativeFrameSessionRequest? = nil
+  var consumeTerminalSessionRequest: ((UInt64) -> Void)? = nil
+  var onFrameUnavailable: ((String) -> Void)? = nil
   @ViewBuilder var workspace: () -> Workspace
 
   @State private var projectingFrame = false
@@ -58,6 +61,12 @@ struct CommandDeckShell<Workspace: View>: View {
     .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { _ in
       guard nativeFrameSpec != nil else { return }
       if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
+    }
+    .onChange(of: pendingTerminalSessionRequest, initial: true) { _, pending in
+      guard let pending else { return }
+      requestedSession = pending
+      consumeTerminalSessionRequest?(pending.token)
+      activateFrame()
     }
     .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
       if let rawSession = note.object as? String,
@@ -113,7 +122,11 @@ struct CommandDeckShell<Workspace: View>: View {
 
   private func activateFrame() {
     if NativeFrameRuntimeCapability.hasGhosttyKit {
-      guard let spec = nativeFrameSpec?() else { return }
+      guard let spec = nativeFrameSpec?() else {
+        onFrameUnavailable?(
+          "The embedded terminal could not attach because the runtime environment is not ready yet.")
+        return
+      }
       if mountedNativeFrameSpec != spec {
         mountedNativeFrameSpec = spec
       }

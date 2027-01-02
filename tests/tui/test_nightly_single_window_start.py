@@ -274,16 +274,119 @@ def test_swift_open_project_routes_into_native_frame_session_request() -> None:
     assert "NativeFrameProjectOpen.parsePreparedSession(" in open_project
     assert "NativeFrameRuntimeCapability.hasGhosttyKit" in open_project
     assert "showMainWindowIfNeeded()" in open_project
-    assert (
-        "NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: session)"
-        in open_project
-    )
+    assert "requestTerminalSession(" in open_project
+
+    app_model = (COMMAND_DECK_DIR / "AppModel.swift").read_text(encoding="utf-8")
+    assert "pendingTerminalSessionRequest" in app_model
+    assert "func requestTerminalSession(" in app_model
 
     shell = (COMMAND_DECK_DIR / "CommandDeckShell.swift").read_text(encoding="utf-8")
     assert "NativeFrameSessionRequest" in shell
     assert "sessionRequest:" in shell
+    assert "pendingTerminalSessionRequest" in shell
+    assert "onFrameUnavailable" in shell
 
     deck = (COMMAND_DECK_DIR / "NativeFrameDeckView.swift").read_text(encoding="utf-8")
     assert "let sessionRequest: NativeFrameSessionRequest?" in deck
     assert ".onChange(of: sessionRequest)" in deck
     assert "switchSession(to: request.name)" in deck
+
+
+def test_swift_native_frame_scrubs_inherited_session_env_and_syncs_appearance() -> None:
+    contract = (COMMAND_DECK_DIR / "NativeFrameContract.swift").read_text(
+        encoding="utf-8"
+    )
+    resolved_body = contract.split("func resolvedEnvironment()", 1)[1].split(
+        "func attachShellCommand(", 1
+    )[0]
+    for key in (
+        "VC_FRAME",
+        "VC_FRAME_SESSION_NAME",
+        "VC_FRAME_PANE_ID",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_PANE_ID",
+    ):
+        assert f'"{key}"' in resolved_body, (
+            f"NativeFrameLaunchSpec.resolvedEnvironment() must scrub {key}"
+        )
+
+    ghostty = (COMMAND_DECK_DIR / "NativeFrameGhostty.swift").read_text(
+        encoding="utf-8"
+    )
+    assert "window?.effectiveAppearance ?? NSApp.effectiveAppearance" in ghostty
+    did_move = ghostty.split("override func viewDidMoveToWindow()", 1)[1].split(
+        "override func viewDidChangeEffectiveAppearance()", 1
+    )[0]
+    assert "syncAppearance()" in did_move
+    assert "observe(\\.effectiveAppearance" in ghostty
+
+    conf = (COMMAND_DECK_DIR / "NativeTerminal.conf").read_text(encoding="utf-8")
+    assert "theme = light:vibecrafted-light,dark:vibecrafted-dark" in conf
+    assert "background =" not in conf
+    themes_dir = COMMAND_DECK_DIR / "Themes"
+    assert (themes_dir / "vibecrafted-dark").is_file()
+    assert (themes_dir / "vibecrafted-light").is_file()
+    gen_xcode = (
+        REPO_ROOT / "vibecrafted-app/shell-agent/scripts/generate-xcode.sh"
+    ).read_text(encoding="utf-8")
+    assert "ghostty/themes" in gen_xcode
+
+
+def test_in_app_vc_frame_pane_keeps_vc_start_inside_embedded_window(
+    tmp_path: Path,
+) -> None:
+    """When inside a vc-frame pane whose live attached client is verified as an
+    embedded Vibecrafted app (`owns-attached-frame-session` exit 0),
+    `_vetcoders_start_is_owned_terminal_child` admits direct in-app entry
+    instead of escalating to external `vc-terminal`. Foreign/unverified frames
+    still return 1 so inherited-host handoff remains intact.
+    """
+    import pty
+
+    scene = Scene(tmp_path, project="embedded-frame-proj", git=True)
+    helper = scene.generation / "vibecrafted-core/vibecrafted_core/terminal_host.py"
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    _write(
+        helper,
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "if len(sys.argv) >= 3 and sys.argv[1] == 'owns-attached-frame-session':\n"
+        "    want = os.environ.get('FAKE_OWNED_FRAME_SESSION', '')\n"
+        "    sys.exit(0 if sys.argv[2] == want else 1)\n"
+        "sys.exit(1)\n",
+    )
+
+    def _probe(owned_session: str) -> int:
+        master_fd, slave_fd = pty.openpty()
+        script = (
+            f"export VIBECRAFTED_CORE_DIR={shlex.quote(str(SOURCE_CORE_DIR))}\n"
+            f"source {shlex.quote(str(SHELL_SH))}\n"
+            f"_vetcoders_vc_frame_loaded_root={shlex.quote(str(scene.generation))}\n"
+            f"_vetcoders_vc_frame_owner_root() {{ printf '%s\\n' {shlex.quote(str(scene.generation))}; }}\n"
+            f"_vetcoders_internal_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}\n"
+            "export VC_FRAME=1 VC_FRAME_PANE_ID=4 VC_FRAME_SESSION_NAME=embedded-frame-proj\n"
+            "_vetcoders_start_is_owned_terminal_child\n"
+        )
+        env = scene.env({"FAKE_OWNED_FRAME_SESSION": owned_session})
+        try:
+            proc = subprocess.run(
+                ["/bin/bash", "-c", script],
+                cwd=str(scene.root),
+                env=env,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            return proc.returncode
+        finally:
+            import os
+
+            os.close(master_fd)
+            os.close(slave_fd)
+
+    assert _probe("embedded-frame-proj") == 0
+    assert _probe("some-other-session") != 0

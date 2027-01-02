@@ -1489,3 +1489,142 @@ def test_embedded_app_ancestry_refuses_tampered_metadata_or_signature(
 
     with pytest.raises(module.Refusal):
         module.owns_fixed_terminal_ancestor(40)
+
+
+def test_embedded_app_ancestry_traverses_root_login_intermediary_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """GhosttyKit spawns PTYs through setuid-root /usr/bin/login (uid 0).
+
+    macOS proc_pidinfo returns EPERM for uid-0 /usr/bin/login from an
+    unprivileged user process; ancestry walking must traverse that exact
+    root login hop to reach the user-owned signed Vibecrafted app while
+    still refusing arbitrary unreadable PIDs.
+    """
+    import plistlib
+
+    module = _helper_module()
+    app = tmp_path / "Vibecrafted Nightly.app"
+    exe = app / "Contents/MacOS/Vibecrafted Nightly"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"embedded-app-fixture")
+    (app / "Contents/Info.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "io.vetcoders.vibecrafted.nightly",
+                "CFBundleExecutable": "Vibecrafted Nightly",
+                "CFBundleShortVersionString": "4.7.2-dev",
+            }
+        )
+    )
+    monkeypatch.setattr(module, "EMBEDDED_APP_NIGHTLY_HOST", str(exe))
+    monkeypatch.setattr(module, "EMBEDDED_APP_HOSTS", (str(exe),))
+    monkeypatch.setattr(
+        module,
+        "EMBEDDED_APP_BUNDLE_IDENTITIES",
+        {str(exe): ("io.vetcoders.vibecrafted.nightly", "Vibecrafted Nightly")},
+    )
+    code = module.CodeIdentity("ef" * 20, "MW223P3NPX", False)
+    identities = {
+        40: module.ProcessIdentity(40, os.getuid(), "4.000000", "/bin/zsh", 39),
+        # pid 39 (/usr/bin/login, uid 0) is unreadable to proc_pidinfo -> None
+        41: module.ProcessIdentity(41, os.getuid(), "5.000000", str(exe), 1),
+        50: module.ProcessIdentity(50, os.getuid(), "6.000000", "/bin/zsh", 49),
+    }
+    monkeypatch.setattr(module, "process_identity", identities.get)
+    monkeypatch.setattr(
+        module,
+        "root_login_intermediary_ppid",
+        lambda pid: 41 if pid == 39 else None,
+    )
+    monkeypatch.setattr(module, "static_code_identity", lambda _path, basic=False: code)
+    monkeypatch.setattr(
+        module, "live_code_hash", lambda pid: code.cdhash if pid == 41 else None
+    )
+
+    assert module.owns_fixed_terminal_ancestor(40) is True
+    with pytest.raises(module.Refusal, match="unreadable"):
+        module.owns_fixed_terminal_ancestor(50)
+
+
+def test_owns_attached_frame_session_admits_embedded_app_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """In-app vc-frame pane stays in-app iff all live attached clients for the
+    session belong to an admitted embedded Vibecrafted desktop app.
+    """
+    import plistlib
+
+    module = _helper_module()
+    app = tmp_path / "Vibecrafted Nightly.app"
+    exe = app / "Contents/MacOS/Vibecrafted Nightly"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"embedded-app-fixture")
+    (app / "Contents/Info.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "io.vetcoders.vibecrafted.nightly",
+                "CFBundleExecutable": "Vibecrafted Nightly",
+                "CFBundleShortVersionString": "4.7.2-dev",
+            }
+        )
+    )
+    monkeypatch.setattr(module, "EMBEDDED_APP_NIGHTLY_HOST", str(exe))
+    monkeypatch.setattr(module, "EMBEDDED_APP_HOSTS", (str(exe),))
+    monkeypatch.setattr(
+        module,
+        "EMBEDDED_APP_BUNDLE_IDENTITIES",
+        {str(exe): ("io.vetcoders.vibecrafted.nightly", "Vibecrafted Nightly")},
+    )
+    code = module.CodeIdentity("12" * 20, "MW223P3NPX", False)
+    identities = {
+        100: module.ProcessIdentity(
+            100, os.getuid(), "1.000000", "/opt/vc/vc-frame", 99
+        ),
+        101: module.ProcessIdentity(101, os.getuid(), "2.000000", str(exe), 1),
+        200: module.ProcessIdentity(
+            200, os.getuid(), "3.000000", "/opt/vc/vc-frame", 201
+        ),
+        201: module.ProcessIdentity(
+            201,
+            os.getuid(),
+            "4.000000",
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            1,
+        ),
+    }
+    monkeypatch.setattr(module, "process_identity", identities.get)
+    monkeypatch.setattr(
+        module,
+        "root_login_intermediary_ppid",
+        lambda pid: 101 if pid == 99 else None,
+    )
+    monkeypatch.setattr(module, "static_code_identity", lambda _path, basic=False: code)
+    monkeypatch.setattr(
+        module, "live_code_hash", lambda pid: code.cdhash if pid == 101 else None
+    )
+
+    # 1. Single embedded Nightly client attached to target session -> True
+    monkeypatch.setattr(
+        module,
+        "attached_frame_client_pids",
+        lambda session: [100] if session == "x9bus" else [],
+    )
+    assert module.owns_attached_frame_session("x9bus") is True
+    assert module.owns_attached_frame_session("other-session") is False
+
+    # 2. Mixed embedded + foreign Terminal.app client on same session -> False
+    monkeypatch.setattr(
+        module,
+        "attached_frame_client_pids",
+        lambda session: [100, 200] if session == "x9bus" else [],
+    )
+    assert module.owns_attached_frame_session("x9bus") is False
+
+    # 3. Foreign-only client -> False
+    monkeypatch.setattr(
+        module,
+        "attached_frame_client_pids",
+        lambda session: [200] if session == "x9bus" else [],
+    )
+    assert module.owns_attached_frame_session("x9bus") is False

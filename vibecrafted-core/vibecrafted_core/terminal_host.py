@@ -5,6 +5,7 @@ stdlib-only script (``python3 -I -B <generation>/vibecrafted-core/...``)::
 
     terminal_host.py admit --wrapper-pid PID --host HOST --config FILE [--receipt PATH] -- ARGV...
     terminal_host.py owns-fixed-host              (read-only ancestry proof)
+    terminal_host.py owns-attached-frame-session SESSION
     terminal_host.py spawn ENV_FILE -- COMMAND...   (per-window exec shim)
 
 It prints exactly one decision line and exits 0:
@@ -49,6 +50,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import socket
 import stat
 import subprocess
@@ -495,7 +497,33 @@ def admitted_embedded_app_identity(host: str) -> CodeIdentity:
     return identity
 
 
-def owns_fixed_terminal_ancestor(start_pid: int | None = None) -> bool:
+def root_login_intermediary_ppid(pid: int) -> int | None:
+    """Cross an unreadable root login PTY hop without granting it host status."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-ww", "-o", "ppid=,uid=,comm=", "-p", str(pid)],
+            timeout=2.0,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode:
+            return None
+        (row,) = result.stdout.splitlines()
+        ppid_s, uid_s, comm = row.split(None, 2)
+        ppid = int(ppid_s)
+        if int(uid_s) == 0 and ppid > 1 and comm.strip() in ("/usr/bin/login", "login"):
+            return ppid
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return None
+
+
+def owns_fixed_terminal_ancestor(
+    start_pid: int | None = None, *, embedded_only: bool = False
+) -> bool:
     """Whether one bounded ancestor is an admitted fixed macOS host.
 
     Same-user ancestry and the fixed path are only candidates. Ownership also
@@ -518,6 +546,10 @@ def owns_fixed_terminal_ancestor(start_pid: int | None = None) -> bool:
         seen.add(pid)
         identity = process_identity(pid)
         if identity is None:
+            login_ppid = root_login_intermediary_ppid(pid)
+            if login_ppid is not None:
+                pid = login_ppid
+                continue
             raise Refusal(
                 EX_TEMPFAIL, f"fixed terminal host ancestry is unreadable at pid {pid}"
             )
@@ -525,6 +557,8 @@ def owns_fixed_terminal_ancestor(start_pid: int | None = None) -> bool:
         # candidates delegate their physical validation to the existing shell
         # fallback; an outer fixed app must not override that nearer boundary.
         if identity.executable in generation_local:
+            return False
+        if embedded_only and identity.executable in FIXED_HOSTS:
             return False
         if (
             identity.executable in FIXED_HOSTS
@@ -568,6 +602,87 @@ def owns_fixed_terminal_ancestor(start_pid: int | None = None) -> bool:
     if pid <= 1:
         return False
     raise Refusal(EX_TEMPFAIL, "fixed terminal host ancestry exceeded depth limit")
+
+
+_FRAME_SESSION = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,63}")
+
+
+def _frame_attach_session(command: str) -> str | None:
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        argv = command.split()
+    if not argv or os.path.basename(argv[0].lstrip("-")) != "vc-frame":
+        return None
+    if "--server" in argv[1:]:
+        return None
+
+    args = iter(argv[1:])
+    session = None
+    for arg in args:
+        if arg == "attach":
+            break
+        if arg in ("-s", "--session"):
+            session = next(args, None)
+        elif arg.startswith("--session="):
+            session = arg.partition("=")[2]
+        elif arg in ("-c", "--config", "--config-dir", "--data-dir", "-l", "--layout"):
+            next(args, None)
+        elif not arg.startswith("-"):
+            return None
+    else:
+        return None
+
+    # -c changes from a config path to a boolean once inside attach.
+    for arg in args:
+        if arg == "options":
+            break
+        if arg == "--index":
+            next(args, None)
+        elif not arg.startswith("-"):
+            return arg
+    return session
+
+
+def attached_frame_client_pids(session_name: str) -> list[int]:
+    if sys.platform != "darwin" or not _FRAME_SESSION.fullmatch(session_name):
+        return []
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-u", str(os.getuid()), "-ww", "-o", "pid=,command="],
+            timeout=2.0,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return []
+    if result.returncode:
+        return []
+    pids: set[int] = set()
+    for row in result.stdout.splitlines():
+        fields = row.split(None, 1)
+        if len(fields) != 2 or not fields[0].isdecimal():
+            continue
+        if _frame_attach_session(fields[1]) == session_name:
+            pids.add(int(fields[0]))
+    return sorted(pids)
+
+
+def owns_attached_frame_session(session_name: str) -> bool:
+    """Require a live client and unanimous embedded host ownership."""
+    if sys.platform != "darwin" or not _FRAME_SESSION.fullmatch(session_name):
+        return False
+    pids = attached_frame_client_pids(session_name)
+    if not pids:
+        return False
+    try:
+        return all(
+            owns_fixed_terminal_ancestor(client_pid, embedded_only=True)
+            for client_pid in pids
+        )
+    except Refusal:
+        return False
 
 
 def _private_directory(path: Path, *, create: bool) -> Path:
@@ -1238,10 +1353,15 @@ def main(argv: list[str]) -> int:
             if len(argv) != 1:
                 raise Refusal(EX_USAGE, "usage: owns-fixed-host")
             return 0 if owns_fixed_terminal_ancestor() else 1
+        if argv[:1] == ["owns-attached-frame-session"]:
+            if len(argv) != 2:
+                raise Refusal(EX_USAGE, "usage: owns-attached-frame-session SESSION")
+            return 0 if owns_attached_frame_session(argv[1]) else 1
         if len(argv) < 4 or argv[0] != "admit":
             raise Refusal(
                 EX_USAGE,
-                "usage: admit --wrapper-pid PID --host HOST --config FILE [--receipt PATH] -- ARGV...; owns-fixed-host; spawn ENV_FILE -- COMMAND...",
+                "usage: admit --wrapper-pid PID --host HOST --config FILE [--receipt PATH] -- ARGV...; "
+                "owns-fixed-host; owns-attached-frame-session SESSION; spawn ENV_FILE -- COMMAND...",
             )
         options: dict[str, str] = {}
         index = 1

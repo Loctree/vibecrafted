@@ -522,9 +522,24 @@ _vetcoders_start_is_owned_terminal_child() {
     _vetcoders_has_owned_vc_terminal_entry; then
     return 0
   fi
-  _vetcoders_in_vc_frame && return 1
+  if _vetcoders_in_vc_frame; then
+    [[ -t 0 && -t 1 ]] || return 1
+    _vetcoders_start_has_owned_attached_frame_session
+    return $?
+  fi
   [[ -t 0 && -t 1 ]] || return 1
   _vetcoders_start_has_owned_terminal_host
+}
+
+_vetcoders_start_has_owned_attached_frame_session() {
+  local frame_session="${VC_FRAME_SESSION_NAME:-${ZELLIJ_SESSION_NAME:-}}"
+  local owner="" python_bin="" admission_helper=""
+  [[ -n "$frame_session" ]] || return 1
+  owner="$(_vetcoders_vc_frame_owner_root)" || return 1
+  python_bin="$(_vetcoders_internal_python)" || return 1
+  admission_helper="$owner/vibecrafted-core/vibecrafted_core/terminal_host.py"
+  [[ -f "$admission_helper" && ! -L "$admission_helper" ]] || return 1
+  "$python_bin" -I -B "$admission_helper" owns-attached-frame-session "$frame_session" >/dev/null 2>&1
 }
 
 _vetcoders_start_is_ssh_caller() {

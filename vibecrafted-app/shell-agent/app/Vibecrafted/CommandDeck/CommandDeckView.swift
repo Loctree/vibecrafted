@@ -136,6 +136,9 @@ struct CommandDeckView<Canvas: View>: View {
   var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
   var restoreFrame: (() -> Void)?
+  var pendingTerminalSessionRequest: NativeFrameSessionRequest?
+  var consumeTerminalSessionRequest: ((UInt64) -> Void)?
+  var onFrameUnavailable: ((String) -> Void)?
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -151,6 +154,9 @@ struct CommandDeckView<Canvas: View>: View {
     nativeFrameSpec: (() -> NativeFrameLaunchSpec?)? = nil,
     presentFrame: (() -> Bool)? = nil,
     restoreFrame: (() -> Void)? = nil,
+    pendingTerminalSessionRequest: NativeFrameSessionRequest? = nil,
+    consumeTerminalSessionRequest: ((UInt64) -> Void)? = nil,
+    onFrameUnavailable: ((String) -> Void)? = nil,
     @ViewBuilder canvas: () -> Canvas
   ) {
     self.presentation = presentation
@@ -162,6 +168,9 @@ struct CommandDeckView<Canvas: View>: View {
     self.nativeFrameSpec = nativeFrameSpec
     self.presentFrame = presentFrame
     self.restoreFrame = restoreFrame
+    self.pendingTerminalSessionRequest = pendingTerminalSessionRequest
+    self.consumeTerminalSessionRequest = consumeTerminalSessionRequest
+    self.onFrameUnavailable = onFrameUnavailable
     self.canvas = canvas()
   }
 
@@ -187,7 +196,10 @@ struct CommandDeckView<Canvas: View>: View {
     CommandDeckShell(
       openSettings: openSettings, frameOrigin: frameOrigin,
       nativeFrameSpec: nativeFrameSpec,
-      presentFrame: presentFrame, restoreFrame: restoreFrame
+      presentFrame: presentFrame, restoreFrame: restoreFrame,
+      pendingTerminalSessionRequest: pendingTerminalSessionRequest,
+      consumeTerminalSessionRequest: consumeTerminalSessionRequest,
+      onFrameUnavailable: onFrameUnavailable
     ) {
       CommandDeckCanvasStage(
         phase: presentation.phase,

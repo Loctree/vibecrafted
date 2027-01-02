@@ -17,6 +17,8 @@ final class AppModel {
   }
 
   private(set) var state: State
+  private(set) var pendingTerminalSessionRequest: NativeFrameSessionRequest?
+  @ObservationIgnored private var terminalSessionToken: UInt64 = 0
   private var upgrade: CommandDeckUpgrade?
   private(set) var endpoint: URL?
   private var lastLoadedURL: URL?
@@ -39,6 +41,18 @@ final class AppModel {
   ) {
     self.state = state
     self.endpointResolver = endpointResolver
+  }
+
+  func requestTerminalSession(_ rawSession: String) {
+    guard let safeSession = NativeFrameLaunchSpec.sanitizeSessionName(rawSession) else { return }
+    terminalSessionToken &+= 1
+    pendingTerminalSessionRequest = NativeFrameSessionRequest(
+      token: terminalSessionToken, name: safeSession)
+  }
+
+  func consumeTerminalSessionRequest(_ token: UInt64) {
+    guard pendingTerminalSessionRequest?.token == token else { return }
+    pendingTerminalSessionRequest = nil
   }
 
   func beginConnecting() {

@@ -128,6 +128,7 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
   /// Native GhosttyKit + `vc-frame` launch spec when compiled with `GhosttyKit`.
   /// Takes precedence over the web fallback while keeping the same `vc_` mark.
   var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
+  var onFrameUnavailable: ((String) -> Void)?
   /// Product route to restore when the projection bar goes back.
   private var dashboardPath = "/"
 
@@ -151,7 +152,8 @@ final class MainWindowController: NSWindowController, CommandDeckNavigationHandl
         frameOrigin: { [weak self] in self?.configuredFrameOrigin() },
         nativeFrameSpec: { [weak self] in self?.configuredNativeFrameSpec() },
         presentFrame: { [weak self] in self?.presentConfiguredFrame() ?? false },
-        restoreFrame: { [weak self] in self?.restoreFromFrame() }),
+        restoreFrame: { [weak self] in self?.restoreFromFrame() },
+        onFrameUnavailable: { [weak self] reason in self?.onFrameUnavailable?(reason) }),
       in: window)
   }
 
@@ -254,6 +256,7 @@ private struct CommandDeckRootView: View {
   var nativeFrameSpec: () -> NativeFrameLaunchSpec?
   var presentFrame: () -> Bool
   var restoreFrame: () -> Void
+  var onFrameUnavailable: ((String) -> Void)? = nil
 
   var body: some View {
     CommandDeckView(
@@ -261,7 +264,10 @@ private struct CommandDeckRootView: View {
       navigation: session.navigation, navigationHandler: navigationHandler,
       openSettings: openSettings, frameOrigin: frameOrigin,
       nativeFrameSpec: nativeFrameSpec,
-      presentFrame: presentFrame, restoreFrame: restoreFrame
+      presentFrame: presentFrame, restoreFrame: restoreFrame,
+      pendingTerminalSessionRequest: model.pendingTerminalSessionRequest,
+      consumeTerminalSessionRequest: { model.consumeTerminalSessionRequest($0) },
+      onFrameUnavailable: onFrameUnavailable
     ) {
       WebConsoleHost(session: session)
     }

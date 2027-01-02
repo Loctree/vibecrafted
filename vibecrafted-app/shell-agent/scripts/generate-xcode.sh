@@ -95,7 +95,8 @@ if [[ "${1:-}" == "--resources" ]]; then
   fi
   ditto "$share/terminfo" "$2/terminfo"
   ditto "$share/ghostty/shell-integration" "$2/ghostty/shell-integration"
-  find "$2/terminfo" "$2/ghostty/shell-integration" -name .DS_Store -type f -delete
+  ditto "${APP_DIR}/Vibecrafted/CommandDeck/Themes" "$2/ghostty/themes"
+  find "$2/terminfo" "$2/ghostty/shell-integration" "$2/ghostty/themes" -name .DS_Store -type f -delete
   exit 0
 fi
 mkdir -p "${SHELL_AGENT_DIR}/build"

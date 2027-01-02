@@ -224,6 +224,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       mainWindow?.nativeFrameSpec = { [weak self] in
         self?.buildNativeFrameLaunchSpec()
       }
+      mainWindow?.onFrameUnavailable = { [weak self] reason in
+        self?.showNativeMessage("Terminal unavailable", reason)
+      }
     }
     mainWindow?.showWindow(nil)
     mainWindow?.window?.makeKeyAndOrderFront(nil)
@@ -1019,8 +1022,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
               return
             }
             self.terminalWorkingDirectory = root
+            self.model.requestTerminalSession(session)
             self.showMainWindowIfNeeded()
-            NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: session)
           }
         }
       } catch {

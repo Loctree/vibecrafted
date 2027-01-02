@@ -1035,7 +1035,15 @@ struct CommandDeckIntegrationTests {
     let spec = try NativeFrameLaunchSpec(
       frameExecutable: URL(fileURLWithPath: "/opt/vc/bin/vc-frame"),
       workingDirectory: URL(fileURLWithPath: "/tmp/work"),
-      environment: ["PATH": "/opt/vc/bin:/usr/bin"],
+      environment: [
+        "PATH": "/opt/vc/bin:/usr/bin",
+        "VC_FRAME": "1",
+        "VC_FRAME_SESSION_NAME": "x9bus",
+        "VC_FRAME_PANE_ID": "7",
+        "ZELLIJ": "0",
+        "ZELLIJ_SESSION_NAME": "x9bus",
+        "ZELLIJ_PANE_ID": "7",
+      ],
       defaultSessionName: "vc-frame",
       chromeless: true
     )
@@ -1053,6 +1061,14 @@ struct CommandDeckIntegrationTests {
     let env = spec.resolvedEnvironment()
     try require(attached.environment == env && attached.workingDirectory == spec.workingDirectory,
       "Frame surface must preserve generation environment and working directory")
+    for scrubbed in [
+      "VC_FRAME", "VC_FRAME_SESSION_NAME", "VC_FRAME_PANE_ID",
+      "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID",
+    ] {
+      try require(env[scrubbed] == nil,
+        "Embedded frame attach must scrub inherited \(scrubbed) to avoid self-attach panic")
+    }
+    try require(env["PATH"] == "/opt/vc/bin:/usr/bin", "Native frame must keep generation PATH")
     try require(env["LANG"] == "en_US.UTF-8", "Native frame must default LANG to UTF-8")
     try require(env["LC_CTYPE"] == "UTF-8", "Native frame must default LC_CTYPE to UTF-8")
     try require(env["VC_FRAME_EMBEDDED_NATIVE"] == "1", "Embedded native marker missing")

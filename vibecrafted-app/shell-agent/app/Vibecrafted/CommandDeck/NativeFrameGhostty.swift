@@ -100,6 +100,7 @@ final class NativeFrameGhosttyRuntime {
   private var config: ghostty_config_t?
   private var initialized = false
   private var observers: [NSObjectProtocol] = []
+  private var appearanceObservation: NSKeyValueObservation?
   private var nextToken: UInt = 0
   private var activeViews: [UInt: WeakViewBox] = [:]
 
@@ -127,6 +128,8 @@ final class NativeFrameGhosttyRuntime {
   }
 
   func shutdown() {
+    appearanceObservation?.invalidate()
+    appearanceObservation = nil
     for view in activeViews.values.compactMap(\.view) { view.teardown() }
     activeViews.removeAll()
     for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -248,6 +251,11 @@ final class NativeFrameGhosttyRuntime {
   }
 
   private func installObservers() {
+    appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+      DispatchQueue.main.async { [weak self] in
+        MainActor.assumeIsolated { self?.handleSystemAppearanceChanged() }
+      }
+    }
     let center = NotificationCenter.default
     observers.append(
       center.addObserver(
@@ -285,6 +293,11 @@ final class NativeFrameGhosttyRuntime {
         }
       }
     )
+  }
+
+  private func handleSystemAppearanceChanged() {
+    updateAppColorScheme()
+    for view in activeViews.values.compactMap(\.view) { view.syncAppearance() }
   }
 
   private func updateAppColorScheme() {
@@ -542,6 +555,7 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    syncAppearance()
     for observer in windowObservers {
       NotificationCenter.default.removeObserver(observer)
     }
@@ -658,6 +672,7 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
       if window?.firstResponder === self { window?.makeFirstResponder(nil) }
       ghostty_surface_set_focus(surface, false)
     } else {
+      syncAppearance()
       syncDisplayAndMetrics()
       ghostty_surface_refresh(surface)
       scheduleFocus()
@@ -701,9 +716,10 @@ final class NativeFrameGhosttyView: NSView, @preconcurrency NSTextInputClient {
     ghostty_surface_refresh(surface)
   }
 
-  private func syncAppearance() {
+  func syncAppearance() {
     guard let surface else { return }
-    let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+    let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     ghostty_surface_set_color_scheme(
       surface,
       dark ? GHOSTTY_COLOR_SCHEME_DARK : GHOSTTY_COLOR_SCHEME_LIGHT

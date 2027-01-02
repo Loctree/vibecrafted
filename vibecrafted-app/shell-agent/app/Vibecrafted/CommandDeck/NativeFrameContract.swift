@@ -47,11 +47,15 @@ struct NativeFrameLaunchSpec: Equatable, Sendable {
     self.chromeless = chromeless
   }
 
-  /// Environment passed to the embedded PTY surface. Preserves every owner
-  /// variable and guarantees UTF-8 locale defaults so Polish diacritics and
-  /// Unicode TUI chrome never fall back to ASCII/C locale.
+  /// Preserve runtime paths and UTF-8 defaults without inheriting pane identity.
   func resolvedEnvironment() -> [String: String] {
     var merged = environment
+    for key in [
+      "VC_FRAME", "VC_FRAME_SESSION_NAME", "VC_FRAME_PANE_ID",
+      "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID",
+    ] {
+      merged.removeValue(forKey: key)
+    }
     if merged["LANG"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
       merged["LANG"] = "en_US.UTF-8"
     }
