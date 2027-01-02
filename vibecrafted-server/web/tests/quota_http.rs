@@ -1208,6 +1208,22 @@ async fn secondary_exhausted_pool_never_exhausts_healthy_primary_agent() {
             .unwrap()
             >= 90
     );
+
+    // Routing candidates must report remaining_ratio from the governing primary pool,
+    // never 0.0 from an exhausted secondary pool (Premium / Fable / 3p).
+    let (_, _, routing) = get(
+        &home.0,
+        "/api/usage/routing?task_class=medium&candidates=agy,claude,copilot",
+    )
+    .await;
+    for candidate in routing["candidates"].as_array().expect("candidates array") {
+        let rem = candidate["remaining_ratio"].as_f64().unwrap_or(0.0);
+        assert!(
+            rem >= 0.40,
+            "routing candidate {} leaked secondary pool remaining_ratio={rem}: {candidate}",
+            candidate["agent"]
+        );
+    }
 }
 
 #[tokio::test]

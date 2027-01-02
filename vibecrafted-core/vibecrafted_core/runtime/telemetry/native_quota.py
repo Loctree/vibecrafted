@@ -773,21 +773,25 @@ def parse_tokscale_usage_payload(
     }
     now_s = datetime.now(UTC).timestamp() if now is None else now
     observations = {}
-    active_seen: set[str] = set()
+    priority_seen: dict[str, int] = {}
     for entry in _cli_rows(payload):
         agent = _cli_text(entry.get("provider")).lower()
         if agent not in pools:
             continue
         account = entry.get("account")
-        is_active = not (
+        explicit_active = (
+            (isinstance(account, dict) and account.get("is_active") is True)
+            or entry.get("is_active") is True
+            or entry.get("active") is True
+        )
+        explicit_inactive = (
             (isinstance(account, dict) and account.get("is_active") is False)
             or entry.get("is_active") is False
             or entry.get("active") is False
         )
-        if agent in active_seen and not is_active:
+        priority = 2 if explicit_active else 0 if explicit_inactive else 1
+        if priority < priority_seen.get(agent, -1):
             continue
-        if is_active:
-            active_seen.add(agent)
         freshness = entry.get("freshness")
         explicit_stale = isinstance(freshness, dict) and freshness.get("stale") is True
         fetched = (
@@ -849,6 +853,7 @@ def parse_tokscale_usage_payload(
                 observation["status"] = "stale"
                 for window in windows:
                     window["stale"] = True
+            priority_seen[agent] = priority
             observations[agent] = observation
     return observations
 
@@ -1109,14 +1114,18 @@ def compute_drain_metrics(
         else None
     )
 
-    # Stale observations (expired reset or >TTL old) are uncertainty, never proof
-    # of current exhaustion (aligned with dispatch/quota.py).
+    # Hold stale exhaustion only while the reported reset is still in the future.
     if all_stale:
         drain_state = "stale"
-        routable = True
-        base_score = max(55, min(85, int(remaining * 85)))
-        score = max(45, base_score - 10)
-        action = "verify_or_use" if remaining <= 0.10 else "use"
+        if remaining <= 0.01 and hours_to_reset is not None:
+            routable = False
+            score = 0
+            action = "hold_until_reset"
+        else:
+            routable = True
+            base_score = max(55, min(85, int(remaining * 85)))
+            score = max(45, base_score - 10)
+            action = "verify_or_use" if remaining <= 0.10 else "use"
     elif remaining <= 0.01:
         drain_state = "exhausted"
         routable = False

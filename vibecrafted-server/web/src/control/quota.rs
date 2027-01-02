@@ -437,16 +437,8 @@ pub async fn routing(
                 let ceiling = if agent.stale { 65 } else { 100 };
                 (i16::from(agent.drain.routing_score) + bonus).clamp(1, ceiling) as u8
             };
-            let tightest = agent
-                .bars
-                .iter()
-                .filter(|b| !b.stale)
-                .min_by(|a, b| {
-                    a.remaining_ratio
-                        .unwrap_or(1.0)
-                        .partial_cmp(&b.remaining_ratio.unwrap_or(1.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+            let tightest = governing_bar(agent.id, &agent.bars, false)
+                .or_else(|| governing_bar(agent.id, &agent.bars, true))
                 .or_else(|| agent.bars.first());
             RoutingCandidate {
                 agent: agent.id.to_string(),
@@ -524,16 +516,8 @@ fn collect_draining_alerts(agents: &[QuotaAgent]) -> Vec<DrainAlert> {
         let Some(severity) = severity else {
             continue;
         };
-        let tightest = agent
-            .bars
-            .iter()
-            .filter(|b| !b.stale)
-            .min_by(|a, b| {
-                a.remaining_ratio
-                    .unwrap_or(1.0)
-                    .partial_cmp(&b.remaining_ratio.unwrap_or(1.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        let tightest = governing_bar(agent.id, &agent.bars, false)
+            .or_else(|| governing_bar(agent.id, &agent.bars, true))
             .or_else(|| agent.bars.first());
         alerts.push(DrainAlert {
             agent: agent.id.to_string(),

@@ -771,3 +771,96 @@ def test_tokscale_explicit_freshness_stale_marks_windows_stale():
     win = parsed["claude"]["windows"][0]
     assert win.get("stale") is True
     assert native_quota.is_window_stale(win, now=now) is True
+
+
+def test_tokscale_explicit_active_beats_unspecified_and_stale_exhausted_future_reset_holds():
+    now = NOW
+    future_reset = datetime.fromtimestamp(now + 3 * 86400, UTC).isoformat()
+    expired_reset = datetime.fromtimestamp(now - 600, UTC).isoformat()
+
+    # 1. Entry lacking is_active metadata must NOT overwrite an explicitly active account.
+    payload = [
+        {
+            "provider": "Codex",
+            "plan": "Pro",
+            "email": "active@example.com",
+            "account": {"id": "acct-active", "is_active": True},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 100.0,
+                    "remaining_percent": 0.0,
+                    "resets_at": future_reset,
+                }
+            ],
+        },
+        {
+            "provider": "Codex",
+            "plan": "Free",
+            "email": "unknown-status@example.com",
+            "account": {"id": "acct-unspecified"},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 0.0,
+                    "remaining_percent": 100.0,
+                    "resets_at": future_reset,
+                }
+            ],
+        },
+    ]
+    parsed = native_quota.parse_tokscale_usage_payload(payload, now=now)
+    assert parsed["codex"]["scope"]["account"] == "active@example.com"
+
+    # 2. Stale 0%-remaining with future resets_at MUST hold until reset (parity with Rust quota.rs).
+    stale_future = native_quota.parse_tokscale_usage_payload(
+        [
+            {
+                "provider": "Codex",
+                "plan": "Pro",
+                "freshness": {"fetched_at": now - 60, "stale": True},
+                "metrics": [
+                    {
+                        "label": "Weekly",
+                        "used_percent": 100.0,
+                        "remaining_percent": 0.0,
+                        "resets_at": future_reset,
+                    }
+                ],
+            }
+        ],
+        now=now,
+    )
+    drain_future = native_quota.compute_drain_metrics(
+        "codex", stale_future["codex"]["windows"], now=now
+    )
+    assert drain_future["state"] == "stale"
+    assert drain_future["routable"] is False
+    assert drain_future["routing_score"] == 0
+    assert drain_future["recommended_action"] == "hold_until_reset"
+
+    # 3. Stale 0%-remaining with EXPIRED resets_at may verify_or_use.
+    stale_expired = native_quota.parse_tokscale_usage_payload(
+        [
+            {
+                "provider": "Codex",
+                "plan": "Pro",
+                "freshness": {"fetched_at": now - 3600, "stale": True},
+                "metrics": [
+                    {
+                        "label": "5h",
+                        "used_percent": 100.0,
+                        "remaining_percent": 0.0,
+                        "resets_at": expired_reset,
+                    }
+                ],
+            }
+        ],
+        now=now,
+    )
+    drain_expired = native_quota.compute_drain_metrics(
+        "codex", stale_expired["codex"]["windows"], now=now
+    )
+    assert drain_expired["state"] == "stale"
+    assert drain_expired["routable"] is True
+    assert drain_expired["recommended_action"] == "verify_or_use"
