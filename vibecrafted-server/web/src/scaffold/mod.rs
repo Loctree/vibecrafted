@@ -1600,6 +1600,7 @@ pub mod api {
       form.dataset.baseline = ta.value;
       form.dataset.dirty = "";
       form.dataset.conflict = "";
+      form.dataset.statusHalted = "";
       var panel = form.closest && form.closest(".artifact-panel");
       var notice = panel && panel.querySelector("[data-status-notice]");
       if (notice) {
@@ -1915,12 +1916,17 @@ pub mod api {
         renderRich(panel);
 
         if (org && repo && day && plan_id && artifact_id) {
+          if (form.dataset.statusHalted === "1" || form.dataset.conflict === "1") {
+            form.dataset.dirty = "1";
+            return;
+          }
           // Multiple clicks and raw edits can overtake this request. Only the
           // latest untouched textarea may adopt the server's canonical bytes.
           var requestSeq = Number(form.dataset.statusRequestSeq || "0") + 1;
           form.dataset.statusRequestSeq = String(requestSeq);
           var requestedValue = ta.value;
           statusChain = statusChain.catch(function () {}).then(function () {
+            if (form.dataset.statusHalted === "1" || form.dataset.conflict === "1") return;
             var hashInput = form.querySelector("input[name=expected_hash]");
             var currentHash = hashInput ? hashInput.value : "";
             var headers = { "Content-Type": "application/json" };
@@ -1941,16 +1947,20 @@ pub mod api {
             }).then(function (res) {
               if (res.status === 409) {
                 form.dataset.conflict = "1";
+                form.dataset.statusHalted = "1";
                 form.dataset.dirty = "1";
                 setStatusNotice(panel, "Conflict (409): artifact changed on disk — reload before saving.");
                 throw new Error("status conflict");
               }
               if (!res.ok) {
-                setStatusNotice(panel, "Status update failed (" + res.status + ").");
+                form.dataset.statusHalted = "1";
+                form.dataset.dirty = "1";
+                setStatusNotice(panel, "Status update failed (" + res.status + ") — save or reload to reconcile.");
                 throw new Error("status update failed");
               }
               return res.json();
             }).then(function (payload) {
+              if (form.dataset.statusHalted === "1" || form.dataset.conflict === "1") return;
               form.dataset.conflict = "";
               setStatusNotice(panel, "");
               // The next queued write needs this revision even after another click.
@@ -1971,7 +1981,14 @@ pub mod api {
                 renderRich(panel);
               }
             });
-          }).catch(function () {});
+          }).catch(function () {
+            form.dataset.statusHalted = "1";
+            form.dataset.dirty = "1";
+            var notice = panel.querySelector("[data-status-notice]");
+            if (!notice || notice.hidden || !notice.textContent) {
+              setStatusNotice(panel, "Status update failed — save or reload to reconcile.");
+            }
+          });
         }
       });
     }
@@ -3616,6 +3633,91 @@ vm.runInContext(modeScript, ctx);
   const largeBeaconParams = new URLSearchParams(await beacons[beacons.length - 1].blob.text());
   assert.equal(largeBeaconParams.get("content"), "");
   assert.equal(JSON.parse(largeBeaconParams.get("content_json")), largePlan);
+
+  // 7. Two rapid status clicks (A then B) where A fails with HTTP 500:
+  //    - queue MUST halt after A fails so B NEVER fires on the stale/unreconciled hash
+  //    - local buffer MUST preserve BOTH A and B (no resetRaw wipe of A)
+  //    - form.dataset.dirty MUST stay "1" and the error notice MUST remain visible
+  //    - a subsequent click while halted also stays local without firing fetch
+  //    - reconciling via commitBaseline() clears the halt so future chip saves resume.
+  form._scaffoldRaw.resetRaw("\n# Queue halt\r\n- [ ] A\r\n- [ ] B\r\n- [ ] C\r\n", true);
+  inputs.expected_hash.value = "sha256:h10";
+  const callsBefore500 = fetchCalls.length;
+  const chipA = {
+    getAttribute(k) { return k === "data-task-occ" ? "0" : k === "data-mark" ? " " : null; },
+    closest(s) { return s === ".md-status" ? this : null; },
+  };
+  const chipB = {
+    getAttribute(k) { return k === "data-task-occ" ? "1" : k === "data-mark" ? " " : null; },
+    closest(s) { return s === ".md-status" ? this : null; },
+  };
+  const chipC = {
+    getAttribute(k) { return k === "data-task-occ" ? "2" : k === "data-mark" ? " " : null; },
+    closest(s) { return s === ".md-status" ? this : null; },
+  };
+  rich.dispatchEvent({ type: "click", target: chipA });
+  rich.dispatchEvent({ type: "click", target: chipB });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls.length, callsBefore500 + 1, "only click A should be in flight");
+  assert.equal(fetchCalls[callsBefore500].body.item_index, 0);
+
+  // Fail A with HTTP 500.
+  pendingResolvers.shift()({ ok: false, status: 500, async json() { return { error: "internal" }; } });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(
+    fetchCalls.length,
+    callsBefore500 + 1,
+    "queued click B must NOT execute after click A failed with 500"
+  );
+  assert.equal(form.dataset.dirty, "1", "buffer must remain dirty after 500");
+  assert.equal(form.dataset.statusHalted, "1", "status queue must latch halted after 500");
+  assert.equal(
+    form._scaffoldRaw.getRaw(),
+    "\n# Queue halt\r\n- [~] A\r\n- [~] B\r\n- [ ] C\r\n",
+    "both local edits A and B must remain intact in the raw buffer"
+  );
+  assert.ok(
+    statusNoticeEl && !statusNoticeEl.hidden && /500|failed/i.test(statusNoticeEl.textContent),
+    "500 error notice must remain visible after queued click B is halted"
+  );
+
+  // A third click C while halted stays local without firing fetch or clearing notice.
+  rich.dispatchEvent({ type: "click", target: chipC });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls.length, callsBefore500 + 1, "click C while halted must not POST");
+  assert.equal(
+    form._scaffoldRaw.getRaw(),
+    "\n# Queue halt\r\n- [~] A\r\n- [~] B\r\n- [~] C\r\n",
+    "click C must still apply locally"
+  );
+  assert.equal(form.dataset.dirty, "1");
+  assert.ok(statusNoticeEl && !statusNoticeEl.hidden, "error notice must stay visible until reconciled");
+
+  // Reconciling via commitBaseline() clears statusHalted so future chip updates work again.
+  form._scaffoldRaw.commitBaseline();
+  assert.equal(form.dataset.statusHalted || "", "");
+  assert.equal(form.dataset.dirty, "");
+  rich.dispatchEvent({ type: "click", target: chipA });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls.length, callsBefore500 + 2, "status queue must resume after reconciliation");
+  pendingResolvers.shift()({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        status: "ok",
+        etag: "sha256:h11",
+        artifact: {
+          content_hash: "sha256:h11",
+          content: "\n# Queue halt\r\n- [~] A\r\n- [~] B\r\n- [~] C\r\n",
+        },
+      };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(inputs.expected_hash.value, "sha256:h11");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
