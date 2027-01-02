@@ -2,28 +2,44 @@
 //!
 //! Pricing comes only from the deflated snapshots in `pricing/`. This module
 //! never reaches the network. Each provider keeps a sharded compressed
-//! per-file cache (`ccusage-file-cache.v2/shard-XX.zst`) mirrored in memory;
-//! unchanged files are verified by `stat` alone, and full session reduction
-//! runs in memory with no date window truncation. One adapter failure becomes
-//! that provider's `error` row and leaves its previous projection untouched.
+//! per-file cache (`ccusage-file-cache.v2/shard-XX.zst`) streamed by shard.
+//! Unchanged files are verified by `stat`, and session reduction has no date
+//! window truncation. Compact Codex dependencies and completed rows stay in
+//! RAM. One adapter failure becomes that provider's `error` row and leaves its
+//! previous projection untouched.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, PoisonError};
 use std::time::Instant;
 
-use ccusage_core::LoadedEntry;
+use ccusage_adapter_antigravity::{
+    AntigravityDbState, AntigravityProjectedEvent, AntigravityStreamReducer,
+};
+use ccusage_adapter_claude::{ClaudeCachedFile, ClaudeProjectedEvent, ClaudeStreamReducer};
+use ccusage_adapter_codex::{CodexCachedFile, CodexStreamReducer};
 use ccusage_core::cli::{AgentReportKind, CodexSpeed, CostMode, PricingOverride, SharedArgs};
 use ccusage_core::pricing::{EmbeddedSnapshots, Pricing, PricingMap};
+use ccusage_core::{LoadedEntry, TimestampMs};
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::usage_ccusage_cache::{
-    CACHE_DIR_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CachedProjection, FileCacheStore,
-    FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp, home_cache,
-    now_unix_sec, write_atomic, write_atomic_if_changed,
+    CACHE_DIR_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CacheEntry, CachedProjection,
+    FileCacheStore, FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp,
+    SqliteStamp, StampIndex, StreamingRefreshConfig, home_cache, load_shard_entries, now_unix_sec,
+    path_cache_key, refresh_shards_streaming, refresh_shards_streaming_with_meta, write_atomic,
+    write_atomic_if_changed,
+};
+
+mod codex_incremental;
+pub(crate) use codex_incremental::CodexIncremental;
+use codex_incremental::{
+    CodexFileMeta, CodexReduction, add_codex_attempt, codex_correct_full_order,
+    codex_incremental_snapshot, codex_parent_digest, codex_raw_ids_match,
+    codex_relative_order_unchanged, codex_set_session_id, reduce_codex_incremental,
 };
 
 pub const PROJECTION_FILE: &str = "ccusage-sessions.json";
@@ -34,6 +50,8 @@ const CODEX_EVENTS: u64 = 1;
 // Bump Kimi parser version independently so existing Kimi shards written before
 // `KimiCachedFile::{Wire, Config}` rebuild cleanly without invalidating other providers.
 const KIMI_CACHE_PARSER_VERSION: u32 = 2;
+// Invalidate v3 shards written before nullable status tracking added sealed_step_nonnull_count.
+const AGY_CACHE_PARSER_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Provider {
@@ -71,9 +89,8 @@ impl Provider {
     fn cache_parser_version(self) -> u32 {
         match self {
             Self::Kimi => KIMI_CACHE_PARSER_VERSION,
-            Self::Claude | Self::Codex | Self::Grok | Self::Copilot | Self::Agy => {
-                CACHE_PARSER_VERSION
-            }
+            Self::Agy => AGY_CACHE_PARSER_VERSION,
+            Self::Claude | Self::Codex | Self::Grok | Self::Copilot => CACHE_PARSER_VERSION,
         }
     }
 
@@ -329,31 +346,8 @@ fn collect_provider_incremental(
         stats,
     };
     match provider {
-        Provider::Claude => run_cached_provider(
-            ctx,
-            |state| &mut state.claude,
-            ccusage_adapter_claude::discover_claude_files,
-            ccusage_adapter_claude::parse_claude_file,
-            |files| {
-                let entries =
-                    ccusage_adapter_claude::finalize_claude_files(files, shared, pricing)?;
-                Ok(sessions_from_entries("claude", &entries, pricing, false))
-            },
-        ),
-        Provider::Codex => run_cached_provider(
-            ctx,
-            |state| &mut state.codex,
-            ccusage_adapter_codex::discover_codex_files,
-            ccusage_adapter_codex::parse_codex_file,
-            |files| {
-                let groups = ccusage_adapter_codex::aggregate_cached_files(
-                    files,
-                    shared,
-                    AgentReportKind::Session,
-                )?;
-                Ok(project_codex_groups(groups, pricing))
-            },
-        ),
+        Provider::Claude => run_streaming_claude_provider(ctx, shared, pricing),
+        Provider::Codex => run_streaming_codex_provider(ctx, shared, pricing),
         Provider::Grok => run_cached_provider(
             ctx,
             |state| &mut state.grok,
@@ -385,22 +379,7 @@ fn collect_provider_incremental(
                 Ok(sessions_from_entries("copilot", &entries, pricing, true))
             },
         ),
-        Provider::Agy => run_cached_provider(
-            ctx,
-            |state| &mut state.agy,
-            ccusage_adapter_antigravity::discover_db_paths,
-            |path| ccusage_adapter_antigravity::parse_db_file(path).map(Option::unwrap_or_default),
-            |files| {
-                let total_events: usize = files.iter().map(|file_events| file_events.len()).sum();
-                let mut all_events = Vec::with_capacity(total_events);
-                for file_events in files {
-                    all_events.extend_from_slice(file_events);
-                }
-                let entries =
-                    ccusage_adapter_antigravity::finalize_events(all_events, shared, pricing);
-                Ok(sessions_from_entries("agy", &entries, pricing, false))
-            },
-        ),
+        Provider::Agy => run_streaming_agy_provider(ctx, shared, pricing),
     }
 }
 
@@ -421,7 +400,7 @@ fn run_cached_provider<S, V, Slot, Disc, Parse, Fin>(
 where
     S: SourceStamp,
     V: Serialize + serde::de::DeserializeOwned,
-    Slot: Fn(&mut HomeCacheState) -> &mut Option<FileCacheStore<S, V>>,
+    Slot: Fn(&mut HomeCacheState) -> &mut Option<StampIndex<S>>,
     Disc: FnOnce() -> ccusage_core::Result<Vec<PathBuf>>,
     Parse: FnMut(&Path) -> ccusage_core::Result<V>,
     Fin: FnOnce(&[&V]) -> ccusage_core::Result<Vec<ProjectedSession>>,
@@ -435,18 +414,25 @@ where
     let home_state = home_cache(ctx.home);
     let mut state = home_state.lock().unwrap_or_else(PoisonError::into_inner);
 
-    let (mut store, was_corrupt) = match slot_fn(&mut state).take() {
-        Some(existing) => (existing, false),
-        None => {
-            FileCacheStore::load_from_disk(&shard_dir, CACHE_SCHEMA_VERSION, ctx.parser_version)
-        }
-    };
+    let projection_generation = state.projections.get(ctx.agent).map(|proj| proj.generation);
+    if let Some(index) = slot_fn(&mut state).as_ref()
+        && projection_generation == Some(index.generation)
+        && index.matches_discovered(&discovered)
+    {
+        ctx.stats.files_discovered = discovered.len();
+        ctx.stats.files_cache_hit = discovered.len();
+        return restore_projection(&mut state, ctx, &dir);
+    }
 
-    let can_short_circuit = !was_corrupt
-        && state
-            .projections
-            .get(ctx.agent)
-            .is_some_and(|proj| proj.generation == store.generation());
+    let (mut store, was_corrupt) =
+        FileCacheStore::load_from_disk(&shard_dir, CACHE_SCHEMA_VERSION, ctx.parser_version);
+    if let Some(prev_index) = slot_fn(&mut state).as_ref() {
+        store.set_generation(prev_index.generation.saturating_add(1));
+        store.set_projection_includes_volatile(prev_index.projection_includes_volatile);
+    }
+
+    // Another process may have updated every shard since our last projection.
+    let can_short_circuit = false;
 
     let plan = store.refresh_in_place(
         &discovered,
@@ -459,38 +445,16 @@ where
 
     match plan {
         RefreshPlan::Unchanged => {
-            *slot_fn(&mut state) = Some(store);
-            let projection_path = dir.join(PROJECTION_FILE);
-            let Some(proj) = state.projections.get_mut(ctx.agent) else {
-                return Err("ccusage projection cache inconsistent");
-            };
-            if let Ok(current_stamp) = FileStamp::capture(&projection_path) {
-                if current_stamp == proj.disk_stamp {
-                    ctx.stats.sessions_written = false;
-                    return Ok(proj.session_count);
-                }
-                if fs::read(&projection_path).is_ok_and(|existing| existing == proj.bytes) {
-                    proj.disk_stamp = current_stamp;
-                    ctx.stats.sessions_written = false;
-                    return Ok(proj.session_count);
-                }
-            }
-            if !write_atomic(&dir, PROJECTION_FILE, &proj.bytes) {
-                return Err("ccusage projection could not be recorded");
-            }
-            if let Ok(new_stamp) = FileStamp::capture(&projection_path) {
-                proj.disk_stamp = new_stamp;
-            }
-            ctx.stats.sessions_written = true;
-            ctx.stats.projection_bytes_written =
-                u64::try_from(proj.bytes.len()).unwrap_or(u64::MAX);
-            Ok(proj.session_count)
+            let next_index = StampIndex::from_store(&store);
+            drop(store);
+            *slot_fn(&mut state) = Some(next_index);
+            restore_projection(&mut state, ctx, &dir)
         }
         RefreshPlan::Updated(refreshed) => {
             if store.has_dirty_shards() {
                 let save_started = Instant::now();
                 let Ok(save_stats) = store.save_dirty_shards(&dir) else {
-                    *slot_fn(&mut state) = Some(store);
+                    drop(store);
                     return Err("ccusage cache could not be recorded");
                 };
                 ctx.stats.cache_save_ms = elapsed_ms(save_started);
@@ -510,43 +474,698 @@ where
             let refs = store.resolve_refs(&refreshed);
             let sessions_res = finalize(&refs);
             ctx.stats.reduce_ms = elapsed_ms(reduce_started);
+            let next_index = StampIndex::from_store(&store);
             drop(refs);
             drop(refreshed);
-            *slot_fn(&mut state) = Some(store);
+            drop(store);
+            *slot_fn(&mut state) = Some(next_index);
 
             let sessions = sessions_res.map_err(|_| "ccusage adapter failed")?;
-            let session_count = sessions.len();
-            let projection = ProjectionFile {
-                schema: SCHEMA.to_string(),
-                sessions,
-            };
-            let projection_bytes = serde_json::to_vec(&projection)
-                .map_err(|_| "ccusage projection could not be encoded")?;
-            let (written, disk_stamp, sha256) = write_atomic_if_changed(
-                &dir,
-                PROJECTION_FILE,
-                &projection_bytes,
-                state.projections.get(ctx.agent),
-            )
-            .map_err(|()| "ccusage projection could not be recorded")?;
-            ctx.stats.sessions_written = written;
-            if written {
-                ctx.stats.projection_bytes_written =
-                    u64::try_from(projection_bytes.len()).unwrap_or(u64::MAX);
-            }
-            state.projections.insert(
-                ctx.agent,
-                CachedProjection {
-                    generation,
-                    disk_stamp,
-                    sha256,
-                    bytes: projection_bytes,
-                    session_count,
-                },
-            );
-            Ok(session_count)
+            save_projection(&mut state, ctx, &dir, generation, sessions)
         }
     }
+}
+
+fn save_projection(
+    state: &mut HomeCacheState,
+    ctx: ProviderContext<'_>,
+    dir: &Path,
+    generation: u64,
+    sessions: Vec<ProjectedSession>,
+) -> Result<usize, &'static str> {
+    let session_count = sessions.len();
+    let projection = ProjectionFile {
+        schema: SCHEMA.to_string(),
+        sessions,
+    };
+    let projection_bytes =
+        serde_json::to_vec(&projection).map_err(|_| "ccusage projection could not be encoded")?;
+    let (written, disk_stamp, sha256) = write_atomic_if_changed(
+        dir,
+        PROJECTION_FILE,
+        &projection_bytes,
+        state.projections.get(ctx.agent),
+    )
+    .map_err(|()| "ccusage projection could not be recorded")?;
+    ctx.stats.sessions_written = written;
+    if written {
+        ctx.stats.projection_bytes_written =
+            u64::try_from(projection_bytes.len()).unwrap_or(u64::MAX);
+    }
+    state.projections.insert(
+        ctx.agent,
+        CachedProjection {
+            generation,
+            disk_stamp,
+            sha256,
+            bytes: projection_bytes,
+            session_count,
+        },
+    );
+    Ok(session_count)
+}
+
+fn sqlite_stamp_allows_incremental(prev: &SqliteStamp, cur: &SqliteStamp) -> bool {
+    #[cfg(unix)]
+    if prev.db.dev != cur.db.dev || prev.db.ino != cur.db.ino {
+        return false;
+    }
+    cur.db.len >= prev.db.len
+}
+
+fn run_streaming_files(
+    ctx: ProviderContext<'_>,
+    slot: fn(&mut HomeCacheState) -> &mut Option<StampIndex<FileStamp>>,
+    discover: impl FnOnce() -> ccusage_core::Result<Vec<PathBuf>>,
+    reduce: impl FnOnce(
+        StreamingRefreshConfig<'_>,
+        &[PathBuf],
+        &mut ProviderCollectStats,
+    ) -> Result<(StampIndex<FileStamp>, Vec<ProjectedSession>), &'static str>,
+) -> Result<usize, &'static str> {
+    let dir = ctx.home.join("telemetry").join(ctx.agent);
+    let started = Instant::now();
+    let discovered = discover().map_err(|_| "ccusage adapter failed")?;
+    ctx.stats.discover_ms = elapsed_ms(started);
+    let home_state = home_cache(ctx.home);
+    let mut state = home_state.lock().unwrap_or_else(PoisonError::into_inner);
+    let generation = state.projections.get(ctx.agent).map(|p| p.generation);
+    let previous = slot(&mut state).as_ref();
+    if let Some(index) = previous
+        && generation == Some(index.generation)
+        && index.matches_discovered(&discovered)
+    {
+        ctx.stats.files_discovered = discovered.len();
+        ctx.stats.files_cache_hit = discovered.len();
+        return restore_projection(&mut state, ctx, &dir);
+    }
+    let config = StreamingRefreshConfig {
+        parent_dir: &dir,
+        schema_version: CACHE_SCHEMA_VERSION,
+        parser_version: ctx.parser_version,
+        prev_generation: previous.map_or(0, |index| index.generation),
+        prev_projection_includes_volatile: previous
+            .is_some_and(|index| index.projection_includes_volatile),
+    };
+    let (index, sessions) = reduce(config, &discovered, ctx.stats)?;
+    let count = save_projection(&mut state, ctx, &dir, index.generation, sessions)?;
+    *slot(&mut state) = Some(index);
+    Ok(count)
+}
+
+fn run_streaming_claude_provider(
+    ctx: ProviderContext<'_>,
+    shared: &SharedArgs,
+    pricing: &PricingMap,
+) -> Result<usize, &'static str> {
+    run_streaming_files(
+        ctx,
+        |state| &mut state.claude,
+        ccusage_adapter_claude::discover_claude_files,
+        |config, discovered, stats| {
+            let mut reducer = ClaudeStreamReducer::new(shared, pricing);
+            let outcome = refresh_shards_streaming::<FileStamp, ClaudeCachedFile, _, _, _>(
+                config,
+                discovered,
+                stats,
+                |path, _, _| ccusage_adapter_claude::parse_claude_file(path),
+                |order, file| reducer.push_file(order as u32, file),
+            )
+            .map_err(|_| "ccusage cache could not be recorded")?;
+            let started = Instant::now();
+            let mut grouped = BTreeMap::<String, ClaudeSessionAccumulator>::new();
+            reducer.finish_for_each(|event| {
+                grouped
+                    .entry(session_key("claude", event.session_id))
+                    .or_default()
+                    .add(event);
+            });
+            let sessions = grouped
+                .into_iter()
+                .map(|(id, session)| session.into_projected(id))
+                .collect();
+            stats.reduce_ms = stats.reduce_ms.saturating_add(elapsed_ms(started));
+            Ok((outcome.stamp_index, sessions))
+        },
+    )
+}
+
+#[derive(Default)]
+struct ClaudeSessionAccumulator {
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    events: u64,
+    model_tokens: BTreeMap<String, u64>,
+    best_ms: i64,
+    best_text: String,
+    price_missing: bool,
+    unpriced: BTreeSet<String>,
+    cost: f64,
+    stored: Option<f64>,
+}
+
+impl ClaudeSessionAccumulator {
+    fn add(&mut self, event: ClaudeProjectedEvent<'_>) {
+        self.input = self.input.saturating_add(event.input_tokens);
+        self.cache_read = self.cache_read.saturating_add(event.cache_read_tokens);
+        self.cache_write = self.cache_write.saturating_add(event.cache_creation_tokens);
+        self.output = self.output.saturating_add(event.output_tokens);
+        if let Some(model) = event.model.filter(|name| !name.is_empty()) {
+            let row = event
+                .input_tokens
+                .saturating_add(event.cache_read_tokens)
+                .saturating_add(event.cache_creation_tokens)
+                .saturating_add(event.output_tokens);
+            *self.model_tokens.entry(model.to_owned()).or_default() += row;
+        }
+        let ms = event.timestamp.as_millis();
+        if self.events == 0 || ms >= self.best_ms {
+            self.best_ms = ms;
+            event.timestamp_text.clone_into(&mut self.best_text);
+        }
+        if self.events == 0 {
+            // Match the f64 iterator sum identity, including signed zero.
+            self.cost = -0.0;
+            self.stored = Some(-0.0);
+        }
+        self.events = self.events.saturating_add(1);
+        self.cost += event.cost;
+        self.stored = self.stored.zip(event.stored_cost).map(|(a, b)| a + b);
+        if let Some(model) = event.missing_pricing_model {
+            self.price_missing = true;
+            if crate::usage::valid_model_name(model) {
+                self.unpriced.insert(model.to_owned());
+            }
+        }
+    }
+
+    fn into_projected(self, id: String) -> ProjectedSession {
+        let reported = !self.price_missing && self.stored.is_some();
+        ProjectedSession {
+            id,
+            model: dominant(&self.model_tokens),
+            recorded_at: stamp_text(&self.best_text, self.best_ms),
+            events: self.events.max(1),
+            input: self.input,
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+            output: self.output,
+            total: self
+                .input
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write)
+                .saturating_add(self.output),
+            cost_amount: (!self.price_missing).then_some(self.stored.unwrap_or(self.cost)),
+            cost_source: if reported {
+                "provider_reported"
+            } else {
+                "estimated:ccusage"
+            }
+            .to_owned(),
+            unpriced_models: self.unpriced.into_iter().collect(),
+        }
+    }
+}
+
+fn resolve_codex_second_pass_file<'a>(
+    key: &str,
+    overlay: &'a HashMap<String, CodexCachedFile>,
+    expected_stamps: &HashMap<String, FileStamp>,
+    cached: &'a HashMap<String, CacheEntry<FileStamp, CodexCachedFile>>,
+) -> Result<&'a CodexCachedFile, &'static str> {
+    if let Some(file) = overlay.get(key) {
+        return Ok(file);
+    }
+    let expected = expected_stamps
+        .get(key)
+        .ok_or("ccusage cache could not be read")?;
+    let entry = cached.get(key).ok_or("ccusage cache could not be read")?;
+    if entry.stamp != *expected {
+        return Err("ccusage cache could not be read");
+    }
+    Ok(&entry.value)
+}
+
+fn run_streaming_codex_provider(
+    ctx: ProviderContext<'_>,
+    shared: &SharedArgs,
+    pricing: &PricingMap,
+) -> Result<usize, &'static str> {
+    let dir = ctx.home.join("telemetry").join(ctx.agent);
+    let started = Instant::now();
+    let found = ccusage_adapter_codex::discover_codex_files_with_session_ids()
+        .map_err(|_| "ccusage adapter failed")?;
+    let mut raw_ids = HashMap::with_capacity(found.len());
+    let mut discovered = Vec::with_capacity(found.len());
+    for (path, id) in found {
+        raw_ids.insert(path_cache_key(&path), id);
+        discovered.push(path);
+    }
+    ctx.stats.discover_ms = elapsed_ms(started);
+    let home_state = home_cache(ctx.home);
+    let mut state = home_state.lock().unwrap_or_else(PoisonError::into_inner);
+    let order: Vec<_> = discovered.iter().map(|path| path_cache_key(path)).collect();
+    let projection_generation = state.projections.get(ctx.agent).map(|p| p.generation);
+    let speed = ccusage_adapter_codex::resolve_codex_speed(CodexSpeed::Auto);
+    let eligible = state
+        .codex
+        .as_ref()
+        .zip(state.codex_incremental.as_ref())
+        .is_some_and(|(index, cached)| {
+            cached.generation == index.generation
+                && cached.speed == speed
+                && projection_generation == Some(index.generation)
+                && (cached.order == order || codex_relative_order_unchanged(&cached.order, &order))
+        });
+    if eligible
+        && state
+            .codex_incremental
+            .as_ref()
+            .is_some_and(|cached| codex_raw_ids_match(cached, &raw_ids))
+        && state
+            .codex
+            .as_ref()
+            .is_some_and(|index| index.matches_discovered(&discovered))
+    {
+        ctx.stats.files_discovered = discovered.len();
+        ctx.stats.files_cache_hit = discovered.len();
+        return restore_projection(&mut state, ctx, &dir);
+    }
+    let prev_generation = state.codex.as_ref().map_or(0, |index| index.generation);
+    let was_volatile = state
+        .codex
+        .as_ref()
+        .is_some_and(|index| index.projection_includes_volatile);
+    let mut fallback_attempt = None;
+    if eligible {
+        let index = state.codex.take().expect("eligible index");
+        let cached = state.codex_incremental.take().expect("eligible metadata");
+        match reduce_codex_incremental(
+            &dir,
+            ctx.parser_version,
+            &discovered,
+            ctx.stats,
+            (shared, pricing, speed, &raw_ids),
+            &index,
+            cached,
+        ) {
+            Ok((next, sessions, metadata)) => {
+                let snapshot =
+                    codex_incremental_snapshot(&next, &discovered, metadata, &sessions, speed);
+                let count = save_projection(&mut state, ctx, &dir, next.generation, sessions)?;
+                state.codex = Some(next);
+                state.codex_incremental = snapshot;
+                return Ok(count);
+            }
+            Err(()) => {
+                // A partial shard refresh may have completed. Rebuild from disk
+                // and never reuse the old RAM index after an interrupted pass.
+                let discover_ms = ctx.stats.discover_ms;
+                fallback_attempt = Some(std::mem::replace(
+                    ctx.stats,
+                    ProviderCollectStats {
+                        provider: ctx.agent.to_owned(),
+                        discover_ms,
+                        ..ProviderCollectStats::default()
+                    },
+                ));
+            }
+        }
+    }
+    state.codex = None;
+    state.codex_incremental = None;
+    let config = StreamingRefreshConfig {
+        parent_dir: &dir,
+        schema_version: CACHE_SCHEMA_VERSION,
+        parser_version: ctx.parser_version,
+        prev_generation,
+        prev_projection_includes_volatile: was_volatile,
+    };
+    let result = reduce_codex_full(
+        config,
+        &discovered,
+        ctx.stats,
+        shared,
+        pricing,
+        speed,
+        &raw_ids,
+    );
+    if let Some(previous) = &fallback_attempt {
+        add_codex_attempt(ctx.stats, previous);
+    }
+    let (index, sessions, metadata) = result?;
+    let snapshot = codex_incremental_snapshot(&index, &discovered, metadata, &sessions, speed);
+    let count = save_projection(&mut state, ctx, &dir, index.generation, sessions)?;
+    state.codex = Some(index);
+    state.codex_incremental = snapshot;
+    Ok(count)
+}
+
+fn reduce_codex_full(
+    config: StreamingRefreshConfig<'_>,
+    discovered: &[PathBuf],
+    stats: &mut ProviderCollectStats,
+    shared: &SharedArgs,
+    pricing: &PricingMap,
+    speed: ccusage_adapter_codex::CodexSpeedPolicy,
+    raw_ids: &HashMap<String, String>,
+) -> Result<CodexReduction, &'static str> {
+    let dir = config.parent_dir;
+    let shard_dir = dir.join(CACHE_DIR_NAME);
+    let parser_version = config.parser_version;
+    // Unknown file identities cannot safely be assumed distinct from any
+    // already reduced file. Hash and length match the reducer's Usage key.
+    let all_ids_known = discovered
+        .iter()
+        .all(|path| raw_ids.contains_key(&path_cache_key(path)));
+    let mut counts = HashMap::<(u64, usize), usize>::new();
+    if all_ids_known {
+        for path in discovered {
+            let id = &raw_ids[&path_cache_key(path)];
+            *counts
+                .entry((ccusage_adapter_codex::session_dedupe_hash(id), id.len()))
+                .or_default() += 1;
+        }
+    }
+    let isolated = |key: &str| {
+        all_ids_known
+            && raw_ids.get(key).is_some_and(|id| {
+                counts.get(&(ccusage_adapter_codex::session_dedupe_hash(id), id.len())) == Some(&1)
+            })
+    };
+    let mut metadata = HashMap::new();
+    let mut reducer = CodexStreamReducer::new(shared, AgentReportKind::Session);
+    let mut overlay = HashMap::new();
+    let mut locations = HashMap::<String, Vec<(usize, usize, String)>>::new();
+    let mut needed = BTreeSet::new();
+    let mut children = BTreeMap::<usize, Vec<_>>::new();
+    let mut result = Ok(());
+    let outcome = refresh_shards_streaming_with_meta::<FileStamp, CodexCachedFile, _, _, _>(
+        config,
+        discovered,
+        stats,
+        |path, _, _| {
+            if let Some(id) = raw_ids.get(&path_cache_key(path)) {
+                ccusage_adapter_codex::parse_codex_file_with_session_id(path, id)
+            } else {
+                ccusage_adapter_codex::parse_codex_file(path)
+            }
+        },
+        |shard, order, key, volatile, mut file| {
+            let order = order as usize;
+            if let Some(expected) = raw_ids.get(key) {
+                codex_set_session_id(&mut file, expected);
+            }
+            metadata.insert(key.to_owned(), CodexFileMeta::new(order, volatile, &file));
+            if let Some(sid) = &file.meta_session_id {
+                locations
+                    .entry(sid.clone())
+                    .or_default()
+                    .push((order, shard, key.to_owned()));
+            }
+            if let Some(pid) = &file.parent_id {
+                needed.insert(pid.clone());
+                children
+                    .entry(shard)
+                    .or_default()
+                    .push((order, key.to_owned(), pid.clone()));
+            } else if result.is_ok() {
+                result = if isolated(key) {
+                    reducer.push_child_file_isolated_usage(order, None, &file, &raw_ids[key])
+                } else {
+                    reducer.push_root_file(order, &file)
+                };
+            }
+            if volatile {
+                overlay.insert(key.to_owned(), file);
+            }
+        },
+    )
+    .map_err(|_| "ccusage cache could not be recorded")?;
+    result.map_err(|_| "ccusage adapter failed")?;
+    let started = Instant::now();
+    let load = |shard| {
+        let mut entries = load_shard_entries::<FileStamp, CodexCachedFile>(
+            &shard_dir,
+            shard,
+            CACHE_SCHEMA_VERSION,
+            parser_version,
+        );
+        for (key, entry) in &mut entries {
+            if let Some(expected) = raw_ids.get(key) {
+                codex_set_session_id(&mut entry.value, expected);
+            }
+        }
+        entries
+    };
+    if !needed.is_empty() {
+        let mut parents = BTreeMap::<usize, Vec<_>>::new();
+        // Only the first two can win: a child must exclude itself.
+        for pid in needed {
+            if let Some(files) = locations.get_mut(&pid) {
+                files.sort_unstable_by_key(|file| file.0);
+                for (order, shard, key) in files.iter().take(2) {
+                    parents
+                        .entry(*shard)
+                        .or_default()
+                        .push((*order, key.clone()));
+                }
+            }
+        }
+        let empty = HashMap::new();
+        for (shard, files) in parents {
+            let cached = std::cell::OnceCell::new();
+            for (order, key) in files {
+                let shard_entries = if overlay.contains_key(&key) {
+                    &empty
+                } else {
+                    cached.get_or_init(|| load(shard))
+                };
+                let file = resolve_codex_second_pass_file(
+                    &key,
+                    &overlay,
+                    &outcome.stamp_index.stamps,
+                    shard_entries,
+                )?;
+                reducer.register_parent_file(order, file);
+                if let Some(meta) = metadata.get_mut(&key) {
+                    meta.parent_digest = codex_parent_digest(file);
+                }
+            }
+        }
+        for (shard, files) in children {
+            let cached = std::cell::OnceCell::new();
+            for (order, key, pid) in files {
+                let parent = locations.get(&pid).and_then(|files| {
+                    files
+                        .iter()
+                        .map(|file| file.0)
+                        .find(|&candidate| candidate != order)
+                });
+                let shard_entries = if overlay.contains_key(&key) {
+                    &empty
+                } else {
+                    cached.get_or_init(|| load(shard))
+                };
+                let file = resolve_codex_second_pass_file(
+                    &key,
+                    &overlay,
+                    &outcome.stamp_index.stamps,
+                    shard_entries,
+                )?;
+                if isolated(&key) {
+                    reducer.push_child_file_isolated_usage(order, parent, file, &raw_ids[&key])
+                } else {
+                    reducer.push_child_file(order, parent, file)
+                }
+                .map_err(|_| "ccusage adapter failed")?;
+            }
+        }
+    }
+    drop(locations);
+    let mut sessions = project_codex_groups_with_speed(reducer.finish(), pricing, speed);
+    codex_correct_full_order(
+        dir,
+        parser_version,
+        &outcome.stamp_index.stamps,
+        &metadata,
+        &overlay,
+        &mut sessions,
+        (shared, pricing, speed),
+    )
+    .map_err(|_| "ccusage cache could not be read")?;
+    stats.reduce_ms = stats.reduce_ms.saturating_add(elapsed_ms(started));
+    Ok((outcome.stamp_index, sessions, metadata))
+}
+
+fn run_streaming_agy_provider(
+    ctx: ProviderContext<'_>,
+    shared: &SharedArgs,
+    pricing: &PricingMap,
+) -> Result<usize, &'static str> {
+    let dir = ctx.home.join("telemetry").join(ctx.agent);
+    let started = Instant::now();
+    let discovered =
+        ccusage_adapter_antigravity::discover_db_paths().map_err(|_| "ccusage adapter failed")?;
+    ctx.stats.discover_ms = elapsed_ms(started);
+    let home_state = home_cache(ctx.home);
+    let mut state = home_state.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = state.agy.as_ref();
+    if let Some(index) = previous
+        && state.projections.get(ctx.agent).map(|p| p.generation) == Some(index.generation)
+        && index.matches_discovered(&discovered)
+    {
+        ctx.stats.files_discovered = discovered.len();
+        ctx.stats.files_cache_hit = discovered.len();
+        return restore_projection(&mut state, ctx, &dir);
+    }
+
+    let mut reducer = AntigravityStreamReducer::new();
+    let outcome = refresh_shards_streaming::<SqliteStamp, AntigravityDbState, _, _, _>(
+        StreamingRefreshConfig {
+            parent_dir: &dir,
+            schema_version: CACHE_SCHEMA_VERSION,
+            parser_version: ctx.parser_version,
+            prev_generation: previous.map_or(0, |index| index.generation),
+            prev_projection_includes_volatile: previous
+                .is_some_and(|index| index.projection_includes_volatile),
+        },
+        &discovered,
+        ctx.stats,
+        |path, prev, cur| {
+            let allow_incremental =
+                prev.is_some_and(|(stamp, _)| sqlite_stamp_allows_incremental(stamp, cur));
+            ccusage_adapter_antigravity::parse_db_file_incremental(
+                path,
+                prev.map(|(_, state)| state),
+                allow_incremental,
+            )
+            .map(Option::unwrap_or_default)
+        },
+        |order, db| reducer.push_db_state(u32::try_from(order).unwrap_or(u32::MAX), db),
+    )
+    .map_err(|_| "ccusage cache could not be recorded")?;
+    debug_assert_eq!(outcome.any_volatile, ctx.stats.files_volatile > 0);
+
+    let started = Instant::now();
+    let mut grouped = BTreeMap::<String, AgySessionAccumulator>::new();
+    reducer.finish_for_each(shared, pricing, |event| {
+        grouped
+            .entry(session_key("agy", event.session_id))
+            .or_default()
+            .add(event);
+    });
+    let sessions = grouped
+        .into_iter()
+        .map(|(id, session)| session.into_projected(id))
+        .collect();
+    ctx.stats.reduce_ms = ctx.stats.reduce_ms.saturating_add(elapsed_ms(started));
+    let generation = outcome.stamp_index.generation;
+    let count = save_projection(&mut state, ctx, &dir, generation, sessions)?;
+    state.agy = Some(outcome.stamp_index);
+    Ok(count)
+}
+
+#[derive(Default)]
+struct AgySessionAccumulator {
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    events: u64,
+    model_tokens: BTreeMap<String, u64>,
+    best_ms: i64,
+    price_missing: bool,
+    unpriced_models: BTreeSet<String>,
+    cost_sum: f64,
+}
+
+impl AgySessionAccumulator {
+    fn add(&mut self, event: AntigravityProjectedEvent<'_>) {
+        self.input = self.input.saturating_add(event.input_tokens);
+        self.cache_read = self.cache_read.saturating_add(event.cache_read_tokens);
+        self.cache_write = self.cache_write.saturating_add(event.cache_creation_tokens);
+        self.output = self.output.saturating_add(event.output_tokens);
+        if !event.model.is_empty() {
+            let row = event
+                .input_tokens
+                .saturating_add(event.cache_read_tokens)
+                .saturating_add(event.cache_creation_tokens)
+                .saturating_add(event.output_tokens);
+            let tokens = self
+                .model_tokens
+                .entry(event.model.to_string())
+                .or_default();
+            *tokens = tokens.saturating_add(row);
+        }
+        let ms = event.timestamp.as_millis();
+        if self.events == 0 || ms >= self.best_ms {
+            self.best_ms = ms;
+        }
+        self.events = self.events.saturating_add(1);
+        self.cost_sum += event.cost;
+        if let Some(model) = event.missing_pricing_model {
+            self.price_missing = true;
+            if crate::usage::valid_model_name(&model) {
+                self.unpriced_models.insert(model);
+            }
+        }
+    }
+
+    fn into_projected(self, id: String) -> ProjectedSession {
+        let text = ccusage_core::format_rfc3339_millis(TimestampMs::from_millis(self.best_ms));
+        ProjectedSession {
+            id,
+            model: dominant(&self.model_tokens),
+            recorded_at: stamp_text(&text, self.best_ms),
+            events: self.events.max(1),
+            input: self.input,
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+            output: self.output,
+            total: self
+                .input
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write)
+                .saturating_add(self.output),
+            cost_amount: (!self.price_missing).then_some(self.cost_sum),
+            cost_source: "estimated:ccusage".to_string(),
+            unpriced_models: self.unpriced_models.into_iter().collect(),
+        }
+    }
+}
+
+fn restore_projection(
+    state: &mut HomeCacheState,
+    ctx: ProviderContext<'_>,
+    dir: &Path,
+) -> Result<usize, &'static str> {
+    let projection_path = dir.join(PROJECTION_FILE);
+    let Some(proj) = state.projections.get_mut(ctx.agent) else {
+        return Err("ccusage projection cache inconsistent");
+    };
+    if let Ok(current_stamp) = FileStamp::capture(&projection_path) {
+        if current_stamp == proj.disk_stamp {
+            ctx.stats.sessions_written = false;
+            return Ok(proj.session_count);
+        }
+        if fs::read(&projection_path).is_ok_and(|existing| existing == proj.bytes) {
+            proj.disk_stamp = current_stamp;
+            ctx.stats.sessions_written = false;
+            return Ok(proj.session_count);
+        }
+    }
+    if !write_atomic(dir, PROJECTION_FILE, &proj.bytes) {
+        return Err("ccusage projection could not be recorded");
+    }
+    if let Ok(new_stamp) = FileStamp::capture(&projection_path) {
+        proj.disk_stamp = new_stamp;
+    }
+    ctx.stats.sessions_written = true;
+    ctx.stats.projection_bytes_written = u64::try_from(proj.bytes.len()).unwrap_or(u64::MAX);
+    Ok(proj.session_count)
 }
 
 fn project_codex_groups(
@@ -554,6 +1173,14 @@ fn project_codex_groups(
     pricing: &PricingMap,
 ) -> Vec<ProjectedSession> {
     let speed = ccusage_adapter_codex::resolve_codex_speed(CodexSpeed::Auto);
+    project_codex_groups_with_speed(groups, pricing, speed)
+}
+
+fn project_codex_groups_with_speed(
+    groups: BTreeMap<String, ccusage_adapter_codex::CodexGroup>,
+    pricing: &PricingMap,
+    speed: ccusage_adapter_codex::CodexSpeedPolicy,
+) -> Vec<ProjectedSession> {
     let mut merged: BTreeMap<String, CodexSessionRow> = BTreeMap::new();
     for (raw_id, group) in groups {
         let id = session_key("codex", &raw_id);
@@ -1090,6 +1717,7 @@ fn agy_store_present() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::usage_ccusage_cache::{shard_file_name, shard_index};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime};
@@ -1277,6 +1905,137 @@ mod tests {
             fs::read(&projection_path).expect("read updated projection"),
             updated_projection
         );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn codex_second_pass_rejects_mismatched_shard_stamp() {
+        use crate::usage_ccusage_cache::{CacheEntry, load_shard_entries};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::var_os("TMPDIR")
+            .or_else(|| std::env::var_os("TEMP"))
+            .or_else(|| std::env::var_os("TMP"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let root = base.join(format!(
+            "vc-codex-second-pass-stamp-{}-{nanos}-{nonce}",
+            std::process::id()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root).expect("private temp dir");
+        let path_v1 =
+            root.join("rollout-2027-01-01T10-00-00-11111111-2222-3333-4444-555555555555.jsonl");
+        let path_v2 =
+            root.join("rollout-2027-01-01T10-05-00-22222222-3333-4444-5555-666666666666.jsonl");
+        fs::write(
+            &path_v1,
+            r#"{"timestamp":"2027-01-01T10:00:00.000Z","type":"session_meta","payload":{"id":"11111111-2222-3333-4444-555555555555","timestamp":"2027-01-01T10:00:00.000Z"}}"#,
+        )
+        .expect("write v1");
+        fs::write(
+            &path_v2,
+            r#"{"timestamp":"2027-01-01T10:05:00.000Z","type":"session_meta","payload":{"id":"22222222-3333-4444-5555-666666666666","timestamp":"2027-01-01T10:05:00.000Z"}}
+{"timestamp":"2027-01-01T10:05:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#,
+        )
+        .expect("write v2");
+
+        let stamp_v1 = FileStamp::capture(&path_v1).expect("stamp v1");
+        let stamp_v2 = FileStamp::capture(&path_v2).expect("stamp v2");
+        assert_ne!(stamp_v1, stamp_v2);
+
+        let file_v1 = ccusage_adapter_codex::parse_codex_file(&path_v1).expect("parse v1");
+        let file_v2 = ccusage_adapter_codex::parse_codex_file(&path_v2).expect("parse v2");
+
+        let overlay = HashMap::from([("volatile-key".to_string(), file_v2.clone())]);
+        let expected_stamps = HashMap::from([("stable-key".to_string(), stamp_v1.clone())]);
+
+        // Matching on-disk stamp succeeds.
+        let matching_shard = HashMap::from([(
+            "stable-key".to_string(),
+            CacheEntry {
+                stamp: stamp_v1,
+                value: file_v1.clone(),
+            },
+        )]);
+        let ok = resolve_codex_second_pass_file(
+            "stable-key",
+            &overlay,
+            &expected_stamps,
+            &matching_shard,
+        );
+        assert!(ok.is_ok(), "matching shard stamp must succeed: {ok:?}");
+        assert_eq!(
+            ok.expect("matching entry").meta_session_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+
+        // Overlay hit bypasses disk shard and expected_stamps.
+        let vol_ok = resolve_codex_second_pass_file(
+            "volatile-key",
+            &overlay,
+            &expected_stamps,
+            &matching_shard,
+        );
+        assert_eq!(
+            vol_ok
+                .expect("volatile overlay hit")
+                .meta_session_id
+                .as_deref(),
+            Some("22222222-3333-4444-5555-666666666666")
+        );
+
+        // Concurrent collector overwriting shard with a different FileStamp MUST be rejected.
+        let mismatched_shard = HashMap::from([(
+            "stable-key".to_string(),
+            CacheEntry {
+                stamp: stamp_v2,
+                value: file_v2,
+            },
+        )]);
+        let mismatch = resolve_codex_second_pass_file(
+            "stable-key",
+            &overlay,
+            &expected_stamps,
+            &mismatched_shard,
+        );
+        assert_eq!(
+            mismatch.err(),
+            Some("ccusage cache could not be read"),
+            "second-pass shard entry with mismatched FileStamp must fail cleanly"
+        );
+
+        // Missing expected stamp from Pass 1 must also be rejected.
+        let missing_expected = resolve_codex_second_pass_file(
+            "stable-key",
+            &overlay,
+            &HashMap::new(),
+            &matching_shard,
+        );
+        assert_eq!(
+            missing_expected.err(),
+            Some("ccusage cache could not be read")
+        );
+
+        // Exercise load_shard_entries signature against a missing shard dir cleanly.
+        let empty = load_shard_entries::<FileStamp, CodexCachedFile>(
+            &root.join("missing"),
+            0,
+            CACHE_SCHEMA_VERSION,
+            CACHE_PARSER_VERSION,
+        );
+        assert!(empty.is_empty());
 
         fs::remove_dir_all(root).ok();
     }

@@ -6,6 +6,8 @@
 //!   never spawns `tokscale` or creates files.
 //! * `collect()` runs inside `collect_local_usage()` with a strict timeout and
 //!   never invokes interactive, network-mutating, or submission subcommands.
+//! * A recent reading suppresses recollection across restarts only for the
+//!   same source and collector. Legacy and imported files remain readable.
 //! * Reported zero costs stay `pricing: "known"` with `cost: Some(0.0)`;
 //!   missing, malformed, or unpriced-flagged costs stay `pricing: "unknown"`
 //!   with `cost: None`. Rates are never fabricated.
@@ -23,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::fs_fingerprint::{FileStamp, TRUST_AFTER, digest_matching_tree};
 use crate::usage::{UsageFilter, provider_pool, regular_file};
@@ -31,6 +34,7 @@ pub const TOKSCALE_SCHEMA: &str = "vibecrafted.tokscale-usage.v1";
 pub const TOKSCALE_CACHE_RELATIVE: &str = "telemetry/tokscale/models.json";
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_REFRESH_COOLDOWN: Duration = Duration::from_secs(1800);
 const MIN_TIMEOUT_SECS: f64 = 0.05;
 const MAX_TIMEOUT_SECS: f64 = 120.0;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -182,6 +186,8 @@ struct CachedReading {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection_identity: Option<TokscaleCollectionIdentity>,
     binary: Option<String>,
     home: Option<String>,
     commands: Vec<Vec<String>>,
@@ -302,12 +308,117 @@ pub fn read_report(home: &Path, filter: &UsageFilter) -> TokscaleTelemetry {
 
 const TIMEOUT_RETRY_COOLDOWN: Duration = Duration::from_secs(1800);
 
+const PROVIDER_HOME_KEYS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GROK_HOME",
+    "KIMI_DATA_DIR",
+    "COPILOT_HOME",
+    "GEMINI_CLI_HOME",
+    "ANTIGRAVITY_DATA_DIR",
+    "PI_CODING_AGENT_DIR",
+];
+
+/// A configuration check before the expensive session store walk. Persist
+/// digests so the cache can retain its redacted home and command fields.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct TokscaleCollectionIdentity {
+    source: String,
+    collector: String,
+}
+
+struct TokscaleSource {
+    home: PathBuf,
+    inherit_home: bool,
+    fingerprint: String,
+}
+
+impl TokscaleSource {
+    fn resolve(env_map: &BTreeMap<String, String>) -> Option<Self> {
+        let home = resolve_source_home(env_map)?;
+        let inherit_home = env_map
+            .get("HOME")
+            .and_then(|p| fs::canonicalize(p).ok())
+            .is_some_and(|p| p == home);
+        // An isolated --home replaces these values before launching Tokscale.
+        // Only inherited paths can change the effective source.
+        let inherited: &[&str] = if inherit_home {
+            &[
+                "TOKSCALE_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+            ]
+        } else {
+            &[]
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"tokscale.source.v1\0");
+        digest.update([u8::from(inherit_home)]);
+        digest.update(home.as_os_str().as_encoded_bytes());
+        for &name in PROVIDER_HOME_KEYS.iter().chain(inherited) {
+            if let Some(value) = env_map.get(name).filter(|v| !v.is_empty()) {
+                // A provider can supply a list. A literal directory (including
+                // one with a comma in its name) takes precedence. Fingerprint
+                // resolved paths so aliases and trailing slashes are harmless.
+                let mut add = |entry: &str| {
+                    let path = expand_tilde(entry, home.to_str());
+                    let resolved = fs::canonicalize(&path)
+                        .or_else(|_| std::path::absolute(&path))
+                        .unwrap_or(path);
+                    digest.update([0]);
+                    digest.update(name);
+                    digest.update([0]);
+                    digest.update(resolved.as_os_str().as_encoded_bytes());
+                };
+                if PROVIDER_HOME_KEYS.contains(&name)
+                    && value.contains(',')
+                    && !expand_tilde(value, home.to_str()).is_dir()
+                {
+                    for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        add(entry);
+                    }
+                } else {
+                    add(value);
+                }
+            }
+        }
+        Some(Self {
+            home,
+            inherit_home,
+            fingerprint: format!("{:x}", digest.finalize()),
+        })
+    }
+
+    fn apply_child_env(&self, command: &mut Command) {
+        if !self.inherit_home {
+            command
+                .env("HOME", &self.home)
+                .env("XDG_CONFIG_HOME", self.home.join(".config"))
+                .env("XDG_CACHE_HOME", self.home.join(".cache"))
+                .env("XDG_DATA_HOME", self.home.join(".local").join("share"))
+                .env("TOKSCALE_HOME", &self.home);
+        }
+    }
+}
+
+impl TokscaleCollectionIdentity {
+    fn new(source: String, binary: &Path, stamp: FileStamp, timeout: Duration) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(b"tokscale.collector.v1\0");
+        digest.update(binary.as_os_str().as_encoded_bytes());
+        stamp.feed_digest(&mut digest);
+        digest.update(timeout.as_nanos().to_le_bytes());
+        Self {
+            source,
+            collector: format!("{:x}", digest.finalize()),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct TokscaleCacheKey {
-    source_home: PathBuf,
-    binary: PathBuf,
-    binary_stamp: FileStamp,
-    timeout: Duration,
+    identity: TokscaleCollectionIdentity,
     store_digest: [u8; 32],
     dest_stamp: Option<FileStamp>,
 }
@@ -325,6 +436,7 @@ static TOKSCALE_COLLECT_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedTokscaleCol
 
 #[cfg(test)]
 std::thread_local! {
+    static TOKSCALE_DIGEST_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOKSCALE_SPAWN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -346,6 +458,24 @@ where
     V: AsRef<OsStr>,
 {
     collect_with_lookup_trust(home, vars, TRUST_AFTER)
+}
+
+fn resolve_refresh_cooldown(env_map: &BTreeMap<String, String>, trust_after: Duration) -> Duration {
+    if let Some(value) = env_map
+        .get("VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return value
+            .parse::<u64>()
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_REFRESH_COOLDOWN);
+    }
+    if trust_after.is_zero() {
+        Duration::ZERO
+    } else {
+        DEFAULT_REFRESH_COOLDOWN
+    }
 }
 
 fn collect_with_lookup_trust<I, K, V>(
@@ -390,7 +520,15 @@ where
         return import_from_path(Path::new(import_raw), &dest, &now);
     }
 
-    let existing = read_existing_good(&dest);
+    let source = TokscaleSource::resolve(&env_map);
+    // Keep fail-open refreshes for the same store, including binary upgrades,
+    // but never present a known different store as the fallback for this one.
+    let existing = read_existing_good(&dest).filter(|reading| {
+        match (&source, &reading.provenance.collection_identity) {
+            (Some(current), Some(previous)) => current.fingerprint == previous.source,
+            _ => true,
+        }
+    });
 
     let Some(binary) = resolve_binary(&env_map) else {
         if let Some(mut kept) = existing {
@@ -415,7 +553,7 @@ where
         };
     };
 
-    let Some(source_home) = resolve_source_home(&env_map) else {
+    let Some(source) = source else {
         if let Some(mut kept) = existing {
             let tag = "refresh_home_unresolvable_kept_cache";
             if kept.diagnostics.last().map(String::as_str) != Some(tag) {
@@ -448,43 +586,79 @@ where
     let now_sys = SystemTime::now();
     let binary_stamp = FileStamp::for_path(&binary);
     let dest_stamp = FileStamp::for_path(&dest);
-    let (store_digest, store_trusted) = tokscale_store_digest(&source_home, &env_map, trust_after);
-    let cache_key = binary_stamp.map(|binary_stamp| TokscaleCacheKey {
-        source_home: source_home.clone(),
-        binary: binary.clone(),
-        binary_stamp,
-        timeout,
-        store_digest,
-        dest_stamp,
+    let identity = binary_stamp.map(|stamp| {
+        TokscaleCollectionIdentity::new(source.fingerprint.clone(), &binary, stamp, timeout)
     });
-    if let Some(key) = &cache_key {
-        let binary_trusted = key.binary_stamp.is_trusted(now_sys, trust_after);
-        let dest_trusted = key
-            .dest_stamp
-            .as_ref()
-            .is_some_and(|stamp| stamp.is_trusted(now_sys, trust_after));
+    let refresh_cooldown = resolve_refresh_cooldown(&env_map, trust_after);
+    if !refresh_cooldown.is_zero() {
         let cache = TOKSCALE_COLLECT_CACHE
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(cached) = cache.get(&dest) {
-            let steady_timeout_backoff = cached.timed_out
-                && cached.recorded_at.elapsed() < TIMEOUT_RETRY_COOLDOWN
-                && cached.key.source_home == key.source_home
-                && cached.key.binary == key.binary
-                && cached.key.binary_stamp == key.binary_stamp
-                && cached.key.timeout == key.timeout
-                && cached.key.dest_stamp == key.dest_stamp
-                && binary_trusted
-                && dest_trusted;
-            if steady_timeout_backoff
-                || (store_trusted && binary_trusted && dest_trusted && cached.key == *key)
+            if !cached.timed_out
+                && matches!(cached.outcome.status.as_str(), "observed" | "partial")
+                && cached.recorded_at.elapsed() < refresh_cooldown
+                && identity.as_ref() == Some(&cached.key.identity)
+                && cached.key.dest_stamp == dest_stamp
             {
                 return cached.outcome.clone();
             }
+        } else if let (Some(kept), Some(current)) = (&existing, &identity)
+            && kept.source == SOURCE_CLI
+            && kept.provenance.collection_identity.as_ref() == Some(current)
+            && matches!(kept.status.as_str(), "observed" | "partial")
+            && dest_stamp
+                .and_then(|stamp| now_sys.duration_since(stamp.modified).ok())
+                .is_some_and(|age| age < refresh_cooldown)
+        {
+            return TokscaleCollectOutcome {
+                status: kept.status.clone(),
+                reason: kept.reason.clone(),
+            };
+        }
+    }
+    let binary_trusted = binary_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.is_trusted(now_sys, trust_after));
+    let dest_trusted = dest_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.is_trusted(now_sys, trust_after));
+    if binary_trusted && dest_trusted {
+        let cache = TOKSCALE_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(&dest)
+            && cached.timed_out
+            && cached.recorded_at.elapsed() < TIMEOUT_RETRY_COOLDOWN
+            && identity.as_ref() == Some(&cached.key.identity)
+            && cached.key.dest_stamp == dest_stamp
+        {
+            return cached.outcome.clone();
+        }
+    }
+    let (store_digest, store_trusted) = tokscale_store_digest(&source.home, &env_map, trust_after);
+    let cache_key = identity.clone().map(|identity| TokscaleCacheKey {
+        identity,
+        store_digest,
+        dest_stamp,
+    });
+    if store_trusted
+        && binary_trusted
+        && dest_trusted
+        && let Some(key) = &cache_key
+    {
+        let cache = TOKSCALE_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(&dest)
+            && !cached.timed_out
+            && cached.key == *key
+        {
+            return cached.outcome.clone();
         }
     }
 
-    let source_home_text = source_home.to_string_lossy();
+    let source_home_text = source.home.to_string_lossy();
     let args = [
         "--offline",
         "--home",
@@ -503,12 +677,12 @@ where
     let mut command = Command::new(&binary);
     command
         .args(["--offline", "--home"])
-        .arg(&source_home)
+        .arg(&source.home)
         .args(["--no-spinner", "models", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_child_env(&mut command, &env_map, &source_home);
+    source.apply_child_env(&mut command);
 
     #[cfg(test)]
     record_tokscale_spawn();
@@ -566,7 +740,7 @@ where
             &binary,
             vec!["models_unrecognized".to_string()],
         );
-        record_tokscale_cache(&dest, cache_key, &outcome, false);
+        record_tokscale_cache(&dest, cache_key, &outcome, timed_out);
         return outcome;
     };
 
@@ -592,6 +766,7 @@ where
         generated_at: now.clone(),
         source: SOURCE_CLI.to_string(),
         provenance: CachedProvenance {
+            collection_identity: identity,
             binary: Some(bin_name.clone()),
             home: Some("<source-home>".to_string()),
             commands: vec![vec![
@@ -617,12 +792,14 @@ where
         usage: Vec::new(),
         diagnostics,
     };
-    let _ = write_cached_reading(&dest, &reading);
+    let written = write_cached_reading(&dest, &reading);
     let outcome = TokscaleCollectOutcome {
         status: reading.status,
         reason: reading.reason,
     };
-    record_tokscale_cache(&dest, cache_key, &outcome, false);
+    if written {
+        record_tokscale_cache(&dest, cache_key, &outcome, timed_out);
+    }
     outcome
 }
 
@@ -670,6 +847,8 @@ fn tokscale_store_digest(
     env_map: &BTreeMap<String, String>,
     trust_after: Duration,
 ) -> ([u8; 32], bool) {
+    #[cfg(test)]
+    TOKSCALE_DIGEST_COUNT.with(|count| count.set(count.get() + 1));
     let mut roots = vec![
         source_home.join(".claude/projects"),
         source_home.join(".config/claude/projects"),
@@ -679,24 +858,35 @@ fn tokscale_store_digest(
         source_home.join(".kimi/sessions"),
         source_home.join(".kimi-code/sessions"),
         source_home.join(".copilot"),
-        source_home.join(".gemini"),
-        source_home.join(".config/antigravity"),
+        source_home.join(".gemini/tmp"),
+        source_home.join(".gemini/antigravity/conversations"),
+        source_home.join(".gemini/antigravity-cli/conversations"),
+        source_home.join(".gemini/antigravity-ide/conversations"),
+        source_home.join(".gemini/antigravity-backup/conversations"),
+        source_home.join(".gemini/antigravity-acp/conversations"),
+        source_home.join(".config/antigravity/conversations"),
         source_home.join(".config/opencode"),
         source_home.join(".local/share/opencode"),
         source_home.join(".omp/agent/sessions"),
     ];
-    for var in [
-        "CLAUDE_CONFIG_DIR",
-        "CODEX_HOME",
-        "GROK_HOME",
-        "KIMI_DATA_DIR",
-        "COPILOT_HOME",
-        "ANTIGRAVITY_DATA_DIR",
-        "PI_CODING_AGENT_DIR",
-    ] {
+    for &var in PROVIDER_HOME_KEYS {
         if let Some(raw) = env_map.get(var).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                roots.push(expand_tilde(part, env_map.get("HOME").map(String::as_str)));
+                let root = expand_tilde(part, env_map.get("HOME").map(String::as_str));
+                if var == "GEMINI_CLI_HOME" {
+                    roots.push(if root.file_name().is_some_and(|n| n == ".gemini") {
+                        root.join("tmp")
+                    } else {
+                        root.join(".gemini/tmp")
+                    });
+                } else if var == "ANTIGRAVITY_DATA_DIR"
+                    && (root.join("conversations").is_dir()
+                        || root.ends_with(".gemini/antigravity-cli"))
+                {
+                    roots.push(root.join("conversations"));
+                } else {
+                    roots.push(root);
+                }
             }
         }
     }
@@ -832,6 +1022,7 @@ fn empty_cached_reading(
         generated_at: now.to_string(),
         source: source.to_string(),
         provenance: CachedProvenance {
+            collection_identity: None,
             binary: binary
                 .and_then(Path::file_name)
                 .and_then(OsStr::to_str)
@@ -890,6 +1081,8 @@ fn write_cached_reading(path: &Path, reading: &CachedReading) -> bool {
 }
 
 fn run_bounded(mut command: Command, timeout: Duration) -> (i32, String, String, bool) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let Ok(mut child) = command.spawn() else {
         return (127, String::new(), "spawn_failed".to_string(), false);
     };
@@ -905,14 +1098,12 @@ fn run_bounded(mut command: Command, timeout: Duration) -> (i32, String, String,
             Ok(Some(status)) => break status.code().unwrap_or(1),
             Ok(None) if Instant::now() >= deadline => {
                 timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 break 124;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 break 1;
             }
         }
@@ -923,6 +1114,22 @@ fn run_bounded(mut command: Command, timeout: Duration) -> (i32, String, String,
     (exit_code, stdout, stderr, timed_out)
 }
 
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(child.id())
+        && pgid > 1
+    {
+        // SAFETY: process_group(0) made this child the sole leader of a new group (`pgid > 1`).
+        // The child has not been reaped, so its PID cannot have been reused.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- kill(-pgid, SIGKILL) on dedicated process_group(0) before wait()
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn read_capped<R: Read>(pipe: Option<R>, limit: usize) -> String {
     let Some(pipe) = pipe else {
         return String::new();
@@ -930,24 +1137,6 @@ fn read_capped<R: Read>(pipe: Option<R>, limit: usize) -> String {
     let mut buf = Vec::new();
     let _ = pipe.take(limit as u64).read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).into_owned()
-}
-
-fn apply_child_env(command: &mut Command, env_map: &BTreeMap<String, String>, source_home: &Path) {
-    let is_operator_home = env_map
-        .get("HOME")
-        .map(PathBuf::from)
-        .and_then(|p| fs::canonicalize(p).ok())
-        .zip(fs::canonicalize(source_home).ok())
-        .is_some_and(|(a, b)| a == b);
-    if is_operator_home {
-        return;
-    }
-    command
-        .env("HOME", source_home)
-        .env("XDG_CONFIG_HOME", source_home.join(".config"))
-        .env("XDG_CACHE_HOME", source_home.join(".cache"))
-        .env("XDG_DATA_HOME", source_home.join(".local").join("share"))
-        .env("TOKSCALE_HOME", source_home);
 }
 
 fn resolve_timeout(env_map: &BTreeMap<String, String>) -> Duration {
@@ -1084,6 +1273,12 @@ fn parse_to_cached(raw: &Value, now: &str, default_source: &str) -> Option<Cache
             generated_at: telemetry.refreshed_at.unwrap_or_else(|| now.to_string()),
             source: telemetry.source,
             provenance: CachedProvenance {
+                collection_identity: if default_source == SOURCE_CACHE {
+                    raw.pointer("/provenance/collection_identity")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok())
+                } else {
+                    None
+                },
                 binary: None,
                 home: None,
                 commands: Vec::new(),
@@ -1142,6 +1337,7 @@ fn parse_to_cached(raw: &Value, now: &str, default_source: &str) -> Option<Cache
         generated_at: text_field(obj, "generated_at").unwrap_or_else(|| now.to_string()),
         source: default_source.to_string(),
         provenance: CachedProvenance {
+            collection_identity: None,
             binary: None,
             home: None,
             commands: Vec::new(),
@@ -2151,5 +2347,754 @@ mod tests {
         assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 2);
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refresh_cooldown_skips_tokscale_respawn_when_active_store_mutates_and_across_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("refresh-cooldown");
+        let home = root.join("vc");
+        let host = root.join("host");
+        let bin = root.join("tokscale");
+        let projects = host.join(".claude/projects/p");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+        let payload = serde_json::to_string(&healthy_models_json()).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+            payload.replace('\'', "'\\''")
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cooldown_env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S",
+                "1800".to_string(),
+            ),
+        ];
+
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        let first = collect_with_lookup_trust(&home, cooldown_env.clone(), Duration::ZERO);
+        assert_eq!(first.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Active session store mutates inside the cooldown window -> no respawn.
+        fs::write(projects.join("s2.jsonl"), "{}\n").unwrap();
+        let second = collect_with_lookup_trust(&home, cooldown_env.clone(), Duration::ZERO);
+        assert_eq!(second.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Simulated vc-server restart (in-memory cache cleared) while on-disk models.json is still
+        // fresh inside the cooldown window -> no respawn even when store mutates.
+        TOKSCALE_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cache_path(&home));
+        fs::write(projects.join("s3.jsonl"), "{}\n").unwrap();
+        let third = collect_with_lookup_trust(&home, cooldown_env, Duration::ZERO);
+        assert_eq!(third.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Setting VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S=0 disables cooldown -> respawns.
+        let unthrottled_env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S", "0".to_string()),
+        ];
+        let fourth = collect_with_lookup_trust(&home, unthrottled_env, Duration::ZERO);
+        assert_eq!(fourth.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 2);
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(unix)]
+    fn forget_tokscale_collection(home: &Path) {
+        TOKSCALE_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cache_path(home));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn persisted_cooldown_is_scoped_to_the_collector_and_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("restart-identity");
+        let home = root.join("vc");
+        let a = root.join("source-a");
+        let b = root.join("source-b");
+        let bin = root.join("tokscale");
+        let other_bin = root.join("another").join("tokscale");
+        fs::create_dir_all(other_bin.parent().unwrap()).unwrap();
+        for (dir, total) in [(&a, 11), (&b, 37)] {
+            fs::create_dir_all(dir).unwrap();
+            let payload = json!({
+                "entries": [{"client":"codex","model":"fixture","input":total,"cost":0.0}],
+                "totalInput": total, "totalCost": 0.0
+            });
+            fs::write(dir.join("fixture.json"), payload.to_string()).unwrap();
+        }
+        let write_stub = |path: &Path, script: &str| {
+            fs::write(path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let script = "#!/bin/sh\ncat \"$3/fixture.json\"\n";
+        write_stub(&bin, script);
+        write_stub(&other_bin, script);
+        let mut vars = BTreeMap::from([
+            ("HOME", root.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                a.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S",
+                "1800".to_string(),
+            ),
+        ]);
+        let collect_once = |vars: &BTreeMap<&str, String>, expected_input, spawns| {
+            let outcome = collect_with_lookup_trust(&home, vars, Duration::ZERO);
+            assert_eq!(outcome.status, "observed");
+            let report = read_report(&home, &UsageFilter::default());
+            assert_eq!(report.totals.input, expected_input);
+            assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), spawns);
+        };
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        TOKSCALE_DIGEST_COUNT.with(|c| c.set(0));
+        collect_once(&vars, 11, 1);
+        forget_tokscale_collection(&home);
+        vars.insert(
+            "VIBECRAFTED_TOKSCALE_HOME",
+            b.to_string_lossy().into_owned(),
+        );
+        collect_once(&vars, 37, 2);
+        forget_tokscale_collection(&home);
+        collect_once(&vars, 37, 2);
+        vars.insert(
+            "VIBECRAFTED_TOKSCALE_BIN",
+            other_bin.to_string_lossy().into_owned(),
+        );
+        collect_once(&vars, 37, 3);
+        forget_tokscale_collection(&home);
+        write_stub(
+            &other_bin,
+            "#!/bin/sh\n# replacement\ncat \"$3/fixture.json\"\n",
+        );
+        collect_once(&vars, 37, 4);
+        forget_tokscale_collection(&home);
+        vars.insert("VIBECRAFTED_TOKSCALE_TIMEOUT_S", "10".to_string());
+        collect_once(&vars, 37, 5);
+        vars.insert("CODEX_HOME", a.to_string_lossy().into_owned());
+        collect_once(&vars, 37, 6);
+        forget_tokscale_collection(&home);
+        vars.insert("CODEX_HOME", b.to_string_lossy().into_owned());
+        collect_once(&vars, 37, 7);
+
+        let dest = cache_path(&home);
+        let cache = fs::read_to_string(&dest).unwrap();
+        assert!(!cache.contains(root.to_string_lossy().as_ref()));
+        let mut legacy: Value = serde_json::from_str(&cache).unwrap();
+        legacy["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("collection_identity");
+        fs::write(&dest, legacy.to_string()).unwrap();
+        forget_tokscale_collection(&home);
+        collect_once(&vars, 37, 8);
+        forget_tokscale_collection(&home);
+        collect_once(&vars, 37, 8);
+        assert_eq!(TOKSCALE_DIGEST_COUNT.with(std::cell::Cell::get), 8);
+        forget_tokscale_collection(&home);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn persisted_cooldown_uses_effective_paths_and_never_adopts_an_import() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = temp_dir("restart-overrides");
+        let home = root.join("vc");
+        let source = root.join("store");
+        let other = root.join("other");
+        let provider = root.join("provider");
+        let bin = root.join("tokscale");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        symlink(&source, &provider).unwrap();
+        fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", healthy_models_json()),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut vars = BTreeMap::from([
+            ("HOME", root.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                source.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("CODEX_HOME", provider.to_string_lossy().into_owned()),
+        ]);
+        let restart = |vars: &BTreeMap<&str, String>, spawns| {
+            forget_tokscale_collection(&home);
+            let result = collect_with_lookup(&home, vars);
+            assert_eq!(result.status, "observed");
+            assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), spawns);
+        };
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        restart(&vars, 1);
+        // The child's isolated source home replaces these parent variables.
+        vars.insert(
+            "XDG_CACHE_HOME",
+            root.join("ignored").to_string_lossy().into_owned(),
+        );
+        vars.insert(
+            "TOKSCALE_HOME",
+            root.join("ignored").to_string_lossy().into_owned(),
+        );
+        restart(&vars, 1);
+        fs::remove_file(&provider).unwrap();
+        symlink(&other, &provider).unwrap();
+        restart(&vars, 2);
+
+        // Importing the collector's own file as JSON must strip refresh authority.
+        let import = root.join("import.json");
+        fs::copy(cache_path(&home), &import).unwrap();
+        vars.insert(
+            "VIBECRAFTED_TOKSCALE_JSON",
+            import.to_string_lossy().into_owned(),
+        );
+        restart(&vars, 2);
+        vars.remove("VIBECRAFTED_TOKSCALE_JSON");
+        restart(&vars, 3);
+
+        // The same home may be inherited or isolated. Only the latter forces
+        // TOKSCALE_HOME and XDG directories into the child's environment.
+        vars.remove("XDG_CACHE_HOME");
+        vars.remove("TOKSCALE_HOME");
+        vars.insert("HOME", source.to_string_lossy().into_owned());
+        restart(&vars, 4);
+        let data = root.join("data,blue");
+        symlink(&source, &data).unwrap();
+        vars.insert("XDG_DATA_HOME", data.to_string_lossy().into_owned());
+        restart(&vars, 5);
+        fs::remove_file(&data).unwrap();
+        symlink(&other, &data).unwrap();
+        restart(&vars, 6);
+
+        // Different spellings of the same store must preserve its good
+        // reading, including when a replacement collector fails.
+        vars.insert("CODEX_HOME", format!("{}/", provider.display()));
+        restart(&vars, 6);
+        vars.insert("CODEX_HOME", other.to_string_lossy().into_owned());
+        fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
+        restart(&vars, 7);
+        assert!(read_report(&home, &UsageFilter::default()).available);
+
+        // A failed refresh for a different source cannot return the previous totals.
+        vars.insert(
+            "VIBECRAFTED_TOKSCALE_HOME",
+            other.to_string_lossy().into_owned(),
+        );
+        forget_tokscale_collection(&home);
+        assert_eq!(collect_with_lookup(&home, &vars).status, "error");
+        assert!(!read_report(&home, &UsageFilter::default()).available);
+        forget_tokscale_collection(&home);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn transient_error_is_not_pinned_for_refresh_cooldown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("tokscale-error-not-pinned");
+        let home = root.join("vc-home");
+        let host = root.join("host");
+        let projects = host.join(".claude").join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+        let bin = root.join("fake-tokscale");
+        let flag = root.join("fail-once");
+        fs::write(&flag, "1").unwrap();
+
+        let payload = serde_json::to_string(&healthy_models_json()).unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then rm -f '{}'; exit 1; fi\nprintf '%s\\n' '{}'\n",
+            flag.display(),
+            flag.display(),
+            payload.replace('\'', "'\\''")
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cooldown_env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S",
+                "1800".to_string(),
+            ),
+        ];
+
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        let first = collect_with_lookup_trust(&home, cooldown_env.clone(), Duration::ZERO);
+        assert_eq!(first.status, "error");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Store mutates after a transient error -> cooldown must NOT pin "error" for 30m.
+        fs::write(projects.join("s2.jsonl"), "{}\n").unwrap();
+        let second = collect_with_lookup_trust(&home, cooldown_env.clone(), Duration::ZERO);
+        assert_eq!(second.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 2);
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn tokscale_store_digest_ignores_antigravity_cli_brain_and_tracks_conversations() {
+        let root = temp_dir("tokscale-gemini-scope");
+        let host = root.join("host");
+        let brain_dir = host
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-huge")
+            .join(".system_generated");
+        let conv_dir = host
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("conversations");
+        let gemini_tmp = host.join(".gemini").join("tmp").join("proj").join("chats");
+        fs::create_dir_all(&brain_dir).unwrap();
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&gemini_tmp).unwrap();
+
+        let env_map = BTreeMap::from([("HOME".to_string(), host.to_string_lossy().into_owned())]);
+        let (baseline, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+
+        // Brain logs/artifacts under ~/.gemini/antigravity-cli/brain must NEVER be walked.
+        fs::write(brain_dir.join("step-output.json"), "{\"blob\":1}\n").unwrap();
+        let (after_brain, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_eq!(
+            baseline, after_brain,
+            "tokscale_store_digest must ignore ~/.gemini/antigravity-cli/brain artifacts"
+        );
+
+        // Real Antigravity conversation DBs and Gemini CLI tmp sessions MUST affect the digest.
+        fs::write(conv_dir.join("live.db"), b"sqlite-bytes").unwrap();
+        let (after_conv, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_ne!(
+            after_brain, after_conv,
+            "tokscale_store_digest must track ~/.gemini/antigravity-cli/conversations/*.db"
+        );
+
+        fs::write(gemini_tmp.join("session-1.json"), "{}\n").unwrap();
+        let (after_tmp, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_ne!(
+            after_conv, after_tmp,
+            "tokscale_store_digest must track ~/.gemini/tmp sessions"
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tokscale_timeout_backoff_skips_store_digest_before_cooldown_expires() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("tokscale-timeout-skips-digest");
+        let home = root.join("vc-home");
+        let host = root.join("host");
+        let projects = host.join(".claude").join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+        let bin = root.join("slow-tokscale");
+        fs::write(&bin, "#!/bin/sh\nsleep 2\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("VIBECRAFTED_TOKSCALE_TIMEOUT_S", "1".to_string()),
+        ];
+
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        TOKSCALE_DIGEST_COUNT.with(|c| c.set(0));
+        let first = collect_with_lookup_trust(&home, env.clone(), Duration::ZERO);
+        assert_eq!(first.reason, "models_timeout");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+        assert_eq!(TOKSCALE_DIGEST_COUNT.with(std::cell::Cell::get), 1);
+
+        // Second call during TIMEOUT_RETRY_COOLDOWN must return cached timeout WITHOUT
+        // re-walking session stores via tokscale_store_digest.
+        let second = collect_with_lookup_trust(&home, env, Duration::ZERO);
+        assert_eq!(second.reason, "models_timeout");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+        assert_eq!(
+            TOKSCALE_DIGEST_COUNT.with(std::cell::Cell::get),
+            1,
+            "steady_timeout_backoff must short-circuit BEFORE tokscale_store_digest"
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tokscale_timeout_retries_after_cooldown_even_when_store_is_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("tokscale-timeout-retries-after-cooldown");
+        let home = root.join("vc-home");
+        let host = root.join("host");
+        let projects = host.join(".claude").join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+        let flag = root.join("timeout-once");
+        fs::write(&flag, "1").unwrap();
+        let bin = root.join("timeout-then-ok-tokscale");
+        let payload = serde_json::to_string(&healthy_models_json()).unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then rm -f '{}'; sleep 2; exit 0; fi\nprintf '%s\\n' '{}'\n",
+            flag.display(),
+            flag.display(),
+            payload.replace('\'', "'\\''")
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("VIBECRAFTED_TOKSCALE_TIMEOUT_S", "1".to_string()),
+        ];
+
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        let first = collect_with_lookup_trust(&home, env.clone(), Duration::ZERO);
+        assert_eq!(first.reason, "models_timeout");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Expire TIMEOUT_RETRY_COOLDOWN without modifying any store file, binary, or cache file.
+        {
+            let mut cache = TOKSCALE_COLLECT_CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = cache
+                .get_mut(&cache_path(&home))
+                .expect("cached timeout entry");
+            entry.recorded_at = Instant::now()
+                .checked_sub(TIMEOUT_RETRY_COOLDOWN + Duration::from_secs(1))
+                .expect("expired timeout timestamp");
+        }
+
+        let second = collect_with_lookup_trust(&home, env, Duration::ZERO);
+        assert_eq!(
+            second.status, "observed",
+            "expired timeout must retry even when store digest is unchanged: {second:?}"
+        );
+        assert_eq!(
+            TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get),
+            2,
+            "expired timeout must respawn tokscale instead of hitting the ordinary cache key check"
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tokscale_timeout_with_json_retries_after_cooldown_even_when_store_is_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let payload = serde_json::to_string(&healthy_models_json()).unwrap();
+        let cases = [
+            (
+                "partial-json",
+                payload.clone(),
+                "partial",
+                "models_timeout_partial",
+            ),
+            (
+                "unrecognized-json",
+                r#"{"unexpected":true}"#.to_string(),
+                "error",
+                "models_unrecognized",
+            ),
+        ];
+
+        for (label, first_stdout, expected_first_status, expected_first_reason) in cases {
+            let root = temp_dir(&format!("tokscale-timeout-{label}"));
+            let home = root.join("vc-home");
+            let host = root.join("host");
+            let projects = host.join(".claude").join("projects");
+            fs::create_dir_all(&projects).unwrap();
+            fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+            let flag = root.join("timeout-once");
+            fs::write(&flag, "1").unwrap();
+            let bin = root.join("timeout-json-then-ok-tokscale");
+            let script = format!(
+                "#!/bin/sh\nif [ -f '{}' ]; then rm -f '{}'; printf '%s\\n' '{}'; sleep 2; exit 0; fi\nprintf '%s\\n' '{}'\n",
+                flag.display(),
+                flag.display(),
+                first_stdout.replace('\'', "'\\''"),
+                payload.replace('\'', "'\\''")
+            );
+            fs::write(&bin, script).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let env = [
+                ("HOME", host.to_string_lossy().into_owned()),
+                (
+                    "VIBECRAFTED_TOKSCALE_HOME",
+                    host.to_string_lossy().into_owned(),
+                ),
+                (
+                    "VIBECRAFTED_TOKSCALE_BIN",
+                    bin.to_string_lossy().into_owned(),
+                ),
+                ("VIBECRAFTED_TOKSCALE_TIMEOUT_S", "1".to_string()),
+                (
+                    "VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S",
+                    "1800".to_string(),
+                ),
+            ];
+
+            TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+            let first = collect_with_lookup_trust(&home, env.clone(), Duration::ZERO);
+            assert_eq!(
+                first.status, expected_first_status,
+                "case={label}: {first:?}"
+            );
+            assert_eq!(
+                first.reason, expected_first_reason,
+                "case={label}: {first:?}"
+            );
+            assert_eq!(
+                TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get),
+                1,
+                "case={label}"
+            );
+
+            // Age past both TIMEOUT_RETRY_COOLDOWN and refresh_cooldown with unchanged inputs.
+            {
+                let mut cache = TOKSCALE_COLLECT_CACHE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let entry = cache
+                    .get_mut(&cache_path(&home))
+                    .expect("cached timed-out json entry");
+                let expired =
+                    TIMEOUT_RETRY_COOLDOWN.max(Duration::from_secs(1800)) + Duration::from_secs(1);
+                entry.recorded_at = Instant::now()
+                    .checked_sub(expired)
+                    .expect("expired timestamp");
+            }
+
+            let second = collect_with_lookup_trust(&home, env, Duration::ZERO);
+            assert_eq!(
+                second.status, "observed",
+                "case={label}: expired timeout with JSON must retry even when store is unchanged: {second:?}"
+            );
+            assert_eq!(second.reason, "models_ok", "case={label}: {second:?}");
+            assert_eq!(
+                TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get),
+                2,
+                "case={label}: expired timeout with JSON must respawn tokscale"
+            );
+
+            fs::remove_dir_all(root).ok();
+        }
+    }
+
+    #[test]
+    fn tokscale_store_digest_tracks_gemini_cli_home_override() {
+        let root = temp_dir("tokscale-gemini-cli-home");
+        let host = root.join("host");
+        let custom_gemini_home = root.join("custom-gemini-home");
+        let custom_chats = custom_gemini_home
+            .join(".gemini")
+            .join("tmp")
+            .join("proj")
+            .join("chats");
+        let custom_brain = custom_gemini_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-junk");
+        fs::create_dir_all(&host).unwrap();
+        fs::create_dir_all(&custom_chats).unwrap();
+        fs::create_dir_all(&custom_brain).unwrap();
+
+        let env_map = BTreeMap::from([
+            ("HOME".to_string(), host.to_string_lossy().into_owned()),
+            (
+                "GEMINI_CLI_HOME".to_string(),
+                custom_gemini_home.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let (baseline, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+
+        fs::write(custom_brain.join("ignored.json"), "{}\n").unwrap();
+        let (after_brain, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_eq!(
+            baseline, after_brain,
+            "GEMINI_CLI_HOME digest scope must still ignore antigravity-cli/brain"
+        );
+
+        fs::write(custom_chats.join("session-override.json"), "{}\n").unwrap();
+        let (after_chat, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_ne!(
+            after_brain, after_chat,
+            "GEMINI_CLI_HOME override must track .gemini/tmp sessions"
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tokscale_timeout_kills_descendant_process_group_and_unblocks_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("tokscale-timeout-kills-pgid");
+        let home = root.join("vc-home");
+        let host = root.join("host");
+        let projects = host.join(".claude").join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+        let child_pid_file = root.join("grandchild.pid");
+        let bin = root.join("wrapper-spawning-descendant");
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\nchild_pid=$!\nprintf '%s\\n' \"$child_pid\" > '{}'\nwait \"$child_pid\"\n",
+            child_pid_file.display()
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("VIBECRAFTED_TOKSCALE_TIMEOUT_S", "1".to_string()),
+        ];
+
+        let started = Instant::now();
+        let outcome = collect_with_lookup_trust(&home, env, Duration::ZERO);
+        let elapsed = started.elapsed();
+
+        let grandchild_pid: Option<u32> = fs::read_to_string(&child_pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&pid| pid > 1);
+
+        // Give the kernel a brief moment to finish tearing down the killed process group.
+        let mut grandchild_alive = false;
+        if let Some(pid) = grandchild_pid {
+            let pid_arg = pid.to_string();
+            for _ in 0..20 {
+                let alive = Command::new("kill")
+                    .args(["-0", &pid_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !alive {
+                    grandchild_alive = false;
+                    break;
+                }
+                grandchild_alive = true;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if grandchild_alive {
+                // Best-effort cleanup so a failing test never leaks `sleep 30`.
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+
+        fs::remove_dir_all(root).ok();
+
+        assert_eq!(outcome.reason, "models_timeout", "{outcome:?}");
+        assert!(
+            grandchild_pid.is_some(),
+            "wrapper must have spawned and recorded descendant pid"
+        );
+        assert!(
+            !grandchild_alive,
+            "timeout must terminate descendant processes in the tokscale process group (pid={grandchild_pid:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout must unblock stdout/stderr readers promptly instead of waiting for descendants (elapsed={elapsed:?})"
+        );
     }
 }

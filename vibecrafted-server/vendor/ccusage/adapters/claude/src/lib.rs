@@ -129,6 +129,54 @@ pub fn parse_claude_file(path: &Path) -> Result<ClaudeCachedFile> {
     })
 }
 
+fn price_claude_entry(
+    raw: &ClaudeRawEntry,
+    mode: CostMode,
+    effective_pricing: Option<&PricingMap>,
+) -> (f64, Option<String>, Option<f64>, Option<String>) {
+    let data = &raw.data;
+    let timestamp = raw.timestamp;
+    if raw.is_advisor {
+        let advisor_model = data.message.model.clone();
+        let cost = calculate_cost_for_usage_at(
+            advisor_model.as_deref(),
+            data.message.usage,
+            None,
+            Some(timestamp),
+            mode,
+            effective_pricing,
+        );
+        let missing = missing_pricing_model_for_usage(
+            advisor_model.as_deref(),
+            data.message.usage,
+            None,
+            mode,
+            effective_pricing,
+        );
+        (cost, missing, None, advisor_model)
+    } else {
+        let cost = calculate_cost(data, mode, effective_pricing);
+        let missing = missing_pricing_model_for_usage(
+            data.message.model.as_deref(),
+            data.message.usage,
+            data.cost_usd,
+            mode,
+            effective_pricing,
+        );
+        let stored = stored_cost_for_mode(data.cost_usd, mode);
+        let model = data.message.model.as_ref().and_then(|model| {
+            if model == "<synthetic>" {
+                None
+            } else if matches!(data.message.usage.speed, Some(Speed::Fast)) {
+                Some(suffix_string(model, "-fast"))
+            } else {
+                Some(model.clone())
+            }
+        });
+        (cost, missing, stored, model)
+    }
+}
+
 /// Prices and deduplicates cached Claude files identically to [`load_entries`].
 pub fn finalize_claude_files<T: std::borrow::Borrow<ClaudeCachedFile>>(
     files: &[T],
@@ -150,45 +198,8 @@ pub fn finalize_claude_files<T: std::borrow::Borrow<ClaudeCachedFile>>(
             let data = raw.data.clone();
             let timestamp = raw.timestamp;
             let date = format_date_tz(timestamp, tz.as_ref());
-            let (cost, missing_pricing_model, stored_cost, model) = if raw.is_advisor {
-                let advisor_model = data.message.model.clone();
-                let cost = calculate_cost_for_usage_at(
-                    advisor_model.as_deref(),
-                    data.message.usage,
-                    None,
-                    Some(timestamp),
-                    mode,
-                    effective_pricing,
-                );
-                let missing = missing_pricing_model_for_usage(
-                    advisor_model.as_deref(),
-                    data.message.usage,
-                    None,
-                    mode,
-                    effective_pricing,
-                );
-                (cost, missing, None, advisor_model)
-            } else {
-                let cost = calculate_cost(&data, mode, effective_pricing);
-                let missing = missing_pricing_model_for_usage(
-                    data.message.model.as_deref(),
-                    data.message.usage,
-                    data.cost_usd,
-                    mode,
-                    effective_pricing,
-                );
-                let stored = stored_cost_for_mode(data.cost_usd, mode);
-                let model = data.message.model.as_ref().and_then(|model| {
-                    if model == "<synthetic>" {
-                        None
-                    } else if matches!(data.message.usage.speed, Some(Speed::Fast)) {
-                        Some(suffix_string(model, "-fast"))
-                    } else {
-                        Some(model.clone())
-                    }
-                });
-                (cost, missing, stored, model)
-            };
+            let (cost, missing_pricing_model, stored_cost, model) =
+                price_claude_entry(raw, mode, effective_pricing);
             let entry = LoadedEntry {
                 data,
                 timestamp,
@@ -209,6 +220,299 @@ pub fn finalize_claude_files<T: std::borrow::Borrow<ClaudeCachedFile>>(
         }
     }
     Ok(deduped)
+}
+
+pub struct ClaudeProjectedEvent<'a> {
+    pub session_id: &'a str,
+    pub model: Option<&'a str>,
+    pub timestamp: TimestampMs,
+    pub timestamp_text: &'a str,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cost: f64,
+    pub stored_cost: Option<f64>,
+    pub missing_pricing_model: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct ClaudeStrings {
+    ids: FxHashMap<Box<str>, u32>,
+    values: Vec<Box<str>>,
+}
+
+impl ClaudeStrings {
+    fn intern(&mut self, value: &str) -> u32 {
+        if let Some(id) = self.ids.get(value) {
+            return *id;
+        }
+        let id = u32::try_from(self.values.len()).expect("too many Claude strings");
+        self.values.push(value.into());
+        self.ids.insert(value.into(), id);
+        id
+    }
+}
+
+type ClaudeOrder = (u32, usize);
+
+struct CompactClaudeReplayEntry {
+    first: ClaudeOrder,
+    order: ClaudeOrder,
+    session: u32,
+    dedupe_session: u32,
+    request: Option<Box<str>>,
+    sidechain: bool,
+    has_speed: bool,
+    model: Option<u32>,
+    missing: Option<u32>,
+    timestamp: TimestampMs,
+    text: Box<str>,
+    input: u64,
+    output: u64,
+    creation: u64,
+    read: u64,
+    cost: f64,
+    stored_cost: Option<f64>,
+}
+
+impl CompactClaudeReplayEntry {
+    fn rank(&self) -> (bool, u64, bool, std::cmp::Reverse<ClaudeOrder>) {
+        (
+            !self.sidechain,
+            self.input + self.output + self.creation + self.read,
+            self.has_speed,
+            std::cmp::Reverse(self.order),
+        )
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        let first = self.first.min(other.first);
+        if other.rank() > self.rank() {
+            std::mem::swap(self, &mut other);
+        }
+        self.first = first;
+    }
+
+    fn can_fold(&self, other: &Self) -> bool {
+        // A later shard may insert a cross-session winner between two files.
+        // Even requestless parents can receive a timestamp-specific replay.
+        self.order.0 == other.order.0
+            && !self.sidechain
+            && !other.sidechain
+            && self.request == other.request
+            && self.timestamp == other.timestamp
+            && self.dedupe_session == other.dedupe_session
+    }
+}
+
+pub struct ClaudeStreamReducer<'a> {
+    mode: CostMode,
+    pricing: Option<&'a PricingMap>,
+    strings: ClaudeStrings,
+    by_message: FxHashMap<Box<str>, usize>,
+    slots: Vec<CompactClaudeReplayEntry>,
+    conflicts: FxHashMap<usize, Vec<CompactClaudeReplayEntry>>,
+}
+
+impl<'a> ClaudeStreamReducer<'a> {
+    pub fn new(shared: &'a SharedArgs, pricing: &'a PricingMap) -> Self {
+        Self {
+            mode: shared.mode,
+            pricing: (shared.mode != CostMode::Display).then_some(pricing),
+            strings: ClaudeStrings::default(),
+            by_message: FxHashMap::default(),
+            slots: Vec::new(),
+            conflicts: FxHashMap::default(),
+        }
+    }
+
+    pub fn push_file(&mut self, file_order: u32, file: ClaudeCachedFile) {
+        let session = self.strings.intern(&file.session_id);
+        for (index, raw) in file.entries.into_iter().enumerate() {
+            let (cost, missing, stored_cost, model) =
+                price_claude_entry(&raw, self.mode, self.pricing);
+            let data = raw.data;
+            let usage = data.message.usage;
+            let order = (file_order, index);
+            let entry = CompactClaudeReplayEntry {
+                first: order,
+                order,
+                session,
+                dedupe_session: data
+                    .session_id
+                    .as_deref()
+                    .map_or(session, |id| self.strings.intern(id)),
+                sidechain: is_sidechain_usage_entry(&data),
+                request: data.request_id.map(String::into_boxed_str),
+                has_speed: usage.speed.is_some(),
+                model: model
+                    .or(data.message.model)
+                    .map(|name| self.strings.intern(&name)),
+                missing: missing.map(|name| self.strings.intern(&name)),
+                timestamp: raw.timestamp,
+                text: data.timestamp.into_boxed_str(),
+                input: usage.input_tokens,
+                output: usage.output_tokens,
+                creation: usage.cache_creation_token_count(),
+                read: usage.cache_read_input_tokens,
+                cost,
+                stored_cost,
+            };
+            if let Some(mid) = data.message.id {
+                let slot = *self
+                    .by_message
+                    .entry(mid.into_boxed_str())
+                    .or_insert(self.slots.len());
+                if let Some(existing) = self.slots.get_mut(slot) {
+                    if let Some(group) = self.conflicts.get_mut(&slot) {
+                        group.push(entry);
+                    } else if existing.can_fold(&entry) {
+                        existing.merge(entry);
+                    } else {
+                        self.conflicts.insert(slot, vec![entry]);
+                    }
+                    continue;
+                }
+            }
+            self.slots.push(entry);
+        }
+    }
+
+    pub fn finish_for_each(mut self, mut visit: impl FnMut(ClaudeProjectedEvent<'_>)) {
+        drop(self.strings.ids);
+        let strings = self.strings.values;
+        let lookup = |id: u32| strings[id as usize].as_ref();
+        let conflicts: Vec<_> = self
+            .by_message
+            .into_iter()
+            .filter_map(|(mid, slot)| self.conflicts.remove(&slot).map(|group| (mid, slot, group)))
+            .collect();
+        drop(self.conflicts);
+        for (mid, slot, mut group) in conflicts {
+            // Reserve the original slot for the first survivor, appending only extra winners.
+            if let Some(earliest) = group.iter_mut().min_by_key(|entry| entry.first)
+                && earliest.first < self.slots[slot].first
+            {
+                std::mem::swap(&mut self.slots[slot], earliest);
+            }
+            group.sort_unstable_by_key(|entry| entry.first);
+            replay_claude_group(&mid, &strings, slot, group, &mut self.slots);
+        }
+        self.slots.sort_unstable_by_key(|entry| entry.first);
+        for entry in self.slots {
+            visit(ClaudeProjectedEvent {
+                session_id: lookup(entry.session),
+                model: entry.model.map(lookup),
+                timestamp: entry.timestamp,
+                timestamp_text: &entry.text,
+                input_tokens: entry.input,
+                output_tokens: entry.output,
+                cache_creation_tokens: entry.creation,
+                cache_read_tokens: entry.read,
+                cost: entry.cost,
+                stored_cost: entry.stored_cost,
+                missing_pricing_model: entry.missing.map(lookup),
+            });
+        }
+    }
+}
+
+// Same route order as push_deduped_entry. Message IDs are equal within a group.
+fn replay_claude_group(
+    mid: &str,
+    strings: &[Box<str>],
+    first: usize,
+    group: Vec<CompactClaudeReplayEntry>,
+    slots: &mut Vec<CompactClaudeReplayEntry>,
+) {
+    let session = |id: u32| strings[id as usize].as_ref();
+    let exact = |e: &CompactClaudeReplayEntry| {
+        usage_dedupe_hash(
+            mid,
+            e.request.as_deref(),
+            session(e.dedupe_session),
+            e.timestamp,
+        )
+    };
+    let routes = |id| {
+        [
+            sidechain_replay_dedupe_hash(mid, session(id)),
+            sidechain_entry_replay_dedupe_hash(mid, session(id)),
+        ]
+    };
+    let mut indexes: FxHashMap<u64, DedupeIndexVec> = FxHashMap::default();
+    let register =
+        |indexes: &mut FxHashMap<u64, DedupeIndexVec>, idx, e: &CompactClaudeReplayEntry| {
+            push_new_deduped_index(indexes, exact(e), idx);
+            let [all, sides] = routes(e.dedupe_session);
+            push_new_deduped_index(indexes, all, idx);
+            if e.sidechain {
+                push_new_deduped_index(indexes, sides, idx);
+            }
+        };
+    register(&mut indexes, first, &slots[first]);
+    for entry in group {
+        let hash = exact(&entry);
+        let sid = entry.dedupe_session;
+        let found = indexes
+            .get(&hash)
+            .and_then(|bucket| {
+                bucket.iter().find_map(|route| {
+                    let old = &slots[route.index];
+                    (old.request == entry.request
+                        && (entry.request.is_some()
+                            || (old.dedupe_session == sid
+                                && (is_anthropic_message_id(mid)
+                                    || old.timestamp == entry.timestamp))))
+                        .then_some(route.index)
+                })
+            })
+            .or_else(|| {
+                let [all, sides] = routes(sid);
+                indexes
+                    .get(&if entry.sidechain { all } else { sides })?
+                    .iter()
+                    .find_map(|route| {
+                        let old = &slots[route.index];
+                        let alias = route
+                            .session_alias
+                            .as_deref()
+                            .unwrap_or_else(|| session(old.dedupe_session));
+                        (alias == session(sid)
+                            && (entry.sidechain || old.sidechain)
+                            && ((entry.request.is_none() && old.request.is_none())
+                                || entry.timestamp == old.timestamp))
+                            .then_some(route.index)
+                    })
+            });
+        let Some(idx) = found else {
+            register(&mut indexes, slots.len(), &entry);
+            slots.push(entry);
+            continue;
+        };
+        let old = &mut slots[idx];
+        if old.dedupe_session != sid {
+            for id in [sid, old.dedupe_session] {
+                for route in routes(id) {
+                    push_deduped_session_alias(&mut indexes, route, idx, session(id));
+                }
+            }
+        }
+        if entry.rank() > old.rank() {
+            if exact(old) != hash {
+                push_deduped_index(&mut indexes, hash, idx);
+            }
+            if old.dedupe_session != sid || old.sidechain != entry.sidechain {
+                let [all, sides] = routes(sid);
+                push_deduped_index(&mut indexes, all, idx);
+                if entry.sidechain {
+                    push_deduped_index(&mut indexes, sides, idx);
+                }
+            }
+            old.merge(entry);
+        }
+    }
 }
 
 /// Loads every deduplicated Claude usage entry, regardless of `since`.

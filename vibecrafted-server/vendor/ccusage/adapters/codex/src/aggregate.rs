@@ -41,10 +41,10 @@ struct CodexUsageKey {
     total_tokens: u64,
 }
 
-struct CodexDedupeRecord {
+struct CodexDedupeRecord<T = CompactString> {
     service_tier: Option<CodexServiceTier>,
-    model: CompactString,
-    session_id: Option<CompactString>,
+    model: T,
+    session_id: Option<T>,
     compaction: Option<Box<CodexCompactionEvent>>,
 }
 
@@ -103,11 +103,6 @@ pub fn aggregate_cached_files<T: std::borrow::Borrow<parser::CodexCachedFile>>(
         }
     }
 
-    struct CachedParentStream {
-        timestamps: Vec<Option<crate::TimestampMs>>,
-        usage: Vec<crate::CodexRawUsage>,
-    }
-
     let mut parent_streams: FxHashMap<usize, CachedParentStream> = FxHashMap::default();
     let timezone = parse_tz(shared.timezone.as_deref()).or_else(|| Some(JiffTimeZone::system()));
     let mut aggregation = CodexAggregation {
@@ -124,66 +119,22 @@ pub fn aggregate_cached_files<T: std::borrow::Borrow<parser::CodexCachedFile>>(
                 .copied()
                 .find(|&candidate| candidate != file_index)
         });
-        if let Some(pidx) = parent_index {
-            parent_streams.entry(pidx).or_insert_with(|| {
-                let mut timestamps = Vec::new();
-                let mut usage = Vec::new();
-                for event in &files[pidx].borrow().events {
-                    if event.response_id.is_some() {
-                        continue;
-                    }
-                    timestamps.push(parse_ts_timestamp(&event.timestamp));
-                    usage.push(event.raw_usage());
-                }
-                CachedParentStream { timestamps, usage }
-            });
+        if let Some(idx) = parent_index {
+            parent_streams
+                .entry(idx)
+                .or_insert_with(|| CachedParentStream::new(files[idx].borrow()));
         }
-
-        let replay_prefix: Option<&[crate::CodexRawUsage]> = if file.parent_id.is_some() {
-            if let Some(pidx) = parent_index {
-                let stream = &parent_streams[&pidx];
-                let replay_len = file.meta_timestamp.map_or(stream.usage.len(), |forked_at| {
-                    stream
-                        .timestamps
-                        .iter()
-                        .position(|timestamp| {
-                            timestamp.is_some_and(|timestamp| timestamp > forked_at)
-                        })
-                        .unwrap_or(stream.usage.len())
-                });
-                Some(&stream.usage[..replay_len])
-            } else {
-                Some(&[])
-            }
-        } else {
-            None
-        };
-
-        parser::filter_replayed_events(
-            &file.events,
-            replay_prefix,
-            file.rewritten_burst_start,
-            |event| {
-                if let (Some(pidx), Some(response_id)) =
-                    (parent_index, event.response_id.as_deref())
-                    && let Some(compaction_timestamp) =
-                        files[pidx].borrow().compaction_history.get(response_id)
-                    && file.meta_timestamp.is_none_or(|forked_at| {
-                        compaction_timestamp.is_none_or(|timestamp| timestamp <= forked_at)
-                    })
-                {
-                    return Ok(());
-                }
-                add_event_to_groups_local(
-                    event,
-                    kind,
-                    timezone.as_ref(),
-                    shared,
-                    &mut aggregation,
-                    file_index,
-                )
-            },
-        )?;
+        let parent = parent_index.and_then(|idx| parent_streams.get(&idx));
+        visit_cached_events(file, parent, |event| {
+            add_event_to_groups_local(
+                event,
+                kind,
+                timezone.as_ref(),
+                shared,
+                &mut aggregation,
+                file_index,
+            )
+        })?;
     }
 
     apply_recorded_usage_entries(
@@ -193,6 +144,227 @@ pub fn aggregate_cached_files<T: std::borrow::Borrow<parser::CodexCachedFile>>(
         kind,
     );
     Ok(aggregation.groups)
+}
+
+struct CachedParentStream {
+    timestamps: Vec<Option<crate::TimestampMs>>,
+    usage: Vec<crate::CodexRawUsage>,
+    compaction_history: BTreeMap<String, Option<crate::TimestampMs>>,
+}
+
+impl CachedParentStream {
+    fn new(file: &parser::CodexCachedFile) -> Self {
+        let (timestamps, usage) = file
+            .events
+            .iter()
+            .filter(|event| event.response_id.is_none())
+            .map(|event| (parse_ts_timestamp(&event.timestamp), event.raw_usage()))
+            .unzip();
+        Self {
+            timestamps,
+            usage,
+            compaction_history: file.compaction_history.clone(),
+        }
+    }
+
+    fn prefix(&self, fork: Option<crate::TimestampMs>) -> &[crate::CodexRawUsage] {
+        let len = fork
+            .and_then(|at| {
+                self.timestamps
+                    .iter()
+                    .position(|timestamp| timestamp.is_some_and(|ts| ts > at))
+            })
+            .unwrap_or(self.usage.len());
+        &self.usage[..len]
+    }
+}
+
+fn visit_cached_events(
+    file: &parser::CodexCachedFile,
+    parent: Option<&CachedParentStream>,
+    mut visit: impl FnMut(&CodexTokenUsageEvent) -> Result<()>,
+) -> Result<()> {
+    let prefix = file.parent_id.as_ref().map(|_| {
+        parent
+            .map(|stream| stream.prefix(file.meta_timestamp))
+            .unwrap_or_default()
+    });
+    parser::filter_replayed_events(&file.events, prefix, file.rewritten_burst_start, |event| {
+        if let (Some(stream), Some(id)) = (parent, event.response_id.as_deref())
+            && let Some(timestamp) = stream.compaction_history.get(id)
+            && file
+                .meta_timestamp
+                .is_none_or(|at| timestamp.is_none_or(|ts| ts <= at))
+        {
+            return Ok(());
+        }
+        visit(event)
+    })
+}
+
+#[derive(Default)]
+struct CodexNames {
+    ids: FxHashMap<String, u32>,
+    values: Vec<String>,
+}
+
+impl CodexNames {
+    fn intern(&mut self, value: &str) -> u32 {
+        if let Some(id) = self.ids.get(value) {
+            return *id;
+        }
+        let id = u32::try_from(self.values.len()).expect("too many Codex names");
+        self.values.push(value.to_owned());
+        self.ids.insert(value.to_owned(), id);
+        id
+    }
+}
+
+type CompactCodexDedupeRecord = CodexDedupeRecord<u32>;
+
+pub struct CodexStreamReducer<'a> {
+    shared: &'a SharedArgs,
+    kind: AgentReportKind,
+    timezone: Option<JiffTimeZone>,
+    parent_streams: FxHashMap<usize, CachedParentStream>,
+    models: CodexNames,
+    sessions: CodexNames,
+    seen: FxHashMap<CodexEventKey, CompactCodexDedupeRecord>,
+    groups: BTreeMap<String, CodexGroup>,
+}
+
+impl<'a> CodexStreamReducer<'a> {
+    pub fn new(shared: &'a SharedArgs, kind: AgentReportKind) -> Self {
+        Self {
+            shared,
+            kind,
+            timezone: parse_tz(shared.timezone.as_deref()).or_else(|| Some(JiffTimeZone::system())),
+            parent_streams: FxHashMap::default(),
+            models: CodexNames::default(),
+            sessions: CodexNames::default(),
+            seen: FxHashMap::default(),
+            groups: BTreeMap::new(),
+        }
+    }
+
+    pub fn register_parent_file(&mut self, file_order: usize, file: &parser::CodexCachedFile) {
+        self.parent_streams
+            .insert(file_order, CachedParentStream::new(file));
+    }
+
+    pub fn push_root_file(
+        &mut self,
+        file_order: usize,
+        file: &parser::CodexCachedFile,
+    ) -> Result<()> {
+        self.push_child_file(file_order, None, file)
+    }
+
+    pub fn push_child_file(
+        &mut self,
+        file_order: usize,
+        parent_order: Option<usize>,
+        file: &parser::CodexCachedFile,
+    ) -> Result<()> {
+        self.push_file(file_order, parent_order, file, false)
+    }
+
+    /// The caller must establish that this session hash and length occur in no
+    /// other file in the complete run. Response IDs still use global dedupe.
+    #[doc(hidden)]
+    pub fn push_child_file_isolated_usage(
+        &mut self,
+        file_order: usize,
+        parent_order: Option<usize>,
+        file: &parser::CodexCachedFile,
+        session_id: &str,
+    ) -> Result<()> {
+        if self.kind != AgentReportKind::Session
+            || file.session_id != session_id
+            || file
+                .events
+                .iter()
+                .any(|event| event.session_id != session_id)
+        {
+            return Err(crate::cli_error("Codex isolated session ID mismatch"));
+        }
+        self.push_file(file_order, parent_order, file, true)
+    }
+
+    fn push_file(
+        &mut self,
+        file_order: usize,
+        parent_order: Option<usize>,
+        file: &parser::CodexCachedFile,
+        isolated_usage: bool,
+    ) -> Result<()> {
+        let parent = parent_order.and_then(|order| self.parent_streams.get(&order));
+        let kind = self.kind;
+        let mut local_seen = FxHashMap::default();
+        visit_cached_events(file, parent, |event| {
+            let Some(model) = event.model.as_deref().filter(|model| !model.is_empty()) else {
+                return Ok(());
+            };
+            let model = crate::model_aliases::resolve_model_name(model);
+            let timestamp = parse_ts_timestamp(&event.timestamp).ok_or_else(|| {
+                crate::cli_error(format!("Invalid Codex timestamp: {}", event.timestamp))
+            })?;
+            let key = codex_event_key(event, timestamp, model.as_ref(), kind);
+            let seen = if isolated_usage && event.response_id.is_none() {
+                &mut local_seen
+            } else {
+                &mut self.seen
+            };
+            if record_codex_event(seen, key, event, timestamp, file_order, || {
+                (
+                    self.models.intern(model.as_ref()),
+                    (kind == AgentReportKind::Session)
+                        .then(|| self.sessions.intern(&event.session_id)),
+                )
+            }) {
+                add_deduped_event_to_groups(
+                    event,
+                    model.as_ref(),
+                    timestamp,
+                    kind,
+                    self.timezone.as_ref(),
+                    self.shared,
+                    &mut self.groups,
+                )?;
+            }
+            Ok(())
+        })?;
+        if local_seen
+            .values()
+            .any(|record| record.service_tier.is_some())
+        {
+            apply_recorded_names_with_timezone(
+                &mut self.groups,
+                local_seen.iter(),
+                self.shared,
+                self.kind,
+                self.timezone.as_ref(),
+                |id| self.models.values[*id as usize].as_str(),
+                |id| self.sessions.values[*id as usize].as_str(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> BTreeMap<String, CodexGroup> {
+        drop(self.parent_streams);
+        drop(self.models.ids);
+        drop(self.sessions.ids);
+        apply_recorded_names(
+            &mut self.groups,
+            self.seen.iter(),
+            self.shared,
+            self.kind,
+            |id| self.models.values[*id as usize].as_str(),
+            |id| self.sessions.values[*id as usize].as_str(),
+        );
+        self.groups
+    }
 }
 
 fn load_groups_from_sources(
@@ -715,8 +887,47 @@ fn apply_recorded_usage_entries<'a>(
     shared: &SharedArgs,
     kind: AgentReportKind,
 ) {
+    apply_recorded_names(
+        groups,
+        records,
+        shared,
+        kind,
+        CompactString::as_str,
+        CompactString::as_str,
+    );
+}
+
+fn apply_recorded_names<'a, T: 'a>(
+    groups: &mut BTreeMap<String, CodexGroup>,
+    records: impl IntoIterator<Item = (&'a CodexEventKey, &'a CodexDedupeRecord<T>)>,
+    shared: &SharedArgs,
+    kind: AgentReportKind,
+    model_name: impl Fn(&'a T) -> &'a str,
+    session_name: impl Fn(&'a T) -> &'a str,
+) {
     let timezone = parse_tz(shared.timezone.as_deref()).or_else(|| Some(JiffTimeZone::system()));
+    apply_recorded_names_with_timezone(
+        groups,
+        records,
+        shared,
+        kind,
+        timezone.as_ref(),
+        model_name,
+        session_name,
+    );
+}
+
+fn apply_recorded_names_with_timezone<'a, T: 'a>(
+    groups: &mut BTreeMap<String, CodexGroup>,
+    records: impl IntoIterator<Item = (&'a CodexEventKey, &'a CodexDedupeRecord<T>)>,
+    shared: &SharedArgs,
+    kind: AgentReportKind,
+    timezone: Option<&JiffTimeZone>,
+    model_name: impl Fn(&'a T) -> &'a str,
+    session_name: impl Fn(&'a T) -> &'a str,
+) {
     for (key, record) in records {
+        let model = model_name(&record.model);
         if let Some(compaction) = &record.compaction {
             // Workers may encounter a later file first. Compaction usage is
             // added only after every worker has selected the first file's copy.
@@ -726,13 +937,13 @@ fn apply_recorded_usage_entries<'a>(
                 compaction.timestamp,
                 Some(&event.session_id),
                 kind,
-                timezone.as_ref(),
+                timezone,
                 shared,
             ) {
                 accumulate_codex_event_into_group(
                     groups.entry(period).or_default(),
                     &event,
-                    &record.model,
+                    model,
                     compaction.timestamp,
                     true,
                 );
@@ -747,9 +958,9 @@ fn apply_recorded_usage_entries<'a>(
         };
         let Some(period) = codex_period_for(
             key.timestamp,
-            record.session_id.as_deref(),
+            record.session_id.as_ref().map(&session_name),
             kind,
-            timezone.as_ref(),
+            timezone,
             shared,
         ) else {
             continue;
@@ -757,11 +968,11 @@ fn apply_recorded_usage_entries<'a>(
         let Some(group) = groups.get_mut(&period) else {
             continue;
         };
-        let Some(model_usage) = group.models.get_mut(record.model.as_str()) else {
+        let Some(model_usage) = group.models.get_mut(model) else {
             continue;
         };
         let is_long_context =
-            key.input_tokens > crate::pricing::long_context_split_threshold(record.model.as_str());
+            key.input_tokens > crate::pricing::long_context_split_threshold(model);
         let usage = CodexUsageBucket {
             input_tokens: key.input_tokens,
             cached_input_tokens: key.cached_input_tokens,
@@ -784,13 +995,7 @@ fn apply_recorded_usage_entries<'a>(
                 0
             },
         };
-        merge_recorded_codex_usage(
-            model_usage,
-            record.model.as_str(),
-            key.timestamp,
-            service_tier,
-            usage,
-        );
+        merge_recorded_codex_usage(model_usage, model, key.timestamp, service_tier, usage);
     }
 }
 
@@ -835,6 +1040,22 @@ fn insert_dedupe_record(
     timestamp: crate::TimestampMs,
     file_index: usize,
 ) -> bool {
+    record_codex_event(seen, key, event, timestamp, file_index, || {
+        (
+            CompactString::new(model),
+            (kind == AgentReportKind::Session).then(|| CompactString::new(&event.session_id)),
+        )
+    })
+}
+
+fn record_codex_event<T>(
+    seen: &mut FxHashMap<CodexEventKey, CodexDedupeRecord<T>>,
+    key: CodexEventKey,
+    event: &CodexTokenUsageEvent,
+    timestamp: crate::TimestampMs,
+    file_index: usize,
+    names: impl FnOnce() -> (T, Option<T>),
+) -> bool {
     if let Some(record) = seen.get_mut(&key) {
         record.service_tier = merge_codex_service_tiers(record.service_tier, event.service_tier);
         if let Some(compaction) = record.compaction.as_mut()
@@ -843,19 +1064,17 @@ fn insert_dedupe_record(
             compaction.file_index = file_index;
             compaction.timestamp = timestamp;
             compaction.event = event.clone();
-            record.model = CompactString::new(model);
-            record.session_id =
-                (kind == AgentReportKind::Session).then(|| CompactString::new(&event.session_id));
+            (record.model, record.session_id) = names();
         }
         return false;
     }
+    let (model, session_id) = names();
     seen.insert(
         key,
         CodexDedupeRecord {
             service_tier: event.service_tier,
-            model: CompactString::new(model),
-            session_id: (kind == AgentReportKind::Session)
-                .then(|| CompactString::new(&event.session_id)),
+            model,
+            session_id,
             compaction: event.response_id.as_ref().map(|_| {
                 Box::new(CodexCompactionEvent {
                     file_index,
@@ -878,7 +1097,10 @@ fn codex_event_key(
         return CodexEventKey::Response(CompactString::new(response_id));
     }
     let (session_hash, session_len) = if kind == AgentReportKind::Session {
-        (hash_text(&event.session_id), event.session_id.len())
+        (
+            session_dedupe_hash(&event.session_id),
+            event.session_id.len(),
+        )
     } else {
         (0, 0)
     };
@@ -895,6 +1117,13 @@ fn codex_event_key(
         reasoning_output_tokens: event.reasoning_output_tokens,
         total_tokens: event.total_tokens,
     })
+}
+
+/// Session-key hash used by session-mode deduplication. This is exposed only
+/// to identify files that can interact with the reducer; it is not persistent.
+#[doc(hidden)]
+pub fn session_dedupe_hash(value: &str) -> u64 {
+    hash_text(value)
 }
 
 fn hash_text(value: &str) -> u64 {

@@ -17,7 +17,7 @@ use control_core::usage_ccusage::{
 };
 use control_core::usage_ccusage_cache::{
     CACHE_DIR_NAME, FileStamp, LEGACY_CACHE_FILE_NAME, ProviderCollectStats, SourceStamp,
-    clear_in_memory_cache, path_cache_key, shard_file_name, shard_index,
+    clear_in_memory_cache, in_memory_stamp_count, path_cache_key, shard_file_name, shard_index,
 };
 use serde_json::{Value, json};
 
@@ -1940,4 +1940,3246 @@ fn kimi_legacy_parser_v1_shard_rebuilds_cleanly_without_invalidating_other_provi
         read_projected_sessions(&rig.home, Provider::Kimi)[0].model,
         "kimi-k3"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn antigravity_ctime_only_metadata_change_does_not_reparse_or_rewrite_shards() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-ctime-only-storm");
+
+    let agy_wal_db = rig.store.join("agy/conversations/agy-ctime-session.db");
+    let conn = init_agy_db(&agy_wal_db, true);
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-ctime-1", 1_778_000_000, 400, 100, 60),
+    );
+    let wal_sidecar = sidecar_path(&agy_wal_db, "-wal");
+    assert!(wal_sidecar.is_file(), "WAL sidecar should exist");
+    age_file(&agy_wal_db, 60);
+    age_file(&wal_sidecar, 60);
+
+    let cold = collect_with_stats(&rig.home);
+    let cold_stat = stat_for(&cold.stats, Provider::Agy);
+    assert_eq!(cold_stat.files_discovered, 1, "{cold_stat:?}");
+    assert_eq!(cold_stat.files_parsed, 1, "{cold_stat:?}");
+    assert_eq!(cold_stat.shards_written, 1, "{cold_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy ctime cold");
+
+    // Advance POSIX ctime only (chmod round-trip leaves dev, ino, len, and mtime identical).
+    let before_file_stamp = FileStamp::capture(&agy_wal_db).expect("before file stamp");
+    std::thread::sleep(Duration::from_millis(20));
+    fs::set_permissions(&agy_wal_db, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    fs::set_permissions(&agy_wal_db, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    fs::set_permissions(&wal_sidecar, fs::Permissions::from_mode(0o644)).expect("wal chmod 644");
+    fs::set_permissions(&wal_sidecar, fs::Permissions::from_mode(0o600)).expect("wal chmod 600");
+    let after_file_stamp = FileStamp::capture(&agy_wal_db).expect("after file stamp");
+    assert_ne!(
+        (before_file_stamp.ctime_sec, before_file_stamp.ctime_nsec),
+        (after_file_stamp.ctime_sec, after_file_stamp.ctime_nsec),
+        "test fixture must actually advance POSIX ctime"
+    );
+    assert_eq!(
+        (
+            before_file_stamp.dev,
+            before_file_stamp.ino,
+            before_file_stamp.len,
+            before_file_stamp.mtime_sec,
+            before_file_stamp.mtime_nsec,
+        ),
+        (
+            after_file_stamp.dev,
+            after_file_stamp.ino,
+            after_file_stamp.len,
+            after_file_stamp.mtime_sec,
+            after_file_stamp.mtime_nsec,
+        ),
+        "chmod must not alter dev/ino/len/mtime"
+    );
+
+    // Warm cycle: ctime-only churn must NOT reparse SQLite or rewrite any zstd shard.
+    let warm = collect_with_stats(&rig.home);
+    let warm_stat = stat_for(&warm.stats, Provider::Agy);
+    assert_eq!(warm_stat.files_cache_hit, 1, "{warm_stat:?}");
+    assert_eq!(warm_stat.files_parsed, 0, "{warm_stat:?}");
+    assert_eq!(warm_stat.shards_written, 0, "{warm_stat:?}");
+    assert!(!warm_stat.cache_written, "{warm_stat:?}");
+    assert_eq!(warm_stat.logical_bytes_read, 0, "{warm_stat:?}");
+
+    // Legacy v2 shards containing `ctime_sec`/`ctime_nsec` fields must deserialize
+    // seamlessly on restart with zero reparse and zero shard rewrite.
+    let key = path_cache_key(&agy_wal_db);
+    let shard_path = rig
+        .home
+        .join("telemetry/agy")
+        .join(CACHE_DIR_NAME)
+        .join(shard_file_name(shard_index(&key)));
+    let raw_bytes = zstd::stream::decode_all(fs::File::open(&shard_path).expect("open agy shard"))
+        .expect("decode agy shard");
+    let mut legacy_json: Value = serde_json::from_slice(&raw_bytes).expect("parse agy shard");
+    let entry_stamp = &mut legacy_json["entries"][&key]["stamp"];
+    entry_stamp["db"]["ctime_sec"] = json!(1);
+    entry_stamp["db"]["ctime_nsec"] = json!(2);
+    if entry_stamp["wal"].is_object() {
+        entry_stamp["wal"]["ctime_sec"] = json!(3);
+        entry_stamp["wal"]["ctime_nsec"] = json!(4);
+    }
+    let reencoded = zstd::stream::encode_all(
+        serde_json::to_vec(&legacy_json)
+            .expect("encode legacy")
+            .as_slice(),
+        3,
+    )
+    .expect("recompress legacy shard");
+    fs::write(&shard_path, reencoded).expect("write legacy shard");
+
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_with_stats(&rig.home);
+    let restarted_stat = stat_for(&restarted.stats, Provider::Agy);
+    assert_eq!(restarted_stat.files_cache_hit, 1, "{restarted_stat:?}");
+    assert_eq!(restarted_stat.files_parsed, 0, "{restarted_stat:?}");
+    assert_eq!(restarted_stat.shards_written, 0, "{restarted_stat:?}");
+    assert!(!restarted_stat.cache_written, "{restarted_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy legacy ctime shard restart");
+
+    // Real WAL write must still invalidate cleanly and maintain parity.
+    insert_agy_row(
+        &conn,
+        2,
+        &agy_metadata_blob("gemini-3-pro", "resp-ctime-2", 1_778_000_050, 300, 50, 40),
+    );
+    age_file(&agy_wal_db, 60);
+    age_file(&wal_sidecar, 60);
+
+    let updated = collect_with_stats(&rig.home);
+    let updated_stat = stat_for(&updated.stats, Provider::Agy);
+    assert_eq!(updated_stat.files_parsed, 1, "{updated_stat:?}");
+    assert_eq!(updated_stat.shards_written, 1, "{updated_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy real WAL insert");
+}
+
+#[test]
+fn in_memory_cache_evicts_full_provider_stores_after_collect_while_keeping_warm_stamp_hits() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("evict-full-stores");
+    let old = days_ago(3);
+
+    let claude_session = "c1a0de00-0000-4000-8000-000000009701";
+    let claude_file = claude_path(&rig.store, claude_session);
+    append_line(
+        &claude_file,
+        &claude_line(
+            claude_session,
+            "m-9701",
+            "r-9701",
+            old,
+            "claude-opus-5-5",
+            [120, 40, 10, 30],
+        ),
+    );
+    age_file(&claude_file, 60);
+
+    let agy_db = rig.store.join("agy/conversations/agy-evict-session.db");
+    let agy_conn = init_agy_db(&agy_db, false);
+    insert_agy_row(
+        &agy_conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-evict-1", 1_778_000_200, 200, 50, 25),
+    );
+    drop(agy_conn);
+    age_file(&agy_db, 60);
+
+    let cold = collect_with_stats(&rig.home);
+    assert_eq!(stat_for(&cold.stats, Provider::Claude).files_parsed, 1);
+    assert_eq!(stat_for(&cold.stats, Provider::Agy).files_parsed, 1);
+    assert!(
+        in_memory_stamp_count(&rig.home) >= 2,
+        "lightweight in-memory StampIndex must stay populated for zero-I/O warm hits"
+    );
+
+    // Corrupt the on-disk Claude shard WITHOUT modifying any source file:
+    // a warm unchanged cycle must hit the in-memory StampIndex without touching disk shards.
+    let claude_key = path_cache_key(&claude_file);
+    let claude_shard = rig
+        .home
+        .join("telemetry/claude")
+        .join(CACHE_DIR_NAME)
+        .join(shard_file_name(shard_index(&claude_key)));
+    fs::write(&claude_shard, b"corrupt-zstd-payload").expect("corrupt shard");
+
+    let warm = collect_with_stats(&rig.home);
+    let warm_claude = stat_for(&warm.stats, Provider::Claude);
+    assert_eq!(warm_claude.files_cache_hit, 1, "{warm_claude:?}");
+    assert_eq!(warm_claude.files_parsed, 0, "{warm_claude:?}");
+    assert!(!warm_claude.cache_written, "{warm_claude:?}");
+
+    // After restart (clearing in-memory stamp index), loading from disk must isolate and
+    // repair the corrupt shard, restore exact parity, and still drop full stores afterward.
+    clear_in_memory_cache(&rig.home);
+    let repaired = collect_with_stats(&rig.home);
+    let repaired_claude = stat_for(&repaired.stats, Provider::Claude);
+    assert_eq!(repaired_claude.files_parsed, 1, "{repaired_claude:?}");
+    assert!(repaired_claude.cache_written, "{repaired_claude:?}");
+    assert_exact_parity(
+        &rig.home,
+        Provider::Claude,
+        "repaired after eviction restart",
+    );
+    assert!(in_memory_stamp_count(&rig.home) >= 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_writer_shard_update_does_not_restore_stale_in_memory_projection() {
+    use std::os::unix::fs::symlink;
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("external-writer-stale-proj");
+    let old = days_ago(3);
+
+    let s1 = "c1a0de00-0000-4000-8000-000000009801";
+    let s1_file = claude_path(&rig.store, s1);
+    append_line(
+        &s1_file,
+        &claude_line(
+            s1,
+            "m-9801",
+            "r-9801",
+            old,
+            "claude-opus-5-5",
+            [100, 20, 5, 15],
+        ),
+    );
+    age_file(&s1_file, 60);
+
+    // Process A caches s1 in memory (StampIndex + CachedProjection).
+    let first_a = collect_with_stats(&rig.home);
+    assert_eq!(stat_for(&first_a.stats, Provider::Claude).files_parsed, 1);
+    assert_eq!(
+        read_projected_sessions(&rig.home, Provider::Claude).len(),
+        1
+    );
+
+    // A second session file arrives on disk and an external writer (Process B,
+    // simulated via a distinct symlink path sharing the same on-disk home)
+    // updates the shards and projection before Process A runs again.
+    let s2 = "c1a0de00-0000-4000-8000-000000009802";
+    let s2_file = claude_path(&rig.store, s2);
+    append_line(
+        &s2_file,
+        &claude_line(
+            s2,
+            "m-9802",
+            "r-9802",
+            old,
+            "claude-opus-5-5",
+            [200, 40, 10, 30],
+        ),
+    );
+    age_file(&s2_file, 60);
+
+    let proc_b_home = rig.root.join("home-proc-b");
+    symlink(&rig.home, &proc_b_home).expect("symlink proc_b_home");
+    let proc_b = collect_with_stats(&proc_b_home);
+    clear_in_memory_cache(&proc_b_home);
+    assert_eq!(stat_for(&proc_b.stats, Provider::Claude).files_parsed, 1);
+    assert_eq!(
+        read_projected_sessions(&rig.home, Provider::Claude).len(),
+        2
+    );
+
+    // Process A now sees [s1, s2] != its StampIndex [s1], loads fresh shards
+    // from disk (which already include s2), and MUST NOT short-circuit into
+    // restore_projection() with its stale s1-only CachedProjection.
+    let second_a = collect_with_stats(&rig.home);
+    let stat_a = stat_for(&second_a.stats, Provider::Claude);
+    assert_eq!(
+        stat_a.files_parsed, 0,
+        "fresh on-disk shards already hold s1+s2, so zero re-parses are needed: {stat_a:?}"
+    );
+    assert_eq!(
+        read_projected_sessions(&rig.home, Provider::Claude).len(),
+        2,
+        "Process A must keep s1+s2 projection and never overwrite disk with stale s1-only bytes"
+    );
+    assert_exact_parity(
+        &rig.home,
+        Provider::Claude,
+        "after external writer shard update",
+    );
+}
+
+#[test]
+fn antigravity_incremental_append_in_place_tail_mutation_and_replacement_keep_exact_parity() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-incremental-cursor-e2e");
+
+    let db_active = rig.store.join("agy/conversations/active-cursor.db");
+    let db_quiet = rig.store.join("agy/conversations/quiet-cursor.db");
+    let active_conn = init_agy_db(&db_active, true);
+    for idx in 1..=60_i64 {
+        insert_agy_row(
+            &active_conn,
+            idx,
+            &agy_metadata_blob(
+                "gemini-3-pro",
+                &format!("resp-active-{idx}"),
+                1_778_500_000 + idx as u64,
+                100 + idx as u64,
+                25,
+                30,
+            ),
+        );
+    }
+    let quiet_conn = init_agy_db(&db_quiet, false);
+    insert_agy_row(
+        &quiet_conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-quiet-1", 1_778_500_000, 50, 10, 15),
+    );
+    drop(quiet_conn);
+
+    let wal_sidecar = sidecar_path(&db_active, "-wal");
+    age_file(&db_active, 60);
+    age_file(&wal_sidecar, 60);
+    age_file(&db_quiet, 60);
+
+    // 1. Cold collect: both DBs parsed and exact parity with full uncached.
+    let cold = collect_with_stats(&rig.home);
+    let agy_cold = stat_for(&cold.stats, Provider::Agy);
+    assert_eq!(agy_cold.files_discovered, 2, "{agy_cold:?}");
+    assert_eq!(agy_cold.files_parsed, 2, "{agy_cold:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy incremental cold");
+
+    // 2. Multiple WAL appends: only active DB parsed, only its shard rewritten, exact parity.
+    for idx in 61..=65_i64 {
+        insert_agy_row(
+            &active_conn,
+            idx,
+            &agy_metadata_blob(
+                "gemini-3-pro",
+                &format!("resp-active-{idx}"),
+                1_778_500_000 + idx as u64,
+                500,
+                50,
+                75,
+            ),
+        );
+    }
+    age_file(&wal_sidecar, 60);
+
+    let after_append = collect_with_stats(&rig.home);
+    let agy_append = stat_for(&after_append.stats, Provider::Agy);
+    assert_eq!(agy_append.files_cache_hit, 1, "{agy_append:?}");
+    assert_eq!(agy_append.files_parsed, 1, "{agy_append:?}");
+    assert_eq!(agy_append.shards_written, 1, "{agy_append:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy incremental after appends");
+
+    // 3. In-place mutation of tail row (idx = 65): must replace cleanly without double-counting.
+    let mutated_blob = agy_metadata_blob(
+        "gemini-3-pro",
+        "resp-active-65",
+        1_778_500_065,
+        2_500,
+        10,
+        120,
+    );
+    {
+        let mut stmt = active_conn
+            .prepare("UPDATE gen_metadata SET data = ?1 WHERE idx = 65")
+            .expect("prepare update");
+        stmt.bind((1, mutated_blob.as_slice())).expect("bind blob");
+        stmt.next().expect("update tail row");
+    }
+    age_file(&wal_sidecar, 60);
+
+    let after_mutate = collect_with_stats(&rig.home);
+    let agy_mutate = stat_for(&after_mutate.stats, Provider::Agy);
+    assert_eq!(agy_mutate.files_cache_hit, 1, "{agy_mutate:?}");
+    assert_eq!(agy_mutate.files_parsed, 1, "{agy_mutate:?}");
+    assert_exact_parity(
+        &rig.home,
+        Provider::Agy,
+        "agy incremental after in-place tail update",
+    );
+
+    // 4. Truncate & replace active DB with a smaller DB at the same path: clean reset to full parse.
+    drop(active_conn);
+    let _ = fs::remove_file(&wal_sidecar);
+    let _ = fs::remove_file(sidecar_path(&db_active, "-shm"));
+    fs::remove_file(&db_active).expect("remove old active db");
+    let replaced_conn = init_agy_db(&db_active, false);
+    insert_agy_row(
+        &replaced_conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-replaced-1", 1_778_600_000, 77, 11, 22),
+    );
+    drop(replaced_conn);
+    age_file(&db_active, 60);
+
+    let after_replace = collect_with_stats(&rig.home);
+    let agy_replace = stat_for(&after_replace.stats, Provider::Agy);
+    assert_eq!(agy_replace.files_cache_hit, 1, "{agy_replace:?}");
+    assert_eq!(agy_replace.files_parsed, 1, "{agy_replace:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy after db replacement");
+
+    // 5. Restart process: reload shards from disk -> 0 parses, 0 writes, exact parity.
+    clear_in_memory_cache(&rig.home);
+    let after_restart = collect_with_stats(&rig.home);
+    let agy_restart = stat_for(&after_restart.stats, Provider::Agy);
+    assert_eq!(agy_restart.files_cache_hit, 2, "{agy_restart:?}");
+    assert_eq!(agy_restart.files_parsed, 0, "{agy_restart:?}");
+    assert!(!agy_restart.cache_written, "{agy_restart:?}");
+    assert!(!agy_restart.sessions_written, "{agy_restart:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy after restart");
+}
+
+#[test]
+fn antigravity_legacy_parser_v1_shard_rebuilds_cleanly_without_invalidating_other_providers() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-parser-v1-upgrade");
+    let old = days_ago(4);
+
+    let claude_session = "c1a0de00-0000-4000-8000-000000009901";
+    let claude_file = claude_path(&rig.store, claude_session);
+    append_line(
+        &claude_file,
+        &claude_line(
+            claude_session,
+            "m-9901",
+            "r-9901",
+            old,
+            "claude-opus-5-5",
+            [150, 30, 0, 20],
+        ),
+    );
+    age_file(&claude_file, 60);
+
+    let agy_db = rig.store.join("agy/conversations/agy-v1-upgrade.db");
+    let conn = init_agy_db(&agy_db, false);
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-v1-1", 1_778_700_000, 320, 40, 60),
+    );
+    drop(conn);
+    age_file(&agy_db, 60);
+
+    let _cold = collect_with_stats(&rig.home);
+
+    // Replace agy shard with a parser_version=1 envelope (legacy Vec<AntigravityUsageEvent> shape).
+    let agy_shard_dir = rig.home.join("telemetry/agy").join(CACHE_DIR_NAME);
+    fs::remove_dir_all(&agy_shard_dir).expect("clear agy shards");
+    fs::create_dir_all(&agy_shard_dir).expect("recreate agy shard dir");
+    let key = path_cache_key(&agy_db);
+    let legacy_envelope = json!({
+        "schema_version": 2,
+        "parser_version": 1,
+        "entries": {
+            key.clone(): {
+                "stamp": control_core::usage_ccusage_cache::SqliteStamp::capture(&agy_db).expect("stamp"),
+                "value": []
+            }
+        }
+    });
+    let encoded = zstd::stream::encode_all(
+        serde_json::to_vec(&legacy_envelope)
+            .expect("serialize legacy")
+            .as_slice(),
+        3,
+    )
+    .expect("compress legacy");
+    fs::write(
+        agy_shard_dir.join(shard_file_name(shard_index(&key))),
+        encoded,
+    )
+    .expect("write legacy agy shard");
+
+    clear_in_memory_cache(&rig.home);
+    let upgraded = collect_with_stats(&rig.home);
+
+    let claude_stat = stat_for(&upgraded.stats, Provider::Claude);
+    assert_eq!(claude_stat.files_cache_hit, 1, "{claude_stat:?}");
+    assert_eq!(claude_stat.files_parsed, 0, "{claude_stat:?}");
+
+    let agy_stat = stat_for(&upgraded.stats, Provider::Agy);
+    assert_eq!(agy_stat.files_discovered, 1, "{agy_stat:?}");
+    assert_eq!(agy_stat.files_parsed, 1, "{agy_stat:?}");
+    assert!(agy_stat.cache_written, "{agy_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy legacy v1 shard upgrade");
+}
+
+fn agy_metadata_blob_opt(
+    model: Option<&str>,
+    response_id: Option<&str>,
+    message_id: Option<&str>,
+    ts_secs: u64,
+    input: u64,
+    cache_read: u64,
+    output: u64,
+) -> Vec<u8> {
+    let mut usage = Vec::new();
+    proto_varint(2, input, &mut usage);
+    proto_varint(3, output, &mut usage);
+    if cache_read > 0 {
+        proto_varint(5, cache_read, &mut usage);
+    }
+    if let Some(mid) = message_id {
+        proto_bytes(7, mid.as_bytes(), &mut usage);
+    }
+    proto_varint(10, output, &mut usage);
+    if let Some(rid) = response_id {
+        proto_bytes(11, rid.as_bytes(), &mut usage);
+    }
+
+    let mut ts = Vec::new();
+    proto_varint(1, ts_secs, &mut ts);
+    let mut gen_info = Vec::new();
+    proto_bytes(4, &ts, &mut gen_info);
+
+    let mut chat_model = Vec::new();
+    proto_bytes(4, &usage, &mut chat_model);
+    proto_bytes(9, &gen_info, &mut chat_model);
+    if let Some(m) = model {
+        proto_bytes(19, m.as_bytes(), &mut chat_model);
+    }
+
+    let mut metadata = Vec::new();
+    proto_bytes(1, &chat_model, &mut metadata);
+    metadata
+}
+
+fn agy_step_metadata_blob(
+    model: Option<&str>,
+    response_id: Option<&str>,
+    ts_secs: u64,
+    input: u64,
+    cache_read: u64,
+    output: u64,
+) -> Vec<u8> {
+    let mut usage = Vec::new();
+    proto_varint(2, input, &mut usage);
+    proto_varint(3, output, &mut usage);
+    if cache_read > 0 {
+        proto_varint(5, cache_read, &mut usage);
+    }
+    proto_varint(10, output, &mut usage);
+    if let Some(rid) = response_id {
+        proto_bytes(11, rid.as_bytes(), &mut usage);
+    }
+
+    let mut ts = Vec::new();
+    proto_varint(1, ts_secs, &mut ts);
+
+    let mut metadata = Vec::new();
+    proto_bytes(8, &ts, &mut metadata);
+    proto_bytes(9, &usage, &mut metadata);
+    if let Some(m) = model {
+        let mut model_info = Vec::new();
+        proto_bytes(12, m.as_bytes(), &mut model_info);
+        proto_bytes(24, &model_info, &mut metadata);
+    }
+    metadata
+}
+
+fn agy_test_shared_and_pricing() -> (
+    ccusage_core::cli::SharedArgs,
+    ccusage_core::pricing::PricingMap,
+) {
+    let mut shared = ccusage_core::cli::SharedArgs::with_defaults();
+    shared.mode = ccusage_core::cli::CostMode::Calculate;
+    shared.single_thread = true;
+    shared.timezone = Some("UTC".to_string());
+    let mut pricing = ccusage_core::pricing::PricingMap::default();
+    let loaded = pricing.load_json(
+        r#"{
+            "gemini-3-pro": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000002,
+                "cache_creation_input_token_cost": 0.000001,
+                "cache_read_input_token_cost": 0.0000001
+            },
+            "gemini-3.6-flash": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000004
+            }
+        }"#,
+    );
+    assert_eq!(loaded, 2);
+    (shared, pricing)
+}
+
+type ReducedEventTuple = (String, String, i64, u64, u64, u64, u64, f64, Option<String>);
+
+fn collect_agy_reduced(
+    dbs: &[(u32, ccusage_adapter_antigravity::AntigravityDbState)],
+    shared: &ccusage_core::cli::SharedArgs,
+    pricing: &ccusage_core::pricing::PricingMap,
+) -> Vec<ReducedEventTuple> {
+    let mut reducer = ccusage_adapter_antigravity::AntigravityStreamReducer::new();
+    for (file_order, state) in dbs {
+        reducer.push_db_state(*file_order, state.clone());
+    }
+    let mut out = Vec::new();
+    reducer.finish_for_each(shared, pricing, |ev| {
+        out.push((
+            ev.session_id.to_string(),
+            ev.model.to_string(),
+            ev.timestamp.as_millis(),
+            ev.input_tokens,
+            ev.output_tokens,
+            ev.cache_creation_tokens,
+            ev.cache_read_tokens,
+            ev.cost,
+            ev.missing_pricing_model,
+        ));
+    });
+    out
+}
+
+fn loaded_entries_to_tuples(entries: &[ccusage_core::LoadedEntry]) -> Vec<ReducedEventTuple> {
+    entries
+        .iter()
+        .map(|entry| {
+            let usage = entry.data.message.usage;
+            (
+                entry.session_id.to_string(),
+                entry.model.clone().unwrap_or_default(),
+                entry.timestamp.as_millis(),
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_creation_token_count(),
+                usage.cache_read_input_tokens,
+                entry.cost,
+                entry.missing_pricing_model.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn antigravity_incremental_cursor_skips_sealed_rows_on_2000_row_db_append() {
+    let root = private_dir("agy-cursor-2000-append");
+    let db_path = root.join("large-incremental.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    {
+        let mut gen_stmt = conn
+            .prepare("INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)")
+            .expect("prepare gen");
+        let mut step_stmt = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, ?2)")
+            .expect("prepare step");
+        for idx in 1..=2_000_i64 {
+            let rid = format!("resp-{idx}");
+            let ts = 1_778_000_000 + idx as u64;
+            let gen_blob = agy_metadata_blob("gemini-3-pro", &rid, ts, 100 + idx as u64, 50, 30);
+            gen_stmt.bind((1, idx)).expect("bind");
+            gen_stmt.bind((2, gen_blob.as_slice())).expect("bind");
+            gen_stmt.next().expect("insert gen");
+            gen_stmt.reset().expect("reset gen");
+
+            let step_blob = agy_step_metadata_blob(
+                Some("gemini-3-pro"),
+                Some(&rid),
+                ts,
+                100 + idx as u64,
+                50,
+                30,
+            );
+            step_stmt.bind((1, idx)).expect("bind");
+            step_stmt.bind((2, step_blob.as_slice())).expect("bind");
+            step_stmt.next().expect("insert step");
+            step_stmt.reset().expect("reset step");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, stats1) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("initial incremental parse");
+    let state1 = state1.expect("non-empty state1");
+    assert_eq!(stats1.gen_rows_scanned, 2_000);
+    assert_eq!(stats1.step_rows_scanned, 2_000);
+    assert!(state1.sealed_gen_idx.is_some());
+    assert!(state1.sealed_step_idx.is_some());
+
+    // Append 1 gen row + 1 step row at idx=2001.
+    let gen_blob = agy_metadata_blob("gemini-3-pro", "resp-2001", 1_778_005_000, 9_999, 321, 700);
+    insert_agy_row(&conn, 2_001, &gen_blob);
+    let step_blob = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("resp-2001"),
+        1_778_005_000,
+        9_999,
+        321,
+        700,
+    );
+    {
+        let mut step_stmt = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, ?2)")
+            .expect("prepare step 2001");
+        step_stmt.bind((1, 2_001_i64)).expect("bind");
+        step_stmt.bind((2, step_blob.as_slice())).expect("bind");
+        step_stmt.next().expect("insert step 2001");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("incremental append parse");
+    let state2 = state2.expect("non-empty state2");
+    assert!(
+        !stats2.fell_back_to_full,
+        "single append must NOT fall back to full scan: {stats2:?}"
+    );
+    let max_tail_scan = (ccusage_adapter_antigravity::AGY_TAIL_WINDOW as usize) + 2;
+    assert!(
+        stats2.gen_rows_scanned <= max_tail_scan,
+        "expected <= {max_tail_scan} gen rows scanned, got {}",
+        stats2.gen_rows_scanned
+    );
+    assert!(
+        stats2.step_rows_scanned <= max_tail_scan,
+        "expected <= {max_tail_scan} step rows scanned, got {}",
+        stats2.step_rows_scanned
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_events = ccusage_adapter_antigravity::parse_db_file(&db_path)
+        .expect("full parse")
+        .expect("full events");
+    let full_entries = ccusage_adapter_antigravity::finalize_events(full_events, &shared, &pricing);
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_replaces_in_place_tail_and_running_step_without_double_counting()
+{
+    let root = private_dir("agy-cursor-inplace-running");
+    let db_path = root.join("in-place-mutate.db");
+    let conn = sqlite::open(&db_path).expect("open");
+    conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);")
+        .expect("create gen");
+    conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB);")
+        .expect("create steps");
+    conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB);")
+        .expect("create traj");
+
+    {
+        let mut gen_ins = conn
+            .prepare("INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)")
+            .expect("gen_ins");
+        let mut step_ins = conn
+            .prepare("INSERT INTO steps (idx, status, metadata) VALUES (?1, ?2, ?3)")
+            .expect("step_ins");
+        for idx in 1..=100_i64 {
+            let rid = (idx != 100).then(|| format!("gen-mut-{idx}"));
+            let gen_blob = agy_metadata_blob_opt(
+                Some("gemini-3-pro"),
+                rid.as_deref(),
+                None,
+                1_778_100_000 + idx as u64,
+                100 + idx as u64,
+                0,
+                20,
+            );
+            gen_ins.bind((1, idx)).expect("bind");
+            gen_ins.bind((2, gen_blob.as_slice())).expect("bind");
+            gen_ins.next().expect("insert gen");
+            gen_ins.reset().expect("reset gen");
+
+            // Step 60 is status=2 (RUNNING), older than 100 - AGY_TAIL_WINDOW!
+            let status: i64 = if idx == 60 { 2 } else { 3 };
+            let step_rid = format!("step-mut-{idx}");
+            let step_blob = agy_step_metadata_blob(
+                Some("gemini-3-pro"),
+                Some(&step_rid),
+                1_778_100_000 + idx as u64,
+                if idx == 60 { 50 } else { 10 + idx as u64 },
+                0,
+                if idx == 60 { 5 } else { 12 },
+            );
+            step_ins.bind((1, idx)).expect("bind");
+            step_ins.bind((2, status)).expect("bind");
+            step_ins.bind((3, step_blob.as_slice())).expect("bind");
+            step_ins.next().expect("insert step");
+            step_ins.reset().expect("reset step");
+        }
+    }
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("non-empty state1");
+    assert!(
+        state1.open_running_step_idxs.contains(&60),
+        "RUNNING step (status=2) at idx=60 must stay tracked in open_running_step_idxs: {:?}",
+        state1.open_running_step_idxs
+    );
+
+    // Mutate un-keyed tail gen row 100 IN PLACE (decreasing tokens!) and finish RUNNING step 60 (status 2 -> 3).
+    let updated_gen_100 =
+        agy_metadata_blob_opt(Some("gemini-3-pro"), None, None, 1_778_100_100, 42, 0, 9);
+    {
+        let mut gen_upd = conn
+            .prepare("UPDATE gen_metadata SET data = ?1 WHERE idx = 100")
+            .expect("gen_upd");
+        gen_upd.bind((1, updated_gen_100.as_slice())).expect("bind");
+        gen_upd.next().expect("update gen 100");
+    }
+    let finished_step_60 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-mut-60"),
+        1_778_100_060,
+        1_234,
+        0,
+        500,
+    );
+    {
+        let mut step_upd = conn
+            .prepare("UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 60")
+            .expect("step_upd");
+        step_upd
+            .bind((1, finished_step_60.as_slice()))
+            .expect("bind");
+        step_upd.next().expect("update step 60");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("non-empty state2");
+    assert!(
+        !stats2.fell_back_to_full,
+        "in-place tail + running step update should stay incremental: {stats2:?}"
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_restarts_cleanly_on_truncation_boundary_edit_and_replacement() {
+    let root = private_dir("agy-cursor-truncate-replace");
+    let db_path = root.join("truncate-restart.db");
+    let conn = init_agy_db(&db_path, false);
+    for idx in 1..=80_i64 {
+        insert_agy_row(
+            &conn,
+            idx,
+            &agy_metadata_blob(
+                "gemini-3-pro",
+                &format!("trunc-{idx}"),
+                1_778_200_000 + idx as u64,
+                100 + idx as u64,
+                0,
+                20,
+            ),
+        );
+    }
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("non-empty state1");
+    let sealed_idx = state1.sealed_gen_idx.expect("sealed_gen_idx");
+
+    // Case A: allow_incremental = false (inode change / shrink / replacement) forces clean full parse.
+    let (state_forced, stats_forced) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+            &db_path,
+            Some(&state1),
+            false,
+        )
+        .expect("forced full");
+    assert!(stats_forced.fell_back_to_full);
+    assert!(state_forced.is_some());
+
+    // Case B: mutating the sealed boundary row length triggers full-parse fallback.
+    let longer_blob = agy_metadata_blob(
+        "gemini-3.6-flash",
+        "mutated-boundary-response-with-much-longer-payload",
+        1_778_200_500,
+        999_999,
+        0,
+        88_888,
+    );
+    {
+        let mut stmt = conn
+            .prepare("UPDATE gen_metadata SET data = ?1 WHERE idx = ?2")
+            .expect("update boundary");
+        stmt.bind((1, longer_blob.as_slice())).expect("bind");
+        stmt.bind((2, sealed_idx)).expect("bind");
+        stmt.next().expect("update");
+    }
+    let (state_boundary, stats_boundary) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+            &db_path,
+            Some(&state1),
+            true,
+        )
+        .expect("boundary fallback");
+    let state_boundary = state_boundary.expect("state_boundary");
+    assert!(
+        stats_boundary.fell_back_to_full,
+        "mutating sealed boundary row length must fall back to full parse"
+    );
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_boundary = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full boundary")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state_boundary)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_boundary)
+    );
+
+    // Case C: truncate rows so max(idx) < sealed_gen_idx.
+    conn.execute(format!(
+        "DELETE FROM gen_metadata WHERE idx > {}",
+        sealed_idx - 10
+    ))
+    .expect("truncate");
+    drop(conn);
+
+    let (state_trunc, stats_trunc) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+            &db_path,
+            Some(&state1),
+            true,
+        )
+        .expect("truncate fallback");
+    let state_trunc = state_trunc.expect("state_trunc");
+    assert!(
+        stats_trunc.fell_back_to_full,
+        "truncating max(idx) < sealed_gen_idx must fall back to full parse"
+    );
+    let full_trunc = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full trunc")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state_trunc)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_trunc)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_stream_reducer_matches_discovery_order_in_reverse_shard_order() {
+    let root = private_dir("agy-stream-reverse-order");
+    let db_a = root.join("a/first.db");
+    let db_b = root.join("b/second.db");
+    let db_c = root.join("c/third.db");
+
+    // Transitive 3-DB chain: A has default model + k1, B has gemini-3-pro + k2, C has gemini-3.6-flash + (k1, k2).
+    {
+        let c = init_agy_db(&db_a, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(None, Some("k1"), None, 1_778_300_000, 100, 0, 20),
+        );
+    }
+    {
+        let c = init_agy_db(&db_b, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-3-pro"),
+                None,
+                Some("k2"),
+                1_778_300_001,
+                200,
+                0,
+                40,
+            ),
+        );
+    }
+    {
+        let c = init_agy_db(&db_c, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-3.6-flash"),
+                Some("k1"),
+                Some("k2"),
+                1_778_300_002,
+                300,
+                0,
+                60,
+            ),
+        );
+    }
+
+    let state_a =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_a, None, true)
+            .expect("a")
+            .0
+            .expect("state_a");
+    let state_b =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_b, None, true)
+            .expect("b")
+            .0
+            .expect("state_b");
+    let state_c =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_c, None, true)
+            .expect("c")
+            .0
+            .expect("state_c");
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let mut full_raw = Vec::new();
+    for p in [&db_a, &db_b, &db_c] {
+        full_raw.extend(
+            ccusage_adapter_antigravity::parse_db_file(p)
+                .expect("full")
+                .expect("events"),
+        );
+    }
+    let full_entries = ccusage_adapter_antigravity::finalize_events(full_raw, &shared, &pricing);
+
+    // Feed in adversarial reverse order: C (2), then A (0), then B (1).
+    let reduced = collect_agy_reduced(
+        &[(2, state_c), (0, state_a), (1, state_b)],
+        &shared,
+        &pricing,
+    );
+    assert_eq!(reduced, loaded_entries_to_tuples(&full_entries));
+    assert_eq!(reduced.len(), 1);
+    assert_eq!(
+        reduced[0].0, "first",
+        "earliest file_order session must win"
+    );
+    assert_eq!(
+        reduced[0].1, "gemini-3-pro",
+        "earliest non-default model in discovery order (B before C) must win"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_detects_same_length_boundary_edit() {
+    let root = private_dir("agy-cursor-same-len-boundary");
+    let db_path = root.join("same-len-boundary.db");
+    let conn = init_agy_db(&db_path, false);
+    for idx in 1..=80_i64 {
+        insert_agy_row(
+            &conn,
+            idx,
+            &agy_metadata_blob(
+                "gemini-3-pro",
+                &format!("same-{idx:04}"),
+                1_778_250_000 + idx as u64,
+                1000,
+                0,
+                200,
+            ),
+        );
+    }
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("non-empty state1");
+    let sealed_idx = state1.sealed_gen_idx.expect("sealed_gen_idx");
+
+    let original_blob = agy_metadata_blob(
+        "gemini-3-pro",
+        &format!("same-{sealed_idx:04}"),
+        1_778_250_000 + sealed_idx as u64,
+        1000,
+        0,
+        200,
+    );
+    // Same varint width (1000 -> 1001, 200 -> 201) produces identical byte length.
+    let same_len_blob = agy_metadata_blob(
+        "gemini-3-pro",
+        &format!("same-{sealed_idx:04}"),
+        1_778_250_000 + sealed_idx as u64,
+        1001,
+        0,
+        201,
+    );
+    assert_eq!(
+        original_blob.len(),
+        same_len_blob.len(),
+        "fixture must keep identical blob length"
+    );
+    {
+        let mut stmt = conn
+            .prepare("UPDATE gen_metadata SET data = ?1 WHERE idx = ?2")
+            .expect("prepare same-len update");
+        stmt.bind((1, same_len_blob.as_slice())).expect("bind");
+        stmt.bind((2, sealed_idx)).expect("bind");
+        stmt.next().expect("update");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("non-empty state2");
+    assert!(
+        stats2.fell_back_to_full,
+        "same-length boundary row edit must be detected via content hash and trigger full parse"
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_stream_reducer_matches_full_dedup_on_four_event_transitive_chain() {
+    let root = private_dir("agy-stream-4-event-abcd");
+    let db_a = root.join("01/a.db");
+    let db_b = root.join("02/b.db");
+    let db_c = root.join("03/c.db");
+    let db_d = root.join("04/d.db");
+
+    // Counterexample in discovery order:
+    // A: response:X, default model
+    // B: message:Y,  M1 (gemini-3-pro)
+    // C: response:X, M2 (gemini-3.6-flash) -> full reducer assigns M2 to A before D bridges A+B
+    // D: response:X + message:Y, M3 (gemini-2.5-pro) -> bridges A (M2) with B (M1); A keeps M2!
+    {
+        let c = init_agy_db(&db_a, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(None, Some("X"), None, 1_778_400_000, 100, 0, 10),
+        );
+    }
+    {
+        let c = init_agy_db(&db_b, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-3-pro"),
+                None,
+                Some("Y"),
+                1_778_400_001,
+                200,
+                0,
+                20,
+            ),
+        );
+    }
+    {
+        let c = init_agy_db(&db_c, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-3.6-flash"),
+                Some("X"),
+                None,
+                1_778_400_002,
+                300,
+                0,
+                30,
+            ),
+        );
+    }
+    {
+        let c = init_agy_db(&db_d, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-2.5-pro"),
+                Some("X"),
+                Some("Y"),
+                1_778_400_003,
+                400,
+                0,
+                40,
+            ),
+        );
+    }
+
+    let load_state = |p: &Path| {
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(p, None, true)
+            .expect("inc")
+            .0
+            .expect("state")
+    };
+    let s_a = load_state(&db_a);
+    let s_b = load_state(&db_b);
+    let s_c = load_state(&db_c);
+    let s_d = load_state(&db_d);
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let mut full_raw = Vec::new();
+    for p in [&db_a, &db_b, &db_c, &db_d] {
+        full_raw.extend(
+            ccusage_adapter_antigravity::parse_db_file(p)
+                .expect("full")
+                .expect("events"),
+        );
+    }
+    let full_entries = ccusage_adapter_antigravity::finalize_events(full_raw, &shared, &pricing);
+    let expected = loaded_entries_to_tuples(&full_entries);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].1, "gemini-3.6-flash", "full reducer picks M2");
+
+    // Feed in adversarial shard order: D (3), B (1), A (0), C (2).
+    let reduced = collect_agy_reduced(
+        &[
+            (3, s_d.clone()),
+            (1, s_b.clone()),
+            (0, s_a.clone()),
+            (2, s_c.clone()),
+        ],
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        reduced, expected,
+        "streaming reducer must match full reducer on 4-event A/B/C/D transitive bridge"
+    );
+
+    // Also test forward order.
+    let reduced_fwd =
+        collect_agy_reduced(&[(0, s_a), (1, s_b), (2, s_c), (3, s_d)], &shared, &pricing);
+    assert_eq!(reduced_fwd, expected);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_tracks_long_running_step_beyond_256_rows_without_full_scan() {
+    let root = private_dir("agy-cursor-long-running-step");
+    let db_path = root.join("long-running.db");
+    let conn = sqlite::open(&db_path).expect("open");
+    conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);")
+        .expect("create gen");
+    conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB);")
+        .expect("create steps");
+    conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB);")
+        .expect("create traj");
+
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    {
+        let mut gen_ins = conn
+            .prepare("INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)")
+            .expect("gen_ins");
+        let mut step_ins = conn
+            .prepare("INSERT INTO steps (idx, status, metadata) VALUES (?1, ?2, ?3)")
+            .expect("step_ins");
+        let gen_blob = agy_metadata_blob("gemini-3-pro", "gen-1", 1_778_500_000, 100, 0, 20);
+        gen_ins.bind((1, 1_i64)).expect("bind");
+        gen_ins.bind((2, gen_blob.as_slice())).expect("bind");
+        gen_ins.next().expect("insert gen");
+
+        for idx in 1..=400_i64 {
+            // Step 10 is RUNNING (status=2) — 390 rows behind max_step (400)!
+            let status: i64 = if idx == 10 { 2 } else { 3 };
+            let step_blob = agy_step_metadata_blob(
+                Some("gemini-3-pro"),
+                Some(&format!("long-step-{idx}")),
+                1_778_500_000 + idx as u64,
+                if idx == 10 { 50 } else { 10 + idx as u64 },
+                0,
+                if idx == 10 { 5 } else { 12 },
+            );
+            step_ins.bind((1, idx)).expect("bind");
+            step_ins.bind((2, status)).expect("bind");
+            step_ins.bind((3, step_blob.as_slice())).expect("bind");
+            step_ins.next().expect("insert step");
+            step_ins.reset().expect("reset step");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("non-empty state1");
+    // Watermark must still advance past step 10 (no 390-row freeze!).
+    assert!(
+        state1.sealed_step_idx.is_some_and(|sealed| sealed >= 300),
+        "long-running step at idx=10 must be tracked individually without freezing sealed_step_idx: {:?}",
+        state1.sealed_step_idx
+    );
+
+    // Finish step 10 (status 2 -> 3) with final token count AND append step 401.
+    let finished_10 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("long-step-10"),
+        1_778_500_010,
+        7_777,
+        0,
+        888,
+    );
+    {
+        let mut upd = conn
+            .prepare("UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 10")
+            .expect("upd");
+        upd.bind((1, finished_10.as_slice())).expect("bind");
+        upd.next().expect("update 10");
+    }
+    let step_401 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("long-step-401"),
+        1_778_500_401,
+        500,
+        0,
+        50,
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, status, metadata) VALUES (401, 3, ?1)")
+            .expect("ins 401");
+        ins.bind((1, step_401.as_slice())).expect("bind");
+        ins.next().expect("insert 401");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("non-empty state2");
+    assert!(
+        !stats2.fell_back_to_full,
+        "finishing long-running step must stay incremental: {stats2:?}"
+    );
+    let max_scan = (ccusage_adapter_antigravity::AGY_TAIL_WINDOW as usize) + 4;
+    assert!(
+        stats2.step_rows_scanned <= max_scan,
+        "expected <= {max_scan} step rows scanned (tail + tracked running step), got {}",
+        stats2.step_rows_scanned
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_advances_watermark_across_null_metadata_steps_without_status() {
+    let root = private_dir("agy-cursor-null-steps-no-status");
+    let db_path = root.join("null-steps.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "gen-null-1", 1_778_600_000, 100, 0, 20),
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, NULL)")
+            .expect("ins null");
+        for idx in 1..=500_i64 {
+            ins.bind((1, idx)).expect("bind");
+            ins.next().expect("insert");
+            ins.reset().expect("reset");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("state1");
+    assert!(
+        state1.sealed_step_idx.is_some_and(|sealed| sealed >= 480),
+        "NULL-metadata steps without status column must still advance sealed_step_idx: {:?}",
+        state1.sealed_step_idx
+    );
+
+    // Append one real metadata step at 501; incremental parse must scan only the tail.
+    let step_501 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-501"),
+        1_778_600_501,
+        250,
+        0,
+        30,
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (501, ?1)")
+            .expect("ins 501");
+        ins.bind((1, step_501.as_slice())).expect("bind");
+        ins.next().expect("insert 501");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("state2");
+    assert!(!stats2.fell_back_to_full);
+    assert_eq!(stats2.step_rows_scanned, 1);
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_lossless_intra_db_dedup_omits_originals_payload_in_serialized_state() {
+    let root = private_dir("agy-lossless-dedup-no-originals-bloat");
+    let db_path = root.join("lossless-step-gen.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    for idx in 1..=25_i64 {
+        let resp_id = format!("resp-lossless-{idx}");
+        let ts = 1_778_700_000 + idx as u64;
+        // Identical response_id + concrete model + same provider across step and gen_metadata
+        // (100% of real production intra-DB collisions) must collapse losslessly without
+        // serializing duplicate `originals` arrays into shards.
+        insert_agy_row(
+            &conn,
+            idx,
+            &agy_metadata_blob("gemini-3-pro", &resp_id, ts, 200 + idx as u64, 10, 40),
+        );
+        let step_blob = agy_step_metadata_blob(
+            Some("gemini-3-pro"),
+            Some(&resp_id),
+            ts,
+            200 + idx as u64,
+            10,
+            40,
+        );
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, ?2)")
+            .expect("ins step");
+        ins.bind((1, idx)).expect("bind idx");
+        ins.bind((2, step_blob.as_slice())).expect("bind blob");
+        ins.next().expect("insert step");
+    }
+    conn.execute("COMMIT;").expect("commit");
+    drop(conn);
+
+    let (state, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("parse incremental");
+    let state = state.expect("non-empty state");
+    assert_eq!(
+        state.sealed_events.len() + state.tail_events.len(),
+        25,
+        "25 colliding step+gen pairs must collapse to 25 deduped events"
+    );
+    let serialized = serde_json::to_string(&state).expect("serialize state");
+    assert!(
+        !serialized.contains("\"originals\""),
+        "lossless intra-DB step+gen collisions must NOT serialize `originals` payload into shards (prevents 3-4x shard & RAM bloat)"
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_v2_stale_shard_is_invalidated_by_parser_version_bump() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-v2-stale-shard-invalidation");
+
+    let agy_db = rig.store.join("agy/conversations/agy-v2-bridge.db");
+    let conn = init_agy_db(&agy_db, false);
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob_opt(None, Some("resp-x"), None, 1_778_710_001, 100, 0, 20),
+    );
+    insert_agy_row(
+        &conn,
+        2,
+        &agy_metadata_blob_opt(
+            Some("gemini-2.5-flash"),
+            None,
+            Some("msg-y"),
+            1_778_710_002,
+            100,
+            0,
+            20,
+        ),
+    );
+    insert_agy_row(
+        &conn,
+        3,
+        &agy_metadata_blob_opt(
+            Some("gemini-3-pro"),
+            Some("resp-x"),
+            None,
+            1_778_710_003,
+            100,
+            0,
+            20,
+        ),
+    );
+    insert_agy_row(
+        &conn,
+        4,
+        &agy_metadata_blob_opt(
+            Some("gemini-2.5-pro"),
+            Some("resp-x"),
+            Some("msg-y"),
+            1_778_710_004,
+            100,
+            0,
+            20,
+        ),
+    );
+    drop(conn);
+    age_file(&agy_db, 60);
+
+    let _cold = collect_with_stats(&rig.home);
+
+    // Overwrite the Antigravity shard with a stale parser_version=2 envelope (as written by
+    // pre-fix commit 9ebc10820 without boundary fingerprints / originals).
+    let agy_shard_dir = rig.home.join("telemetry/agy").join(CACHE_DIR_NAME);
+    fs::remove_dir_all(&agy_shard_dir).expect("clear agy shards");
+    fs::create_dir_all(&agy_shard_dir).expect("recreate agy shard dir");
+    let key = path_cache_key(&agy_db);
+    let stale_v2_envelope = json!({
+        "schema_version": 2,
+        "parser_version": 2,
+        "entries": {
+            key.clone(): {
+                "stamp": control_core::usage_ccusage_cache::SqliteStamp::capture(&agy_db).expect("stamp"),
+                "value": ccusage_adapter_antigravity::AntigravityDbState::default()
+            }
+        }
+    });
+    let encoded = zstd::stream::encode_all(
+        serde_json::to_vec(&stale_v2_envelope)
+            .expect("serialize stale v2")
+            .as_slice(),
+        3,
+    )
+    .expect("compress stale v2");
+    fs::write(
+        agy_shard_dir.join(shard_file_name(shard_index(&key))),
+        encoded,
+    )
+    .expect("write stale v2 shard");
+
+    clear_in_memory_cache(&rig.home);
+    let upgraded = collect_with_stats(&rig.home);
+    let agy_stat = stat_for(&upgraded.stats, Provider::Agy);
+    assert_eq!(
+        agy_stat.files_parsed, 1,
+        "stale parser_version=2 agy shard must be invalidated and reparsed: {agy_stat:?}"
+    );
+    assert_exact_parity(&rig.home, Provider::Agy, "agy v2 stale shard invalidation");
+}
+
+#[test]
+fn antigravity_v3_stale_shard_is_invalidated_by_parser_version_bump() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-v3-stale-shard-invalidation");
+
+    let agy_db = rig.store.join("agy/conversations/agy-v3-nullable.db");
+    let conn = init_agy_db(&agy_db, false);
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob_opt(
+            Some("gemini-3-pro"),
+            Some("resp-v3"),
+            None,
+            1_778_720_001,
+            250,
+            50,
+            75,
+        ),
+    );
+    drop(conn);
+    age_file(&agy_db, 60);
+
+    let _cold = collect_with_stats(&rig.home);
+
+    // Overwrite the Antigravity shard with a stale parser_version=3 envelope (as written by
+    // pre-fix commit ba8149cf0 before nullable steps.status nonnull_count tracking landed).
+    let agy_shard_dir = rig.home.join("telemetry/agy").join(CACHE_DIR_NAME);
+    fs::remove_dir_all(&agy_shard_dir).expect("clear agy shards");
+    fs::create_dir_all(&agy_shard_dir).expect("recreate agy shard dir");
+    let key = path_cache_key(&agy_db);
+    let stale_v3_envelope = json!({
+        "schema_version": 2,
+        "parser_version": 3,
+        "entries": {
+            key.clone(): {
+                "stamp": control_core::usage_ccusage_cache::SqliteStamp::capture(&agy_db).expect("stamp"),
+                "value": ccusage_adapter_antigravity::AntigravityDbState::default()
+            }
+        }
+    });
+    let encoded = zstd::stream::encode_all(
+        serde_json::to_vec(&stale_v3_envelope)
+            .expect("serialize stale v3")
+            .as_slice(),
+        3,
+    )
+    .expect("compress stale v3");
+    fs::write(
+        agy_shard_dir.join(shard_file_name(shard_index(&key))),
+        encoded,
+    )
+    .expect("write stale v3 shard");
+
+    clear_in_memory_cache(&rig.home);
+    let upgraded = collect_with_stats(&rig.home);
+    let agy_stat = stat_for(&upgraded.stats, Provider::Agy);
+    assert_eq!(
+        agy_stat.files_parsed, 1,
+        "stale parser_version=3 agy shard must be invalidated and reparsed: {agy_stat:?}"
+    );
+    assert_exact_parity(&rig.home, Provider::Agy, "agy v3 stale shard invalidation");
+}
+
+#[test]
+fn antigravity_dropping_steps_status_column_preserves_tracked_running_step() {
+    let root = private_dir("agy-drop-steps-status-tracked");
+    let db_path = root.join("drop-status.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("DROP TABLE steps;").expect("drop steps");
+    conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB);")
+        .expect("create steps with status");
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "gen-drop-1", 1_778_720_000, 100, 0, 20),
+    );
+    let running_step_10 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-drop-10"),
+        1_778_720_010,
+        333,
+        11,
+        44,
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, status, metadata) VALUES (?1, ?2, ?3)")
+            .expect("ins");
+        for idx in 1..=400_i64 {
+            ins.bind((1, idx)).expect("bind idx");
+            if idx == 10 {
+                ins.bind((2, 2_i64)).expect("bind running");
+                ins.bind((3, running_step_10.as_slice()))
+                    .expect("bind blob");
+            } else {
+                ins.bind((2, 3_i64)).expect("bind done");
+                ins.bind((3, ())).expect("bind null");
+            }
+            ins.next().expect("insert");
+            ins.reset().expect("reset");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("state1");
+    assert!(
+        state1.open_running_step_idxs.contains(&10),
+        "step 10 must be tracked while status=2: {:?}",
+        state1.open_running_step_idxs
+    );
+
+    // Schema migration drops `status` column while keeping all rows (including step 10).
+    conn.execute("BEGIN TRANSACTION;").expect("begin migrate");
+    conn.execute("CREATE TABLE steps_new (idx INTEGER PRIMARY KEY, metadata BLOB);")
+        .expect("create steps_new");
+    conn.execute("INSERT INTO steps_new (idx, metadata) SELECT idx, metadata FROM steps;")
+        .expect("copy steps");
+    conn.execute("DROP TABLE steps;").expect("drop old steps");
+    conn.execute("ALTER TABLE steps_new RENAME TO steps;")
+        .expect("rename steps");
+    conn.execute("COMMIT;").expect("commit migrate");
+    drop(conn);
+
+    let (state2, _) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("state2");
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries),
+        "dropping steps.status column must never lose previously tracked running step 10"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_backfilling_interior_null_step_without_status_keeps_exact_parity() {
+    let root = private_dir("agy-backfill-null-step-no-status");
+    let db_path = root.join("backfill-null.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "gen-bf-1", 1_778_730_000, 100, 0, 20),
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, NULL)")
+            .expect("ins null");
+        for idx in 1..=400_i64 {
+            ins.bind((1, idx)).expect("bind");
+            ins.next().expect("insert");
+            ins.reset().expect("reset");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("state1");
+    assert!(
+        state1.sealed_step_idx.is_some_and(|s| s >= 380),
+        "NULL steps without status must advance watermark: {:?}",
+        state1.sealed_step_idx
+    );
+
+    // Backfill interior step 10 with real token-bearing metadata (min=1 and boundary=384 stay NULL).
+    let step_10 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-bf-10"),
+        1_778_730_010,
+        777,
+        22,
+        88,
+    );
+    {
+        let mut upd = conn
+            .prepare("UPDATE steps SET metadata = ?1 WHERE idx = 10")
+            .expect("upd 10");
+        upd.bind((1, step_10.as_slice())).expect("bind");
+        upd.next().expect("update 10");
+    }
+    drop(conn);
+
+    let (state2, _) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("state2");
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries),
+        "backfilling interior NULL metadata without status column must preserve exact parity"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_adding_nullable_status_column_then_backfilling_null_step_keeps_exact_parity() {
+    let root = private_dir("agy-add-nullable-status-backfill");
+    let db_path = root.join("add-nullable-status.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "gen-add-st-1", 1_778_740_000, 100, 0, 20),
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, NULL)")
+            .expect("ins null");
+        for idx in 1..=400_i64 {
+            ins.bind((1, idx)).expect("bind");
+            ins.next().expect("insert");
+            ins.reset().expect("reset");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("state1");
+
+    // Add nullable `status INTEGER` column (existing rows have status IS NULL, metadata IS NULL).
+    conn.execute("ALTER TABLE steps ADD COLUMN status INTEGER;")
+        .expect("add nullable status");
+
+    let (state2, _) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("state2");
+
+    // Backfill interior step 10 with completed status=3 and token-bearing metadata.
+    let step_10 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-add-st-10"),
+        1_778_740_010,
+        777,
+        22,
+        88,
+    );
+    {
+        let mut upd = conn
+            .prepare("UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 10")
+            .expect("upd 10");
+        upd.bind((1, step_10.as_slice())).expect("bind");
+        upd.next().expect("update 10");
+    }
+    drop(conn);
+
+    let (state3, _) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state2),
+        true,
+    )
+    .expect("state3");
+    let state3 = state3.expect("state3");
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state3)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries),
+        "backfilling interior NULL-status step after adding nullable status column must preserve exact parity"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn write_file(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, body).expect("write test fixture");
+}
+
+#[test]
+fn claude_stream_reducer_matches_finalize_in_reverse_shard_order_with_sidechains_and_cross_session()
+{
+    let root = private_dir("claude-stream-reducer-parity");
+    let proj_dir = root.join("projects").join("demo-proj");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+
+    // File 0 (sess-a): streaming duplicate msg_1+req_1 (partial then complete with Fast speed),
+    // parent msg_2 for sidechain replay, cross-session msg_3+req_3 (non-sidechain),
+    // equal-timestamp tie pair, and stored costUSD.
+    let f0 = proj_dir.join("sess-a.jsonl");
+    write_file(
+        &f0,
+        &[
+            r#"{"timestamp":"2027-01-01T10:00:01.000Z","sessionId":"sess-a","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":100,"output_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:02.000Z","sessionId":"sess-a","requestId":"req_1","message":{"id":"msg_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"speed":"fast"}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:05.000Z","sessionId":"sess-a","requestId":"req_2","message":{"id":"msg_2","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":200,"output_tokens":40,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:08.000Z","sessionId":"sess-a","requestId":"req_3","costUSD":0.0123,"message":{"id":"msg_3","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":150,"output_tokens":30,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:10.000Z","sessionId":"sess-a","requestId":"req_tie_1","message":{"id":"msg_tie_1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:10.000Z","sessionId":"sess-a","requestId":"req_tie_2","message":{"id":"msg_tie_2","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":20,"output_tokens":6,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+        ]
+        .join("\n"),
+    );
+
+    // File 1 (sess-a-side): sidechain replay of msg_2 with DIFFERENT requestId at same timestamp,
+    // plus cross-session duplicate of msg_3+req_3 (higher tokens as sidechain -> must LOSE to non-sidechain!).
+    let f1 = proj_dir.join("sess-a-side.jsonl");
+    write_file(
+        &f1,
+        &[
+            r#"{"timestamp":"2027-01-01T10:00:05.000Z","sessionId":"sess-a","isSidechain":true,"requestId":"req_2_side","message":{"id":"msg_2","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":200,"output_tokens":40,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:08.000Z","sessionId":"sess-b","isSidechain":true,"requestId":"req_3","message":{"id":"msg_3","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":999,"output_tokens":999,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+            r#"{"timestamp":"2027-01-01T10:00:12.000Z","sessionId":"sess-b","requestId":"req_4","message":{"id":"msg_4","model":"claude-opus-4-5-20251101","usage":{"input_tokens":80,"output_tokens":25,"cache_creation_input_tokens":5,"cache_read_input_tokens":15}}}"#,
+        ]
+        .join("\n"),
+    );
+
+    let parsed0 = ccusage_adapter_claude::parse_claude_file(&f0).expect("parse f0");
+    let parsed1 = ccusage_adapter_claude::parse_claude_file(&f1).expect("parse f1");
+    let (shared, pricing) = agy_test_shared_and_pricing();
+
+    let expected = ccusage_adapter_claude::finalize_claude_files(
+        &[parsed0.clone(), parsed1.clone()],
+        &shared,
+        &pricing,
+    )
+    .expect("finalize expected");
+    let expected_tuples: Vec<_> = expected
+        .iter()
+        .map(|e| {
+            let u = e.data.message.usage;
+            (
+                e.session_id.to_string(),
+                e.model.clone().or_else(|| e.data.message.model.clone()),
+                e.timestamp.as_millis(),
+                e.data.timestamp.clone(),
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_creation_token_count(),
+                u.cache_read_input_tokens,
+                (e.cost * 1e9).round() as i64,
+                e.stored_cost.map(|c| (c * 1e9).round() as i64),
+                e.missing_pricing_model.clone(),
+            )
+        })
+        .collect();
+
+    // Feed in REVERSE discovery order (file_order 1 before file_order 0)!
+    let mut reducer = ccusage_adapter_claude::ClaudeStreamReducer::new(&shared, &pricing);
+    reducer.push_file(1, parsed1);
+    reducer.push_file(0, parsed0);
+    let mut actual_tuples = Vec::new();
+    reducer.finish_for_each(|ev| {
+        actual_tuples.push((
+            ev.session_id.to_string(),
+            ev.model.map(str::to_string),
+            ev.timestamp.as_millis(),
+            ev.timestamp_text.to_string(),
+            ev.input_tokens,
+            ev.output_tokens,
+            ev.cache_creation_tokens,
+            ev.cache_read_tokens,
+            (ev.cost * 1e9).round() as i64,
+            ev.stored_cost.map(|c| (c * 1e9).round() as i64),
+            ev.missing_pricing_model.map(str::to_string),
+        ));
+    });
+
+    assert_eq!(
+        actual_tuples, expected_tuples,
+        "ClaudeStreamReducer in reverse file order must match finalize_claude_files bit-for-bit"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn codex_stream_reducer_matches_aggregate_in_reverse_shard_order_with_parents_and_compaction() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-stream-reducer-parity");
+    // Ensure embedded pricing snapshots are installed against an empty isolated rig.
+    let _ = collect_with_stats(&rig.home);
+    let root = rig.root.join("direct");
+    let sessions_dir = root.join("sessions");
+    fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+
+    let parent_id = "11111111-2222-3333-4444-555555555555";
+    let child_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let root_path = sessions_dir.join(format!("rollout-2027-01-01T10-00-00-{parent_id}.jsonl"));
+    let child_path = sessions_dir.join(format!("rollout-2027-01-01T10-05-00-{child_id}.jsonl"));
+
+    write_file(
+        &root_path,
+        &[
+            format!(
+                r#"{{"timestamp":"2027-01-01T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","timestamp":"2027-01-01T10:00:00.000Z"}}}}"#
+            ),
+            r#"{"timestamp":"2027-01-01T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T10:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":580},"total_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":580}}}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T10:02:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300,"cached_input_tokens":50,"output_tokens":40,"reasoning_output_tokens":10,"total_tokens":340},"total_token_usage":{"input_tokens":800,"cached_input_tokens":150,"output_tokens":120,"reasoning_output_tokens":30,"total_tokens":920}}}}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+
+    // Forked child replays parent's first event before adding its own new event.
+    write_file(
+        &child_path,
+        &[
+            format!(
+                r#"{{"timestamp":"2027-01-01T10:05:00.000Z","type":"session_meta","payload":{{"id":"{child_id}","forked_from_id":"{parent_id}","timestamp":"2027-01-01T10:05:00.000Z"}}}}"#
+            ),
+            r#"{"timestamp":"2027-01-01T10:05:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T10:05:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":580},"total_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":80,"reasoning_output_tokens":20,"total_tokens":580}}}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T10:06:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":700,"cached_input_tokens":200,"output_tokens":90,"reasoning_output_tokens":15,"total_tokens":790},"total_token_usage":{"input_tokens":1200,"cached_input_tokens":300,"output_tokens":170,"reasoning_output_tokens":35,"total_tokens":1370}}}}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+
+    let root_cached = ccusage_adapter_codex::parse_codex_file(&root_path).expect("parse root");
+    let child_cached = ccusage_adapter_codex::parse_codex_file(&child_path).expect("parse child");
+    assert_eq!(child_cached.parent_id.as_deref(), Some(parent_id));
+
+    let (shared, _) = agy_test_shared_and_pricing();
+    let expected = ccusage_adapter_codex::aggregate_cached_files(
+        &[root_cached.clone(), child_cached.clone()],
+        &shared,
+        ccusage_core::cli::AgentReportKind::Session,
+    )
+    .expect("aggregate expected");
+
+    let mut reducer = ccusage_adapter_codex::CodexStreamReducer::new(
+        &shared,
+        ccusage_core::cli::AgentReportKind::Session,
+    );
+    reducer.push_root_file(0, &root_cached).expect("push root");
+    reducer.register_parent_file(0, &root_cached);
+    reducer
+        .push_child_file(1, Some(0), &child_cached)
+        .expect("push child");
+    let actual = reducer.finish();
+
+    let norm = |groups: &std::collections::BTreeMap<String, ccusage_adapter_codex::CodexGroup>| {
+        groups
+            .iter()
+            .map(|(k, g)| {
+                (
+                    k.clone(),
+                    g.input_tokens,
+                    g.cached_input_tokens,
+                    g.cache_creation_tokens,
+                    g.output_tokens,
+                    g.reasoning_output_tokens,
+                    g.total_tokens,
+                    g.last_activity.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        norm(&actual),
+        norm(&expected),
+        "CodexStreamReducer must match aggregate_cached_files bit-for-bit across forked parent replay"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn codex_streaming_collector_handles_volatile_parent_and_child_with_exact_parity() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-streaming-volatile-parent-child");
+
+    let parent_id = "22222222-3333-4444-5555-666666666666";
+    let child_id = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+    let parent_path = rig
+        .store
+        .join("codex/sessions/2027/01/01")
+        .join(format!("rollout-2027-01-01T11-00-00-{parent_id}.jsonl"));
+    let child_path = rig
+        .store
+        .join("codex/sessions/2027/01/01")
+        .join(format!("rollout-2027-01-01T11-05-00-{child_id}.jsonl"));
+
+    write_file(
+        &parent_path,
+        &[
+            format!(
+                r#"{{"timestamp":"2027-01-01T11:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","timestamp":"2027-01-01T11:00:00.000Z"}}}}"#
+            ),
+            r#"{"timestamp":"2027-01-01T11:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T11:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":400,"cached_input_tokens":50,"output_tokens":60,"reasoning_output_tokens":10,"total_tokens":460},"total_token_usage":{"input_tokens":400,"cached_input_tokens":50,"output_tokens":60,"reasoning_output_tokens":10,"total_tokens":460}}}}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+    write_file(
+        &child_path,
+        &[
+            format!(
+                r#"{{"timestamp":"2027-01-01T11:05:00.000Z","type":"session_meta","payload":{{"id":"{child_id}","forked_from_id":"{parent_id}","timestamp":"2027-01-01T11:05:00.000Z"}}}}"#
+            ),
+            r#"{"timestamp":"2027-01-01T11:05:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T11:05:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":400,"cached_input_tokens":50,"output_tokens":60,"reasoning_output_tokens":10,"total_tokens":460},"total_token_usage":{"input_tokens":400,"cached_input_tokens":50,"output_tokens":60,"reasoning_output_tokens":10,"total_tokens":460}}}}"#.to_string(),
+            r#"{"timestamp":"2027-01-01T11:06:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":900,"cached_input_tokens":100,"output_tokens":120,"reasoning_output_tokens":30,"total_tokens":1020},"total_token_usage":{"input_tokens":1300,"cached_input_tokens":150,"output_tokens":180,"reasoning_output_tokens":40,"total_tokens":1480}}}}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+
+    // Deliberately DO NOT age parent_path or child_path -> BOTH are volatile (<2s mtime)!
+    let collected = collect_with_stats(&rig.home);
+    let codex_stat = stat_for(&collected.stats, Provider::Codex);
+    assert_eq!(codex_stat.files_discovered, 2, "{codex_stat:?}");
+    assert_eq!(codex_stat.files_volatile, 2, "{codex_stat:?}");
+    assert_exact_parity(
+        &rig.home,
+        Provider::Codex,
+        "codex streaming with volatile parent and child",
+    );
+}
+
+fn write_aged_codex_rollout(path: &Path, lines: &[String]) {
+    write_file(path, &format!("{}\n", lines.join("\n")));
+    age_file(path, 600);
+}
+
+fn codex_fixture_parent_lines(session: &str, at: DateTime<Utc>, input: u64) -> Vec<String> {
+    let mut lines = codex_meta_lines(session, None, at, "gpt-5.2-codex");
+    let usage = [input, 0, 20];
+    lines.push(codex_token_line(
+        at + chrono::Duration::seconds(5),
+        usage,
+        usage,
+    ));
+    lines
+}
+
+fn codex_fork_fixture(store: &Path, child_id: &str, parent_id: &str, forked_at: DateTime<Utc>) {
+    let child = codex_session_path(store, child_id, forked_at, false);
+    let mut lines = codex_meta_lines(child_id, Some(parent_id), forked_at, "gpt-5.2-codex");
+    lines.push(codex_token_line(
+        forked_at + chrono::Duration::seconds(5),
+        [400, 0, 20],
+        [400, 0, 20],
+    ));
+    lines.push(codex_token_line(
+        forked_at + chrono::Duration::minutes(1),
+        [200, 0, 30],
+        [600, 0, 50],
+    ));
+    write_aged_codex_rollout(&child, &lines);
+}
+
+fn set_codex_test_homes(first: &Path, second: &Path) {
+    // SAFETY: the caller holds ENV_LOCK throughout the test, as in TestRig::new.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- serialized under ENV_LOCK.
+    unsafe {
+        std::env::set_var(
+            "CODEX_HOME",
+            format!("{},{}", first.display(), second.display()),
+        );
+    }
+}
+
+fn collect_codex_inputs(
+    home: &Path,
+    context: &str,
+    expected: &[(&str, u64)],
+) -> ProviderCollectStats {
+    collect_codex_inputs_at_volatility(home, context, expected, 0)
+}
+
+fn collect_codex_inputs_at_volatility(
+    home: &Path,
+    context: &str,
+    expected: &[(&str, u64)],
+    volatile_files: usize,
+) -> ProviderCollectStats {
+    let report = collect_with_stats(home);
+    assert_exact_parity(home, Provider::Codex, context);
+    let sessions = read_projected_sessions(home, Provider::Codex);
+    let actual: BTreeMap<_, _> = sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session.input))
+        .collect();
+    let expected: BTreeMap<_, _> = expected.iter().copied().collect();
+    assert_eq!(actual, expected, "{context}");
+    let stats = stat_for(&report.stats, Provider::Codex);
+    assert_eq!(stats.files_volatile, volatile_files, "{context}: {stats:?}");
+    stats.clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_incremental_refresh_reduces_unchanged_child_after_parent_replacement() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-parent-replacement");
+    let parent_id = "11111111-2222-4333-8444-555555555601";
+    let child_id = "11111111-2222-4333-8444-555555555602";
+    let at = days_ago(3);
+    let parent = codex_session_path(&rig.store, parent_id, at, false);
+
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(parent_id, at, 400));
+    codex_fork_fixture(
+        &rig.store,
+        child_id,
+        parent_id,
+        at + chrono::Duration::minutes(5),
+    );
+
+    let before = [(parent_id, 400), (child_id, 200)];
+    collect_codex_inputs(
+        &rig.home,
+        "cold cache with matching parent history",
+        &before,
+    );
+    let warm = collect_codex_inputs(&rig.home, "warm cache before parent replacement", &before);
+    assert_eq!(warm.files_cache_hit, 2, "{warm:?}");
+
+    // Replace the parent's pre-fork event while retaining size and mtime.
+    // An atomic replacement gives the new file a distinct inode without waiting for ctime.
+    let original = fs::metadata(&parent).expect("original parent metadata");
+    let mtime = original.modified().expect("original mtime");
+    let replacement = parent.with_extension("replacement");
+    write_aged_codex_rollout(
+        &replacement,
+        &codex_fixture_parent_lines(parent_id, at, 900),
+    );
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .expect("open replacement")
+        .set_modified(mtime)
+        .expect("restore original mtime");
+    fs::rename(&replacement, &parent).expect("replace cached parent");
+    let replaced = fs::metadata(&parent).expect("replacement metadata");
+    assert_eq!(replaced.len(), original.len());
+    assert_eq!(replaced.modified().expect("replacement mtime"), mtime);
+    assert_ne!(
+        FileStamp::from_metadata(&replaced).ino,
+        FileStamp::from_metadata(&original).ino,
+    );
+
+    // The child's original 400-token event is now billable, together with its own 200.
+    let after = [(parent_id, 900), (child_id, 600)];
+    let edited = collect_codex_inputs(&rig.home, "parent changed, child unchanged", &after);
+    assert_eq!(edited.files_parsed, 1, "{edited:?}");
+    assert_eq!(edited.files_cache_hit, 1, "{edited:?}");
+
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_codex_inputs(&rig.home, "restart after parent replacement", &after);
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_tracks_duplicate_parent_selection_and_removal() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-duplicate-parent");
+    let other_store = rig.root.join("other-store");
+    let first_home = rig.store.join("codex");
+    let second_home = other_store.join("codex");
+    let parent_id = "11111111-2222-4333-8444-555555555611";
+    let duplicate_id = "11111111-2222-4333-8444-555555555612";
+    let child_id = "11111111-2222-4333-8444-555555555613";
+    let at = days_ago(3);
+    let parent = codex_session_path(&rig.store, parent_id, at, false);
+    let duplicate = codex_session_path(&other_store, duplicate_id, at, false);
+    codex_fork_fixture(
+        &rig.store,
+        child_id,
+        parent_id,
+        at + chrono::Duration::minutes(5),
+    );
+    set_codex_test_homes(&first_home, &second_home);
+
+    let child_only = [(child_id, 600)];
+    collect_codex_inputs(
+        &rig.home,
+        "child cached before its parent appears",
+        &child_only,
+    );
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(parent_id, at, 400));
+    let parent_only = [(parent_id, 400), (child_id, 200)];
+    let added = collect_codex_inputs(&rig.home, "matching parent added", &parent_only);
+    assert_eq!(added.files_parsed, 1, "{added:?}");
+    assert_eq!(added.files_cache_hit, 1, "{added:?}");
+
+    // The two rollout paths have distinct output IDs but claim the same parent metadata ID.
+    write_aged_codex_rollout(&duplicate, &codex_fixture_parent_lines(parent_id, at, 900));
+    collect_codex_inputs(
+        &rig.home,
+        "nonmatching duplicate discovered after matching parent",
+        &[(parent_id, 400), (duplicate_id, 900), (child_id, 200)],
+    );
+
+    // Change discovery order alone. The warm path must reconsider the selected parent.
+    set_codex_test_homes(&second_home, &first_home);
+    let duplicate_first = [(parent_id, 400), (duplicate_id, 900), (child_id, 600)];
+    let reordered = collect_codex_inputs(
+        &rig.home,
+        "duplicate parent discovered first",
+        &duplicate_first,
+    );
+    assert_eq!(reordered.files_parsed, 0, "{reordered:?}");
+    assert_eq!(reordered.files_cache_hit, 3, "{reordered:?}");
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(
+        &rig.home,
+        "restart with duplicate parent first",
+        &duplicate_first,
+    );
+
+    fs::remove_file(&duplicate).expect("remove winning duplicate");
+    collect_codex_inputs(&rig.home, "fallback to matching parent", &parent_only);
+    fs::remove_file(&parent).expect("remove remaining parent");
+    collect_codex_inputs(&rig.home, "child with no remaining parent", &child_only);
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(
+        &rig.home,
+        "restart after both parents were removed",
+        &child_only,
+    );
+}
+
+#[test]
+fn codex_incremental_refresh_reassigns_shared_compaction_after_discovery_reordering() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-compaction-order");
+    let other_store = rig.root.join("other-store");
+    let first_home = rig.store.join("codex");
+    let second_home = other_store.join("codex");
+    let first_id = "11111111-2222-4333-8444-555555555621";
+    let second_id = "11111111-2222-4333-8444-555555555622";
+    let at = days_ago(3);
+    let first_path = codex_session_path(&rig.store, first_id, at, false);
+    let second_path = codex_session_path(&other_store, second_id, at, false);
+    let write_rollout =
+        |path: &Path, session: &str, regular_input: u64, compaction_input: u64, tier: &str| {
+            let mut lines = codex_fixture_parent_lines(session, at, regular_input);
+            lines.extend([
+                json!({
+                    "type": "event_msg",
+                    "timestamp": rfc3339(at + chrono::Duration::seconds(9)),
+                    "payload": {
+                        "type": "thread_settings_applied",
+                        "thread_settings": {"service_tier": tier},
+                    },
+                })
+                .to_string(),
+                json!({
+                    "type": "token_usage_record",
+                    "timestamp": rfc3339(at + chrono::Duration::seconds(10)),
+                    "payload": {
+                        "response_id": "shared-compaction",
+                        "model": "gpt-5.4",
+                        "usage": {"input_tokens": compaction_input, "output_tokens": 20},
+                    },
+                })
+                .to_string(),
+                json!({
+                    "type": "compacted",
+                    "payload": {"compaction_response_id": "shared-compaction"},
+                })
+                .to_string(),
+            ]);
+            write_aged_codex_rollout(path, &lines);
+        };
+    let second_cost = || {
+        read_projected_sessions(&rig.home, Provider::Codex)
+            .into_iter()
+            .find(|session| session.id == second_id)
+            .expect("second session")
+            .cost_amount
+            .expect("priced session")
+    };
+
+    write_rollout(&first_path, first_id, 100, 400, "standard");
+    write_rollout(&second_path, second_id, 200, 600, "priority");
+    set_codex_test_homes(&first_home, &second_home);
+    collect_codex_inputs(
+        &rig.home,
+        "first source owns shared compaction",
+        &[(first_id, 500), (second_id, 200)],
+    );
+
+    set_codex_test_homes(&second_home, &first_home);
+    let second_wins = [(first_id, 100), (second_id, 800)];
+    let reordered = collect_codex_inputs(
+        &rig.home,
+        "second source now owns shared compaction",
+        &second_wins,
+    );
+    assert_eq!(reordered.files_parsed, 0, "{reordered:?}");
+    assert_eq!(reordered.files_cache_hit, 2, "{reordered:?}");
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(
+        &rig.home,
+        "restart with second compaction copy first",
+        &second_wins,
+    );
+
+    // The losing copy supplies Standard, which takes precedence over Fast for shared usage.
+    let cost_with_standard_copy = second_cost();
+    fs::remove_file(&first_path).expect("remove losing standard compaction copy");
+    collect_codex_inputs(
+        &rig.home,
+        "winning copy keeps its usage but switches tier",
+        &[(second_id, 800)],
+    );
+    assert!(second_cost() > cost_with_standard_copy);
+    write_rollout(&first_path, first_id, 100, 400, "standard");
+    collect_codex_inputs(
+        &rig.home,
+        "restored losing copy supplies the standard tier",
+        &second_wins,
+    );
+
+    fs::remove_file(&second_path).expect("remove winning compaction copy");
+    let remaining = [(first_id, 500)];
+    collect_codex_inputs(
+        &rig.home,
+        "compaction falls back to remaining copy",
+        &remaining,
+    );
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(&rig.home, "restart with one compaction copy", &remaining);
+}
+
+#[test]
+fn codex_incremental_refresh_dedupes_usage_across_rollouts_with_the_same_session_id() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-shared-session");
+    let other_store = rig.root.join("other-store");
+    let session_id = "11111111-2222-4333-8444-555555555631";
+    let at = days_ago(3);
+    // Identical relative paths across separate homes produce the same adapter session ID.
+    let first_path = codex_session_path(&rig.store, session_id, at, false);
+    let second_path = codex_session_path(&other_store, session_id, at, false);
+    let write_rollout = |path: &Path, unique_at: DateTime<Utc>, unique_input: u64| {
+        let mut lines = codex_fixture_parent_lines(session_id, at, 100);
+        lines.push(codex_token_line(
+            unique_at,
+            [unique_input, 0, 30],
+            [100 + unique_input, 0, 50],
+        ));
+        write_aged_codex_rollout(path, &lines);
+    };
+    let first_unique_at = at + chrono::Duration::minutes(1);
+    let second_unique_at = at + chrono::Duration::minutes(2);
+    write_rollout(&first_path, first_unique_at, 200);
+    set_codex_test_homes(&rig.store.join("codex"), &other_store.join("codex"));
+    collect_codex_inputs(
+        &rig.home,
+        "first copy of a shared session",
+        &[(session_id, 300)],
+    );
+
+    write_rollout(&second_path, second_unique_at, 300);
+    let added = collect_codex_inputs(
+        &rig.home,
+        "shared event counted once across copies",
+        &[(session_id, 600)],
+    );
+    assert_eq!(added.files_parsed, 1, "{added:?}");
+    assert_eq!(added.files_cache_hit, 1, "{added:?}");
+
+    write_rollout(&first_path, first_unique_at, 1_000);
+    collect_codex_inputs(
+        &rig.home,
+        "only the first copy's unique event changed",
+        &[(session_id, 1_400)],
+    );
+    fs::remove_file(&first_path).expect("remove first copy of shared session");
+    let remaining = [(session_id, 400)];
+    collect_codex_inputs(
+        &rig.home,
+        "shared event survives with second copy",
+        &remaining,
+    );
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(
+        &rig.home,
+        "restart with one copy of shared session",
+        &remaining,
+    );
+}
+
+#[test]
+fn codex_incremental_refresh_reduces_again_when_the_same_rollouts_change_source_roots() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-source-roots");
+    let home = rig.store.join("codex");
+    let first_org = home.join("org1");
+    let second_org = home.join("org2");
+    let session_id = "11111111-2222-4333-8444-555555555691";
+    let at = days_ago(3);
+    let relative = Path::new("sessions").join(format!(
+        "rollout-{}-{session_id}.jsonl",
+        at.format("%Y-%m-%dT%H-%M-%S")
+    ));
+    let first_path = first_org.join(&relative);
+    let second_path = second_org.join(&relative);
+    let lines = codex_fixture_parent_lines(session_id, at, 100);
+    write_aged_codex_rollout(&first_path, &lines);
+    write_aged_codex_rollout(&second_path, &lines);
+
+    // The test rig initially sets CODEX_HOME to the ancestor. With no direct
+    // sessions directory there, discovery recursively includes both organizations.
+    let files = vec![first_path.clone(), second_path.clone()];
+    let discovered_paths =
+        || ccusage_adapter_codex::discover_codex_files().expect("discover rollouts");
+    let raw_session_ids = || {
+        [&first_path, &second_path].map(|path| {
+            ccusage_adapter_codex::parse_codex_file(path)
+                .expect("parse rollout")
+                .events[0]
+                .session_id
+                .clone()
+        })
+    };
+    assert_eq!(discovered_paths(), files);
+    let rooted_at_ancestor = raw_session_ids();
+    assert_ne!(rooted_at_ancestor[0], rooted_at_ancestor[1]);
+    collect_codex_inputs(
+        &rig.home,
+        "ancestor root gives distinct adapter IDs",
+        &[(session_id, 200)],
+    );
+
+    // The source-specific sessions directories drop the org prefix from each
+    // adapter ID. The ordered absolute paths, file contents and stamps are unchanged.
+    set_codex_test_homes(&first_org, &second_org);
+    assert_eq!(discovered_paths(), files);
+    let rooted_at_organizations = raw_session_ids();
+    assert_eq!(rooted_at_organizations[0], rooted_at_organizations[1]);
+    let deduplicated = [(session_id, 100)];
+    let reprojected = collect_codex_inputs(
+        &rig.home,
+        "nested roots give a shared adapter ID",
+        &deduplicated,
+    );
+    assert!(reprojected.sessions_written, "{reprojected:?}");
+
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(&rig.home, "restart with nested source roots", &deduplicated);
+}
+
+#[test]
+fn codex_incremental_refresh_preserves_discovery_order_for_duplicate_timestamp_text() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-duplicate-timestamp-text");
+    let session_id = "11111111-2222-4333-8444-555555555681";
+    let at = days_ago(3);
+    let event_at = at + chrono::Duration::minutes(2);
+    let first_path = codex_session_path(&rig.store, session_id, at, false);
+    let first_shard = shard_index(&path_cache_key(&first_path));
+    let (other_store, second_path, second_shard) = (0..=u8::MAX)
+        .map(|index| {
+            let store = rig.root.join(format!("other-store-{index}"));
+            let path = codex_session_path(&store, session_id, at, false);
+            let shard = shard_index(&path_cache_key(&path));
+            (store, path, shard)
+        })
+        .find(|(_, _, shard)| *shard != first_shard)
+        .expect("duplicate rollout in a different shard");
+    let first_home = rig.store.join("codex");
+    let second_home = other_store.join("codex");
+    let ((lower_home, lower_path), (higher_home, higher_path)) = if first_shard < second_shard {
+        ((&first_home, &first_path), (&second_home, &second_path))
+    } else {
+        ((&second_home, &second_path), (&first_home, &first_path))
+    };
+
+    let z_text = rfc3339(event_at);
+    let offset_text = event_at.to_rfc3339_opts(SecondsFormat::Millis, false);
+    let copied_usage = [100, 0, 20];
+    let mut higher_lines = codex_meta_lines(session_id, None, at, "gpt-5.2-codex");
+    higher_lines.push(codex_token_line(event_at, copied_usage, copied_usage));
+    write_aged_codex_rollout(higher_path, &higher_lines);
+    let mut lower_lines = codex_meta_lines(session_id, None, at, "gpt-5.2-codex");
+    lower_lines.push(
+        codex_token_line(event_at, copied_usage, copied_usage).replace(&z_text, &offset_text),
+    );
+    write_aged_codex_rollout(lower_path, &lower_lines);
+
+    let activity = || {
+        read_projected_sessions(&rig.home, Provider::Codex)
+            .remove(0)
+            .recorded_at
+    };
+    let once = [(session_id, 100)];
+    set_codex_test_homes(lower_home, higher_home);
+    collect_codex_inputs(&rig.home, "cold load in shard order", &once);
+    let original_activity = activity();
+
+    // Both events represent the same instant and usage. Discovery order decides
+    // which duplicate supplies the original timestamp spelling.
+    set_codex_test_homes(higher_home, lower_home);
+    let reordered = collect_codex_inputs(
+        &rig.home,
+        "discovery order reversed relative to shards",
+        &once,
+    );
+    assert_eq!(reordered.files_parsed, 0, "{reordered:?}");
+    let reordered_activity = activity();
+    assert_ne!(original_activity, reordered_activity);
+    assert_eq!(
+        DateTime::parse_from_rfc3339(&original_activity).expect("original activity timestamp"),
+        DateTime::parse_from_rfc3339(&reordered_activity).expect("reordered activity timestamp"),
+    );
+
+    // Add earlier billable usage to the second copy. Its event at the latest
+    // instant remains identical to the first copy after cumulative totals are reduced.
+    lower_lines.pop().expect("copied usage line");
+    lower_lines.push(codex_token_line(
+        at + chrono::Duration::minutes(1),
+        [30, 0, 5],
+        [30, 0, 5],
+    ));
+    lower_lines.push(
+        codex_token_line(event_at, copied_usage, [130, 0, 25]).replace(&z_text, &offset_text),
+    );
+    write_aged_codex_rollout(lower_path, &lower_lines);
+    let edited = collect_codex_inputs(
+        &rig.home,
+        "earlier usage added while shard order differs",
+        &[(session_id, 130)],
+    );
+    assert_eq!(edited.files_parsed, 1, "{edited:?}");
+    assert_eq!(edited.files_cache_hit, 1, "{edited:?}");
+    assert_eq!(activity(), reordered_activity);
+}
+
+#[test]
+fn codex_incremental_refresh_keeps_a_new_child_volatile_until_it_settles() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-fresh-child");
+    let parent_id = "11111111-2222-4333-8444-555555555641";
+    let child_id = "11111111-2222-4333-8444-555555555642";
+    let at = days_ago(3);
+    let forked_at = at + chrono::Duration::minutes(5);
+    let parent = codex_session_path(&rig.store, parent_id, at, false);
+    let child = codex_session_path(&rig.store, child_id, forked_at, false);
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(parent_id, at, 400));
+    collect_codex_inputs(
+        &rig.home,
+        "only the settled parent is cached",
+        &[(parent_id, 400)],
+    );
+
+    codex_fork_fixture(&rig.store, child_id, parent_id, forked_at);
+    // Keep the new child inside the freshness window even on a slow runner.
+    // Event timestamps are supplied by the fixture and do not depend on mtime.
+    fs::File::options()
+        .write(true)
+        .open(&child)
+        .expect("open newly discovered child")
+        .set_modified(SystemTime::now() + Duration::from_secs(3_600))
+        .expect("set fresh child mtime");
+
+    let expected = [(parent_id, 400), (child_id, 200)];
+    let fresh = collect_codex_inputs_at_volatility(&rig.home, "new volatile child", &expected, 1);
+    assert_eq!(fresh.files_parsed, 1, "{fresh:?}");
+    assert_eq!(fresh.files_cache_hit, 1, "{fresh:?}");
+    assert!(!fresh.cache_written, "{fresh:?}");
+    assert!(fresh.sessions_written, "{fresh:?}");
+
+    let fresh_again = collect_codex_inputs_at_volatility(
+        &rig.home,
+        "unchanged child is still volatile",
+        &expected,
+        1,
+    );
+    assert_eq!(fresh_again.files_parsed, 1, "{fresh_again:?}");
+    assert_eq!(fresh_again.files_cache_hit, 1, "{fresh_again:?}");
+    assert!(!fresh_again.cache_written, "{fresh_again:?}");
+    assert!(!fresh_again.sessions_written, "{fresh_again:?}");
+
+    age_file(&child, 600);
+    let settled = collect_codex_inputs(&rig.home, "child settles into the source cache", &expected);
+    assert_eq!(settled.files_parsed, 1, "{settled:?}");
+    assert!(settled.cache_written, "{settled:?}");
+    assert!(!settled.sessions_written, "{settled:?}");
+    let warm = collect_codex_inputs(&rig.home, "settled child uses the warm cache", &expected);
+    assert_eq!(warm.files_cache_hit, 2, "{warm:?}");
+    assert_eq!(warm.files_parsed, 0, "{warm:?}");
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_codex_inputs(&rig.home, "settled child survives restart", &expected);
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_notices_replaced_source_when_file_count_is_unchanged() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-same-file-count");
+    let parent_id = "11111111-2222-4333-8444-555555555651";
+    let child_id = "11111111-2222-4333-8444-555555555652";
+    let replacement_id = "11111111-2222-4333-8444-555555555653";
+    let at = days_ago(3);
+    let parent = codex_session_path(&rig.store, parent_id, at, false);
+    let replacement = codex_session_path(&rig.store, replacement_id, at, false);
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(parent_id, at, 400));
+    codex_fork_fixture(
+        &rig.store,
+        child_id,
+        parent_id,
+        at + chrono::Duration::minutes(5),
+    );
+
+    let before = collect_codex_inputs(
+        &rig.home,
+        "child and matching parent before replacement",
+        &[(parent_id, 400), (child_id, 200)],
+    );
+    fs::remove_file(&parent).expect("remove original parent");
+    write_aged_codex_rollout(
+        &replacement,
+        &codex_fixture_parent_lines(replacement_id, at, 800),
+    );
+
+    let expected = [(replacement_id, 800), (child_id, 600)];
+    let replaced = collect_codex_inputs(
+        &rig.home,
+        "unrelated replacement and orphaned child",
+        &expected,
+    );
+    assert_eq!(before.files_discovered, 2, "{before:?}");
+    assert_eq!(
+        replaced.files_discovered, before.files_discovered,
+        "{replaced:?}"
+    );
+    assert_eq!(replaced.files_cache_hit, 1, "{replaced:?}");
+    assert_eq!(replaced.files_parsed, 1, "{replaced:?}");
+    assert_eq!(replaced.files_removed, 1, "{replaced:?}");
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_codex_inputs(
+        &rig.home,
+        "restart after replacement at the same count",
+        &expected,
+    );
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_reprices_unchanged_sources_after_service_tier_changes() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-configured-tier");
+    let session_id = "11111111-2222-4333-8444-555555555661";
+    let at = days_ago(3);
+    let rollout = codex_session_path(&rig.store, session_id, at, false);
+    let config = rig.store.join("codex/config.toml");
+    let mut lines = codex_meta_lines(session_id, None, at, "gpt-5.4");
+    lines.push(codex_token_line(
+        at + chrono::Duration::seconds(5),
+        [100, 0, 20],
+        [100, 0, 20],
+    ));
+    write_aged_codex_rollout(&rollout, &lines);
+
+    let cost = || {
+        read_projected_sessions(&rig.home, Provider::Codex)[0]
+            .cost_amount
+            .expect("priced session")
+    };
+    let expected = [(session_id, 100)];
+    write_file(&config, "service_tier = \"standard\"\n");
+    collect_codex_inputs(&rig.home, "configured standard service tier", &expected);
+    let standard_cost = cost();
+    assert!(standard_cost > 0.0);
+
+    write_file(&config, "service_tier = \"priority\"\n");
+    let repriced = collect_codex_inputs(
+        &rig.home,
+        "priority service tier with unchanged rollout",
+        &expected,
+    );
+    let priority_cost = cost();
+    assert!(
+        priority_cost > standard_cost,
+        "{standard_cost} -> {priority_cost}"
+    );
+    assert_eq!(repriced.files_cache_hit, 1, "{repriced:?}");
+    assert_eq!(repriced.files_parsed, 0, "{repriced:?}");
+    assert!(!repriced.cache_written, "{repriced:?}");
+    assert!(repriced.sessions_written, "{repriced:?}");
+
+    clear_in_memory_cache(&rig.home);
+    let restarted =
+        collect_codex_inputs(&rig.home, "restart with priority service tier", &expected);
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+    assert!(!restarted.sessions_written, "{restarted:?}");
+
+    fs::remove_file(&config).expect("remove the fixture's tier override");
+    let reset = collect_codex_inputs(
+        &rig.home,
+        "deleted config restores standard pricing",
+        &expected,
+    );
+    assert_eq!(cost(), standard_cost);
+    assert_eq!(reset.files_parsed, 0, "{reset:?}");
+    assert!(reset.sessions_written, "{reset:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_recovers_from_a_corrupt_dependent_parent_shard() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-corrupt-parent-shard");
+    let child_id = "11111111-2222-4333-8444-555555555671";
+    let at = days_ago(3);
+    let forked_at = at + chrono::Duration::minutes(5);
+    let child = codex_session_path(&rig.store, child_id, forked_at, false);
+    let child_shard = shard_index(&path_cache_key(&child));
+    // The child's edit must select a different shard, leaving the damaged shard
+    // to be discovered when reducing the affected parent and child together.
+    let (parent_id, parent, parent_shard) = (0..=u8::MAX)
+        .map(|index| {
+            let id = format!("11111111-2222-4333-8444-555555556{index:03}");
+            let path = codex_session_path(&rig.store, &id, at, false);
+            let shard = shard_index(&path_cache_key(&path));
+            (id, path, shard)
+        })
+        .find(|(_, _, shard)| *shard != child_shard)
+        .expect("parent in a different shard");
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(&parent_id, at, 400));
+    codex_fork_fixture(&rig.store, child_id, &parent_id, forked_at);
+    collect_codex_inputs(
+        &rig.home,
+        "cached matching parent and child",
+        &[(&parent_id, 400), (child_id, 200)],
+    );
+
+    let parent_shard_path = rig
+        .home
+        .join("telemetry/codex")
+        .join(CACHE_DIR_NAME)
+        .join(shard_file_name(parent_shard));
+    assert!(parent_shard_path.is_file(), "parent shard was populated");
+    fs::write(&parent_shard_path, b"corrupt parent shard").expect("corrupt parent shard");
+    append_line(
+        &child,
+        &codex_token_line(
+            forked_at + chrono::Duration::minutes(2),
+            [300, 0, 40],
+            [900, 0, 90],
+        ),
+    );
+    age_file(&child, 600);
+
+    let expected = [(parent_id.as_str(), 400), (child_id, 500)];
+    let recovered = collect_codex_inputs(
+        &rig.home,
+        "child edit recovers missing parent data",
+        &expected,
+    );
+    assert!(recovered.files_parsed >= 1, "{recovered:?}");
+    assert!(recovered.cache_written, "{recovered:?}");
+    assert!(recovered.sessions_written, "{recovered:?}");
+    let rebuilt_shard = fs::read(&parent_shard_path).expect("read rebuilt parent shard");
+    zstd::stream::decode_all(rebuilt_shard.as_slice()).expect("rebuilt parent shard is readable");
+
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_codex_inputs(
+        &rig.home,
+        "restart reads the rebuilt parent shard",
+        &expected,
+    );
+    assert_eq!(restarted.files_cache_hit, 2, "{restarted:?}");
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_skips_an_unrelated_shard_on_an_independent_edit() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-skip-unrelated-shard");
+    let edited_id = "11111111-2222-4333-8444-555555555692";
+    let at = days_ago(3);
+    let edited_path = codex_session_path(&rig.store, edited_id, at, false);
+    let edited_shard = shard_index(&path_cache_key(&edited_path));
+    let (unchanged_id, unchanged_path, unchanged_shard) = (0..=u8::MAX)
+        .map(|index| {
+            let id = format!("11111111-2222-4333-8444-555555557{index:03}");
+            let path = codex_session_path(&rig.store, &id, at, false);
+            let shard = shard_index(&path_cache_key(&path));
+            (id, path, shard)
+        })
+        .find(|(_, _, shard)| *shard != edited_shard)
+        .expect("independent session in a different shard");
+    write_aged_codex_rollout(
+        &unchanged_path,
+        &codex_fixture_parent_lines(&unchanged_id, at, 400),
+    );
+    write_aged_codex_rollout(
+        &edited_path,
+        &codex_fixture_parent_lines(edited_id, at, 100),
+    );
+
+    let before = [(edited_id, 100), (unchanged_id.as_str(), 400)];
+    collect_codex_inputs(&rig.home, "cold load of independent sessions", &before);
+    let warm = collect_codex_inputs(&rig.home, "warm load before shard corruption", &before);
+    assert_eq!(warm.files_cache_hit, 2, "{warm:?}");
+    assert_eq!(warm.files_parsed, 0, "{warm:?}");
+
+    let unchanged_shard_path = rig
+        .home
+        .join("telemetry/codex")
+        .join(CACHE_DIR_NAME)
+        .join(shard_file_name(unchanged_shard));
+    assert!(
+        unchanged_shard_path.is_file(),
+        "unrelated shard was populated"
+    );
+    let corruption = b"corrupt unrelated shard";
+    fs::write(&unchanged_shard_path, corruption).expect("corrupt unrelated shard");
+    let corrupted_stamp = FileStamp::capture(&unchanged_shard_path).expect("corrupted shard stamp");
+
+    // Warm collection skips reducing unchanged input. The corrupt shard is a
+    // sentinel for a full refresh that would otherwise read and rebuild it.
+    let warm_corrupt =
+        collect_codex_inputs(&rig.home, "unchanged input with corrupt shard", &before);
+    assert_eq!(warm_corrupt.files_parsed, 0, "{warm_corrupt:?}");
+    assert_eq!(warm_corrupt.logical_bytes_read, 0, "{warm_corrupt:?}");
+    assert!(!warm_corrupt.cache_written, "{warm_corrupt:?}");
+
+    write_aged_codex_rollout(
+        &edited_path,
+        &codex_fixture_parent_lines(edited_id, at, 1_000),
+    );
+    let after = [(edited_id, 1_000), (unchanged_id.as_str(), 400)];
+    let edited = collect_codex_inputs(&rig.home, "edit with unrelated corrupt shard", &after);
+    assert_eq!(edited.files_parsed, 1, "{edited:?}");
+    assert_eq!(edited.files_cache_hit, 1, "{edited:?}");
+    assert_eq!(
+        FileStamp::capture(&unchanged_shard_path).expect("unrelated shard stamp"),
+        corrupted_stamp,
+    );
+    assert_eq!(
+        fs::read(&unchanged_shard_path)
+            .expect("unrelated shard bytes")
+            .as_slice(),
+        corruption.as_slice(),
+    );
+
+    // Restart must restore a readable shard and the same projection. It may
+    // recover the shard by any means available to the collector.
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(&rig.home, "restart recovers the unrelated shard", &after);
+    let recovered_shard = fs::read(&unchanged_shard_path).expect("read recovered shard");
+    zstd::stream::decode_all(recovered_shard.as_slice()).expect("recovered shard is readable");
+}
+
+#[test]
+fn codex_isolated_usage_preserves_global_dedupe() {
+    use ccusage_adapter_codex::{
+        CodexCachedFile, CodexServiceTier, CodexStreamReducer, CodexTokenUsageEvent,
+        aggregate_cached_files,
+    };
+    use ccusage_core::cli::{AgentReportKind, SharedArgs};
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-isolated-usage-parity");
+    let _ = collect_with_stats(&rig.home);
+    let shared = SharedArgs {
+        timezone: Some("UTC".into()),
+        ..SharedArgs::default()
+    };
+    let mut files = Vec::new();
+    for i in 0..32 {
+        let id = format!("session-{i}");
+        let mut events = Vec::new();
+        for n in 1..=64 {
+            let event = CodexTokenUsageEvent {
+                session_id: id.clone(),
+                response_id: None,
+                timestamp: "2026-09-01T00:00:01Z".into(),
+                model: Some("gpt-5".into()),
+                input_tokens: n,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 1,
+                reasoning_output_tokens: 0,
+                total_tokens: n + 1,
+                is_fallback_model: false,
+                service_tier: Some(CodexServiceTier::Fast),
+            };
+            events.push(event.clone());
+            let mut duplicate = event;
+            duplicate.service_tier = Some(CodexServiceTier::Standard);
+            events.push(duplicate);
+        }
+        let mut response = events[0].clone();
+        response.response_id = Some("shared-response".into());
+        response.service_tier = Some(if i % 2 == 0 {
+            CodexServiceTier::Standard
+        } else {
+            CodexServiceTier::Fast
+        });
+        events.push(response);
+        files.push(CodexCachedFile {
+            path: PathBuf::from(id.as_str()),
+            session_id: id.clone(),
+            meta_session_id: Some(id),
+            parent_id: None,
+            meta_timestamp: None,
+            rewritten_burst_start: None,
+            events,
+            compaction_history: BTreeMap::new(),
+        });
+    }
+    // Two files with the same session must use the global map.
+    let mut shared_file = files[0].clone();
+    shared_file.session_id = "shared-session".into();
+    for event in &mut shared_file.events {
+        event.session_id = shared_file.session_id.clone();
+    }
+    files.push(shared_file.clone());
+    files.push(shared_file);
+
+    let expected = aggregate_cached_files(&files, &shared, AgentReportKind::Session).unwrap();
+    let mut reducer = CodexStreamReducer::new(&shared, AgentReportKind::Session);
+    for (index, file) in files.iter().enumerate() {
+        if index < 32 {
+            reducer
+                .push_child_file_isolated_usage(index, None, file, &file.session_id)
+                .unwrap();
+        } else {
+            reducer.push_root_file(index, file).unwrap();
+        }
+    }
+    assert_eq!(format!("{:?}", reducer.finish()), format!("{expected:?}"));
+
+    let mut invalid = files[0].clone();
+    invalid.events[0].session_id = "another-session".into();
+    let mut reducer = CodexStreamReducer::new(&shared, AgentReportKind::Session);
+    assert!(
+        reducer
+            .push_child_file_isolated_usage(0, None, &invalid, &invalid.session_id)
+            .is_err()
+    );
+    assert!(reducer.finish().is_empty());
+}
+
+#[test]
+fn codex_restart_normalizes_cached_event_session_id_to_source() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    for shared_session in [false, true] {
+        let rig = TestRig::new("codex-cached-event-session-id");
+        let session_id = "11111111-2222-4333-8444-555555555673";
+        let at = days_ago(3);
+        let path = codex_session_path(&rig.store, session_id, at, false);
+        let lines = codex_fixture_parent_lines(session_id, at, 400);
+        write_aged_codex_rollout(&path, &lines);
+        if shared_session {
+            let other_store = rig.root.join("other-store");
+            let other_path = codex_session_path(&other_store, session_id, at, false);
+            write_aged_codex_rollout(&other_path, &lines);
+            set_codex_test_homes(&rig.store.join("codex"), &other_store.join("codex"));
+        }
+        collect_codex_inputs(
+            &rig.home,
+            "source before cache alteration",
+            &[(session_id, 400)],
+        );
+
+        let key = path_cache_key(&path);
+        let shard_path = rig
+            .home
+            .join("telemetry/codex")
+            .join(CACHE_DIR_NAME)
+            .join(shard_file_name(shard_index(&key)));
+        let decoded = zstd::stream::decode_all(fs::File::open(&shard_path).expect("open shard"))
+            .expect("decode shard");
+        let mut shard: Value = serde_json::from_slice(&decoded).expect("parse shard");
+        let cached = &mut shard["entries"][&key]["value"];
+        let file_id = cached["session_id"].as_str().expect("file ID").to_owned();
+        let events = cached["events"].as_array_mut().expect("events");
+        assert_eq!(events[0]["session_id"].as_str(), Some(file_id.as_str()));
+        events[0]["session_id"] = json!("incorrect-cached-event-id");
+        let encoded = zstd::stream::encode_all(
+            serde_json::to_vec(&shard).expect("encode shard").as_slice(),
+            3,
+        )
+        .expect("compress shard");
+        fs::write(&shard_path, encoded).expect("write shard");
+
+        clear_in_memory_cache(&rig.home);
+        let restarted = collect_codex_inputs(
+            &rig.home,
+            "restart with mismatched cached event ID",
+            &[(session_id, 400)],
+        );
+        assert_eq!(
+            restarted.files_cache_hit,
+            if shared_session { 2 } else { 1 },
+            "{restarted:?}"
+        );
+        assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+    }
+}
+
+#[test]
+fn isolated_usage_matches_nested_parent_replay() {
+    use ccusage_adapter_codex::{
+        CodexCachedFile, CodexServiceTier, CodexStreamReducer, CodexTokenUsageEvent,
+        aggregate_cached_files,
+    };
+    use ccusage_core::cli::{AgentReportKind, SharedArgs};
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-isolated-nested-replay");
+    let _ = collect_with_stats(&rig.home);
+    let shared = SharedArgs {
+        timezone: Some("UTC".into()),
+        ..SharedArgs::default()
+    };
+    let make_event = |id: &str, tokens, response: Option<&str>| CodexTokenUsageEvent {
+        session_id: id.into(),
+        response_id: response.map(str::to_owned),
+        timestamp: "2026-09-01T00:00:01Z".into(),
+        model: Some("gpt-5".into()),
+        input_tokens: tokens,
+        cached_input_tokens: 0,
+        cache_creation_tokens: 0,
+        output_tokens: 1,
+        reasoning_output_tokens: 0,
+        total_tokens: tokens + 1,
+        is_fallback_model: false,
+        service_tier: Some(CodexServiceTier::Fast),
+    };
+    let file = |id: &str, parent: Option<&str>, events| CodexCachedFile {
+        path: PathBuf::from(id),
+        session_id: id.into(),
+        meta_session_id: Some(id.into()),
+        parent_id: parent.map(str::to_owned),
+        meta_timestamp: ccusage_core::parse_ts_timestamp("2026-09-01T00:00:02Z"),
+        rewritten_burst_start: None,
+        events,
+        compaction_history: BTreeMap::from([(
+            "response".into(),
+            ccusage_core::parse_ts_timestamp("2026-09-01T00:00:01Z"),
+        )]),
+    };
+    let files = vec![
+        file(
+            "root",
+            None,
+            vec![
+                make_event("root", 10, None),
+                make_event("root", 2, Some("response")),
+            ],
+        ),
+        file(
+            "child",
+            Some("root"),
+            vec![
+                make_event("child", 10, None),
+                make_event("child", 20, None),
+                make_event("child", 2, Some("response")),
+            ],
+        ),
+        file(
+            "grandchild",
+            Some("child"),
+            vec![
+                make_event("grandchild", 10, None),
+                make_event("grandchild", 20, None),
+                make_event("grandchild", 30, None),
+                make_event("grandchild", 2, Some("response")),
+            ],
+        ),
+    ];
+    let expected = aggregate_cached_files(&files, &shared, AgentReportKind::Session).unwrap();
+    let mut reducer = CodexStreamReducer::new(&shared, AgentReportKind::Session);
+    reducer.register_parent_file(0, &files[0]);
+    reducer.register_parent_file(1, &files[1]);
+    for (index, file) in files.iter().enumerate() {
+        let parent = index.checked_sub(1);
+        reducer
+            .push_child_file_isolated_usage(index, parent, file, &file.session_id)
+            .unwrap();
+    }
+    assert_eq!(format!("{:?}", reducer.finish()), format!("{expected:?}"));
 }

@@ -2,7 +2,7 @@
 //!
 //! Each provider stores up to [`SHARD_COUNT`] (128) compressed hash-bucket
 //! shards under `<home>/telemetry/<agent>/ccusage-file-cache.v2/shard-XX.zst`,
-//! backed by an in-memory mirror keyed by `home`. Only shards touched by
+//! backed by an in-memory stamp index keyed by `home`. Only shards touched by
 //! mutations or garbage collection are re-encoded and atomically replaced,
 //! streaming directly through `zstd::stream::write::Encoder` into a temporary
 //! file without buffering compressed payloads in RAM or cloning cached values
@@ -21,12 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ccusage_adapter_antigravity::AntigravityUsageEvent;
-use ccusage_adapter_claude::ClaudeCachedFile;
-use ccusage_adapter_codex::CodexCachedFile;
-use ccusage_adapter_copilot::CopilotCachedFile;
-use ccusage_adapter_grok::GrokCachedFile;
-use ccusage_adapter_kimi::KimiCachedFile;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
@@ -119,13 +113,51 @@ impl FileStamp {
     }
 }
 
+/// SQLite metadata excludes ctime so provenance and xattr changes are harmless.
+/// Older v2 shards may contain extra ctime fields, which serde ignores.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteFileStamp {
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+}
+
+impl SqliteFileStamp {
+    #[must_use]
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        let stamp = FileStamp::from_metadata(meta);
+        Self {
+            #[cfg(unix)]
+            dev: stamp.dev,
+            #[cfg(unix)]
+            ino: stamp.ino,
+            len: stamp.len,
+            mtime_sec: stamp.mtime_sec,
+            mtime_nsec: stamp.mtime_nsec,
+        }
+    }
+
+    pub fn capture(path: &Path) -> io::Result<Self> {
+        Ok(Self::from_metadata(&fs::metadata(path)?))
+    }
+
+    #[must_use]
+    pub fn is_recent(&self, now_sec: i64, grace_secs: i64) -> bool {
+        self.mtime_sec >= now_sec.saturating_sub(grace_secs)
+    }
+}
+
 /// Metadata fingerprint of a SQLite database plus its optional `-wal` file and
 /// 32-byte WAL header. Deliberately ignores `-shm` so read-only queries never
 /// invalidate the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqliteStamp {
-    pub db: FileStamp,
-    pub wal: Option<FileStamp>,
+    pub db: SqliteFileStamp,
+    pub wal: Option<SqliteFileStamp>,
     pub wal_header: Option<[u8; 32]>,
 }
 
@@ -153,13 +185,13 @@ impl SourceStamp for FileStamp {
 
 impl SourceStamp for SqliteStamp {
     fn capture(path: &Path) -> io::Result<Self> {
-        let db = FileStamp::capture(path)?;
+        let db = SqliteFileStamp::capture(path)?;
         let wal_path = wal_path_for(path);
         let (wal, wal_header) = match fs::metadata(&wal_path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None),
             Err(error) => return Err(error),
             Ok(wal_meta) => {
-                let wal_stamp = FileStamp::from_metadata(&wal_meta);
+                let wal_stamp = SqliteFileStamp::from_metadata(&wal_meta);
                 if wal_stamp.len >= 32 {
                     match read_wal_header(&wal_path) {
                         Ok(header) => (Some(wal_stamp), header),
@@ -279,6 +311,45 @@ pub struct FileCacheStore<S, V> {
     projection_includes_volatile: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct StampIndex<S> {
+    pub generation: u64,
+    pub stamps: HashMap<String, S>,
+    pub projection_includes_volatile: bool,
+}
+
+impl<S: SourceStamp> StampIndex<S> {
+    pub(crate) fn from_store<V>(store: &FileCacheStore<S, V>) -> Self {
+        Self {
+            generation: store.generation,
+            stamps: store
+                .shards
+                .iter()
+                .flatten()
+                .map(|(key, entry)| (key.clone(), entry.stamp.clone()))
+                .collect(),
+            projection_includes_volatile: store.projection_includes_volatile,
+        }
+    }
+
+    pub(crate) fn matches_discovered(&self, discovered: &[PathBuf]) -> bool {
+        if self.projection_includes_volatile || discovered.len() != self.stamps.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(discovered.len());
+        for path in discovered {
+            let key = path_key(path);
+            let Ok(stamp) = S::capture(path) else {
+                return false;
+            };
+            if self.stamps.get(&key) != Some(&stamp) || !seen.insert(key) {
+                return false;
+            }
+        }
+        seen.len() == self.stamps.len()
+    }
+}
+
 impl<S, V> FileCacheStore<S, V>
 where
     S: SourceStamp,
@@ -299,6 +370,14 @@ where
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    pub(crate) fn set_projection_includes_volatile(&mut self, volatile: bool) {
+        self.projection_includes_volatile = volatile;
     }
 
     #[must_use]
@@ -392,6 +471,12 @@ where
             return Ok(SaveShardStats::default());
         }
 
+        let stats = self.write_dirty_shards(parent_dir)?;
+        let _ = fs::remove_file(parent_dir.join(LEGACY_CACHE_FILE_NAME));
+        Ok(stats)
+    }
+
+    fn write_dirty_shards(&mut self, parent_dir: &Path) -> io::Result<SaveShardStats> {
         let shard_dir = parent_dir.join(CACHE_DIR_NAME);
         let needs_dir =
             (0..SHARD_COUNT).any(|idx| self.dirty_shards[idx] && !self.shards[idx].is_empty());
@@ -435,11 +520,6 @@ where
                 stats.bytes_written = stats.bytes_written.saturating_add(bytes);
                 self.dirty_shards[idx] = false;
             }
-        }
-
-        let legacy = parent_dir.join(LEGACY_CACHE_FILE_NAME);
-        if legacy.exists() {
-            let _ = fs::remove_file(&legacy);
         }
 
         Ok(stats)
@@ -531,7 +611,7 @@ where
                     stat_before,
                     now_sec,
                 },
-                &mut parse,
+                &mut |path, _| parse(path),
                 stats,
                 &mut parse_elapsed,
             ) {
@@ -627,7 +707,7 @@ where
     ) -> ParsedEntry<S, V>
     where
         E: fmt::Display,
-        F: FnMut(&Path) -> Result<V, E>,
+        F: FnMut(&Path, &S) -> Result<V, E>,
     {
         let ParseTarget {
             path,
@@ -642,7 +722,7 @@ where
             .saturating_add(stat_before.logical_bytes());
 
         let parse_started = Instant::now();
-        let first_res = parse(path);
+        let first_res = parse(path, &stat_before);
         *parse_elapsed = parse_elapsed.saturating_add(parse_started.elapsed());
 
         let first_value = match first_res {
@@ -677,7 +757,7 @@ where
                     .saturating_add(stat_before2.logical_bytes());
 
                 let parse_started2 = Instant::now();
-                let second_res = parse(path);
+                let second_res = parse(path, &stat_before2);
                 *parse_elapsed = parse_elapsed.saturating_add(parse_started2.elapsed());
 
                 let second_value = match second_res {
@@ -729,6 +809,252 @@ where
     }
 }
 
+pub(crate) struct StreamingRefreshConfig<'a> {
+    pub parent_dir: &'a Path,
+    pub schema_version: u32,
+    pub parser_version: u32,
+    pub prev_generation: u64,
+    pub prev_projection_includes_volatile: bool,
+}
+
+pub(crate) struct StreamingRefreshOutcome<S> {
+    pub stamp_index: StampIndex<S>,
+    pub any_volatile: bool,
+}
+
+/// Only one bucket of the store is populated at a time. Persist it before
+/// handing its values to the reducer so no cached payload needs cloning.
+pub(crate) fn refresh_shards_streaming<S, V, E, Parse, Visit>(
+    config: StreamingRefreshConfig<'_>,
+    discovered: &[PathBuf],
+    stats: &mut ProviderCollectStats,
+    parse: Parse,
+    mut visit: Visit,
+) -> io::Result<StreamingRefreshOutcome<S>>
+where
+    S: SourceStamp,
+    V: Serialize + DeserializeOwned,
+    E: fmt::Display,
+    Parse: FnMut(&Path, Option<(&S, &V)>, &S) -> Result<V, E>,
+    Visit: FnMut(usize, V),
+{
+    refresh_shards_streaming_with_meta(config, discovered, stats, parse, |_, order, _, _, value| {
+        visit(order as usize, value);
+    })
+}
+
+pub(crate) fn load_shard_entries<S: DeserializeOwned, V: DeserializeOwned>(
+    shard_dir: &Path,
+    shard: usize,
+    schema_version: u32,
+    parser_version: u32,
+) -> HashMap<String, CacheEntry<S, V>> {
+    let path = shard_dir.join(shard_file_name(shard as u8));
+    load_shard_file::<S, V>(&path, schema_version, parser_version)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(key, _)| usize::from(shard_index(key)) == shard)
+        .collect()
+}
+
+pub(crate) fn refresh_shards_streaming_with_meta<S, V, E, Parse, Visit>(
+    config: StreamingRefreshConfig<'_>,
+    discovered: &[PathBuf],
+    stats: &mut ProviderCollectStats,
+    parse: Parse,
+    visit: Visit,
+) -> io::Result<StreamingRefreshOutcome<S>>
+where
+    S: SourceStamp,
+    V: Serialize + DeserializeOwned,
+    E: fmt::Display,
+    Parse: FnMut(&Path, Option<(&S, &V)>, &S) -> Result<V, E>,
+    Visit: FnMut(usize, u32, &str, bool, V),
+{
+    refresh_shards_streaming_selected(config, discovered, stats, parse, visit, None)
+}
+
+/// Refresh a subset of shards while retaining the other stamps from the last
+/// successful projection. The caller must determine the complete shard set.
+pub(crate) fn refresh_shards_streaming_selected<S, V, E, Parse, Visit>(
+    config: StreamingRefreshConfig<'_>,
+    discovered: &[PathBuf],
+    stats: &mut ProviderCollectStats,
+    mut parse: Parse,
+    mut visit: Visit,
+    selected: Option<(&[bool; SHARD_COUNT], &StampIndex<S>)>,
+) -> io::Result<StreamingRefreshOutcome<S>>
+where
+    S: SourceStamp,
+    V: Serialize + DeserializeOwned,
+    E: fmt::Display,
+    Parse: FnMut(&Path, Option<(&S, &V)>, &S) -> Result<V, E>,
+    Visit: FnMut(usize, u32, &str, bool, V),
+{
+    let StreamingRefreshConfig {
+        parent_dir,
+        schema_version,
+        parser_version,
+        prev_generation,
+        prev_projection_includes_volatile,
+    } = config;
+    let shard_dir = parent_dir.join(CACHE_DIR_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&shard_dir)
+        && !meta.is_dir()
+    {
+        fs::remove_file(&shard_dir)?;
+    }
+    let mut buckets = vec![Vec::new(); SHARD_COUNT];
+    for (order, path) in discovered.iter().enumerate() {
+        let key = path_key(path);
+        buckets[usize::from(shard_index(&key))].push((order, path.as_path(), key));
+    }
+    stats.files_discovered = discovered.len();
+    let mut stamps = selected.map_or_else(
+        || HashMap::with_capacity(discovered.len()),
+        |(shards, previous)| {
+            previous
+                .stamps
+                .iter()
+                .filter(|(key, _)| !shards[usize::from(shard_index(key))])
+                .map(|(key, stamp)| (key.clone(), stamp.clone()))
+                .collect()
+        },
+    );
+    let mut store = FileCacheStore::<S, V>::new(schema_version, parser_version);
+    let mut parse_elapsed = Duration::ZERO;
+    let mut save_elapsed = Duration::ZERO;
+    let mut reduce_elapsed = Duration::ZERO;
+    let mut any_dirty = false;
+    let now_sec = now_unix_sec();
+    for (shard, bucket) in buckets.into_iter().enumerate() {
+        if selected.is_some_and(|(shards, _)| !shards[shard]) {
+            stats.files_cache_hit += bucket.len();
+            continue;
+        }
+        let shard_path = shard_dir.join(shard_file_name(shard as u8));
+        let exists = shard_path.exists();
+        if bucket.is_empty() && !exists {
+            continue;
+        }
+        if exists {
+            match load_shard_file::<S, V>(&shard_path, schema_version, parser_version) {
+                Ok(mut entries) => {
+                    let before = entries.len();
+                    entries.retain(|key, _| usize::from(shard_index(key)) == shard);
+                    store.dirty_shards[shard] = entries.len() != before;
+                    store.shards[shard] = entries;
+                }
+                Err(()) => store.dirty_shards[shard] = true,
+            }
+        }
+        let mut active_keys = HashSet::with_capacity(bucket.len());
+        let mut slots = Vec::with_capacity(bucket.len());
+        let mut volatile_values = Vec::new();
+        for (order, path, key) in bucket {
+            let Ok(stat_before) = S::capture(path) else {
+                continue;
+            };
+            active_keys.insert(key.clone());
+            let previous = store.shards[shard].get(&key);
+            if previous.is_some_and(|entry| entry.stamp == stat_before) {
+                stats.files_cache_hit += 1;
+                slots.push((order, false, ValueSlot::Cached { shard, key }));
+                continue;
+            }
+            let prev = previous.map(|entry| (&entry.stamp, &entry.value));
+            let result = store.parse_with_retry(
+                ParseTarget {
+                    path,
+                    shard,
+                    key: &key,
+                    stat_before,
+                    now_sec,
+                },
+                &mut |path, stamp| parse(path, prev, stamp),
+                stats,
+                &mut parse_elapsed,
+            );
+            match result {
+                ParsedEntry::Stable { stamp, value } => {
+                    store.shards[shard].insert(key.clone(), CacheEntry { stamp, value });
+                    store.dirty_shards[shard] = true;
+                    slots.push((order, false, ValueSlot::Cached { shard, key }));
+                }
+                ParsedEntry::Volatile(value) => {
+                    stats.files_volatile += 1;
+                    slots.push((order, true, ValueSlot::Volatile(volatile_values.len())));
+                    volatile_values.push(Some((key, value)));
+                }
+                ParsedEntry::RetainedPrevious => {
+                    stats.files_volatile += 1;
+                    slots.push((order, true, ValueSlot::Cached { shard, key }));
+                }
+                ParsedEntry::Vanished | ParsedEntry::Skipped => {
+                    if matches!(result, ParsedEntry::Vanished) {
+                        active_keys.remove(&key);
+                    }
+                    store.dirty_shards[shard] |= store.shards[shard].remove(&key).is_some();
+                }
+            }
+        }
+        let before = store.shards[shard].len();
+        store.shards[shard].retain(|key, _| active_keys.contains(key));
+        let removed = before - store.shards[shard].len();
+        stats.files_removed += removed;
+        if removed > 0 || store.dirty_shards[shard] {
+            any_dirty = true;
+            store.dirty_shards[shard] = true;
+            let started = Instant::now();
+            let saved = store.write_dirty_shards(parent_dir)?;
+            save_elapsed += started.elapsed();
+            stats.shards_written += saved.shards_written;
+            stats.shards_removed += saved.shards_removed;
+            stats.cache_bytes_written = stats
+                .cache_bytes_written
+                .saturating_add(saved.bytes_written);
+        }
+        let mut entries = std::mem::take(&mut store.shards[shard]);
+        for (key, entry) in &entries {
+            stamps.insert(key.clone(), entry.stamp.clone());
+        }
+        let started = Instant::now();
+        for (order, volatile, slot) in slots {
+            let order = u32::try_from(order).unwrap_or(u32::MAX);
+            match slot {
+                ValueSlot::Cached { key, .. } => {
+                    if let Some(entry) = entries.remove(&key) {
+                        visit(shard, order, &key, volatile, entry.value);
+                    }
+                }
+                ValueSlot::Volatile(idx) => {
+                    if let Some((key, value)) = volatile_values[idx].take() {
+                        visit(shard, order, &key, volatile, value);
+                    }
+                }
+            }
+        }
+        reduce_elapsed += started.elapsed();
+    }
+    // Keep the migration source until every shard has succeeded, including cache hits.
+    let _ = fs::remove_file(parent_dir.join(LEGACY_CACHE_FILE_NAME));
+    stats.parse_ms = u64::try_from(parse_elapsed.as_millis()).unwrap_or(u64::MAX);
+    stats.cache_save_ms = u64::try_from(save_elapsed.as_millis()).unwrap_or(u64::MAX);
+    stats.reduce_ms = u64::try_from(reduce_elapsed.as_millis()).unwrap_or(u64::MAX);
+    stats.cache_written = stats.shards_written > 0 || stats.shards_removed > 0;
+    let any_volatile = stats.files_volatile > 0;
+    let changed =
+        any_dirty || stats.files_parsed > 0 || any_volatile || prev_projection_includes_volatile;
+    Ok(StreamingRefreshOutcome {
+        stamp_index: StampIndex {
+            generation: prev_generation.wrapping_add(u64::from(changed)),
+            stamps,
+            projection_includes_volatile: any_volatile,
+        },
+        any_volatile,
+    })
+}
+
 struct ParseTarget<'a, S> {
     path: &'a Path,
     shard: usize,
@@ -756,18 +1082,45 @@ pub(crate) struct CachedProjection {
 
 #[derive(Default)]
 pub(crate) struct HomeCacheState {
-    pub claude: Option<FileCacheStore<FileStamp, ClaudeCachedFile>>,
-    pub codex: Option<FileCacheStore<FileStamp, CodexCachedFile>>,
-    pub grok: Option<FileCacheStore<FileStamp, GrokCachedFile>>,
-    pub kimi: Option<FileCacheStore<FileStamp, KimiCachedFile>>,
-    pub copilot: Option<FileCacheStore<FileStamp, CopilotCachedFile>>,
-    pub agy: Option<FileCacheStore<SqliteStamp, Vec<AntigravityUsageEvent>>>,
+    pub claude: Option<StampIndex<FileStamp>>,
+    pub codex: Option<StampIndex<FileStamp>>,
+    pub codex_incremental: Option<crate::usage_ccusage::CodexIncremental>,
+    pub grok: Option<StampIndex<FileStamp>>,
+    pub kimi: Option<StampIndex<FileStamp>>,
+    pub copilot: Option<StampIndex<FileStamp>>,
+    pub agy: Option<StampIndex<SqliteStamp>>,
     pub projections: HashMap<&'static str, CachedProjection>,
 }
 
 type HomeCacheMap = HashMap<PathBuf, Arc<Mutex<HomeCacheState>>>;
 
 static IN_MEMORY_CACHES: OnceLock<Mutex<HomeCacheMap>> = OnceLock::new();
+
+#[doc(hidden)]
+#[must_use]
+pub fn in_memory_stamp_count(home: &Path) -> usize {
+    let Some(state) = IN_MEMORY_CACHES.get().and_then(|map| {
+        map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(home)
+            .cloned()
+    }) else {
+        return 0;
+    };
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    [
+        &state.claude,
+        &state.codex,
+        &state.grok,
+        &state.kimi,
+        &state.copilot,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|index| index.stamps.len())
+    .sum::<usize>()
+        + state.agy.as_ref().map_or(0, |index| index.stamps.len())
+}
 
 pub(crate) fn home_cache(home: &Path) -> Arc<Mutex<HomeCacheState>> {
     let mut map = IN_MEMORY_CACHES

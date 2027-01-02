@@ -26,9 +26,26 @@ pub(super) fn codex_usage_sources() -> Result<Vec<CodexUsageSource>> {
 /// Discovers all deduplicated Codex rollout files (`.jsonl` preferred over `.jsonl.zst`
 /// and active `sessions/` preferred over `archived_sessions/` within the same Codex home).
 pub fn discover_codex_files() -> Result<Vec<PathBuf>> {
+    Ok(discover_codex_files_with_session_ids()?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
+}
+
+/// Discover files together with the raw session ID used by their winning
+/// source group. This avoids resolving the sources independently per file.
+pub fn discover_codex_files_with_session_ids() -> Result<Vec<(PathBuf, String)>> {
     let sources = codex_usage_sources()?;
     let groups = collect_deduped_codex_usage_files(&sources);
-    Ok(groups.into_iter().flat_map(|group| group.files).collect())
+    Ok(groups
+        .into_iter()
+        .flat_map(|group| {
+            group.files.into_iter().map(move |path| {
+                let id = super::parser::codex_session_id(&group.dir, &path);
+                (path, id)
+            })
+        })
+        .collect())
 }
 
 pub(super) fn resolve_sessions_dir_for_file(path: &Path) -> PathBuf {

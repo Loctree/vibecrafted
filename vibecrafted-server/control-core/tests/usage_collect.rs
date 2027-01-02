@@ -97,12 +97,17 @@ fn collector_fills_the_projections_the_report_reads_without_resident_children() 
     );
 
     // The quota board reads the scanner's projection and the report reads the
-    // measured one, so one collection refreshes both.
+    // measured one, so one collection refreshes both without rewriting a
+    // redundant legacy scan-cache.json for ccusage-covered providers.
     assert!(vc_home.join("telemetry/claude/quota.json").is_file());
     assert!(
         vc_home
             .join("telemetry/claude/ccusage-sessions.json")
             .is_file()
+    );
+    assert!(
+        !vc_home.join("telemetry/claude/scan-cache.json").exists(),
+        "ccusage-covered claude must not maintain a duplicate legacy scan-cache.json"
     );
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -223,6 +228,12 @@ fn collector_fills_the_projections_the_report_reads_without_resident_children() 
             serde_json::from_slice(&fs::read(vc_home.join("collector-request.json")).unwrap())
                 .unwrap();
         assert_eq!(request["mode"], "local");
+        assert!(
+            request["ccusage_covered"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("claude"))),
+            "ccusage-covered providers must be passed to the Python quota-only path: {request}"
+        );
         assert_eq!(
             request["agents"]
                 .as_array()

@@ -82,6 +82,7 @@ import contextlib, importlib.util, io, json, sys
 from pathlib import Path
 
 request = json.load(sys.stdin)
+ccusage_covered = set(request.get("ccusage_covered") or ())
 import vibecrafted_core
 
 telemetry = Path(vibecrafted_core.__file__).resolve().parent / "runtime" / "telemetry"
@@ -131,12 +132,19 @@ for agent in request["agents"]:
                         row["status"] = "unavailable"
                         row["detail"] = "no native quota-window observation available"
                 else:
-                    code = fleet_engine.run(
-                        agent,
-                        "once",
-                        fleet_engine.default_store(agent),
-                        fleet_engine.quota_dir(agent),
-                    )
+                    if agent in ccusage_covered and hasattr(fleet_engine, "refresh_local_quota"):
+                        code = fleet_engine.refresh_local_quota(
+                            agent,
+                            fleet_engine.default_store(agent),
+                            fleet_engine.quota_dir(agent),
+                        )
+                    else:
+                        code = fleet_engine.run(
+                            agent,
+                            "once",
+                            fleet_engine.default_store(agent),
+                            fleet_engine.quota_dir(agent),
+                        )
                     if code:
                         row["status"], row["detail"] = "error", f"engine exit {code}"
             else:
@@ -216,11 +224,24 @@ impl ControlPlane {
         let Ok(_flight) = SINGLE_FLIGHT.try_lock() else {
             return CollectOutcome::skipped(mode, "a collection is already running");
         };
-        let python = self.invoke_python(mode, agents, timeout);
         if mode != CollectMode::Local {
-            return python;
+            return self.invoke_python(mode, agents, timeout, &[]);
         }
         let measured = crate::usage_ccusage::collect(&self.home());
+        let telemetry = self.home().join("telemetry");
+        let ccusage_covered: Vec<String> = measured
+            .iter()
+            .filter(|row| {
+                row.status == "ok"
+                    && row.detail.is_empty()
+                    && telemetry
+                        .join(row.agent)
+                        .join(crate::usage_ccusage::PROJECTION_FILE)
+                        .is_file()
+            })
+            .map(|row| row.agent.to_owned())
+            .collect();
+        let python = self.invoke_python(mode, agents, timeout, &ccusage_covered);
         let _ = crate::usage_tokscale::collect(&self.home());
         overlay_ccusage(agents, python, &measured)
     }
@@ -230,6 +251,7 @@ impl ControlPlane {
         mode: CollectMode,
         agents: &[String],
         timeout: Duration,
+        ccusage_covered: &[String],
     ) -> CollectOutcome {
         let Some(mut command) = telemetry_python() else {
             return CollectOutcome::skipped(mode, "no python interpreter");
@@ -245,7 +267,12 @@ impl ControlPlane {
             return CollectOutcome::skipped(mode, "collector could not start");
         };
         if let Some(mut stdin) = child.stdin.take() {
-            let payload = json!({"mode": mode.name(), "agents": agents}).to_string();
+            let payload = json!({
+                "mode": mode.name(),
+                "agents": agents,
+                "ccusage_covered": ccusage_covered,
+            })
+            .to_string();
             let _ = stdin.write_all(payload.as_bytes());
         }
         let deadline = Instant::now() + timeout;

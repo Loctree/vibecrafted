@@ -373,6 +373,12 @@ pub struct CodexCachedFile {
 pub fn parse_codex_file(path: &Path) -> Result<CodexCachedFile> {
     let sessions_dir = super::paths::resolve_sessions_dir_for_file(path);
     let session_id = codex_session_id(&sessions_dir, path);
+    parse_codex_file_with_session_id(path, &session_id)
+}
+
+/// Parse using the session ID from the source group that discovered this file.
+pub fn parse_codex_file_with_session_id(path: &Path, session_id: &str) -> Result<CodexCachedFile> {
+    let session_id = session_id.to_owned();
     let (mut reader, opened_path) = open_rollout_reader(path)?;
     let mut line = Vec::new();
     let mut line_index = 0_usize;
@@ -1141,7 +1147,7 @@ fn codex_is_leap_year(year: u16) -> bool {
     year.is_multiple_of(4) && !year.is_multiple_of(100) || year.is_multiple_of(400)
 }
 
-fn codex_session_id(sessions_dir: &Path, path: &Path) -> String {
+pub(super) fn codex_session_id(sessions_dir: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(sessions_dir).unwrap_or(path);
     let mut session_id = uncompressed_rollout_path(relative)
         .with_extension("")

@@ -91,7 +91,7 @@ mod usage;
 pub mod api {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use axum::Json;
@@ -120,7 +120,8 @@ pub mod api {
     struct StateCacheEntry {
         control_plane: PathBuf,
         refreshed_at: Instant,
-        payload: StateEnvelope,
+        payload: Arc<StateEnvelope>,
+        json_bytes: axum::body::Bytes,
     }
 
     static STATE_CACHE: OnceLock<Mutex<Option<StateCacheEntry>>> = OnceLock::new();
@@ -219,14 +220,14 @@ pub mod api {
         STATE_CACHE.get_or_init(|| Mutex::new(None))
     }
 
-    fn cached_state_payload(plane: &ControlPlane) -> Option<StateEnvelope> {
+    fn cached_state_payload(plane: &ControlPlane) -> Option<StateCacheEntry> {
         let control_plane = plane.control_plane_home();
         state_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .filter(|entry| entry.control_plane == control_plane)
-            .map(|entry| entry.payload.clone())
+            .cloned()
     }
 
     fn cache_is_stale(plane: &ControlPlane) -> bool {
@@ -239,30 +240,40 @@ pub mod api {
             .is_none_or(|entry| entry.refreshed_at.elapsed() >= STATE_CACHE_TTL)
     }
 
-    fn store_state_payload(plane: &ControlPlane, payload: StateEnvelope) {
-        *state_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(StateCacheEntry {
+    fn store_state_payload(plane: &ControlPlane, payload: StateEnvelope) -> StateCacheEntry {
+        let json_bytes = axum::body::Bytes::from(
+            serde_json::to_vec(&payload).expect("state envelope must serialize to JSON"),
+        );
+        let entry = StateCacheEntry {
             control_plane: plane.control_plane_home(),
             refreshed_at: Instant::now(),
-            payload,
-        });
+            payload: Arc::new(payload),
+            json_bytes,
+        };
+        *state_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry.clone());
+        entry
+    }
+
+    fn state_entry(plane: &ControlPlane, now: DateTime<Utc>) -> StateCacheEntry {
+        cached_state_payload(plane)
+            .unwrap_or_else(|| store_state_payload(plane, build_state_payload(plane, now)))
+    }
+
+    pub(crate) fn state_json_bytes(plane: &ControlPlane, now: DateTime<Utc>) -> axum::body::Bytes {
+        state_entry(plane, now).json_bytes
     }
 
     pub(crate) fn state_payload(plane: &ControlPlane, now: DateTime<Utc>) -> StateEnvelope {
-        if let Some(payload) = cached_state_payload(plane) {
-            return payload;
-        }
-        let payload = build_state_payload(plane, now);
-        store_state_payload(plane, payload.clone());
-        payload
+        (*state_entry(plane, now).payload).clone()
     }
 
     /// Snapshot-backed state view. A complete projection is cached in-process;
     /// stale data is returned immediately while one background refresh reads
     /// the durable snapshots. This keeps filesystem latency out of HTTP.
     async fn state(Extension(plane): Extension<ControlPlane>) -> impl IntoResponse {
-        let payload = state_payload(&plane, Utc::now());
+        let body = state_json_bytes(&plane, Utc::now());
         if cache_is_stale(&plane)
             && STATE_REFRESHING
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -274,7 +285,7 @@ pub mod api {
                 STATE_REFRESHING.store(false, Ordering::Release);
             });
         }
-        Json(payload)
+        ([(header::CONTENT_TYPE, "application/json")], body)
     }
 
     /// Every derived run, newest-first. Same merge as detail / observe.
@@ -423,6 +434,34 @@ pub mod api {
                 Json(json!({ "error": format!("run not found: {run_id}") })),
             )
                 .into_response(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn state_json_bytes_reuses_pre_serialized_buffer_and_matches_envelope() {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+                ".nonexistent-state-cache-test-{}",
+                std::process::id()
+            ));
+            let plane = ControlPlane::new(&root);
+            let now = Utc::now();
+
+            let first = state_json_bytes(&plane, now);
+            let second = state_json_bytes(&plane, now);
+            assert_eq!(
+                first.as_ptr(),
+                second.as_ptr(),
+                "cached /api/control/state must reuse pre-serialized Bytes without re-serializing"
+            );
+
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&first).expect("valid state json");
+            let expected = serde_json::to_value(state_payload(&plane, now)).expect("envelope json");
+            assert_eq!(parsed, expected);
         }
     }
 }

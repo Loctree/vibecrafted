@@ -1,9 +1,14 @@
 use std::{collections::HashMap, path::PathBuf};
 
-use crate::{LoadedEntry, PricingMap, Result, cli::SharedArgs, parse_tz};
+use crate::{
+    LoadedEntry, PricingMap, Result, TimestampMs, TokenUsageRaw, cli::SharedArgs, parse_tz,
+};
 
 use super::{
-    parser::{AntigravityUsageEvent, event_to_loaded, merge_usage_event, parse_sqlite_file},
+    parser::{
+        AntigravityDbState, AntigravityUsageEvent, DEFAULT_MODEL, calculate_antigravity_cost,
+        event_to_loaded, merge_usage_event, missing_antigravity_pricing, parse_sqlite_file,
+    },
     paths::conversation_db_paths,
 };
 
@@ -92,14 +97,36 @@ pub fn finalize_events(
         .collect()
 }
 
+/// Deduplicate borrowed files without allocating a combined input vector.
+pub fn finalize_event_slices(
+    files: &[&Vec<AntigravityUsageEvent>],
+    shared: &SharedArgs,
+    pricing: &PricingMap,
+) -> Vec<LoadedEntry> {
+    let timezone = parse_tz(shared.timezone.as_deref());
+    let mut events = deduplicate_events(files.iter().flat_map(|events| events.iter().cloned()));
+    events.sort_by_key(|event| event.timestamp);
+    events
+        .into_iter()
+        .map(|event| event_to_loaded(event, timezone.as_ref(), shared.mode, pricing))
+        .collect()
+}
+
 fn deduplicate_events(
     events: impl IntoIterator<Item = AntigravityUsageEvent>,
 ) -> Vec<AntigravityUsageEvent> {
-    let mut slots: Vec<Option<AntigravityUsageEvent>> = Vec::new();
+    deduplicate_with(events, |event| &event.identities, merge_usage_event)
+}
+
+fn deduplicate_with<T, K: Clone + Eq + std::hash::Hash>(
+    events: impl IntoIterator<Item = T>,
+    identities: impl Fn(&T) -> &[K],
+    merge: impl Fn(&mut T, T),
+) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = Vec::new();
     let mut identity_indexes = HashMap::new();
     for event in events {
-        let mut matching_indexes = event
-            .identities
+        let mut matching_indexes = identities(&event)
             .iter()
             .filter_map(|identity| identity_indexes.get(identity).copied())
             .collect::<Vec<_>>();
@@ -107,7 +134,7 @@ fn deduplicate_events(
         matching_indexes.dedup();
         let Some(target_index) = matching_indexes.first().copied() else {
             let target_index = slots.len();
-            for identity in &event.identities {
+            for identity in identities(&event) {
                 identity_indexes.insert(identity.clone(), target_index);
             }
             slots.push(Some(event));
@@ -116,7 +143,7 @@ fn deduplicate_events(
 
         for duplicate_index in matching_indexes.into_iter().skip(1) {
             if let Some(duplicate) = slots[duplicate_index].take() {
-                merge_usage_event(
+                merge(
                     slots[target_index]
                         .as_mut()
                         .expect("deduplication target must exist"),
@@ -124,19 +151,374 @@ fn deduplicate_events(
                 );
             }
         }
-        merge_usage_event(
+        merge(
             slots[target_index]
                 .as_mut()
                 .expect("deduplication target must exist"),
             event,
         );
         if let Some(target) = slots[target_index].as_ref() {
-            for identity in &target.identities {
+            for identity in identities(target) {
                 identity_indexes.insert(identity.clone(), target_index);
             }
         }
     }
     slots.into_iter().flatten().collect()
+}
+
+fn original_events(
+    mut event: AntigravityUsageEvent,
+) -> impl Iterator<Item = AntigravityUsageEvent> {
+    let originals = std::mem::take(&mut event.originals);
+    originals
+        .is_empty()
+        .then_some(event)
+        .into_iter()
+        .chain(originals)
+}
+
+fn can_absorb_losslessly(target: &AntigravityUsageEvent, other: &AntigravityUsageEvent) -> bool {
+    target.originals.is_empty()
+        && other.originals.is_empty()
+        && (target.from_generation, target.row_idx, target.sub_idx)
+            <= (other.from_generation, other.row_idx, other.sub_idx)
+        && target.session_id == other.session_id
+        && (target.model != DEFAULT_MODEL || other.model == DEFAULT_MODEL)
+        && (target.provider.is_some() || other.provider.is_none())
+        && other.message_id_rank <= target.message_id_rank
+        && other
+            .identities
+            .iter()
+            .all(|identity| target.identities.contains(identity))
+}
+
+pub(super) fn deduplicate_ordered(
+    events: impl IntoIterator<Item = AntigravityUsageEvent>,
+) -> Vec<AntigravityUsageEvent> {
+    let mut events: Vec<_> = events.into_iter().flat_map(original_events).collect();
+    events.sort_by_key(|event| (event.from_generation, event.row_idx, event.sub_idx));
+    // Keep replay inputs when a future step or bridge could change merge precedence.
+    deduplicate_with(
+        events,
+        |event| &event.identities,
+        |target, mut other| {
+            if can_absorb_losslessly(target, &other) {
+                merge_usage_event(target, other);
+                return;
+            }
+            if target.originals.is_empty() {
+                let first = target.clone();
+                target.originals.push(first);
+            }
+            if other.originals.is_empty() {
+                target.originals.push(other.clone());
+            } else {
+                target.originals.append(&mut other.originals);
+            }
+            merge_usage_event(target, other);
+        },
+    )
+}
+
+pub struct AntigravityProjectedEvent<'a> {
+    pub session_id: &'a str,
+    pub model: &'a str,
+    pub timestamp: TimestampMs,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cost: f64,
+    pub missing_pricing_model: Option<String>,
+}
+
+type EventOrder = (u32, bool, i64, u32);
+
+struct CompactSlot {
+    order: EventOrder,
+    id_list_start: u32,
+    id_list_len: u16,
+    session: u32,
+    model: u32,
+    provider: Option<u64>,
+    timestamp: TimestampMs,
+    timestamp_rank: u8,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_creation_tokens: u64,
+    cache_read_tokens: u64,
+    reasoning_tokens: u64,
+    total_output_tokens: u64,
+}
+
+struct ReplayEvent {
+    slot: CompactSlot,
+    identity_ids: Vec<u32>,
+}
+
+impl ReplayEvent {
+    fn merge(&mut self, other: Self, default_model: Option<u32>) {
+        self.slot.merge(other.slot, default_model);
+        for id in other.identity_ids {
+            if !self.identity_ids.contains(&id) {
+                self.identity_ids.push(id);
+            }
+        }
+    }
+}
+
+impl CompactSlot {
+    fn merge(&mut self, other: Self, default_model: Option<u32>) {
+        if Some(self.model) == default_model {
+            self.model = other.model;
+        }
+        if self.provider.is_none() {
+            self.provider = other.provider;
+        }
+        if other.timestamp_rank > self.timestamp_rank
+            || (other.timestamp_rank == self.timestamp_rank && other.timestamp < self.timestamp)
+        {
+            self.timestamp = other.timestamp;
+            self.timestamp_rank = other.timestamp_rank;
+        }
+        self.input_tokens = self.input_tokens.max(other.input_tokens);
+        self.output_tokens = self.output_tokens.max(other.output_tokens);
+        self.cache_creation_tokens = self.cache_creation_tokens.max(other.cache_creation_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.max(other.cache_read_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.max(other.reasoning_tokens);
+        self.total_output_tokens = self
+            .total_output_tokens
+            .max(other.total_output_tokens)
+            .max(self.output_tokens.saturating_add(self.reasoning_tokens));
+    }
+}
+
+#[derive(Default)]
+pub struct AntigravityStreamReducer {
+    sessions: Vec<String>,
+    session_map: HashMap<String, u32>,
+    models: Vec<String>,
+    model_map: HashMap<String, u32>,
+    slots: Vec<Option<CompactSlot>>,
+    parents: Vec<u32>,
+    id_arena: Vec<u8>,
+    id_spans: Vec<(u32, u16)>,
+    id_slots: Vec<u32>,
+    id_hash_buckets: HashMap<u64, u32>,
+    slot_id_lists: Vec<u32>,
+    conflict_groups: HashMap<u32, Vec<ReplayEvent>>,
+    oversized_ids: HashMap<String, u32>,
+}
+
+fn intern(value: String, strings: &mut Vec<String>, indexes: &mut HashMap<String, u32>) -> u32 {
+    *indexes.entry(value).or_insert_with_key(|key| {
+        let Ok(index) = u32::try_from(strings.len()) else {
+            panic!("Antigravity string table overflow");
+        };
+        strings.push(key.clone());
+        index
+    })
+}
+
+impl AntigravityStreamReducer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn oversized_id(&mut self, identity: String, proposed: u32) -> u32 {
+        *self.oversized_ids.entry(identity).or_insert_with(|| {
+            let id = self.id_slots.len() as u32;
+            self.id_slots.push(proposed);
+            self.id_spans.push((0, 0));
+            id
+        })
+    }
+
+    fn identity_id(&mut self, identity: String, proposed: u32) -> u32 {
+        let Ok(len) = u16::try_from(identity.len()) else {
+            return self.oversized_id(identity, proposed);
+        };
+        let bytes = identity.as_bytes();
+        let mut hash = bytes.iter().fold(0xcbf29ce484222325_u64, |h, byte| {
+            (h ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        });
+        // Probe on hash collisions, comparing bytes without a Vec per unique key.
+        while let Some(&id) = self.id_hash_buckets.get(&hash) {
+            let (start, size) = self.id_spans[id as usize];
+            let start = start as usize;
+            if &self.id_arena[start..start + usize::from(size)] == bytes {
+                return id;
+            }
+            hash = hash.wrapping_add(1);
+        }
+        let Ok(offset) = u32::try_from(self.id_arena.len()) else {
+            return self.oversized_id(identity, proposed);
+        };
+        let id = self.id_slots.len() as u32;
+        self.id_hash_buckets.insert(hash, id);
+        self.id_spans.push((offset, len));
+        self.id_arena.extend_from_slice(bytes);
+        self.id_slots.push(proposed);
+        id
+    }
+
+    // Identities can still point at an absorbed slot after a transitive merge.
+    fn root(&mut self, mut slot: u32) -> u32 {
+        while self.parents[slot as usize] != slot {
+            let parent = self.parents[slot as usize];
+            let root = self.parents[parent as usize];
+            self.parents[slot as usize] = root;
+            slot = root;
+        }
+        slot
+    }
+
+    fn take_group(&mut self, root: u32) -> Vec<ReplayEvent> {
+        if let Some(group) = self.conflict_groups.remove(&root) {
+            return group;
+        }
+        let slot = self.slots[root as usize].take().expect("singleton root");
+        let start = slot.id_list_start as usize;
+        let end = start + usize::from(slot.id_list_len);
+        vec![ReplayEvent {
+            slot,
+            identity_ids: self.slot_id_lists[start..end].to_vec(),
+        }]
+    }
+
+    pub fn push_db_state(&mut self, file_order: u32, state: AntigravityDbState) {
+        let events = state.sealed_events.into_iter().chain(state.tail_events);
+        for event in events.flat_map(original_events) {
+            let slot = CompactSlot {
+                order: (
+                    file_order,
+                    event.from_generation,
+                    event.row_idx,
+                    event.sub_idx,
+                ),
+                id_list_start: self.slot_id_lists.len() as u32,
+                id_list_len: event.identities.len() as u16,
+                session: intern(event.session_id, &mut self.sessions, &mut self.session_map),
+                model: intern(event.model, &mut self.models, &mut self.model_map),
+                provider: event.provider,
+                timestamp: event.timestamp,
+                timestamp_rank: event.timestamp_rank,
+                input_tokens: event.input_tokens,
+                output_tokens: event.output_tokens,
+                cache_creation_tokens: event.cache_creation_tokens,
+                cache_read_tokens: event.cache_read_tokens,
+                reasoning_tokens: event.reasoning_tokens,
+                total_output_tokens: event.total_output_tokens,
+            };
+            let proposed = self.slots.len() as u32;
+            let mut target = None;
+            for identity in event.identities {
+                let id = self.identity_id(identity, proposed);
+                self.slot_id_lists.push(id);
+                let found = self.id_slots[id as usize];
+                if found == proposed {
+                    continue;
+                }
+                let root = self.root(found);
+                let Some(survivor) = target else {
+                    target = Some(root);
+                    continue;
+                };
+                if root != survivor {
+                    let mut group = self.take_group(survivor);
+                    group.extend(self.take_group(root));
+                    self.parents[root as usize] = survivor;
+                    self.conflict_groups.insert(survivor, group);
+                }
+            }
+            let Some(root) = target else {
+                self.parents.push(proposed);
+                self.slots.push(Some(slot));
+                continue;
+            };
+            // New identities may have appeared before the first matching one.
+            let identity_ids = self.slot_id_lists.split_off(slot.id_list_start as usize);
+            for &id in &identity_ids {
+                self.id_slots[id as usize] = root;
+            }
+            let mut group = self.take_group(root);
+            group.push(ReplayEvent { slot, identity_ids });
+            self.conflict_groups.insert(root, group);
+        }
+    }
+
+    pub fn finish_for_each(
+        self,
+        shared: &SharedArgs,
+        pricing: &PricingMap,
+        mut visit: impl FnMut(AntigravityProjectedEvent<'_>),
+    ) {
+        let default_model = self.model_map.get(DEFAULT_MODEL).copied();
+        let Self {
+            slots,
+            sessions,
+            models,
+            conflict_groups,
+            ..
+        } = self;
+        drop(self.id_hash_buckets);
+        drop(self.id_arena);
+        drop(self.id_slots);
+        drop(self.id_spans);
+        drop(self.parents);
+        drop(self.oversized_ids);
+        drop(self.slot_id_lists);
+        drop(self.model_map);
+        drop(self.session_map);
+        // Promoted roots were taken out of slots. Independent components
+        // commute, but bridges inside one component must replay in source order.
+        let mut slots: Vec<_> = slots.into_iter().flatten().collect();
+        for mut group in conflict_groups.into_values() {
+            group.sort_by_key(|event| event.slot.order);
+            let merged = deduplicate_with(
+                group,
+                |event| &event.identity_ids,
+                |target, other| target.merge(other, default_model),
+            );
+            slots.extend(merged.into_iter().map(|event| event.slot));
+        }
+        slots.sort_unstable_by_key(|slot| (slot.timestamp, slot.order));
+        for slot in slots {
+            let model = models[slot.model as usize].as_str();
+            let usage = TokenUsageRaw {
+                input_tokens: slot.input_tokens,
+                output_tokens: slot.total_output_tokens,
+                cache_creation_input_tokens: slot.cache_creation_tokens,
+                cache_read_input_tokens: slot.cache_read_tokens,
+                speed: None,
+                cache_creation: None,
+            };
+            visit(AntigravityProjectedEvent {
+                session_id: &sessions[slot.session as usize],
+                model,
+                timestamp: slot.timestamp,
+                input_tokens: slot.input_tokens,
+                output_tokens: slot.output_tokens,
+                cache_creation_tokens: slot.cache_creation_tokens,
+                cache_read_tokens: slot.cache_read_tokens,
+                cost: calculate_antigravity_cost(
+                    model,
+                    slot.provider,
+                    usage,
+                    slot.timestamp,
+                    shared.mode,
+                    pricing,
+                ),
+                missing_pricing_model: missing_antigravity_pricing(
+                    model,
+                    slot.provider,
+                    usage,
+                    shared.mode,
+                    pricing,
+                ),
+            });
+        }
+    }
 }
 
 #[cfg(test)]

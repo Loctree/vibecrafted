@@ -44,6 +44,7 @@ session id, new path) is not counted twice.
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib
 import json
 import os
@@ -1443,48 +1444,109 @@ def refresh_native_quota(agent: str, store: Path, quota_root: Path) -> bool:
         return _refresh_native_quota_locked(agent, store, quota_root)
 
 
-def _refresh_native_quota_locked(agent: str, store: Path, quota_root: Path) -> bool:
-    """Refresh quota only through the existing cache/projection owner.
+def refresh_local_quota(agent: str, store: Path, quota_root: Path) -> int:
+    """Publish quota for a local collection already measured by ccusage."""
+    if agent not in FLEET_AGENTS:
+        return 2
+    try:
+        with publication_lease(quota_root):
+            _refresh_native_quota_locked(agent, store, quota_root, local=True)
+    except TelemetryBusy as exc:
+        print(json.dumps({"agent": agent, "status": "busy", "reason": str(exc)}))
+        return 75
+    return 0
 
-    This bounded local path never backfills token histories or the archive.
-    The server's explicit quota refresh can use it without launching providers.
-    """
+
+def _native_quota_cache_path(quota_root: Path) -> Path:
+    return quota_root / "native-quota-cache.json"
+
+
+def _prune_native_quota_cache(cache: dict, paths: list[Path]) -> None:
+    files = _file_cache(cache)
+    live = {str(path) for path in paths}
+    stamps = {}
+    for key, entry in files.items():
+        if key not in live or not isinstance(entry, dict):
+            continue
+        native = entry.get("native_quota")
+        signature = native.get("signature") if isinstance(native, dict) else None
+        if isinstance(signature, dict) and isinstance(signature.get("mtime_ns"), int):
+            stamps[key] = signature["mtime_ns"]
+    newest = sorted(stamps, key=stamps.__getitem__, reverse=True)[:32]
+    cache["files"] = {key: files[key] for key in newest}
+
+
+def _refresh_native_quota_locked(
+    agent: str, store: Path, quota_root: Path, *, local: bool = False
+) -> bool:
+    """Refresh quota without loading the archive scanner's cache."""
     if agent not in FLEET_AGENTS:
         return False
-    cache = _load_json(_cache_path(agent, quota_root))
-    paths = discover_files(agent, store) if agent == "codex" else []
-    observation = native_quota.collect_agent_quota(agent, paths, _file_cache(cache))
-    if agent != "codex" and not observation.get("windows"):
-        # No new observation: an explicit refresh must not restamp the
-        # projection's `generated_at`, or an old snapshot would pose as fresh.
-        _write_cache(agent, quota_root, cache)
-        return False
-    snapshot = _load_json(_quota_path(quota_root))
-    if snapshot.get("agent") != agent:
-        snapshot = {
+    if agent == "codex":
+        cache_path = _native_quota_cache_path(quota_root)
+        cache = _load_json(cache_path)
+        paths = discover_files(agent, store)
+        observation = native_quota.collect_agent_quota(agent, paths, _file_cache(cache))
+        _prune_native_quota_cache(cache, paths)
+        atomic_write_json(cache_path, cache)
+    else:
+        observation = native_quota.collect_agent_quota(agent, [], {})
+        if not local and not observation.get("windows"):
+            # Explicit refreshes must not restamp a stale projection.
+            return False
+    existing_snapshot = _load_json(_quota_path(quota_root))
+    existing = existing_snapshot.get("agent") == agent
+    if local and existing:
+        has_stale_metrics = (
+            existing_snapshot.get("metrics") is not None
+            or existing_snapshot.get("last_session") is not None
+        )
+        if (
+            agent != "codex"
+            and not observation.get("windows")
+            and not has_stale_metrics
+        ):
+            return False
+
+    if existing:
+        candidate = copy.deepcopy(existing_snapshot)
+    else:
+        available = local or bool(observation.get("windows"))
+        candidate = {
             "agent": agent,
-            "status": "ok" if observation.get("windows") else "unavailable",
-            "reason": None if observation.get("windows") else observation.get("reason"),
+            "status": "ok" if available else "unavailable",
+            "reason": None if available else observation.get("reason"),
             "metrics": None,
             "last_session": None,
             "cache_semantics": cache_semantics(agent),
         }
-    previous = snapshot.get("quota")
-    snapshot["quota"] = {
-        key: previous[key]
-        for key in ("fleet_native", "fleet_stale")
-        if isinstance(previous, dict) and key in previous
-    }
-    snapshot["quota"].update(observation)
-    windows = snapshot["quota"].get("windows")
-    snapshot["quota"]["drain"] = native_quota.compute_drain_metrics(
+    if local:
+        # ccusage session totals span the session lifetime, not a rolling 24h.
+        candidate["metrics"] = None
+        candidate["last_session"] = None
+
+    previous = candidate.get("quota")
+    if agent == "codex" or observation.get("windows"):
+        candidate["quota"] = {
+            key: previous[key]
+            for key in ("fleet_native", "fleet_stale")
+            if isinstance(previous, dict) and key in previous
+        }
+        candidate["quota"].update(observation)
+    else:
+        candidate["quota"] = previous if isinstance(previous, dict) else {}
+    windows = candidate["quota"].get("windows")
+    candidate["quota"]["drain"] = native_quota.compute_drain_metrics(
         agent,
         windows if isinstance(windows, list) else [],
-        tokens_recent_24h=_recent_tokens_24h(snapshot),
+        tokens_recent_24h=_recent_tokens_24h(candidate),
     )
-    snapshot["generated_at"] = _now_iso()
-    _write_cache(agent, quota_root, cache)
-    atomic_write_json(_quota_path(quota_root), snapshot)
+    if existing and {k: v for k, v in candidate.items() if k != "generated_at"} == {
+        k: v for k, v in existing_snapshot.items() if k != "generated_at"
+    }:
+        return bool(observation.get("windows"))
+    candidate["generated_at"] = _now_iso()
+    atomic_write_json(_quota_path(quota_root), candidate)
     return bool(observation.get("windows"))
 
 
@@ -1883,6 +1945,7 @@ __all__ = [
     "omp_processed",
     "parse_codex_tail",
     "parse_grok_document",
+    "refresh_local_quota",
     "refresh_native_quota",
     "render_statusline",
     "run",
