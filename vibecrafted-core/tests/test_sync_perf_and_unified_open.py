@@ -925,3 +925,178 @@ def test_frame_open_validates_session_name_before_listing_sessions(
     rc, payload = frame_sdk.open_frame_session("-invalid")
     assert rc == 2
     assert payload["ok"] is False
+
+
+def test_scoped_sync_discovers_launcher_meta_for_existing_snapshot_without_meta_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "sealed-snap-270102-01"
+    report = home / "artifacts" / f"{run_id}.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("# Validated\n", encoding="utf-8")
+    launcher_meta = home / "artifacts" / f"{run_id}.meta.json"
+    launcher_meta.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "impl",
+                "status": "report_validated",
+                "state": "report_validated",
+                "exit_code": 0,
+                "liveness": "terminal",
+                "report": str(report),
+                "updated_at": _now_iso(-10),
+            }
+        ),
+        encoding="utf-8",
+    )
+    snapshots = home / "control_plane" / "runs"
+    snapshots.mkdir(parents=True)
+    (snapshots / f"{run_id}.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "state": "report_validated",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    board = control_plane.sync_state(run_id)
+    projected = next(r for r in board["recent_runs"] if r["run_id"] == run_id)
+    assert projected["meta"] == str(launcher_meta)
+    assert projected["latest_report"] == str(report)
+    assert projected["exit_code"] == 0
+
+    def fail_meta_walk(**_kwargs):
+        raise AssertionError(
+            "second scoped sync must refresh persisted launcher meta without walking artifacts/"
+        )
+
+    monkeypatch.setattr(control_plane, "_iter_meta_files", fail_meta_walk)
+    second = control_plane.lookup_run(run_id)
+    assert second is not None and second["meta"] == str(launcher_meta)
+
+
+def test_scoped_sync_replays_overlay_events_on_top_of_discovered_launcher_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "overlay-evt-270102-01"
+    artifact_dir = home / "artifacts" / "tests" / run_id
+    artifact_dir.mkdir(parents=True)
+    report = artifact_dir / "report.md"
+    report.write_text("# Validated\n", encoding="utf-8")
+    launcher_meta = artifact_dir / "stage.meta.json"
+    launcher_meta.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "impl",
+                "status": "report_validated",
+                "state": "report_validated",
+                "exit_code": 0,
+                "liveness": "terminal",
+                "root": str(tmp_path / "repo"),
+                "report": str(report),
+                "updated_at": "2026-07-23T12:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Newer-timestamp overlay event with no lifecycle `state` (like lifecycle.delivery.sealed).
+    events_path = home / "control_plane" / "events.jsonl"
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    events_path.write_text(
+        json.dumps(
+            {
+                "ts": _now_iso(),
+                "run_id": run_id,
+                "kind": "lifecycle.delivery.sealed",
+                "payload": {
+                    "proof_state": "passed",
+                    "delivery_state": "sealed",
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    board = control_plane.sync_state(run_id)
+    projected = next(r for r in board["recent_runs"] if r["run_id"] == run_id)
+    assert projected["state"] == "report_validated"
+    assert projected["exit_code"] == 0
+    assert projected["agent"] == "codex"
+    assert projected["meta"] == str(launcher_meta)
+
+    def fail_meta_walk(**_kwargs):
+        raise AssertionError(
+            "subsequent scoped sync must reuse persisted launcher meta without walking artifacts/"
+        )
+
+    monkeypatch.setattr(control_plane, "_iter_meta_files", fail_meta_walk)
+    second = control_plane.lookup_run(run_id)
+    assert second is not None and second["state"] == "report_validated"
+
+
+def test_scoped_sync_loads_event_declared_launcher_meta_without_artifacts_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "evtmeta-270102-01"
+    artifact_dir = home / "artifacts" / "org" / "repo" / "2027_0102" / "reports"
+    artifact_dir.mkdir(parents=True)
+    launcher_meta = artifact_dir / f"{run_id}.meta.json"
+    launcher_meta.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "completed",
+                "exit_code": 0,
+                "liveness": "terminal",
+                "root": str(tmp_path / "repo"),
+                "updated_at": _now_iso(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    events_path = home / "control_plane" / "events.jsonl"
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    events_path.write_text(
+        json.dumps(
+            {
+                "ts": _now_iso(-10),
+                "run_id": run_id,
+                "kind": "launch",
+                "payload": {
+                    "agent": "codex",
+                    "skill": "justdo",
+                    "root": str(tmp_path / "repo"),
+                    "meta": str(launcher_meta),
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def fail_meta_walk(**_kwargs):
+        raise AssertionError(
+            "event-declared launcher meta path must be read directly without walking artifacts/"
+        )
+
+    monkeypatch.setattr(control_plane, "_iter_meta_files", fail_meta_walk)
+    found = control_plane.lookup_run(run_id)
+    assert found is not None
+    assert found["state"] == "completed"
+    assert found["exit_code"] == 0
+    assert found["meta"] == str(launcher_meta)
