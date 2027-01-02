@@ -1451,7 +1451,19 @@ def test_spawn_launch_headless_detaches_into_new_session(tmp_path: Path) -> None
         "\n".join(
             [
                 "#!/usr/bin/env bash",
-                f'python3 -c \'import os; open("{sid_file}","w").write(str(os.getsid(0)))\'',
+                # Write via a temp file so the observed path appears only after
+                # the SID is fully recorded. open(..., "w") creates an empty
+                # file first, and a waiter that keys off exists() can read "".
+                (
+                    "python3 -c "
+                    + shlex.quote(
+                        "import os, pathlib; "
+                        f"path = pathlib.Path({str(sid_file)!r}); "
+                        "tmp = path.with_name(path.name + '.tmp'); "
+                        "tmp.write_text(str(os.getsid(0)), encoding='utf-8'); "
+                        "tmp.replace(path)"
+                    )
+                ),
                 "sleep 2",
             ]
         )
@@ -1490,11 +1502,15 @@ def test_spawn_launch_headless_detaches_into_new_session(tmp_path: Path) -> None
     ).stdout.strip()
 
     deadline = time.monotonic() + 5
-    while not sid_file.exists() and time.monotonic() < deadline:
+    child_sid = ""
+    while time.monotonic() < deadline:
+        if sid_file.exists():
+            child_sid = sid_file.read_text(encoding="utf-8").strip()
+            if child_sid:
+                break
         time.sleep(0.1)
-    assert sid_file.exists(), "headless child never ran (died at spawn)"
-    child_sid = sid_file.read_text(encoding="utf-8").strip()
-    assert child_sid and child_sid != parent_sid, (
+    assert child_sid, "headless child never wrote its session id"
+    assert child_sid != parent_sid, (
         f"headless child must be its own session leader (child={child_sid}, parent={parent_sid})"
     )
 

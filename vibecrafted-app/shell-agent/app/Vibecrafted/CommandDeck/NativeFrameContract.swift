@@ -47,11 +47,15 @@ struct NativeFrameLaunchSpec: Equatable, Sendable {
     self.chromeless = chromeless
   }
 
-  /// Environment passed to the embedded PTY surface. Preserves every owner
-  /// variable and guarantees UTF-8 locale defaults so Polish diacritics and
-  /// Unicode TUI chrome never fall back to ASCII/C locale.
+  /// Preserve runtime paths and UTF-8 defaults without inheriting pane identity.
   func resolvedEnvironment() -> [String: String] {
     var merged = environment
+    for key in [
+      "VC_FRAME", "VC_FRAME_SESSION_NAME", "VC_FRAME_PANE_ID",
+      "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID",
+    ] {
+      merged.removeValue(forKey: key)
+    }
     if merged["LANG"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
       merged["LANG"] = "en_US.UTF-8"
     }
@@ -331,4 +335,35 @@ enum NativeFrameRuntimeCapability {
   #else
   static let hasGhosttyKit = false
   #endif
+}
+
+struct NativeFrameSessionRequest: Equatable, Sendable {
+  let token: UInt64
+  let name: String
+}
+
+enum NativeFrameProjectOpen {
+  static let preparedSchema = "vibecrafted.start-prepared.v1"
+
+  private struct PreparedSession: Decodable {
+    let schema: String
+    let session: String
+  }
+
+  static func arguments(repoPath: String, embeddedNative: Bool) -> [String] {
+    embeddedNative
+      ? ["start", "resume", "--no-terminal", "--repo", repoPath]
+      : ["start", "resume", "--repo", repoPath]
+  }
+
+  static func parsePreparedSession(from stdout: Data) -> String? {
+    guard let output = String(data: stdout, encoding: .utf8) else { return nil }
+    let decoder = JSONDecoder()
+    for line in output.split(whereSeparator: \.isNewline).reversed() {
+      guard let payload = try? decoder.decode(PreparedSession.self, from: Data(line.utf8)),
+        payload.schema == preparedSchema else { continue }
+      return NativeFrameLaunchSpec.sanitizeSessionName(payload.session)
+    }
+    return nil
+  }
 }

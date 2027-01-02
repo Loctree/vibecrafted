@@ -317,6 +317,7 @@ _vetcoders_start_prepare_arguments() {
   _vetcoders_start_workspace_name=""
   _vetcoders_start_mode="start"
   _vetcoders_start_new_host_requested=0
+  _vetcoders_start_no_terminal=0
   while (($#)); do
     arg="$1"
     if [[ "$arg" == --new-host ]]; then
@@ -327,11 +328,14 @@ _vetcoders_start_prepare_arguments() {
     fi
     if [[ "$_vetcoders_start_mode" == resume ]]; then
       case "$arg" in
-        --repo | --repo=* | --root | --root=*) ;;
+        --repo | --repo=* | --root | --root=* | --no-terminal) ;;
         *) _vetcoders_start_frame_argv+=("$arg"); shift; continue ;;
       esac
     fi
     case "$arg" in
+      --no-terminal)
+        _vetcoders_start_no_terminal=1
+        ;;
       --base)
         shift; [[ $# -gt 0 && -n "$1" ]] || return 2
         _vetcoders_start_contract_base="$1"
@@ -425,6 +429,10 @@ _vetcoders_start_prepare_arguments() {
     shift
   done
 
+  if [[ "$_vetcoders_start_new_host_requested" == 1 && "$_vetcoders_start_no_terminal" == 1 ]]; then
+    printf 'vc-start: --new-host cannot be combined with --no-terminal.\n' >&2
+    return 2
+  fi
   if [[ "$_vetcoders_start_new_host_requested" == 1 ]] &&
     [[ "$_vetcoders_start_mode" == resume || -n "$_vetcoders_start_workspace_name" ]]; then
     printf 'vc-start: --new-host opens an empty host; use it without a workspace name or resume.\n' >&2
@@ -514,9 +522,24 @@ _vetcoders_start_is_owned_terminal_child() {
     _vetcoders_has_owned_vc_terminal_entry; then
     return 0
   fi
-  _vetcoders_in_vc_frame && return 1
+  if _vetcoders_in_vc_frame; then
+    [[ -t 0 && -t 1 ]] || return 1
+    _vetcoders_start_has_owned_attached_frame_session
+    return $?
+  fi
   [[ -t 0 && -t 1 ]] || return 1
   _vetcoders_start_has_owned_terminal_host
+}
+
+_vetcoders_start_has_owned_attached_frame_session() {
+  local frame_session="${VC_FRAME_SESSION_NAME:-${ZELLIJ_SESSION_NAME:-}}"
+  local owner="" python_bin="" admission_helper=""
+  [[ -n "$frame_session" ]] || return 1
+  owner="$(_vetcoders_vc_frame_owner_root)" || return 1
+  python_bin="$(_vetcoders_internal_python)" || return 1
+  admission_helper="$owner/vibecrafted-core/vibecrafted_core/terminal_host.py"
+  [[ -f "$admission_helper" && ! -L "$admission_helper" ]] || return 1
+  "$python_bin" -I -B "$admission_helper" owns-attached-frame-session "$frame_session" >/dev/null 2>&1
 }
 
 _vetcoders_start_is_ssh_caller() {
@@ -948,6 +971,11 @@ _vetcoders_resume_operator_session() {
     _vetcoders_record_vc_frame_attachment dead "$dead_name" || return $?
     session_name="$(_vetcoders_recovery_vc_frame_session_name "$dead_name")"
     printf "Session '%s' is dead; preserving it and creating '%s'.\n" "$dead_name" "$session_name" >&2
+  fi
+  if [[ "${_vetcoders_start_no_terminal:-0}" == 1 ]]; then
+    _vetcoders_start_launch_workspace "$session_name" "$VIBECRAFTED_WORKSPACE_ROOT" background || return $?
+    _vetcoders_start_emit_prepared_json "$VIBECRAFTED_OPERATOR_SESSION" "${VIBECRAFTED_WORKSPACE_ROOT:-$root}"
+    return $?
   fi
   _vetcoders_start_launch_workspace "$session_name" "$VIBECRAFTED_WORKSPACE_ROOT"
 }
@@ -1720,6 +1748,11 @@ _vetcoders_start_enter_lobby() {
   vc_frame_bin="$(_vetcoders_vc_frame_bin)" || return 1
   _vetcoders_start_ensure_host "$vc_frame_bin" "" || return $?
   host="$_vetcoders_start_operator_session"
+  if [[ "${_vetcoders_start_no_terminal:-0}" == 1 ]]; then
+    _vetcoders_product_entry_prepare "$root" >&2 || return $?
+    _vetcoders_start_emit_prepared_json "$host" "$root"
+    return $?
+  fi
   printf 'vc-start: opening Operator Frame; choose a project when ready.\n' >&2
   if ! _vetcoders_start_is_owned_terminal_child; then
     if _vetcoders_start_is_ssh_caller; then
@@ -1854,8 +1887,13 @@ _vetcoders_start_launch_workspace() {
       elif ((rc != 0)); then
         return "$rc"
       else
-        printf 'vc-start: created workspace %s for %s\n' \
-          "$(_vetcoders_shell_quote "$session_name")" "$(_vetcoders_shell_quote "$root")"
+        local progress
+        progress="vc-start: created workspace $(_vetcoders_shell_quote "$session_name") for $(_vetcoders_shell_quote "$root")"
+        if [[ "${_vetcoders_start_no_terminal:-0}" == 1 ]]; then
+          printf '%s\n' "$progress" >&2
+        else
+          printf '%s\n' "$progress"
+        fi
       fi
       ;;
   esac
@@ -2083,6 +2121,17 @@ _vetcoders_start_new_host() (
   fi
 )
 
+_vetcoders_start_emit_prepared_json() {
+  local session_name="$1" root="$2" python_bin
+  python_bin="$(_vetcoders_internal_python)" || return $?
+  "$python_bin" -c '
+import json
+import sys
+
+print(json.dumps({"schema": "vibecrafted.start-prepared.v1", "session": sys.argv[1], "root": sys.argv[2]}))
+' "$session_name" "$root"
+}
+
 # Shared entry for shell `vc-start` and deck `cmd_start`, after
 # _vetcoders_start_prepare_arguments. $@ = _vetcoders_start_frame_argv.
 _vetcoders_start_entry() {
@@ -2108,6 +2157,7 @@ _vetcoders_start_entry() {
       [[ -z "${_vetcoders_start_contract_base:-}" ]] || active_args+=(--base "$_vetcoders_start_contract_base")
       [[ -z "${_vetcoders_start_contract_execution_runtime:-}" ]] || active_args+=(--execution-runtime "$_vetcoders_start_contract_execution_runtime")
       [[ -z "${_vetcoders_start_contract_worktree:-}" ]] || active_args+=(--worktree "$_vetcoders_start_contract_worktree")
+      [[ "${_vetcoders_start_no_terminal:-0}" != 1 ]] || active_args+=(--no-terminal)
       active_args+=("$@")
       (
         _vetcoders_start_pin_host_root "$active"
@@ -2143,14 +2193,16 @@ _vetcoders_start_entry() {
 
   if [[ "${_vetcoders_start_mode:-start}" == "resume" ]]; then
     # Deliberate re-entry: the declaration family's own escalation and owner.
-    if _vetcoders_start_is_ssh_caller; then
-      if ! _vetcoders_in_vc_frame && [[ ! -t 0 || ! -t 1 ]]; then
-        printf 'vc-start: stdin is not a terminal (TTY); cannot start an interactive session.\n' >&2
-        return 1
+    if [[ "${_vetcoders_start_no_terminal:-0}" != 1 ]]; then
+      if _vetcoders_start_is_ssh_caller; then
+        if ! _vetcoders_in_vc_frame && [[ ! -t 0 || ! -t 1 ]]; then
+          printf 'vc-start: stdin is not a terminal (TTY); cannot start an interactive session.\n' >&2
+          return 1
+        fi
+      else
+        _vetcoders_start_open_terminal_if_needed declared "$root" "$@" --repo "$root" || return $?
+        [[ -z "${VIBECRAFTED_START_ESCALATED:-}" ]] || return 0
       fi
-    else
-      _vetcoders_start_open_terminal_if_needed declared "$root" "$@" --repo "$root" || return $?
-      [[ -z "${VIBECRAFTED_START_ESCALATED:-}" ]] || return 0
     fi
     local return_session="" return_state=""
     if [[ "${VIBECRAFTED_PRODUCT_ENTRY_PROBE:-0}" != 1 ]]; then
@@ -2159,7 +2211,15 @@ _vetcoders_start_entry() {
       _vetcoders_start_read_inventory_state "$return_session"
       return_state="$_vetcoders_start_inventory_state"
     fi
-    _vetcoders_product_entry_prepare "$root" "$return_session" "$return_state" || return $?
+    if [[ "${_vetcoders_start_no_terminal:-0}" == 1 ]]; then
+      # Check the original owner before recovery can select a different name.
+      if [[ "$return_state" == live || "$return_state" == dead ]]; then
+        _vetcoders_start_check_existing_owner "$return_session" "$return_state" "$root" || return $?
+      fi
+      _vetcoders_product_entry_prepare "$root" "$return_session" "$return_state" >&2 || return $?
+    else
+      _vetcoders_product_entry_prepare "$root" "$return_session" "$return_state" || return $?
+    fi
     [[ -z "$return_session" ]] || export VIBECRAFTED_OPERATOR_SESSION="$return_session"
     if [[ "${VIBECRAFTED_PRODUCT_ENTRY_PROBE:-0}" == "1" ]]; then
       _vetcoders_product_entry_probe_print
@@ -2212,6 +2272,13 @@ _vetcoders_start_entry() {
   if [[ "$state" == live ]]; then
     # Ambiguous or inconsistent WES seats refuse before a terminal window.
     _vetcoders_product_workspace_prepare "$root" "$session_name" live || return $?
+  fi
+
+  if [[ "${_vetcoders_start_no_terminal:-0}" == 1 ]]; then
+    _vetcoders_product_entry_prepare "$root" "$session_name" "$state" >&2 || return $?
+    _vetcoders_start_launch_workspace "$session_name" "$root" background || return $?
+    _vetcoders_start_emit_prepared_json "$VIBECRAFTED_OPERATOR_SESSION" "${VIBECRAFTED_WORKSPACE_ROOT:-$root}"
+    return $?
   fi
 
   # Foreign terminals, including Frame frontends of unknown host provenance,

@@ -224,6 +224,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       mainWindow?.nativeFrameSpec = { [weak self] in
         self?.buildNativeFrameLaunchSpec()
       }
+      mainWindow?.onFrameUnavailable = { [weak self] reason in
+        self?.showNativeMessage("Terminal unavailable", reason)
+      }
     }
     mainWindow?.showWindow(nil)
     mainWindow?.window?.makeKeyAndOrderFront(nil)
@@ -999,7 +1002,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
       }
       let process = Process()
       process.executableURL = install.launcher
-      process.arguments = ["start", "resume", "--repo", root.path]
+      let embeddedNative = NativeFrameRuntimeCapability.hasGhosttyKit
+      process.arguments = NativeFrameProjectOpen.arguments(
+        repoPath: root.path, embeddedNative: embeddedNative)
       process.currentDirectoryURL = root
       process.environment = environment
       do {
@@ -1010,6 +1015,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
           if !result.clean || result.terminationStatus != 0 {
             self.showNativeMessage("Project could not be opened",
               String(decoding: result.stderr, as: UTF8.self))
+          } else if embeddedNative {
+            guard let session = NativeFrameProjectOpen.parsePreparedSession(from: result.stdout) else {
+              self.showNativeMessage("Project could not be opened",
+                "The project session was prepared, but its session name could not be confirmed.")
+              return
+            }
+            self.terminalWorkingDirectory = root
+            self.model.requestTerminalSession(session)
+            self.showMainWindowIfNeeded()
           }
         }
       } catch {

@@ -1341,3 +1341,431 @@ def test_standalone_terminal_host_admission_and_no_main_owner(
     )
     with pytest.raises(module.Refusal, match="older than 0.18.0"):
         module.admitted_code_identity(str(exe))
+
+
+@pytest.mark.parametrize(
+    ("app_name", "bundle_id", "executable_name", "attr_name"),
+    [
+        (
+            "Vibecrafted Nightly.app",
+            "io.vetcoders.vibecrafted.nightly",
+            "Vibecrafted Nightly",
+            "EMBEDDED_APP_NIGHTLY_HOST",
+        ),
+        (
+            "Vibecrafted.app",
+            "io.vetcoders.vibecrafted",
+            "Vibecrafted",
+            "EMBEDDED_APP_STABLE_HOST",
+        ),
+    ],
+)
+def test_embedded_app_hosts_are_admitted_for_ancestry_only_never_as_fixed_spawn_hosts(
+    tmp_path: Path,
+    monkeypatch,
+    app_name: str,
+    bundle_id: str,
+    executable_name: str,
+    attr_name: str,
+) -> None:
+    import plistlib
+
+    module = _helper_module()
+    assert getattr(module, attr_name) not in module.FIXED_HOSTS
+    assert not module.production_policy(getattr(module, attr_name))
+    assert getattr(module, attr_name) in module.EMBEDDED_APP_HOSTS
+
+    app = tmp_path / app_name
+    exe = app / "Contents/MacOS" / executable_name
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"embedded-app-fixture")
+    plist = app / "Contents/Info.plist"
+    plist.write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": bundle_id,
+                "CFBundleExecutable": executable_name,
+                "CFBundleShortVersionString": "4.7.2-dev",
+            }
+        )
+    )
+    monkeypatch.setattr(module, attr_name, str(exe))
+    monkeypatch.setattr(module, "EMBEDDED_APP_HOSTS", (str(exe),))
+    monkeypatch.setattr(
+        module,
+        "EMBEDDED_APP_BUNDLE_IDENTITIES",
+        {str(exe): (bundle_id, executable_name)},
+    )
+    code = module.CodeIdentity("ab" * 20, "MW223P3NPX", False)
+    identities = {
+        40: module.ProcessIdentity(40, os.getuid(), "4.000000", "/bin/zsh", 41),
+        41: module.ProcessIdentity(41, os.getuid(), "5.000000", str(exe), 1),
+    }
+    monkeypatch.setattr(module, "process_identity", identities.get)
+    monkeypatch.setattr(module, "static_code_identity", lambda _path, basic=False: code)
+    monkeypatch.setattr(
+        module, "live_code_hash", lambda pid: code.cdhash if pid == 41 else None
+    )
+
+    assert module.admitted_embedded_app_identity(str(exe)) == code
+    assert module.owns_fixed_terminal_ancestor(40) is True
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "wrong-bundle-id",
+        "wrong-executable",
+        "adhoc-signature",
+        "foreign-team",
+        "bundle-team-mismatch",
+        "live-cdhash-mismatch",
+    ],
+)
+def test_embedded_app_ancestry_refuses_tampered_metadata_or_signature(
+    tmp_path: Path, monkeypatch, tamper: str
+) -> None:
+    import plistlib
+
+    module = _helper_module()
+    app = tmp_path / "Vibecrafted Nightly.app"
+    exe = app / "Contents/MacOS/Vibecrafted Nightly"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"embedded-app-fixture")
+    plist = app / "Contents/Info.plist"
+    bundle_id = "io.vetcoders.vibecrafted.nightly"
+    executable_name = "Vibecrafted Nightly"
+    plist.write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "io.other.app"
+                if tamper == "wrong-bundle-id"
+                else bundle_id,
+                "CFBundleExecutable": "OtherBin"
+                if tamper == "wrong-executable"
+                else executable_name,
+                "CFBundleShortVersionString": "4.7.2-dev",
+            }
+        )
+    )
+    monkeypatch.setattr(module, "EMBEDDED_APP_NIGHTLY_HOST", str(exe))
+    monkeypatch.setattr(module, "EMBEDDED_APP_HOSTS", (str(exe),))
+    monkeypatch.setattr(
+        module,
+        "EMBEDDED_APP_BUNDLE_IDENTITIES",
+        {str(exe): (bundle_id, executable_name)},
+    )
+    identities = {
+        40: module.ProcessIdentity(40, os.getuid(), "4.000000", "/bin/zsh", 41),
+        41: module.ProcessIdentity(41, os.getuid(), "5.000000", str(exe), 1),
+    }
+    monkeypatch.setattr(module, "process_identity", identities.get)
+
+    if tamper == "adhoc-signature":
+        exe_code = module.CodeIdentity("cd" * 20, None, True)
+        bundle_code = exe_code
+    elif tamper == "foreign-team":
+        exe_code = module.CodeIdentity("cd" * 20, "OTHERTEAM1", False)
+        bundle_code = exe_code
+    elif tamper == "bundle-team-mismatch":
+        exe_code = module.CodeIdentity("cd" * 20, "MW223P3NPX", False)
+        bundle_code = module.CodeIdentity("cd" * 20, "OTHERTEAM1", False)
+    else:
+        exe_code = module.CodeIdentity("cd" * 20, "MW223P3NPX", False)
+        bundle_code = exe_code
+
+    monkeypatch.setattr(
+        module,
+        "static_code_identity",
+        lambda _path, basic=False: bundle_code if basic else exe_code,
+    )
+    monkeypatch.setattr(
+        module,
+        "live_code_hash",
+        lambda _pid: (
+            ("00" * 20) if tamper == "live-cdhash-mismatch" else exe_code.cdhash
+        ),
+    )
+
+    with pytest.raises(module.Refusal):
+        module.owns_fixed_terminal_ancestor(40)
+
+
+def test_embedded_app_ancestry_traverses_root_login_intermediary_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """GhosttyKit spawns PTYs through setuid-root /usr/bin/login (uid 0).
+
+    macOS proc_pidinfo returns EPERM for uid-0 /usr/bin/login from an
+    unprivileged user process; ancestry walking must traverse that exact
+    root login hop to reach the user-owned signed Vibecrafted app while
+    still refusing arbitrary unreadable PIDs.
+    """
+    import plistlib
+
+    module = _helper_module()
+    app = tmp_path / "Vibecrafted Nightly.app"
+    exe = app / "Contents/MacOS/Vibecrafted Nightly"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"embedded-app-fixture")
+    (app / "Contents/Info.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "io.vetcoders.vibecrafted.nightly",
+                "CFBundleExecutable": "Vibecrafted Nightly",
+                "CFBundleShortVersionString": "4.7.2-dev",
+            }
+        )
+    )
+    monkeypatch.setattr(module, "EMBEDDED_APP_NIGHTLY_HOST", str(exe))
+    monkeypatch.setattr(module, "EMBEDDED_APP_HOSTS", (str(exe),))
+    monkeypatch.setattr(
+        module,
+        "EMBEDDED_APP_BUNDLE_IDENTITIES",
+        {str(exe): ("io.vetcoders.vibecrafted.nightly", "Vibecrafted Nightly")},
+    )
+    code = module.CodeIdentity("ef" * 20, "MW223P3NPX", False)
+    identities = {
+        40: module.ProcessIdentity(40, os.getuid(), "4.000000", "/bin/zsh", 39),
+        # pid 39 (/usr/bin/login, uid 0) is unreadable to proc_pidinfo -> None
+        41: module.ProcessIdentity(41, os.getuid(), "5.000000", str(exe), 1),
+        50: module.ProcessIdentity(50, os.getuid(), "6.000000", "/bin/zsh", 49),
+    }
+    monkeypatch.setattr(module, "process_identity", identities.get)
+    monkeypatch.setattr(
+        module,
+        "root_login_intermediary_ppid",
+        lambda pid: 41 if pid == 39 else None,
+    )
+    monkeypatch.setattr(module, "static_code_identity", lambda _path, basic=False: code)
+    monkeypatch.setattr(
+        module, "live_code_hash", lambda pid: code.cdhash if pid == 41 else None
+    )
+
+    assert module.owns_fixed_terminal_ancestor(40) is True
+    with pytest.raises(module.Refusal, match="unreadable"):
+        module.owns_fixed_terminal_ancestor(50)
+
+
+def test_owns_attached_frame_session_admits_embedded_app_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """In-app vc-frame pane stays in-app iff all live attached clients for the
+    session belong to an admitted embedded Vibecrafted desktop app.
+    """
+    import plistlib
+
+    module = _helper_module()
+    app = tmp_path / "Vibecrafted Nightly.app"
+    exe = app / "Contents/MacOS/Vibecrafted Nightly"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"embedded-app-fixture")
+    (app / "Contents/Info.plist").write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "io.vetcoders.vibecrafted.nightly",
+                "CFBundleExecutable": "Vibecrafted Nightly",
+                "CFBundleShortVersionString": "4.7.2-dev",
+            }
+        )
+    )
+    monkeypatch.setattr(module, "EMBEDDED_APP_NIGHTLY_HOST", str(exe))
+    monkeypatch.setattr(module, "EMBEDDED_APP_HOSTS", (str(exe),))
+    monkeypatch.setattr(
+        module,
+        "EMBEDDED_APP_BUNDLE_IDENTITIES",
+        {str(exe): ("io.vetcoders.vibecrafted.nightly", "Vibecrafted Nightly")},
+    )
+    code = module.CodeIdentity("12" * 20, "MW223P3NPX", False)
+    identities = {
+        100: module.ProcessIdentity(
+            100, os.getuid(), "1.000000", "/opt/vc/vc-frame", 99
+        ),
+        101: module.ProcessIdentity(101, os.getuid(), "2.000000", str(exe), 1),
+        200: module.ProcessIdentity(
+            200, os.getuid(), "3.000000", "/opt/vc/vc-frame", 201
+        ),
+        201: module.ProcessIdentity(
+            201,
+            os.getuid(),
+            "4.000000",
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            1,
+        ),
+    }
+    monkeypatch.setattr(module, "process_identity", identities.get)
+    monkeypatch.setattr(
+        module,
+        "root_login_intermediary_ppid",
+        lambda pid: 101 if pid == 99 else None,
+    )
+    monkeypatch.setattr(module, "static_code_identity", lambda _path, basic=False: code)
+    monkeypatch.setattr(
+        module, "live_code_hash", lambda pid: code.cdhash if pid == 101 else None
+    )
+
+    # 1. Single embedded Nightly client attached to target session -> True
+    monkeypatch.setattr(
+        module,
+        "attached_frame_client_pids",
+        lambda session: [100] if session == "x9bus" else [],
+    )
+    assert module.owns_attached_frame_session("x9bus") is True
+    assert module.owns_attached_frame_session("other-session") is False
+
+    # 2. Mixed embedded + foreign Terminal.app client on same session -> False
+    monkeypatch.setattr(
+        module,
+        "attached_frame_client_pids",
+        lambda session: [100, 200] if session == "x9bus" else [],
+    )
+    assert module.owns_attached_frame_session("x9bus") is False
+
+    # 3. Foreign-only client -> False
+    monkeypatch.setattr(
+        module,
+        "attached_frame_client_pids",
+        lambda session: [200] if session == "x9bus" else [],
+    )
+    assert module.owns_attached_frame_session("x9bus") is False
+
+
+def test_attached_frame_client_pids_uses_kernel_unix_socket_pairing(monkeypatch):
+    module = _helper_module()
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    uid = os.getuid()
+    lsof_output = "\n".join(
+        [
+            # Client 13608 originally launched with `attach lbrx-services` but
+            # switched to `x9bus`: its connected peer socket points at 38229's x9bus fd.
+            "p13608",
+            "cvc-frame",
+            "f8",
+            "d0x32e94dc5f66b85cd",
+            "n->0x134e7224e0990e65",
+            "f9",
+            "d0x32e94dc5f66b85cd",
+            "n->0x134e7224e0990e65",
+            # Foreign client 20001 also attached to `mixed` via another accepted fd.
+            "p20001",
+            "ccustom-bin",
+            "f7",
+            "d0xaaaa000000000001",
+            "n->0xbbbb000000000002",
+            # Embedded client 10001 also attached to `mixed`.
+            "p10001",
+            "cvc-frame",
+            "f7",
+            "d0xaaaa000000000003",
+            "n->0xbbbb000000000004",
+            # Server for lbrx-services (no attached peers — detached / create-background).
+            "p35001",
+            "cvc-frame",
+            "f5",
+            "d0xe172f365c60e2b15",
+            f"n/tmp/vc-frame-{uid}/contract_version_5/lbrx-services",
+            "f8",
+            "d0x3f4dfcf3b338402c",
+            "n->0x48fc19bcb885c65d",
+            "f9",
+            "d0x48fc19bcb885c65d",
+            "n->0x3f4dfcf3b338402c",
+            # Server for x9bus (accepted peer socket 0x134e7224e0990e65).
+            "p38229",
+            "cvc-frame",
+            "f5",
+            "d0x22bc6a46b258d873",
+            f"n/private/tmp/vc-frame-{uid}/contract_version_5/x9bus",
+            "f53",
+            "d0x134e7224e0990e65",
+            f"n/tmp/vc-frame-{uid}/contract_version_5/x9bus",
+            # Server for mixed session under socket dir containing spaces (flat layout).
+            "p44000",
+            "cvc-frame",
+            "f5",
+            "d0xbbbb000000000002",
+            "n/Volumes/Work Disk/vc-frame-sock/mixed",
+            "f6",
+            "d0xbbbb000000000004",
+            "n/Volumes/Work Disk/vc-frame-sock/mixed",
+            # Versioned custom socket dir with same-named session as default dir:
+            # - Embedded client 50001 connected to default dir session "shared"
+            # - Foreign client 50002 connected to custom versioned dir session "shared"
+            "p50001",
+            "cvc-frame",
+            "f4",
+            "d0xcccc000000000001",
+            "n->0xcccc000000000002",
+            "p50002",
+            "cvc-frame",
+            "f4",
+            "d0xdddd000000000001",
+            "n->0xdddd000000000002",
+            "p51001",
+            "cvc-frame",
+            "f5",
+            "d0xcccc000000000002",
+            f"n/tmp/vc-frame-{uid}/contract_version_5/shared",
+            "p51002",
+            "cvc-frame",
+            "f5",
+            "d0xdddd000000000002",
+            "n/Volumes/Work Disk/vc-frame-sock/contract_version_5/shared",
+        ]
+    )
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=lsof_output, stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.delenv("VC_FRAME_SOCKET_DIR", raising=False)
+    monkeypatch.delenv("ZELLIJ_SOCKET_DIR", raising=False)
+
+    assert module.attached_frame_client_pids("x9bus") == [13608]
+    assert module.attached_frame_client_pids("lbrx-services") == []
+    assert module.attached_frame_client_pids("shared") == [50001]
+    assert calls and calls[0][0].endswith("lsof")
+
+    # Custom socket dir with spaces resolves both flat and contract_version_N layouts
+    # and NEVER matches same-named sessions from the default /tmp/vc-frame-<uid> dir.
+    monkeypatch.setenv("VC_FRAME_SOCKET_DIR", "/Volumes/Work Disk/vc-frame-sock")
+    assert module.attached_frame_client_pids("mixed") == [10001, 20001]
+    assert module.attached_frame_client_pids("shared") == [50002]
+    assert module.attached_frame_client_pids("x9bus") == []
+
+    # Same-name cross-directory ownership isolation: foreign client in custom dir
+    # must NOT be allowed just because a same-named embedded session exists in default dir.
+    monkeypatch.setattr(
+        module,
+        "owns_fixed_terminal_ancestor",
+        lambda pid, *, embedded_only=False: pid == 50001,
+    )
+    assert module.owns_attached_frame_session("shared") is False
+
+    # When only the custom versioned dir is active and its client IS embedded, allow.
+    monkeypatch.setattr(
+        module,
+        "owns_fixed_terminal_ancestor",
+        lambda pid, *, embedded_only=False: pid == 50002,
+    )
+    assert module.owns_attached_frame_session("shared") is True
+
+    # ZELLIJ_SOCKET_DIR is authoritative when VC_FRAME_SOCKET_DIR is unset.
+    monkeypatch.delenv("VC_FRAME_SOCKET_DIR", raising=False)
+    monkeypatch.setenv("ZELLIJ_SOCKET_DIR", "/Volumes/Work Disk/vc-frame-sock")
+    assert module.attached_frame_client_pids("shared") == [50002]
+    assert module.attached_frame_client_pids("x9bus") == []
+
+    # Fail closed if lsof returns non-zero.
+    monkeypatch.delenv("ZELLIJ_SOCKET_DIR", raising=False)
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="err"
+        ),
+    )
+    assert module.attached_frame_client_pids("x9bus") == []

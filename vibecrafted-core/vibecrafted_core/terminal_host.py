@@ -5,6 +5,7 @@ stdlib-only script (``python3 -I -B <generation>/vibecrafted-core/...``)::
 
     terminal_host.py admit --wrapper-pid PID --host HOST --config FILE [--receipt PATH] -- ARGV...
     terminal_host.py owns-fixed-host              (read-only ancestry proof)
+    terminal_host.py owns-attached-frame-session SESSION
     terminal_host.py spawn ENV_FILE -- COMMAND...   (per-window exec shim)
 
 It prints exactly one decision line and exits 0:
@@ -56,6 +57,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 RECORD_SCHEMA = "vibecrafted.terminal-host.v1"
 RECEIPT_SCHEMA = "vibecrafted.terminal-launch-receipt.v1"
@@ -88,6 +90,19 @@ _PROC_PIDTBSDINFO, _BSDINFO_SIZE, _PATH_MAX = 3, 136, 4096
 FIXED_HOST = "/Applications/Vibecrafted.app/Contents/MacOS/vc-terminal"
 STANDALONE_HOST = "/Applications/vc-terminal.app/Contents/MacOS/vc-terminal"
 FIXED_HOSTS = (STANDALONE_HOST, FIXED_HOST)
+# Desktop processes can own a PTY, but are never vc-terminal launch targets.
+EMBEDDED_APP_STABLE_HOST = "/Applications/Vibecrafted.app/Contents/MacOS/Vibecrafted"
+EMBEDDED_APP_NIGHTLY_HOST = (
+    "/Applications/Vibecrafted Nightly.app/Contents/MacOS/Vibecrafted Nightly"
+)
+EMBEDDED_APP_HOSTS = (EMBEDDED_APP_NIGHTLY_HOST, EMBEDDED_APP_STABLE_HOST)
+EMBEDDED_APP_BUNDLE_IDENTITIES = {
+    EMBEDDED_APP_STABLE_HOST: ("io.vetcoders.vibecrafted", "Vibecrafted"),
+    EMBEDDED_APP_NIGHTLY_HOST: (
+        "io.vetcoders.vibecrafted.nightly",
+        "Vibecrafted Nightly",
+    ),
+}
 STANDALONE_BUNDLE_ID = "io.vetcoders.vc-terminal"
 STANDALONE_MIN_VERSION = (0, 18, 0)
 # <sys/codesign.h> csops operations and flags; CS_CDHASH_LEN.
@@ -429,11 +444,89 @@ def admitted_code_identity(host: str) -> CodeIdentity:
     return identity
 
 
-def owns_fixed_terminal_ancestor(start_pid: int | None = None) -> bool:
-    """Whether one bounded ancestor is the current paired fixed macOS host.
+def require_embedded_app_bundle_metadata(
+    host: str, *, expected_bundle_id: str, expected_executable: str
+) -> None:
+    plist_path = Path(host).parents[1] / "Info.plist"
+    try:
+        if not stat.S_ISREG(os.lstat(plist_path).st_mode):
+            raise Refusal(
+                EX_CONFIG, f"embedded app Info.plist is not regular: {plist_path}"
+            )
+        with plist_path.open("rb") as handle:
+            document = plistlib.load(handle)
+    except (
+        OSError,
+        plistlib.InvalidFileException,
+        ValueError,
+        TypeError,
+        ExpatError,
+    ) as exc:
+        raise Refusal(
+            EX_CONFIG, f"embedded app Info.plist unreadable: {plist_path}: {exc}"
+        ) from None
+    if not isinstance(document, dict):
+        raise Refusal(EX_CONFIG, f"embedded app Info.plist malformed: {plist_path}")
+    if document.get("CFBundleIdentifier") != expected_bundle_id:
+        raise Refusal(
+            EX_CONFIG, f"embedded app bundle identifier mismatch: {plist_path}"
+        )
+    if document.get("CFBundleExecutable") != expected_executable:
+        raise Refusal(EX_CONFIG, f"embedded app executable mismatch: {plist_path}")
+
+
+def admitted_embedded_app_identity(host: str) -> CodeIdentity:
+    expected = EMBEDDED_APP_BUNDLE_IDENTITIES.get(host)
+    if expected is None:
+        raise Refusal(EX_CONFIG, f"unknown embedded app host: {host}")
+    expected_bundle_id, expected_executable = expected
+    identity = static_code_identity(host)
+    require_embedded_app_bundle_metadata(
+        host,
+        expected_bundle_id=expected_bundle_id,
+        expected_executable=expected_executable,
+    )
+    if identity.team is None or identity.adhoc or identity.team != "MW223P3NPX":
+        raise Refusal(EX_CONFIG, "embedded app must be signed by Team MW223P3NPX")
+    bundle = static_code_identity(str(Path(host).parents[2]), basic=True)
+    if bundle.team != "MW223P3NPX":
+        raise Refusal(
+            EX_CONFIG, "embedded app bundle must be signed by Team MW223P3NPX"
+        )
+    return identity
+
+
+def root_login_intermediary_ppid(pid: int) -> int | None:
+    """Cross an unreadable root login PTY hop without granting it host status."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-ww", "-o", "ppid=,uid=,comm=", "-p", str(pid)],
+            timeout=2.0,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode:
+            return None
+        (row,) = result.stdout.splitlines()
+        ppid_s, uid_s, comm = row.split(None, 2)
+        ppid = int(ppid_s)
+        if int(uid_s) == 0 and ppid > 1 and comm.strip() in ("/usr/bin/login", "login"):
+            return ppid
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return None
+
+
+def owns_fixed_terminal_ancestor(
+    start_pid: int | None = None, *, embedded_only: bool = False
+) -> bool:
+    """Whether one bounded ancestor is an admitted fixed macOS host.
 
     Same-user ancestry and the fixed path are only candidates. Ownership also
-    requires the existing selected-generation static pair, the kernel's live
+    requires the host-specific static admission, the kernel's live
     CDHash, and a stable process/static re-read. The check is read-only and
     never falls back to caller environment or an arbitrary host path.
     """
@@ -452,6 +545,10 @@ def owns_fixed_terminal_ancestor(start_pid: int | None = None) -> bool:
         seen.add(pid)
         identity = process_identity(pid)
         if identity is None:
+            login_ppid = root_login_intermediary_ppid(pid)
+            if login_ppid is not None:
+                pid = login_ppid
+                continue
             raise Refusal(
                 EX_TEMPFAIL, f"fixed terminal host ancestry is unreadable at pid {pid}"
             )
@@ -460,16 +557,26 @@ def owns_fixed_terminal_ancestor(start_pid: int | None = None) -> bool:
         # fallback; an outer fixed app must not override that nearer boundary.
         if identity.executable in generation_local:
             return False
-        if identity.executable in FIXED_HOSTS:
+        if embedded_only and identity.executable in FIXED_HOSTS:
+            return False
+        if (
+            identity.executable in FIXED_HOSTS
+            or identity.executable in EMBEDDED_APP_HOSTS
+        ):
             matched_host = identity.executable
             if identity.uid != os.getuid():
                 raise Refusal(
                     EX_TEMPFAIL, f"fixed terminal host {pid} belongs to another user"
                 )
-            before = admitted_code_identity(matched_host)
+            admit_identity = (
+                admitted_embedded_app_identity
+                if matched_host in EMBEDDED_APP_HOSTS
+                else admitted_code_identity
+            )
+            before = admit_identity(matched_host)
             live = live_code_hash(pid)
             again = process_identity(pid)
-            after = admitted_code_identity(matched_host)
+            after = admit_identity(matched_host)
             if (before.cdhash, before.team) != (after.cdhash, after.team):
                 raise Refusal(
                     EX_TEMPFAIL,
@@ -494,6 +601,100 @@ def owns_fixed_terminal_ancestor(start_pid: int | None = None) -> bool:
     if pid <= 1:
         return False
     raise Refusal(EX_TEMPFAIL, "fixed terminal host ancestry exceeded depth limit")
+
+
+_FRAME_SESSION = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,63}")
+
+
+def _matches_frame_session_socket(
+    name: str, session_name: str, roots: set[str]
+) -> bool:
+    parent, leaf = os.path.split(os.path.normpath(name))
+    if leaf != session_name:
+        return False
+    if parent in roots:
+        return True
+    root, version_dir = os.path.split(parent)
+    return root in roots and (
+        re.fullmatch(r"contract_version_[0-9]+", version_dir) is not None
+    )
+
+
+def attached_frame_client_pids(session_name: str) -> list[int]:
+    if sys.platform != "darwin" or not _FRAME_SESSION.fullmatch(session_name):
+        return []
+    try:
+        uid = os.getuid()
+        result = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-U", "-a", "-u", str(uid), "-F", "pcdn"],
+            timeout=2.0,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return []
+    if result.returncode:
+        return []
+
+    entries: list[tuple[int, str | None, str]] = []
+    current_pid = None
+    current_dev = None
+    for line in result.stdout.splitlines():
+        if line.startswith("p"):
+            current_pid = int(line[1:]) if line[1:].isdecimal() else None
+            current_dev = None
+        elif line.startswith("f"):
+            current_dev = None
+        elif line.startswith("d"):
+            current_dev = line[1:]
+        elif line.startswith("n") and current_pid is not None:
+            entries.append((current_pid, current_dev, line[1:]))
+
+    raw = (
+        os.environ.get("VC_FRAME_SOCKET_DIR")
+        or os.environ.get("ZELLIJ_SOCKET_DIR")
+        or f"/tmp/vc-frame-{uid}"
+    )
+    roots = {os.path.normpath(raw)}
+    try:
+        roots.add(os.path.normpath(os.path.realpath(raw)))
+    except OSError:
+        pass  # The configured spelling remains authoritative.
+
+    server_pids: set[int] = set()
+    server_addrs: set[str] = set()
+    try:
+        for pid, dev, name in entries:
+            if _matches_frame_session_socket(name, session_name, roots):
+                server_pids.add(pid)
+                if dev:
+                    server_addrs.add(dev)
+    except (OSError, UnicodeError):
+        return []
+
+    client_pids = {
+        pid
+        for pid, _, name in entries
+        if pid not in server_pids and name.startswith("->") and name[2:] in server_addrs
+    }
+    return sorted(client_pids)
+
+
+def owns_attached_frame_session(session_name: str) -> bool:
+    """Require a live client and unanimous embedded host ownership."""
+    if sys.platform != "darwin" or not _FRAME_SESSION.fullmatch(session_name):
+        return False
+    pids = attached_frame_client_pids(session_name)
+    if not pids:
+        return False
+    try:
+        return all(
+            owns_fixed_terminal_ancestor(client_pid, embedded_only=True)
+            for client_pid in pids
+        )
+    except Refusal:
+        return False
 
 
 def _private_directory(path: Path, *, create: bool) -> Path:
@@ -1164,10 +1365,15 @@ def main(argv: list[str]) -> int:
             if len(argv) != 1:
                 raise Refusal(EX_USAGE, "usage: owns-fixed-host")
             return 0 if owns_fixed_terminal_ancestor() else 1
+        if argv[:1] == ["owns-attached-frame-session"]:
+            if len(argv) != 2:
+                raise Refusal(EX_USAGE, "usage: owns-attached-frame-session SESSION")
+            return 0 if owns_attached_frame_session(argv[1]) else 1
         if len(argv) < 4 or argv[0] != "admit":
             raise Refusal(
                 EX_USAGE,
-                "usage: admit --wrapper-pid PID --host HOST --config FILE [--receipt PATH] -- ARGV...; owns-fixed-host; spawn ENV_FILE -- COMMAND...",
+                "usage: admit --wrapper-pid PID --host HOST --config FILE [--receipt PATH] -- ARGV...; "
+                "owns-fixed-host; owns-attached-frame-session SESSION; spawn ENV_FILE -- COMMAND...",
             )
         options: dict[str, str] = {}
         index = 1

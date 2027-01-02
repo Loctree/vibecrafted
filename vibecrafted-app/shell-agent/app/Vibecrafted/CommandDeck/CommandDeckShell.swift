@@ -16,10 +16,15 @@ struct CommandDeckShell<Workspace: View>: View {
   var nativeFrameSpec: (() -> NativeFrameLaunchSpec?)?
   var presentFrame: (() -> Bool)?
   var restoreFrame: (() -> Void)?
+  var pendingTerminalSessionRequest: NativeFrameSessionRequest? = nil
+  var consumeTerminalSessionRequest: ((UInt64) -> Void)? = nil
+  var onFrameUnavailable: ((String) -> Void)? = nil
   @ViewBuilder var workspace: () -> Workspace
 
   @State private var projectingFrame = false
   @State private var shellRequest = 0
+  @State private var requestedSession: NativeFrameSessionRequest?
+  @State private var sessionRequestToken: UInt64 = 0
   @State private var mountedNativeFrameSpec: NativeFrameLaunchSpec?
   @Environment(\.commandDeckTheme) private var theme
 
@@ -33,7 +38,7 @@ struct CommandDeckShell<Workspace: View>: View {
         workspace()
           .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
             if !projectingFrame {
-              FrameProjectionMarkButton(available: frameAvailable, present: activateFrame)
+              FrameProjectionMarkButton(available: frameAvailable, present: { activateFrame() })
                 .padding(.trailing, 16)
                 .padding(.bottom, 12)
                 .padding(.top, 4)
@@ -45,7 +50,8 @@ struct CommandDeckShell<Workspace: View>: View {
       .accessibilityHidden(showingNativeFrame)
       if let spec = mountedNativeFrameSpec {
         NativeFrameDeckView(spec: spec, visible: showingNativeFrame,
-          shellRequest: shellRequest, onBack: restoreDashboardFromFrame)
+          shellRequest: shellRequest, sessionRequest: requestedSession,
+          onBack: restoreDashboardFromFrame)
           .opacity(showingNativeFrame ? 1 : 0)
           .allowsHitTesting(showingNativeFrame)
           .accessibilityHidden(!showingNativeFrame)
@@ -56,8 +62,20 @@ struct CommandDeckShell<Workspace: View>: View {
       guard nativeFrameSpec != nil else { return }
       if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { _ in
-      if !projectingFrame && nativeFrameSpec != nil { activateFrame() }
+    .onChange(of: pendingTerminalSessionRequest, initial: true) { _, pending in
+      guard let pending else { return }
+      requestedSession = pending
+      if activateFrame() {
+        consumeTerminalSessionRequest?(pending.token)
+      }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
+      if let rawSession = note.object as? String,
+        let safeSession = NativeFrameLaunchSpec.sanitizeSessionName(rawSession) {
+        sessionRequestToken &+= 1
+        requestedSession = NativeFrameSessionRequest(token: sessionRequestToken, name: safeSession)
+      }
+      if nativeFrameSpec != nil { activateFrame() }
     }
     .background(BrowserToolbarStripper())
     .background(theme.palette.surface, ignoresSafeAreaEdges: .top)
@@ -103,19 +121,24 @@ struct CommandDeckShell<Workspace: View>: View {
     projectingFrame && mountedNativeFrameSpec != nil
   }
 
-  private func activateFrame() {
+  @discardableResult private func activateFrame() -> Bool {
     if NativeFrameRuntimeCapability.hasGhosttyKit {
-      guard let spec = nativeFrameSpec?() else { return }
+      guard let spec = nativeFrameSpec?() else {
+        onFrameUnavailable?(
+          "The embedded terminal could not attach because the runtime environment is not ready yet.")
+        return false
+      }
       if mountedNativeFrameSpec != spec {
         mountedNativeFrameSpec = spec
       }
       projectingFrame = true
-      return
+      return true
     }
 
-    guard frameOrigin?() != nil else { return }
-    guard presentFrame?() == true else { return }
+    guard frameOrigin?() != nil else { return false }
+    guard presentFrame?() == true else { return false }
     projectingFrame = true
+    return true
   }
 
   private func restoreDashboardFromFrame() {
