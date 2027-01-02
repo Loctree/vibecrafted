@@ -2,10 +2,11 @@
 //!
 //! Pricing comes only from the deflated snapshots in `pricing/`. This module
 //! never reaches the network. Each provider keeps a sharded compressed
-//! per-file cache (`ccusage-file-cache.v2/shard-XX.zst`) mirrored in memory;
-//! unchanged files are verified by `stat` alone, and full session reduction
-//! runs in memory with no date window truncation. One adapter failure becomes
-//! that provider's `error` row and leaves its previous projection untouched.
+//! per-file cache (`ccusage-file-cache.v2/shard-XX.zst`) streamed by shard.
+//! Unchanged files are verified by `stat`, and session reduction has no date
+//! window truncation. Compact Codex dependencies and completed rows stay in
+//! RAM. One adapter failure becomes that provider's `error` row and leaves its
+//! previous projection untouched.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -29,8 +30,16 @@ use crate::usage_ccusage_cache::{
     CACHE_DIR_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CacheEntry, CachedProjection,
     FileCacheStore, FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp,
     SqliteStamp, StampIndex, StreamingRefreshConfig, home_cache, load_shard_entries, now_unix_sec,
-    refresh_shards_streaming, refresh_shards_streaming_with_meta, write_atomic,
+    path_cache_key, refresh_shards_streaming, refresh_shards_streaming_with_meta, write_atomic,
     write_atomic_if_changed,
+};
+
+mod codex_incremental;
+pub(crate) use codex_incremental::CodexIncremental;
+use codex_incremental::{
+    CodexFileMeta, CodexReduction, add_codex_attempt, codex_correct_full_order,
+    codex_incremental_snapshot, codex_parent_digest, codex_raw_ids_match,
+    codex_relative_order_unchanged, codex_set_session_id, reduce_codex_incremental,
 };
 
 pub const PROJECTION_FILE: &str = "ccusage-sessions.json";
@@ -704,126 +713,264 @@ fn run_streaming_codex_provider(
     shared: &SharedArgs,
     pricing: &PricingMap,
 ) -> Result<usize, &'static str> {
-    run_streaming_files(
-        ctx,
-        |state| &mut state.codex,
-        ccusage_adapter_codex::discover_codex_files,
-        |config, discovered, stats| {
-            let shard_dir = config.parent_dir.join(CACHE_DIR_NAME);
-            let parser_version = config.parser_version;
-            let mut reducer = CodexStreamReducer::new(shared, AgentReportKind::Session);
-            let mut overlay = HashMap::new();
-            let mut locations = HashMap::<String, Vec<(usize, usize, String)>>::new();
-            let mut needed = BTreeSet::new();
-            let mut children = BTreeMap::<usize, Vec<_>>::new();
-            let mut result = Ok(());
-            let outcome =
-                refresh_shards_streaming_with_meta::<FileStamp, CodexCachedFile, _, _, _>(
-                    config,
-                    discovered,
-                    stats,
-                    |path, _, _| ccusage_adapter_codex::parse_codex_file(path),
-                    |shard, order, key, volatile, file| {
-                        let order = order as usize;
-                        if let Some(sid) = &file.meta_session_id {
-                            locations.entry(sid.clone()).or_default().push((
-                                order,
-                                shard,
-                                key.to_owned(),
-                            ));
-                        }
-                        if let Some(pid) = &file.parent_id {
-                            needed.insert(pid.clone());
-                            children.entry(shard).or_default().push((
-                                order,
-                                key.to_owned(),
-                                pid.clone(),
-                            ));
-                        } else if result.is_ok() {
-                            result = reducer.push_root_file(order, &file);
-                        }
-                        if volatile && (file.parent_id.is_some() || file.meta_session_id.is_some())
-                        {
-                            overlay.insert(key.to_owned(), file);
-                        }
-                    },
-                )
-                .map_err(|_| "ccusage cache could not be recorded")?;
-            result.map_err(|_| "ccusage adapter failed")?;
-            let started = Instant::now();
-            let load = |shard| {
-                load_shard_entries::<FileStamp, CodexCachedFile>(
-                    &shard_dir,
-                    shard,
-                    CACHE_SCHEMA_VERSION,
-                    parser_version,
-                )
-            };
-            if !needed.is_empty() {
-                let mut parents = BTreeMap::<usize, Vec<_>>::new();
-                // Only the first two can win: a child must exclude itself.
-                for pid in needed {
-                    if let Some(files) = locations.get_mut(&pid) {
-                        files.sort_unstable_by_key(|file| file.0);
-                        for (order, shard, key) in files.iter().take(2) {
-                            parents
-                                .entry(*shard)
-                                .or_default()
-                                .push((*order, key.clone()));
-                        }
-                    }
-                }
-                let empty = HashMap::new();
-                for (shard, files) in parents {
-                    let cached = std::cell::OnceCell::new();
-                    for (order, key) in files {
-                        let shard_entries = if overlay.contains_key(&key) {
-                            &empty
-                        } else {
-                            cached.get_or_init(|| load(shard))
-                        };
-                        let file = resolve_codex_second_pass_file(
-                            &key,
-                            &overlay,
-                            &outcome.stamp_index.stamps,
-                            shard_entries,
-                        )?;
-                        reducer.register_parent_file(order, file);
-                    }
-                }
-                for (shard, files) in children {
-                    let cached = std::cell::OnceCell::new();
-                    for (order, key, pid) in files {
-                        let parent = locations.get(&pid).and_then(|files| {
-                            files
-                                .iter()
-                                .map(|file| file.0)
-                                .find(|&candidate| candidate != order)
-                        });
-                        let shard_entries = if overlay.contains_key(&key) {
-                            &empty
-                        } else {
-                            cached.get_or_init(|| load(shard))
-                        };
-                        let file = resolve_codex_second_pass_file(
-                            &key,
-                            &overlay,
-                            &outcome.stamp_index.stamps,
-                            shard_entries,
-                        )?;
-                        reducer
-                            .push_child_file(order, parent, file)
-                            .map_err(|_| "ccusage adapter failed")?;
-                    }
-                }
+    let dir = ctx.home.join("telemetry").join(ctx.agent);
+    let started = Instant::now();
+    let found = ccusage_adapter_codex::discover_codex_files_with_session_ids()
+        .map_err(|_| "ccusage adapter failed")?;
+    let mut raw_ids = HashMap::with_capacity(found.len());
+    let mut discovered = Vec::with_capacity(found.len());
+    for (path, id) in found {
+        raw_ids.insert(path_cache_key(&path), id);
+        discovered.push(path);
+    }
+    ctx.stats.discover_ms = elapsed_ms(started);
+    let home_state = home_cache(ctx.home);
+    let mut state = home_state.lock().unwrap_or_else(PoisonError::into_inner);
+    let order: Vec<_> = discovered.iter().map(|path| path_cache_key(path)).collect();
+    let projection_generation = state.projections.get(ctx.agent).map(|p| p.generation);
+    let speed = ccusage_adapter_codex::resolve_codex_speed(CodexSpeed::Auto);
+    let eligible = state
+        .codex
+        .as_ref()
+        .zip(state.codex_incremental.as_ref())
+        .is_some_and(|(index, cached)| {
+            cached.generation == index.generation
+                && cached.speed == speed
+                && projection_generation == Some(index.generation)
+                && (cached.order == order || codex_relative_order_unchanged(&cached.order, &order))
+        });
+    if eligible
+        && state
+            .codex_incremental
+            .as_ref()
+            .is_some_and(|cached| codex_raw_ids_match(cached, &raw_ids))
+        && state
+            .codex
+            .as_ref()
+            .is_some_and(|index| index.matches_discovered(&discovered))
+    {
+        ctx.stats.files_discovered = discovered.len();
+        ctx.stats.files_cache_hit = discovered.len();
+        return restore_projection(&mut state, ctx, &dir);
+    }
+    let prev_generation = state.codex.as_ref().map_or(0, |index| index.generation);
+    let was_volatile = state
+        .codex
+        .as_ref()
+        .is_some_and(|index| index.projection_includes_volatile);
+    let mut fallback_attempt = None;
+    if eligible {
+        let index = state.codex.take().expect("eligible index");
+        let cached = state.codex_incremental.take().expect("eligible metadata");
+        match reduce_codex_incremental(
+            &dir,
+            ctx.parser_version,
+            &discovered,
+            ctx.stats,
+            (shared, pricing, speed, &raw_ids),
+            &index,
+            cached,
+        ) {
+            Ok((next, sessions, metadata)) => {
+                let snapshot =
+                    codex_incremental_snapshot(&next, &discovered, metadata, &sessions, speed);
+                let count = save_projection(&mut state, ctx, &dir, next.generation, sessions)?;
+                state.codex = Some(next);
+                state.codex_incremental = snapshot;
+                return Ok(count);
             }
-            drop(overlay);
-            drop(locations);
-            let sessions = project_codex_groups(reducer.finish(), pricing);
-            stats.reduce_ms = stats.reduce_ms.saturating_add(elapsed_ms(started));
-            Ok((outcome.stamp_index, sessions))
+            Err(()) => {
+                // A partial shard refresh may have completed. Rebuild from disk
+                // and never reuse the old RAM index after an interrupted pass.
+                let discover_ms = ctx.stats.discover_ms;
+                fallback_attempt = Some(std::mem::replace(
+                    ctx.stats,
+                    ProviderCollectStats {
+                        provider: ctx.agent.to_owned(),
+                        discover_ms,
+                        ..ProviderCollectStats::default()
+                    },
+                ));
+            }
+        }
+    }
+    state.codex = None;
+    state.codex_incremental = None;
+    let config = StreamingRefreshConfig {
+        parent_dir: &dir,
+        schema_version: CACHE_SCHEMA_VERSION,
+        parser_version: ctx.parser_version,
+        prev_generation,
+        prev_projection_includes_volatile: was_volatile,
+    };
+    let result = reduce_codex_full(
+        config,
+        &discovered,
+        ctx.stats,
+        shared,
+        pricing,
+        speed,
+        &raw_ids,
+    );
+    if let Some(previous) = &fallback_attempt {
+        add_codex_attempt(ctx.stats, previous);
+    }
+    let (index, sessions, metadata) = result?;
+    let snapshot = codex_incremental_snapshot(&index, &discovered, metadata, &sessions, speed);
+    let count = save_projection(&mut state, ctx, &dir, index.generation, sessions)?;
+    state.codex = Some(index);
+    state.codex_incremental = snapshot;
+    Ok(count)
+}
+
+fn reduce_codex_full(
+    config: StreamingRefreshConfig<'_>,
+    discovered: &[PathBuf],
+    stats: &mut ProviderCollectStats,
+    shared: &SharedArgs,
+    pricing: &PricingMap,
+    speed: ccusage_adapter_codex::CodexSpeedPolicy,
+    raw_ids: &HashMap<String, String>,
+) -> Result<CodexReduction, &'static str> {
+    let dir = config.parent_dir;
+    let shard_dir = dir.join(CACHE_DIR_NAME);
+    let parser_version = config.parser_version;
+    let mut metadata = HashMap::new();
+    let mut reducer = CodexStreamReducer::new(shared, AgentReportKind::Session);
+    let mut overlay = HashMap::new();
+    let mut locations = HashMap::<String, Vec<(usize, usize, String)>>::new();
+    let mut needed = BTreeSet::new();
+    let mut children = BTreeMap::<usize, Vec<_>>::new();
+    let mut result = Ok(());
+    let outcome = refresh_shards_streaming_with_meta::<FileStamp, CodexCachedFile, _, _, _>(
+        config,
+        discovered,
+        stats,
+        |path, _, _| {
+            if let Some(id) = raw_ids.get(&path_cache_key(path)) {
+                ccusage_adapter_codex::parse_codex_file_with_session_id(path, id)
+            } else {
+                ccusage_adapter_codex::parse_codex_file(path)
+            }
+        },
+        |shard, order, key, volatile, mut file| {
+            let order = order as usize;
+            if let Some(expected) = raw_ids.get(key) {
+                codex_set_session_id(&mut file, expected);
+            }
+            metadata.insert(key.to_owned(), CodexFileMeta::new(order, volatile, &file));
+            if let Some(sid) = &file.meta_session_id {
+                locations
+                    .entry(sid.clone())
+                    .or_default()
+                    .push((order, shard, key.to_owned()));
+            }
+            if let Some(pid) = &file.parent_id {
+                needed.insert(pid.clone());
+                children
+                    .entry(shard)
+                    .or_default()
+                    .push((order, key.to_owned(), pid.clone()));
+            } else if result.is_ok() {
+                result = reducer.push_root_file(order, &file);
+            }
+            if volatile {
+                overlay.insert(key.to_owned(), file);
+            }
         },
     )
+    .map_err(|_| "ccusage cache could not be recorded")?;
+    result.map_err(|_| "ccusage adapter failed")?;
+    let started = Instant::now();
+    let load = |shard| {
+        let mut entries = load_shard_entries::<FileStamp, CodexCachedFile>(
+            &shard_dir,
+            shard,
+            CACHE_SCHEMA_VERSION,
+            parser_version,
+        );
+        for (key, entry) in &mut entries {
+            if let Some(expected) = raw_ids.get(key) {
+                codex_set_session_id(&mut entry.value, expected);
+            }
+        }
+        entries
+    };
+    if !needed.is_empty() {
+        let mut parents = BTreeMap::<usize, Vec<_>>::new();
+        // Only the first two can win: a child must exclude itself.
+        for pid in needed {
+            if let Some(files) = locations.get_mut(&pid) {
+                files.sort_unstable_by_key(|file| file.0);
+                for (order, shard, key) in files.iter().take(2) {
+                    parents
+                        .entry(*shard)
+                        .or_default()
+                        .push((*order, key.clone()));
+                }
+            }
+        }
+        let empty = HashMap::new();
+        for (shard, files) in parents {
+            let cached = std::cell::OnceCell::new();
+            for (order, key) in files {
+                let shard_entries = if overlay.contains_key(&key) {
+                    &empty
+                } else {
+                    cached.get_or_init(|| load(shard))
+                };
+                let file = resolve_codex_second_pass_file(
+                    &key,
+                    &overlay,
+                    &outcome.stamp_index.stamps,
+                    shard_entries,
+                )?;
+                reducer.register_parent_file(order, file);
+                if let Some(meta) = metadata.get_mut(&key) {
+                    meta.parent_digest = codex_parent_digest(file);
+                }
+            }
+        }
+        for (shard, files) in children {
+            let cached = std::cell::OnceCell::new();
+            for (order, key, pid) in files {
+                let parent = locations.get(&pid).and_then(|files| {
+                    files
+                        .iter()
+                        .map(|file| file.0)
+                        .find(|&candidate| candidate != order)
+                });
+                let shard_entries = if overlay.contains_key(&key) {
+                    &empty
+                } else {
+                    cached.get_or_init(|| load(shard))
+                };
+                let file = resolve_codex_second_pass_file(
+                    &key,
+                    &overlay,
+                    &outcome.stamp_index.stamps,
+                    shard_entries,
+                )?;
+                reducer
+                    .push_child_file(order, parent, file)
+                    .map_err(|_| "ccusage adapter failed")?;
+            }
+        }
+    }
+    drop(locations);
+    let mut sessions = project_codex_groups_with_speed(reducer.finish(), pricing, speed);
+    codex_correct_full_order(
+        dir,
+        parser_version,
+        &outcome.stamp_index.stamps,
+        &metadata,
+        &overlay,
+        &mut sessions,
+        (shared, pricing, speed),
+    )
+    .map_err(|_| "ccusage cache could not be read")?;
+    stats.reduce_ms = stats.reduce_ms.saturating_add(elapsed_ms(started));
+    Ok((outcome.stamp_index, sessions, metadata))
 }
 
 fn run_streaming_agy_provider(
@@ -999,6 +1146,14 @@ fn project_codex_groups(
     pricing: &PricingMap,
 ) -> Vec<ProjectedSession> {
     let speed = ccusage_adapter_codex::resolve_codex_speed(CodexSpeed::Auto);
+    project_codex_groups_with_speed(groups, pricing, speed)
+}
+
+fn project_codex_groups_with_speed(
+    groups: BTreeMap<String, ccusage_adapter_codex::CodexGroup>,
+    pricing: &PricingMap,
+    speed: ccusage_adapter_codex::CodexSpeedPolicy,
+) -> Vec<ProjectedSession> {
     let mut merged: BTreeMap<String, CodexSessionRow> = BTreeMap::new();
     for (raw_id, group) in groups {
         let id = session_key("codex", &raw_id);
@@ -1535,6 +1690,7 @@ fn agy_store_present() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::usage_ccusage_cache::{shard_file_name, shard_index};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime};

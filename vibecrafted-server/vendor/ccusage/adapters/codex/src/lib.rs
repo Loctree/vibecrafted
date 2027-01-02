@@ -20,13 +20,13 @@ use crate::{PricingMap, Result, cli::AgentCommandArgs, log_level, print_json_or_
 
 pub use aggregate::{
     CodexStreamReducer, aggregate_cached_files, aggregate_events, filter_events_by_date,
-    load_groups,
+    load_groups, session_dedupe_hash,
 };
 #[doc(hidden)]
 pub use loader::load_codex_events_from_directory;
 pub use loader::load_codex_events_with_detection;
-pub use parser::{CodexCachedFile, parse_codex_file};
-pub use paths::discover_codex_files;
+pub use parser::{CodexCachedFile, parse_codex_file, parse_codex_file_with_session_id};
+pub use paths::{discover_codex_files, discover_codex_files_with_session_ids};
 pub use report::{
     calculate_codex_model_cost, calculate_group_cost, codex_model_missing_pricing,
     non_cached_input_tokens,

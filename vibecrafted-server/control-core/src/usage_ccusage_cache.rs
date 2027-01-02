@@ -861,8 +861,28 @@ pub(crate) fn refresh_shards_streaming_with_meta<S, V, E, Parse, Visit>(
     config: StreamingRefreshConfig<'_>,
     discovered: &[PathBuf],
     stats: &mut ProviderCollectStats,
+    parse: Parse,
+    visit: Visit,
+) -> io::Result<StreamingRefreshOutcome<S>>
+where
+    S: SourceStamp,
+    V: Serialize + DeserializeOwned,
+    E: fmt::Display,
+    Parse: FnMut(&Path, Option<(&S, &V)>, &S) -> Result<V, E>,
+    Visit: FnMut(usize, u32, &str, bool, V),
+{
+    refresh_shards_streaming_selected(config, discovered, stats, parse, visit, None)
+}
+
+/// Refresh a subset of shards while retaining the other stamps from the last
+/// successful projection. The caller must determine the complete shard set.
+pub(crate) fn refresh_shards_streaming_selected<S, V, E, Parse, Visit>(
+    config: StreamingRefreshConfig<'_>,
+    discovered: &[PathBuf],
+    stats: &mut ProviderCollectStats,
     mut parse: Parse,
     mut visit: Visit,
+    selected: Option<(&[bool; SHARD_COUNT], &StampIndex<S>)>,
 ) -> io::Result<StreamingRefreshOutcome<S>>
 where
     S: SourceStamp,
@@ -890,7 +910,17 @@ where
         buckets[usize::from(shard_index(&key))].push((order, path.as_path(), key));
     }
     stats.files_discovered = discovered.len();
-    let mut stamps = HashMap::with_capacity(discovered.len());
+    let mut stamps = selected.map_or_else(
+        || HashMap::with_capacity(discovered.len()),
+        |(shards, previous)| {
+            previous
+                .stamps
+                .iter()
+                .filter(|(key, _)| !shards[usize::from(shard_index(key))])
+                .map(|(key, stamp)| (key.clone(), stamp.clone()))
+                .collect()
+        },
+    );
     let mut store = FileCacheStore::<S, V>::new(schema_version, parser_version);
     let mut parse_elapsed = Duration::ZERO;
     let mut save_elapsed = Duration::ZERO;
@@ -898,6 +928,10 @@ where
     let mut any_dirty = false;
     let now_sec = now_unix_sec();
     for (shard, bucket) in buckets.into_iter().enumerate() {
+        if selected.is_some_and(|(shards, _)| !shards[shard]) {
+            stats.files_cache_hit += bucket.len();
+            continue;
+        }
         let shard_path = shard_dir.join(shard_file_name(shard as u8));
         let exists = shard_path.exists();
         if bucket.is_empty() && !exists {
@@ -1050,6 +1084,7 @@ pub(crate) struct CachedProjection {
 pub(crate) struct HomeCacheState {
     pub claude: Option<StampIndex<FileStamp>>,
     pub codex: Option<StampIndex<FileStamp>>,
+    pub codex_incremental: Option<crate::usage_ccusage::CodexIncremental>,
     pub grok: Option<StampIndex<FileStamp>>,
     pub kimi: Option<StampIndex<FileStamp>>,
     pub copilot: Option<StampIndex<FileStamp>>,

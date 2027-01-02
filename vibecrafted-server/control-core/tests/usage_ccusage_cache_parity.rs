@@ -4119,3 +4119,832 @@ fn codex_streaming_collector_handles_volatile_parent_and_child_with_exact_parity
         "codex streaming with volatile parent and child",
     );
 }
+
+fn write_aged_codex_rollout(path: &Path, lines: &[String]) {
+    write_file(path, &format!("{}\n", lines.join("\n")));
+    age_file(path, 600);
+}
+
+fn codex_fixture_parent_lines(session: &str, at: DateTime<Utc>, input: u64) -> Vec<String> {
+    let mut lines = codex_meta_lines(session, None, at, "gpt-5.2-codex");
+    let usage = [input, 0, 20];
+    lines.push(codex_token_line(
+        at + chrono::Duration::seconds(5),
+        usage,
+        usage,
+    ));
+    lines
+}
+
+fn codex_fork_fixture(store: &Path, child_id: &str, parent_id: &str, forked_at: DateTime<Utc>) {
+    let child = codex_session_path(store, child_id, forked_at, false);
+    let mut lines = codex_meta_lines(child_id, Some(parent_id), forked_at, "gpt-5.2-codex");
+    lines.push(codex_token_line(
+        forked_at + chrono::Duration::seconds(5),
+        [400, 0, 20],
+        [400, 0, 20],
+    ));
+    lines.push(codex_token_line(
+        forked_at + chrono::Duration::minutes(1),
+        [200, 0, 30],
+        [600, 0, 50],
+    ));
+    write_aged_codex_rollout(&child, &lines);
+}
+
+fn set_codex_test_homes(first: &Path, second: &Path) {
+    // SAFETY: the caller holds ENV_LOCK throughout the test, as in TestRig::new.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- serialized under ENV_LOCK.
+    unsafe {
+        std::env::set_var(
+            "CODEX_HOME",
+            format!("{},{}", first.display(), second.display()),
+        );
+    }
+}
+
+fn collect_codex_inputs(
+    home: &Path,
+    context: &str,
+    expected: &[(&str, u64)],
+) -> ProviderCollectStats {
+    collect_codex_inputs_at_volatility(home, context, expected, 0)
+}
+
+fn collect_codex_inputs_at_volatility(
+    home: &Path,
+    context: &str,
+    expected: &[(&str, u64)],
+    volatile_files: usize,
+) -> ProviderCollectStats {
+    let report = collect_with_stats(home);
+    assert_exact_parity(home, Provider::Codex, context);
+    let sessions = read_projected_sessions(home, Provider::Codex);
+    let actual: BTreeMap<_, _> = sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session.input))
+        .collect();
+    let expected: BTreeMap<_, _> = expected.iter().copied().collect();
+    assert_eq!(actual, expected, "{context}");
+    let stats = stat_for(&report.stats, Provider::Codex);
+    assert_eq!(stats.files_volatile, volatile_files, "{context}: {stats:?}");
+    stats.clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_incremental_refresh_reduces_unchanged_child_after_parent_replacement() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-parent-replacement");
+    let parent_id = "11111111-2222-4333-8444-555555555601";
+    let child_id = "11111111-2222-4333-8444-555555555602";
+    let at = days_ago(3);
+    let parent = codex_session_path(&rig.store, parent_id, at, false);
+
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(parent_id, at, 400));
+    codex_fork_fixture(
+        &rig.store,
+        child_id,
+        parent_id,
+        at + chrono::Duration::minutes(5),
+    );
+
+    let before = [(parent_id, 400), (child_id, 200)];
+    collect_codex_inputs(
+        &rig.home,
+        "cold cache with matching parent history",
+        &before,
+    );
+    let warm = collect_codex_inputs(&rig.home, "warm cache before parent replacement", &before);
+    assert_eq!(warm.files_cache_hit, 2, "{warm:?}");
+
+    // Replace the parent's pre-fork event while retaining size and mtime.
+    // An atomic replacement gives the new file a distinct inode without waiting for ctime.
+    let original = fs::metadata(&parent).expect("original parent metadata");
+    let mtime = original.modified().expect("original mtime");
+    let replacement = parent.with_extension("replacement");
+    write_aged_codex_rollout(
+        &replacement,
+        &codex_fixture_parent_lines(parent_id, at, 900),
+    );
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .expect("open replacement")
+        .set_modified(mtime)
+        .expect("restore original mtime");
+    fs::rename(&replacement, &parent).expect("replace cached parent");
+    let replaced = fs::metadata(&parent).expect("replacement metadata");
+    assert_eq!(replaced.len(), original.len());
+    assert_eq!(replaced.modified().expect("replacement mtime"), mtime);
+    assert_ne!(
+        FileStamp::from_metadata(&replaced).ino,
+        FileStamp::from_metadata(&original).ino,
+    );
+
+    // The child's original 400-token event is now billable, together with its own 200.
+    let after = [(parent_id, 900), (child_id, 600)];
+    let edited = collect_codex_inputs(&rig.home, "parent changed, child unchanged", &after);
+    assert_eq!(edited.files_parsed, 1, "{edited:?}");
+    assert_eq!(edited.files_cache_hit, 1, "{edited:?}");
+
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_codex_inputs(&rig.home, "restart after parent replacement", &after);
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_tracks_duplicate_parent_selection_and_removal() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-duplicate-parent");
+    let other_store = rig.root.join("other-store");
+    let first_home = rig.store.join("codex");
+    let second_home = other_store.join("codex");
+    let parent_id = "11111111-2222-4333-8444-555555555611";
+    let duplicate_id = "11111111-2222-4333-8444-555555555612";
+    let child_id = "11111111-2222-4333-8444-555555555613";
+    let at = days_ago(3);
+    let parent = codex_session_path(&rig.store, parent_id, at, false);
+    let duplicate = codex_session_path(&other_store, duplicate_id, at, false);
+    codex_fork_fixture(
+        &rig.store,
+        child_id,
+        parent_id,
+        at + chrono::Duration::minutes(5),
+    );
+    set_codex_test_homes(&first_home, &second_home);
+
+    let child_only = [(child_id, 600)];
+    collect_codex_inputs(
+        &rig.home,
+        "child cached before its parent appears",
+        &child_only,
+    );
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(parent_id, at, 400));
+    let parent_only = [(parent_id, 400), (child_id, 200)];
+    let added = collect_codex_inputs(&rig.home, "matching parent added", &parent_only);
+    assert_eq!(added.files_parsed, 1, "{added:?}");
+    assert_eq!(added.files_cache_hit, 1, "{added:?}");
+
+    // The two rollout paths have distinct output IDs but claim the same parent metadata ID.
+    write_aged_codex_rollout(&duplicate, &codex_fixture_parent_lines(parent_id, at, 900));
+    collect_codex_inputs(
+        &rig.home,
+        "nonmatching duplicate discovered after matching parent",
+        &[(parent_id, 400), (duplicate_id, 900), (child_id, 200)],
+    );
+
+    // Change discovery order alone. The warm path must reconsider the selected parent.
+    set_codex_test_homes(&second_home, &first_home);
+    let duplicate_first = [(parent_id, 400), (duplicate_id, 900), (child_id, 600)];
+    let reordered = collect_codex_inputs(
+        &rig.home,
+        "duplicate parent discovered first",
+        &duplicate_first,
+    );
+    assert_eq!(reordered.files_parsed, 0, "{reordered:?}");
+    assert_eq!(reordered.files_cache_hit, 3, "{reordered:?}");
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(
+        &rig.home,
+        "restart with duplicate parent first",
+        &duplicate_first,
+    );
+
+    fs::remove_file(&duplicate).expect("remove winning duplicate");
+    collect_codex_inputs(&rig.home, "fallback to matching parent", &parent_only);
+    fs::remove_file(&parent).expect("remove remaining parent");
+    collect_codex_inputs(&rig.home, "child with no remaining parent", &child_only);
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(
+        &rig.home,
+        "restart after both parents were removed",
+        &child_only,
+    );
+}
+
+#[test]
+fn codex_incremental_refresh_reassigns_shared_compaction_after_discovery_reordering() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-compaction-order");
+    let other_store = rig.root.join("other-store");
+    let first_home = rig.store.join("codex");
+    let second_home = other_store.join("codex");
+    let first_id = "11111111-2222-4333-8444-555555555621";
+    let second_id = "11111111-2222-4333-8444-555555555622";
+    let at = days_ago(3);
+    let first_path = codex_session_path(&rig.store, first_id, at, false);
+    let second_path = codex_session_path(&other_store, second_id, at, false);
+    let write_rollout =
+        |path: &Path, session: &str, regular_input: u64, compaction_input: u64, tier: &str| {
+            let mut lines = codex_fixture_parent_lines(session, at, regular_input);
+            lines.extend([
+                json!({
+                    "type": "event_msg",
+                    "timestamp": rfc3339(at + chrono::Duration::seconds(9)),
+                    "payload": {
+                        "type": "thread_settings_applied",
+                        "thread_settings": {"service_tier": tier},
+                    },
+                })
+                .to_string(),
+                json!({
+                    "type": "token_usage_record",
+                    "timestamp": rfc3339(at + chrono::Duration::seconds(10)),
+                    "payload": {
+                        "response_id": "shared-compaction",
+                        "model": "gpt-5.4",
+                        "usage": {"input_tokens": compaction_input, "output_tokens": 20},
+                    },
+                })
+                .to_string(),
+                json!({
+                    "type": "compacted",
+                    "payload": {"compaction_response_id": "shared-compaction"},
+                })
+                .to_string(),
+            ]);
+            write_aged_codex_rollout(path, &lines);
+        };
+    let second_cost = || {
+        read_projected_sessions(&rig.home, Provider::Codex)
+            .into_iter()
+            .find(|session| session.id == second_id)
+            .expect("second session")
+            .cost_amount
+            .expect("priced session")
+    };
+
+    write_rollout(&first_path, first_id, 100, 400, "standard");
+    write_rollout(&second_path, second_id, 200, 600, "priority");
+    set_codex_test_homes(&first_home, &second_home);
+    collect_codex_inputs(
+        &rig.home,
+        "first source owns shared compaction",
+        &[(first_id, 500), (second_id, 200)],
+    );
+
+    set_codex_test_homes(&second_home, &first_home);
+    let second_wins = [(first_id, 100), (second_id, 800)];
+    let reordered = collect_codex_inputs(
+        &rig.home,
+        "second source now owns shared compaction",
+        &second_wins,
+    );
+    assert_eq!(reordered.files_parsed, 0, "{reordered:?}");
+    assert_eq!(reordered.files_cache_hit, 2, "{reordered:?}");
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(
+        &rig.home,
+        "restart with second compaction copy first",
+        &second_wins,
+    );
+
+    // The losing copy supplies Standard, which takes precedence over Fast for shared usage.
+    let cost_with_standard_copy = second_cost();
+    fs::remove_file(&first_path).expect("remove losing standard compaction copy");
+    collect_codex_inputs(
+        &rig.home,
+        "winning copy keeps its usage but switches tier",
+        &[(second_id, 800)],
+    );
+    assert!(second_cost() > cost_with_standard_copy);
+    write_rollout(&first_path, first_id, 100, 400, "standard");
+    collect_codex_inputs(
+        &rig.home,
+        "restored losing copy supplies the standard tier",
+        &second_wins,
+    );
+
+    fs::remove_file(&second_path).expect("remove winning compaction copy");
+    let remaining = [(first_id, 500)];
+    collect_codex_inputs(
+        &rig.home,
+        "compaction falls back to remaining copy",
+        &remaining,
+    );
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(&rig.home, "restart with one compaction copy", &remaining);
+}
+
+#[test]
+fn codex_incremental_refresh_dedupes_usage_across_rollouts_with_the_same_session_id() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-shared-session");
+    let other_store = rig.root.join("other-store");
+    let session_id = "11111111-2222-4333-8444-555555555631";
+    let at = days_ago(3);
+    // Identical relative paths across separate homes produce the same adapter session ID.
+    let first_path = codex_session_path(&rig.store, session_id, at, false);
+    let second_path = codex_session_path(&other_store, session_id, at, false);
+    let write_rollout = |path: &Path, unique_at: DateTime<Utc>, unique_input: u64| {
+        let mut lines = codex_fixture_parent_lines(session_id, at, 100);
+        lines.push(codex_token_line(
+            unique_at,
+            [unique_input, 0, 30],
+            [100 + unique_input, 0, 50],
+        ));
+        write_aged_codex_rollout(path, &lines);
+    };
+    let first_unique_at = at + chrono::Duration::minutes(1);
+    let second_unique_at = at + chrono::Duration::minutes(2);
+    write_rollout(&first_path, first_unique_at, 200);
+    set_codex_test_homes(&rig.store.join("codex"), &other_store.join("codex"));
+    collect_codex_inputs(
+        &rig.home,
+        "first copy of a shared session",
+        &[(session_id, 300)],
+    );
+
+    write_rollout(&second_path, second_unique_at, 300);
+    let added = collect_codex_inputs(
+        &rig.home,
+        "shared event counted once across copies",
+        &[(session_id, 600)],
+    );
+    assert_eq!(added.files_parsed, 1, "{added:?}");
+    assert_eq!(added.files_cache_hit, 1, "{added:?}");
+
+    write_rollout(&first_path, first_unique_at, 1_000);
+    collect_codex_inputs(
+        &rig.home,
+        "only the first copy's unique event changed",
+        &[(session_id, 1_400)],
+    );
+    fs::remove_file(&first_path).expect("remove first copy of shared session");
+    let remaining = [(session_id, 400)];
+    collect_codex_inputs(
+        &rig.home,
+        "shared event survives with second copy",
+        &remaining,
+    );
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(
+        &rig.home,
+        "restart with one copy of shared session",
+        &remaining,
+    );
+}
+
+#[test]
+fn codex_incremental_refresh_reduces_again_when_the_same_rollouts_change_source_roots() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-source-roots");
+    let home = rig.store.join("codex");
+    let first_org = home.join("org1");
+    let second_org = home.join("org2");
+    let session_id = "11111111-2222-4333-8444-555555555691";
+    let at = days_ago(3);
+    let relative = Path::new("sessions").join(format!(
+        "rollout-{}-{session_id}.jsonl",
+        at.format("%Y-%m-%dT%H-%M-%S")
+    ));
+    let first_path = first_org.join(&relative);
+    let second_path = second_org.join(&relative);
+    let lines = codex_fixture_parent_lines(session_id, at, 100);
+    write_aged_codex_rollout(&first_path, &lines);
+    write_aged_codex_rollout(&second_path, &lines);
+
+    // The test rig initially sets CODEX_HOME to the ancestor. With no direct
+    // sessions directory there, discovery recursively includes both organizations.
+    let files = vec![first_path.clone(), second_path.clone()];
+    let discovered_paths =
+        || ccusage_adapter_codex::discover_codex_files().expect("discover rollouts");
+    let raw_session_ids = || {
+        [&first_path, &second_path].map(|path| {
+            ccusage_adapter_codex::parse_codex_file(path)
+                .expect("parse rollout")
+                .events[0]
+                .session_id
+                .clone()
+        })
+    };
+    assert_eq!(discovered_paths(), files);
+    let rooted_at_ancestor = raw_session_ids();
+    assert_ne!(rooted_at_ancestor[0], rooted_at_ancestor[1]);
+    collect_codex_inputs(
+        &rig.home,
+        "ancestor root gives distinct adapter IDs",
+        &[(session_id, 200)],
+    );
+
+    // The source-specific sessions directories drop the org prefix from each
+    // adapter ID. The ordered absolute paths, file contents and stamps are unchanged.
+    set_codex_test_homes(&first_org, &second_org);
+    assert_eq!(discovered_paths(), files);
+    let rooted_at_organizations = raw_session_ids();
+    assert_eq!(rooted_at_organizations[0], rooted_at_organizations[1]);
+    let deduplicated = [(session_id, 100)];
+    let reprojected = collect_codex_inputs(
+        &rig.home,
+        "nested roots give a shared adapter ID",
+        &deduplicated,
+    );
+    assert!(reprojected.sessions_written, "{reprojected:?}");
+
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(&rig.home, "restart with nested source roots", &deduplicated);
+}
+
+#[test]
+fn codex_incremental_refresh_preserves_discovery_order_for_duplicate_timestamp_text() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-duplicate-timestamp-text");
+    let session_id = "11111111-2222-4333-8444-555555555681";
+    let at = days_ago(3);
+    let event_at = at + chrono::Duration::minutes(2);
+    let first_path = codex_session_path(&rig.store, session_id, at, false);
+    let first_shard = shard_index(&path_cache_key(&first_path));
+    let (other_store, second_path, second_shard) = (0..=u8::MAX)
+        .map(|index| {
+            let store = rig.root.join(format!("other-store-{index}"));
+            let path = codex_session_path(&store, session_id, at, false);
+            let shard = shard_index(&path_cache_key(&path));
+            (store, path, shard)
+        })
+        .find(|(_, _, shard)| *shard != first_shard)
+        .expect("duplicate rollout in a different shard");
+    let first_home = rig.store.join("codex");
+    let second_home = other_store.join("codex");
+    let ((lower_home, lower_path), (higher_home, higher_path)) = if first_shard < second_shard {
+        ((&first_home, &first_path), (&second_home, &second_path))
+    } else {
+        ((&second_home, &second_path), (&first_home, &first_path))
+    };
+
+    let z_text = rfc3339(event_at);
+    let offset_text = event_at.to_rfc3339_opts(SecondsFormat::Millis, false);
+    let copied_usage = [100, 0, 20];
+    let mut higher_lines = codex_meta_lines(session_id, None, at, "gpt-5.2-codex");
+    higher_lines.push(codex_token_line(event_at, copied_usage, copied_usage));
+    write_aged_codex_rollout(higher_path, &higher_lines);
+    let mut lower_lines = codex_meta_lines(session_id, None, at, "gpt-5.2-codex");
+    lower_lines.push(
+        codex_token_line(event_at, copied_usage, copied_usage).replace(&z_text, &offset_text),
+    );
+    write_aged_codex_rollout(lower_path, &lower_lines);
+
+    let activity = || {
+        read_projected_sessions(&rig.home, Provider::Codex)
+            .remove(0)
+            .recorded_at
+    };
+    let once = [(session_id, 100)];
+    set_codex_test_homes(lower_home, higher_home);
+    collect_codex_inputs(&rig.home, "cold load in shard order", &once);
+    let original_activity = activity();
+
+    // Both events represent the same instant and usage. Discovery order decides
+    // which duplicate supplies the original timestamp spelling.
+    set_codex_test_homes(higher_home, lower_home);
+    let reordered = collect_codex_inputs(
+        &rig.home,
+        "discovery order reversed relative to shards",
+        &once,
+    );
+    assert_eq!(reordered.files_parsed, 0, "{reordered:?}");
+    let reordered_activity = activity();
+    assert_ne!(original_activity, reordered_activity);
+    assert_eq!(
+        DateTime::parse_from_rfc3339(&original_activity).expect("original activity timestamp"),
+        DateTime::parse_from_rfc3339(&reordered_activity).expect("reordered activity timestamp"),
+    );
+
+    // Add earlier billable usage to the second copy. Its event at the latest
+    // instant remains identical to the first copy after cumulative totals are reduced.
+    lower_lines.pop().expect("copied usage line");
+    lower_lines.push(codex_token_line(
+        at + chrono::Duration::minutes(1),
+        [30, 0, 5],
+        [30, 0, 5],
+    ));
+    lower_lines.push(
+        codex_token_line(event_at, copied_usage, [130, 0, 25]).replace(&z_text, &offset_text),
+    );
+    write_aged_codex_rollout(lower_path, &lower_lines);
+    let edited = collect_codex_inputs(
+        &rig.home,
+        "earlier usage added while shard order differs",
+        &[(session_id, 130)],
+    );
+    assert_eq!(edited.files_parsed, 1, "{edited:?}");
+    assert_eq!(edited.files_cache_hit, 1, "{edited:?}");
+    assert_eq!(activity(), reordered_activity);
+}
+
+#[test]
+fn codex_incremental_refresh_keeps_a_new_child_volatile_until_it_settles() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-fresh-child");
+    let parent_id = "11111111-2222-4333-8444-555555555641";
+    let child_id = "11111111-2222-4333-8444-555555555642";
+    let at = days_ago(3);
+    let forked_at = at + chrono::Duration::minutes(5);
+    let parent = codex_session_path(&rig.store, parent_id, at, false);
+    let child = codex_session_path(&rig.store, child_id, forked_at, false);
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(parent_id, at, 400));
+    collect_codex_inputs(
+        &rig.home,
+        "only the settled parent is cached",
+        &[(parent_id, 400)],
+    );
+
+    codex_fork_fixture(&rig.store, child_id, parent_id, forked_at);
+    // Keep the new child inside the freshness window even on a slow runner.
+    // Event timestamps are supplied by the fixture and do not depend on mtime.
+    fs::File::options()
+        .write(true)
+        .open(&child)
+        .expect("open newly discovered child")
+        .set_modified(SystemTime::now() + Duration::from_secs(3_600))
+        .expect("set fresh child mtime");
+
+    let expected = [(parent_id, 400), (child_id, 200)];
+    let fresh = collect_codex_inputs_at_volatility(&rig.home, "new volatile child", &expected, 1);
+    assert_eq!(fresh.files_parsed, 1, "{fresh:?}");
+    assert_eq!(fresh.files_cache_hit, 1, "{fresh:?}");
+    assert!(!fresh.cache_written, "{fresh:?}");
+    assert!(fresh.sessions_written, "{fresh:?}");
+
+    let fresh_again = collect_codex_inputs_at_volatility(
+        &rig.home,
+        "unchanged child is still volatile",
+        &expected,
+        1,
+    );
+    assert_eq!(fresh_again.files_parsed, 1, "{fresh_again:?}");
+    assert_eq!(fresh_again.files_cache_hit, 1, "{fresh_again:?}");
+    assert!(!fresh_again.cache_written, "{fresh_again:?}");
+    assert!(!fresh_again.sessions_written, "{fresh_again:?}");
+
+    age_file(&child, 600);
+    let settled = collect_codex_inputs(&rig.home, "child settles into the source cache", &expected);
+    assert_eq!(settled.files_parsed, 1, "{settled:?}");
+    assert!(settled.cache_written, "{settled:?}");
+    assert!(!settled.sessions_written, "{settled:?}");
+    let warm = collect_codex_inputs(&rig.home, "settled child uses the warm cache", &expected);
+    assert_eq!(warm.files_cache_hit, 2, "{warm:?}");
+    assert_eq!(warm.files_parsed, 0, "{warm:?}");
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_codex_inputs(&rig.home, "settled child survives restart", &expected);
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_notices_replaced_source_when_file_count_is_unchanged() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-same-file-count");
+    let parent_id = "11111111-2222-4333-8444-555555555651";
+    let child_id = "11111111-2222-4333-8444-555555555652";
+    let replacement_id = "11111111-2222-4333-8444-555555555653";
+    let at = days_ago(3);
+    let parent = codex_session_path(&rig.store, parent_id, at, false);
+    let replacement = codex_session_path(&rig.store, replacement_id, at, false);
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(parent_id, at, 400));
+    codex_fork_fixture(
+        &rig.store,
+        child_id,
+        parent_id,
+        at + chrono::Duration::minutes(5),
+    );
+
+    let before = collect_codex_inputs(
+        &rig.home,
+        "child and matching parent before replacement",
+        &[(parent_id, 400), (child_id, 200)],
+    );
+    fs::remove_file(&parent).expect("remove original parent");
+    write_aged_codex_rollout(
+        &replacement,
+        &codex_fixture_parent_lines(replacement_id, at, 800),
+    );
+
+    let expected = [(replacement_id, 800), (child_id, 600)];
+    let replaced = collect_codex_inputs(
+        &rig.home,
+        "unrelated replacement and orphaned child",
+        &expected,
+    );
+    assert_eq!(before.files_discovered, 2, "{before:?}");
+    assert_eq!(
+        replaced.files_discovered, before.files_discovered,
+        "{replaced:?}"
+    );
+    assert_eq!(replaced.files_cache_hit, 1, "{replaced:?}");
+    assert_eq!(replaced.files_parsed, 1, "{replaced:?}");
+    assert_eq!(replaced.files_removed, 1, "{replaced:?}");
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_codex_inputs(
+        &rig.home,
+        "restart after replacement at the same count",
+        &expected,
+    );
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_reprices_unchanged_sources_after_service_tier_changes() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-configured-tier");
+    let session_id = "11111111-2222-4333-8444-555555555661";
+    let at = days_ago(3);
+    let rollout = codex_session_path(&rig.store, session_id, at, false);
+    let config = rig.store.join("codex/config.toml");
+    let mut lines = codex_meta_lines(session_id, None, at, "gpt-5.4");
+    lines.push(codex_token_line(
+        at + chrono::Duration::seconds(5),
+        [100, 0, 20],
+        [100, 0, 20],
+    ));
+    write_aged_codex_rollout(&rollout, &lines);
+
+    let cost = || {
+        read_projected_sessions(&rig.home, Provider::Codex)[0]
+            .cost_amount
+            .expect("priced session")
+    };
+    let expected = [(session_id, 100)];
+    write_file(&config, "service_tier = \"standard\"\n");
+    collect_codex_inputs(&rig.home, "configured standard service tier", &expected);
+    let standard_cost = cost();
+    assert!(standard_cost > 0.0);
+
+    write_file(&config, "service_tier = \"priority\"\n");
+    let repriced = collect_codex_inputs(
+        &rig.home,
+        "priority service tier with unchanged rollout",
+        &expected,
+    );
+    let priority_cost = cost();
+    assert!(
+        priority_cost > standard_cost,
+        "{standard_cost} -> {priority_cost}"
+    );
+    assert_eq!(repriced.files_cache_hit, 1, "{repriced:?}");
+    assert_eq!(repriced.files_parsed, 0, "{repriced:?}");
+    assert!(!repriced.cache_written, "{repriced:?}");
+    assert!(repriced.sessions_written, "{repriced:?}");
+
+    clear_in_memory_cache(&rig.home);
+    let restarted =
+        collect_codex_inputs(&rig.home, "restart with priority service tier", &expected);
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+    assert!(!restarted.sessions_written, "{restarted:?}");
+
+    fs::remove_file(&config).expect("remove the fixture's tier override");
+    let reset = collect_codex_inputs(
+        &rig.home,
+        "deleted config restores standard pricing",
+        &expected,
+    );
+    assert_eq!(cost(), standard_cost);
+    assert_eq!(reset.files_parsed, 0, "{reset:?}");
+    assert!(reset.sessions_written, "{reset:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_recovers_from_a_corrupt_dependent_parent_shard() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-corrupt-parent-shard");
+    let child_id = "11111111-2222-4333-8444-555555555671";
+    let at = days_ago(3);
+    let forked_at = at + chrono::Duration::minutes(5);
+    let child = codex_session_path(&rig.store, child_id, forked_at, false);
+    let child_shard = shard_index(&path_cache_key(&child));
+    // The child's edit must select a different shard, leaving the damaged shard
+    // to be discovered when reducing the affected parent and child together.
+    let (parent_id, parent, parent_shard) = (0..=u8::MAX)
+        .map(|index| {
+            let id = format!("11111111-2222-4333-8444-555555556{index:03}");
+            let path = codex_session_path(&rig.store, &id, at, false);
+            let shard = shard_index(&path_cache_key(&path));
+            (id, path, shard)
+        })
+        .find(|(_, _, shard)| *shard != child_shard)
+        .expect("parent in a different shard");
+    write_aged_codex_rollout(&parent, &codex_fixture_parent_lines(&parent_id, at, 400));
+    codex_fork_fixture(&rig.store, child_id, &parent_id, forked_at);
+    collect_codex_inputs(
+        &rig.home,
+        "cached matching parent and child",
+        &[(&parent_id, 400), (child_id, 200)],
+    );
+
+    let parent_shard_path = rig
+        .home
+        .join("telemetry/codex")
+        .join(CACHE_DIR_NAME)
+        .join(shard_file_name(parent_shard));
+    assert!(parent_shard_path.is_file(), "parent shard was populated");
+    fs::write(&parent_shard_path, b"corrupt parent shard").expect("corrupt parent shard");
+    append_line(
+        &child,
+        &codex_token_line(
+            forked_at + chrono::Duration::minutes(2),
+            [300, 0, 40],
+            [900, 0, 90],
+        ),
+    );
+    age_file(&child, 600);
+
+    let expected = [(parent_id.as_str(), 400), (child_id, 500)];
+    let recovered = collect_codex_inputs(
+        &rig.home,
+        "child edit recovers missing parent data",
+        &expected,
+    );
+    assert!(recovered.files_parsed >= 1, "{recovered:?}");
+    assert!(recovered.cache_written, "{recovered:?}");
+    assert!(recovered.sessions_written, "{recovered:?}");
+    let rebuilt_shard = fs::read(&parent_shard_path).expect("read rebuilt parent shard");
+    zstd::stream::decode_all(rebuilt_shard.as_slice()).expect("rebuilt parent shard is readable");
+
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_codex_inputs(
+        &rig.home,
+        "restart reads the rebuilt parent shard",
+        &expected,
+    );
+    assert_eq!(restarted.files_cache_hit, 2, "{restarted:?}");
+    assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+}
+
+#[test]
+fn codex_incremental_refresh_skips_an_unrelated_shard_on_an_independent_edit() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-incremental-skip-unrelated-shard");
+    let edited_id = "11111111-2222-4333-8444-555555555692";
+    let at = days_ago(3);
+    let edited_path = codex_session_path(&rig.store, edited_id, at, false);
+    let edited_shard = shard_index(&path_cache_key(&edited_path));
+    let (unchanged_id, unchanged_path, unchanged_shard) = (0..=u8::MAX)
+        .map(|index| {
+            let id = format!("11111111-2222-4333-8444-555555557{index:03}");
+            let path = codex_session_path(&rig.store, &id, at, false);
+            let shard = shard_index(&path_cache_key(&path));
+            (id, path, shard)
+        })
+        .find(|(_, _, shard)| *shard != edited_shard)
+        .expect("independent session in a different shard");
+    write_aged_codex_rollout(
+        &unchanged_path,
+        &codex_fixture_parent_lines(&unchanged_id, at, 400),
+    );
+    write_aged_codex_rollout(
+        &edited_path,
+        &codex_fixture_parent_lines(edited_id, at, 100),
+    );
+
+    let before = [(edited_id, 100), (unchanged_id.as_str(), 400)];
+    collect_codex_inputs(&rig.home, "cold load of independent sessions", &before);
+    let warm = collect_codex_inputs(&rig.home, "warm load before shard corruption", &before);
+    assert_eq!(warm.files_cache_hit, 2, "{warm:?}");
+    assert_eq!(warm.files_parsed, 0, "{warm:?}");
+
+    let unchanged_shard_path = rig
+        .home
+        .join("telemetry/codex")
+        .join(CACHE_DIR_NAME)
+        .join(shard_file_name(unchanged_shard));
+    assert!(
+        unchanged_shard_path.is_file(),
+        "unrelated shard was populated"
+    );
+    let corruption = b"corrupt unrelated shard";
+    fs::write(&unchanged_shard_path, corruption).expect("corrupt unrelated shard");
+    let corrupted_stamp = FileStamp::capture(&unchanged_shard_path).expect("corrupted shard stamp");
+
+    // Warm collection skips reducing unchanged input. The corrupt shard is a
+    // sentinel for a full refresh that would otherwise read and rebuild it.
+    let warm_corrupt =
+        collect_codex_inputs(&rig.home, "unchanged input with corrupt shard", &before);
+    assert_eq!(warm_corrupt.files_parsed, 0, "{warm_corrupt:?}");
+    assert_eq!(warm_corrupt.logical_bytes_read, 0, "{warm_corrupt:?}");
+    assert!(!warm_corrupt.cache_written, "{warm_corrupt:?}");
+
+    write_aged_codex_rollout(
+        &edited_path,
+        &codex_fixture_parent_lines(edited_id, at, 1_000),
+    );
+    let after = [(edited_id, 1_000), (unchanged_id.as_str(), 400)];
+    let edited = collect_codex_inputs(&rig.home, "edit with unrelated corrupt shard", &after);
+    assert_eq!(edited.files_parsed, 1, "{edited:?}");
+    assert_eq!(edited.files_cache_hit, 1, "{edited:?}");
+    assert_eq!(
+        FileStamp::capture(&unchanged_shard_path).expect("unrelated shard stamp"),
+        corrupted_stamp,
+    );
+    assert_eq!(
+        fs::read(&unchanged_shard_path)
+            .expect("unrelated shard bytes")
+            .as_slice(),
+        corruption.as_slice(),
+    );
+
+    // Restart must restore a readable shard and the same projection. It may
+    // recover the shard by any means available to the collector.
+    clear_in_memory_cache(&rig.home);
+    collect_codex_inputs(&rig.home, "restart recovers the unrelated shard", &after);
+    let recovered_shard = fs::read(&unchanged_shard_path).expect("read recovered shard");
+    zstd::stream::decode_all(recovered_shard.as_slice()).expect("recovered shard is readable");
+}

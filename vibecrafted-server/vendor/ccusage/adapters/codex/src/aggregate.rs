@@ -1024,7 +1024,10 @@ fn codex_event_key(
         return CodexEventKey::Response(CompactString::new(response_id));
     }
     let (session_hash, session_len) = if kind == AgentReportKind::Session {
-        (hash_text(&event.session_id), event.session_id.len())
+        (
+            session_dedupe_hash(&event.session_id),
+            event.session_id.len(),
+        )
     } else {
         (0, 0)
     };
@@ -1041,6 +1044,13 @@ fn codex_event_key(
         reasoning_output_tokens: event.reasoning_output_tokens,
         total_tokens: event.total_tokens,
     })
+}
+
+/// Session-key hash used by session-mode deduplication. This is exposed only
+/// to identify files that can interact with the reducer; it is not persistent.
+#[doc(hidden)]
+pub fn session_dedupe_hash(value: &str) -> u64 {
+    hash_text(value)
 }
 
 fn hash_text(value: &str) -> u64 {
