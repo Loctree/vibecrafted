@@ -628,7 +628,7 @@ where
             &binary,
             vec!["models_unrecognized".to_string()],
         );
-        record_tokscale_cache(&dest, cache_key, &outcome, false);
+        record_tokscale_cache(&dest, cache_key, &outcome, timed_out);
         return outcome;
     };
 
@@ -684,7 +684,7 @@ where
         status: reading.status,
         reason: reading.reason,
     };
-    record_tokscale_cache(&dest, cache_key, &outcome, false);
+    record_tokscale_cache(&dest, cache_key, &outcome, timed_out);
     outcome
 }
 
@@ -2538,6 +2538,102 @@ mod tests {
         );
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tokscale_timeout_with_json_retries_after_cooldown_even_when_store_is_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let payload = serde_json::to_string(&healthy_models_json()).unwrap();
+        let cases = [
+            (
+                "partial-json",
+                payload.clone(),
+                "partial",
+                "models_timeout_partial",
+            ),
+            (
+                "unrecognized-json",
+                r#"{"unexpected":true}"#.to_string(),
+                "error",
+                "models_unrecognized",
+            ),
+        ];
+
+        for (label, first_stdout, expected_first_status, expected_first_reason) in cases {
+            let root = temp_dir(&format!("tokscale-timeout-{label}"));
+            let home = root.join("vc-home");
+            let host = root.join("host");
+            let projects = host.join(".claude").join("projects");
+            fs::create_dir_all(&projects).unwrap();
+            fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+            let flag = root.join("timeout-once");
+            fs::write(&flag, "1").unwrap();
+            let bin = root.join("timeout-json-then-ok-tokscale");
+            let script = format!(
+                "#!/bin/sh\nif [ -f '{}' ]; then rm -f '{}'; printf '%s\\n' '{}'; sleep 2; exit 0; fi\nprintf '%s\\n' '{}'\n",
+                flag.display(),
+                flag.display(),
+                first_stdout.replace('\'', "'\\''"),
+                payload.replace('\'', "'\\''")
+            );
+            fs::write(&bin, script).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let env = [
+                ("HOME", host.to_string_lossy().into_owned()),
+                (
+                    "VIBECRAFTED_TOKSCALE_HOME",
+                    host.to_string_lossy().into_owned(),
+                ),
+                (
+                    "VIBECRAFTED_TOKSCALE_BIN",
+                    bin.to_string_lossy().into_owned(),
+                ),
+                ("VIBECRAFTED_TOKSCALE_TIMEOUT_S", "1".to_string()),
+                (
+                    "VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S",
+                    "1800".to_string(),
+                ),
+            ];
+
+            TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+            let first = collect_with_lookup_trust(&home, env.clone(), Duration::ZERO);
+            assert_eq!(first.status, expected_first_status, "case={label}: {first:?}");
+            assert_eq!(first.reason, expected_first_reason, "case={label}: {first:?}");
+            assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1, "case={label}");
+
+            // Age past both TIMEOUT_RETRY_COOLDOWN and refresh_cooldown with unchanged inputs.
+            {
+                let mut cache = TOKSCALE_COLLECT_CACHE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let entry = cache
+                    .get_mut(&cache_path(&home))
+                    .expect("cached timed-out json entry");
+                let expired = TIMEOUT_RETRY_COOLDOWN.max(Duration::from_secs(1800))
+                    + Duration::from_secs(1);
+                entry.recorded_at = Instant::now()
+                    .checked_sub(expired)
+                    .expect("expired timestamp");
+            }
+
+            let second = collect_with_lookup_trust(&home, env, Duration::ZERO);
+            assert_eq!(
+                second.status, "observed",
+                "case={label}: expired timeout with JSON must retry even when store is unchanged: {second:?}"
+            );
+            assert_eq!(second.reason, "models_ok", "case={label}: {second:?}");
+            assert_eq!(
+                TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get),
+                2,
+                "case={label}: expired timeout with JSON must respawn tokscale"
+            );
+
+            fs::remove_dir_all(root).ok();
+        }
     }
 
     #[test]
