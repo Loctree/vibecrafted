@@ -29,10 +29,9 @@ pub struct AntigravityUsageEvent {
     pub(super) row_idx: i64,
     #[serde(default)]
     pub(super) sub_idx: u32,
-    #[serde(default)]
-    pub(super) model_origin: Option<(bool, i64, u32)>,
-    #[serde(default)]
-    pub(super) provider_origin: Option<(bool, i64, u32)>,
+    // A later bridge can change merge precedence across files or cursor partitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) originals: Vec<Self>,
     pub(super) session_id: String,
     pub(super) model: String,
     pub(super) provider: Option<u64>,
@@ -46,7 +45,7 @@ pub struct AntigravityUsageEvent {
     message_id: Option<String>,
     pub(super) identities: Vec<String>,
     pub(super) timestamp_rank: u8,
-    message_id_rank: u8,
+    pub(super) message_id_rank: u8,
 }
 
 #[derive(Debug, Default)]
@@ -155,7 +154,6 @@ struct ProtoField<'a> {
 type ProtoResult<T> = std::result::Result<T, &'static str>;
 
 pub const AGY_TAIL_WINDOW: i64 = 16;
-const RUNNING_STEP_LOOKBACK: i64 = 256;
 const STEP_STATUS_RUNNING: i64 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,8 +162,12 @@ pub struct AntigravityDbState {
     pub sealed_step_idx: Option<i64>,
     pub min_gen_idx: Option<i64>,
     pub min_step_idx: Option<i64>,
-    pub sealed_gen_boundary_len: Option<i64>,
-    pub sealed_step_boundary_len: Option<i64>,
+    pub sealed_gen_boundary_fp: Option<(i64, u64, u64)>,
+    pub sealed_step_boundary_fp: Option<(i64, u64, u64)>,
+    pub min_gen_boundary_fp: Option<(i64, u64, u64)>,
+    pub min_step_boundary_fp: Option<(i64, u64, u64)>,
+    #[serde(default)]
+    pub open_running_step_idxs: Vec<i64>,
     pub sealed_generation_model: Option<String>,
     pub sealed_current_gen_model: Option<String>,
     pub sealed_used_gen_model_fallback: bool,
@@ -189,8 +191,11 @@ impl Default for AntigravityDbState {
             sealed_step_idx: None,
             min_gen_idx: None,
             min_step_idx: None,
-            sealed_gen_boundary_len: None,
-            sealed_step_boundary_len: None,
+            sealed_gen_boundary_fp: None,
+            sealed_step_boundary_fp: None,
+            min_gen_boundary_fp: None,
+            min_step_boundary_fp: None,
+            open_running_step_idxs: Vec::new(),
             sealed_generation_model: None,
             sealed_current_gen_model: None,
             sealed_used_gen_model_fallback: false,
@@ -216,15 +221,43 @@ fn sqlite_error(error: sqlite::Error) -> crate::CliError {
     cli_error(format!("Failed to read Antigravity database: {error}"))
 }
 
-fn scalar(db: &sqlite::Connection, sql: &str, idx: Option<i64>) -> Result<Option<i64>> {
+fn scalar(db: &sqlite::Connection, sql: &str) -> Result<Option<i64>> {
     let mut statement = db.prepare(sql).map_err(sqlite_error)?;
-    if let Some(idx) = idx {
-        statement.bind((1, idx)).map_err(sqlite_error)?;
-    }
     if let sqlite::State::Row = statement.next().map_err(sqlite_error)? {
         return statement.read::<Option<i64>, _>(0).map_err(sqlite_error);
     }
     Ok(None)
+}
+
+fn boundary_fingerprint(blob: Option<&[u8]>) -> (i64, u64, u64) {
+    let Some(bytes) = blob else {
+        return (-1, 0, 0);
+    };
+    let mut first = 0xcbf29ce484222325_u64;
+    let mut second = bytes.len() as u64;
+    for &byte in bytes {
+        first = (first ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        second = (second.rotate_left(13) ^ u64::from(byte)).wrapping_mul(0x9e3779b185ebca87);
+    }
+    (bytes.len() as i64, first, second)
+}
+
+fn matches_fp(
+    db: &sqlite::Connection,
+    sql: &str,
+    idx: Option<i64>,
+    expected: Option<(i64, u64, u64)>,
+) -> Result<bool> {
+    let (Some(idx), Some(expected)) = (idx, expected) else {
+        return Ok(false);
+    };
+    let mut row = db.prepare(sql).map_err(sqlite_error)?;
+    row.bind((1, idx)).map_err(sqlite_error)?;
+    if let sqlite::State::Row = row.next().map_err(sqlite_error)? {
+        let blob = row.read::<Option<Vec<u8>>, _>(0).map_err(sqlite_error)?;
+        return Ok(boundary_fingerprint(blob.as_deref()) == expected);
+    }
+    Ok(false)
 }
 
 struct Snapshot<'a> {
@@ -245,14 +278,15 @@ impl Snapshot<'_> {
         {
             return Ok(false);
         }
+        // O(log N) extrema and prefix/boundary checks assume append-only sealed
+        // history. Interior rows are not rescanned except for tracked running steps.
+        let gen_sql = "SELECT data FROM gen_metadata WHERE idx = ?1";
+        let step_sql = "SELECT metadata FROM steps WHERE idx = ?1";
         if let Some(idx) = prev.sealed_gen_idx
             && (state.min_gen_idx != prev.min_gen_idx
                 || self.max_gen < Some(idx)
-                || scalar(
-                    self.db,
-                    "SELECT length(data) FROM gen_metadata WHERE idx = ?1",
-                    Some(idx),
-                )? != prev.sealed_gen_boundary_len)
+                || !matches_fp(self.db, gen_sql, Some(idx), prev.sealed_gen_boundary_fp)?
+                || !matches_fp(self.db, gen_sql, prev.min_gen_idx, prev.min_gen_boundary_fp)?)
         {
             return Ok(false);
         }
@@ -260,11 +294,13 @@ impl Snapshot<'_> {
             && (!self.has_steps
                 || state.min_step_idx != prev.min_step_idx
                 || self.max_step < Some(idx)
-                || scalar(
+                || !matches_fp(self.db, step_sql, Some(idx), prev.sealed_step_boundary_fp)?
+                || !matches_fp(
                     self.db,
-                    "SELECT COALESCE(length(metadata), -1) FROM steps WHERE idx = ?1",
-                    Some(idx),
-                )? != prev.sealed_step_boundary_len)
+                    step_sql,
+                    prev.min_step_idx,
+                    prev.min_step_boundary_fp,
+                )?)
         {
             return Ok(false);
         }
@@ -281,6 +317,7 @@ impl Snapshot<'_> {
             .max_gen
             .and_then(|m| m.checked_sub(AGY_TAIL_WINDOW))
             .max(start);
+        let mut boundary = None;
         let mut latest = state.sealed_generation_model.clone();
         let mut current = state.sealed_current_gen_model.clone();
         let sql = if start.is_some() {
@@ -296,6 +333,9 @@ impl Snapshot<'_> {
             stats.gen_rows_scanned += 1;
             let idx = rows.read::<i64, _>(0).map_err(sqlite_error)?;
             let blob = rows.read::<Vec<u8>, _>(1).map_err(sqlite_error)?;
+            if Some(idx) == state.min_gen_idx {
+                state.min_gen_boundary_fp = Some(boundary_fingerprint(Some(&blob)));
+            }
             let row = parse_generator_metadata(&blob)
                 .map_err(|e| cli_error(format!("Invalid Antigravity generation {idx}: {e}")))?;
             if let Some(model) = explicit_model(row.model.as_deref(), row.model_id) {
@@ -309,7 +349,7 @@ impl Snapshot<'_> {
             let sealed = Some(idx) <= target;
             if sealed {
                 state.sealed_gen_idx = Some(idx);
-                state.sealed_gen_boundary_len = Some(blob.len() as i64);
+                boundary = Some(blob);
                 state.sealed_generation_model.clone_from(&latest);
                 state.sealed_current_gen_model.clone_from(&current);
             }
@@ -323,6 +363,9 @@ impl Snapshot<'_> {
                 order: (true, idx, 0),
             };
             state.emit(sealed, context, row.usage, row.retry_usages, false);
+        }
+        if let Some(blob) = boundary {
+            state.sealed_gen_boundary_fp = Some(boundary_fingerprint(Some(&blob)));
         }
         Ok(latest)
     }
@@ -347,48 +390,31 @@ impl Snapshot<'_> {
         }
         drop(columns);
         let start = state.sealed_step_idx;
-        let target = self.max_step.and_then(|m| m.checked_sub(AGY_TAIL_WINDOW));
-        let sql = match (status, start.is_some()) {
-            (true, true) => {
-                "SELECT idx, status, metadata FROM steps WHERE idx > ?1 ORDER BY idx ASC"
+        let target = self
+            .max_step
+            .and_then(|m| m.checked_sub(AGY_TAIL_WINDOW))
+            .max(start);
+        let mut boundary = None;
+        let tracked = std::mem::take(&mut state.open_running_step_idxs);
+        let mut process = |idx: i64, running: bool, blob: Option<Vec<u8>>| -> Result<()> {
+            if Some(idx) == state.min_step_idx {
+                state.min_step_boundary_fp = Some(boundary_fingerprint(blob.as_deref()));
             }
-            (true, false) => "SELECT idx, status, metadata FROM steps ORDER BY idx ASC",
-            (false, true) => {
-                "SELECT idx, metadata FROM steps \
-                 WHERE metadata IS NOT NULL AND idx > ?1 ORDER BY idx ASC"
+            let sealed = !running && Some(idx) <= target;
+            if running && Some(idx) <= target {
+                state.open_running_step_idxs.push(idx);
             }
-            (false, false) => {
-                "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC"
-            }
-        };
-        let mut rows = self.db.prepare(sql).map_err(sqlite_error)?;
-        if let Some(idx) = start {
-            rows.bind((1, idx)).map_err(sqlite_error)?;
-        }
-        let mut sealing_open = true;
-        while let sqlite::State::Row = rows.next().map_err(sqlite_error)? {
-            let idx = rows.read::<i64, _>(0).map_err(sqlite_error)?;
-            if status
-                && self
-                    .max_step
-                    .is_some_and(|m| idx >= m.saturating_sub(RUNNING_STEP_LOOKBACK))
-                && rows.read::<Option<i64>, _>(1).map_err(sqlite_error)?
-                    == Some(STEP_STATUS_RUNNING)
-            {
-                sealing_open = false;
-            }
-            let blob = rows
-                .read::<Option<Vec<u8>>, _>(if status { 2 } else { 1 })
-                .map_err(sqlite_error)?;
-            let sealed = sealing_open && Some(idx) <= target;
-            if sealed {
-                state.sealed_step_idx = Some(idx);
-                state.sealed_step_boundary_len = Some(blob.as_ref().map_or(-1, |b| b.len() as i64));
-            }
-            let Some(blob) = blob else { continue };
-            stats.step_rows_scanned += 1;
-            let row = parse_step_metadata(&blob)
+            let row = blob
+                .as_deref()
+                .map(parse_step_metadata)
+                .transpose()
                 .map_err(|e| cli_error(format!("Invalid Antigravity step {idx}: {e}")))?;
+            if sealed && Some(idx) > start {
+                state.sealed_step_idx = Some(idx);
+                boundary = Some(blob);
+            }
+            let Some(row) = row else { return Ok(()) };
+            stats.step_rows_scanned += 1;
             let model = explicit_model(row.model.as_deref(), row.model_id);
             let context = EventContext {
                 model: model.as_deref().or(generation_model),
@@ -406,7 +432,53 @@ impl Snapshot<'_> {
                 row.retry_usages,
                 model.is_none(),
             );
+            Ok(())
+        };
+        if status && !tracked.is_empty() {
+            let mut row = self
+                .db
+                .prepare("SELECT status, metadata FROM steps WHERE idx = ?1")
+                .map_err(sqlite_error)?;
+            for idx in tracked {
+                row.bind((1, idx)).map_err(sqlite_error)?;
+                if let sqlite::State::Row = row.next().map_err(sqlite_error)? {
+                    let value = row.read::<Option<i64>, _>(0).map_err(sqlite_error)?;
+                    let blob = row.read::<Option<Vec<u8>>, _>(1).map_err(sqlite_error)?;
+                    process(idx, value == Some(STEP_STATUS_RUNNING), blob)?;
+                }
+                row.reset().map_err(sqlite_error)?;
+            }
         }
+        let sql = match (status, start.is_some()) {
+            (true, true) => {
+                "SELECT idx, status, metadata FROM steps WHERE idx > ?1 ORDER BY idx ASC"
+            }
+            (true, false) => "SELECT idx, status, metadata FROM steps ORDER BY idx ASC",
+            (false, true) => "SELECT idx, metadata FROM steps WHERE idx > ?1 ORDER BY idx ASC",
+            (false, false) => "SELECT idx, metadata FROM steps ORDER BY idx ASC",
+        };
+        let mut rows = self.db.prepare(sql).map_err(sqlite_error)?;
+        if let Some(idx) = start {
+            rows.bind((1, idx)).map_err(sqlite_error)?;
+        }
+        while let sqlite::State::Row = rows.next().map_err(sqlite_error)? {
+            let idx = rows.read::<i64, _>(0).map_err(sqlite_error)?;
+            let running = status
+                && rows.read::<Option<i64>, _>(1).map_err(sqlite_error)?
+                    == Some(STEP_STATUS_RUNNING);
+            let blob = rows
+                .read::<Option<Vec<u8>>, _>(if status { 2 } else { 1 })
+                .map_err(sqlite_error)?;
+            process(idx, running, blob)?;
+        }
+        if let Some(blob) = boundary {
+            state.sealed_step_boundary_fp = Some(boundary_fingerprint(blob.as_deref()));
+        }
+        // Running rows beyond the watermark are already covered by the range scan.
+        let watermark = state.sealed_step_idx;
+        state
+            .open_running_step_idxs
+            .retain(|&idx| Some(idx) <= watermark);
         Ok(())
     }
 }
@@ -469,9 +541,9 @@ pub fn parse_sqlite_file_incremental_with_stats(
     let has_steps = table_exists(&db, "steps")?;
     // Separate extrema let SQLite seek both ends of each index.
     let base = AntigravityDbState {
-        min_gen_idx: scalar(&db, "SELECT MIN(idx) FROM gen_metadata", None)?,
+        min_gen_idx: scalar(&db, "SELECT MIN(idx) FROM gen_metadata")?,
         min_step_idx: if has_steps {
-            scalar(&db, "SELECT MIN(idx) FROM steps", None)?
+            scalar(&db, "SELECT MIN(idx) FROM steps")?
         } else {
             None
         },
@@ -486,9 +558,9 @@ pub fn parse_sqlite_file_incremental_with_stats(
             .and_then(|s| s.to_str())
             .unwrap_or("unknown"),
         has_steps,
-        max_gen: scalar(&db, "SELECT MAX(idx) FROM gen_metadata", None)?,
+        max_gen: scalar(&db, "SELECT MAX(idx) FROM gen_metadata")?,
         max_step: if has_steps {
-            scalar(&db, "SELECT MAX(idx) FROM steps", None)?
+            scalar(&db, "SELECT MAX(idx) FROM steps")?
         } else {
             None
         },
@@ -501,8 +573,13 @@ pub fn parse_sqlite_file_incremental_with_stats(
     {
         state.sealed_gen_idx = old.sealed_gen_idx;
         state.sealed_step_idx = old.sealed_step_idx;
-        state.sealed_gen_boundary_len = old.sealed_gen_boundary_len;
-        state.sealed_step_boundary_len = old.sealed_step_boundary_len;
+        state.sealed_gen_boundary_fp = old.sealed_gen_boundary_fp;
+        state.sealed_step_boundary_fp = old.sealed_step_boundary_fp;
+        state.min_gen_boundary_fp = old.min_gen_boundary_fp;
+        state.min_step_boundary_fp = old.min_step_boundary_fp;
+        state
+            .open_running_step_idxs
+            .clone_from(&old.open_running_step_idxs);
         state
             .sealed_generation_model
             .clone_from(&old.sealed_generation_model);
@@ -834,8 +911,9 @@ fn read_trajectory_timestamp(connection: &sqlite::Connection) -> Result<Option<T
                 "Failed to parse Antigravity trajectory metadata: {error}"
             ))
         })?;
-        if timestamp.is_none() {
-            timestamp = candidate;
+        timestamp = candidate;
+        if timestamp.is_some() {
+            break;
         }
     }
     Ok(timestamp)
@@ -921,8 +999,7 @@ fn append_usage_event(
         from_generation: context.order.0,
         row_idx: context.order.1,
         sub_idx: context.order.2,
-        model_origin: (model != DEFAULT_MODEL).then_some(context.order),
-        provider_origin: provider.map(|_| context.order),
+        originals: Vec::new(),
         session_id: context.session_id.to_string(),
         model,
         provider,

@@ -471,6 +471,12 @@ where
             return Ok(SaveShardStats::default());
         }
 
+        let stats = self.write_dirty_shards(parent_dir)?;
+        let _ = fs::remove_file(parent_dir.join(LEGACY_CACHE_FILE_NAME));
+        Ok(stats)
+    }
+
+    fn write_dirty_shards(&mut self, parent_dir: &Path) -> io::Result<SaveShardStats> {
         let shard_dir = parent_dir.join(CACHE_DIR_NAME);
         let needs_dir =
             (0..SHARD_COUNT).any(|idx| self.dirty_shards[idx] && !self.shards[idx].is_empty());
@@ -514,11 +520,6 @@ where
                 stats.bytes_written = stats.bytes_written.saturating_add(bytes);
                 self.dirty_shards[idx] = false;
             }
-        }
-
-        let legacy = parent_dir.join(LEGACY_CACHE_FILE_NAME);
-        if legacy.exists() {
-            let _ = fs::remove_file(&legacy);
         }
 
         Ok(stats)
@@ -938,7 +939,7 @@ where
             any_dirty = true;
             store.dirty_shards[shard] = true;
             let started = Instant::now();
-            let saved = store.save_dirty_shards(parent_dir)?;
+            let saved = store.write_dirty_shards(parent_dir)?;
             save_elapsed += started.elapsed();
             stats.shards_written += saved.shards_written;
             stats.shards_removed += saved.shards_removed;
@@ -962,6 +963,8 @@ where
         }
         reduce_elapsed += started.elapsed();
     }
+    // Keep the migration source until every shard has succeeded, including cache hits.
+    let _ = fs::remove_file(parent_dir.join(LEGACY_CACHE_FILE_NAME));
     stats.parse_ms = u64::try_from(parse_elapsed.as_millis()).unwrap_or(u64::MAX);
     stats.cache_save_ms = u64::try_from(save_elapsed.as_millis()).unwrap_or(u64::MAX);
     stats.reduce_ms = u64::try_from(reduce_elapsed.as_millis()).unwrap_or(u64::MAX);

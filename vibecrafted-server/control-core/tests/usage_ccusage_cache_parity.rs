@@ -2724,9 +2724,9 @@ fn antigravity_incremental_cursor_replaces_in_place_tail_and_running_step_withou
             .expect("state1");
     let state1 = state1.expect("non-empty state1");
     assert!(
-        state1.sealed_step_idx.is_none_or(|sealed| sealed < 60),
-        "RUNNING step (status=2) at idx=60 must stay unsealed: {:?}",
-        state1.sealed_step_idx
+        state1.open_running_step_idxs.contains(&60),
+        "RUNNING step (status=2) at idx=60 must stay tracked in open_running_step_idxs: {:?}",
+        state1.open_running_step_idxs
     );
 
     // Mutate un-keyed tail gen row 100 IN PLACE (decreasing tokens!) and finish RUNNING step 60 (status 2 -> 3).
@@ -2991,6 +2991,477 @@ fn antigravity_stream_reducer_matches_discovery_order_in_reverse_shard_order() {
     assert_eq!(
         reduced[0].1, "gemini-3-pro",
         "earliest non-default model in discovery order (B before C) must win"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_detects_same_length_boundary_edit() {
+    let root = private_dir("agy-cursor-same-len-boundary");
+    let db_path = root.join("same-len-boundary.db");
+    let conn = init_agy_db(&db_path, false);
+    for idx in 1..=80_i64 {
+        insert_agy_row(
+            &conn,
+            idx,
+            &agy_metadata_blob(
+                "gemini-3-pro",
+                &format!("same-{idx:04}"),
+                1_778_250_000 + idx as u64,
+                1000,
+                0,
+                200,
+            ),
+        );
+    }
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("non-empty state1");
+    let sealed_idx = state1.sealed_gen_idx.expect("sealed_gen_idx");
+
+    let original_blob = agy_metadata_blob(
+        "gemini-3-pro",
+        &format!("same-{sealed_idx:04}"),
+        1_778_250_000 + sealed_idx as u64,
+        1000,
+        0,
+        200,
+    );
+    // Same varint width (1000 -> 1001, 200 -> 201) produces identical byte length.
+    let same_len_blob = agy_metadata_blob(
+        "gemini-3-pro",
+        &format!("same-{sealed_idx:04}"),
+        1_778_250_000 + sealed_idx as u64,
+        1001,
+        0,
+        201,
+    );
+    assert_eq!(
+        original_blob.len(),
+        same_len_blob.len(),
+        "fixture must keep identical blob length"
+    );
+    {
+        let mut stmt = conn
+            .prepare("UPDATE gen_metadata SET data = ?1 WHERE idx = ?2")
+            .expect("prepare same-len update");
+        stmt.bind((1, same_len_blob.as_slice())).expect("bind");
+        stmt.bind((2, sealed_idx)).expect("bind");
+        stmt.next().expect("update");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("non-empty state2");
+    assert!(
+        stats2.fell_back_to_full,
+        "same-length boundary row edit must be detected via content hash and trigger full parse"
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_stream_reducer_matches_full_dedup_on_four_event_transitive_chain() {
+    let root = private_dir("agy-stream-4-event-abcd");
+    let db_a = root.join("01/a.db");
+    let db_b = root.join("02/b.db");
+    let db_c = root.join("03/c.db");
+    let db_d = root.join("04/d.db");
+
+    // Counterexample in discovery order:
+    // A: response:X, default model
+    // B: message:Y,  M1 (gemini-3-pro)
+    // C: response:X, M2 (gemini-3.6-flash) -> full reducer assigns M2 to A before D bridges A+B
+    // D: response:X + message:Y, M3 (gemini-2.5-pro) -> bridges A (M2) with B (M1); A keeps M2!
+    {
+        let c = init_agy_db(&db_a, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(None, Some("X"), None, 1_778_400_000, 100, 0, 10),
+        );
+    }
+    {
+        let c = init_agy_db(&db_b, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-3-pro"),
+                None,
+                Some("Y"),
+                1_778_400_001,
+                200,
+                0,
+                20,
+            ),
+        );
+    }
+    {
+        let c = init_agy_db(&db_c, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-3.6-flash"),
+                Some("X"),
+                None,
+                1_778_400_002,
+                300,
+                0,
+                30,
+            ),
+        );
+    }
+    {
+        let c = init_agy_db(&db_d, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-2.5-pro"),
+                Some("X"),
+                Some("Y"),
+                1_778_400_003,
+                400,
+                0,
+                40,
+            ),
+        );
+    }
+
+    let load_state = |p: &Path| {
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(p, None, true)
+            .expect("inc")
+            .0
+            .expect("state")
+    };
+    let s_a = load_state(&db_a);
+    let s_b = load_state(&db_b);
+    let s_c = load_state(&db_c);
+    let s_d = load_state(&db_d);
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let mut full_raw = Vec::new();
+    for p in [&db_a, &db_b, &db_c, &db_d] {
+        full_raw.extend(
+            ccusage_adapter_antigravity::parse_db_file(p)
+                .expect("full")
+                .expect("events"),
+        );
+    }
+    let full_entries = ccusage_adapter_antigravity::finalize_events(full_raw, &shared, &pricing);
+    let expected = loaded_entries_to_tuples(&full_entries);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].1, "gemini-3.6-flash", "full reducer picks M2");
+
+    // Feed in adversarial shard order: D (3), B (1), A (0), C (2).
+    let reduced = collect_agy_reduced(
+        &[
+            (3, s_d.clone()),
+            (1, s_b.clone()),
+            (0, s_a.clone()),
+            (2, s_c.clone()),
+        ],
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        reduced, expected,
+        "streaming reducer must match full reducer on 4-event A/B/C/D transitive bridge"
+    );
+
+    // Also test forward order.
+    let reduced_fwd =
+        collect_agy_reduced(&[(0, s_a), (1, s_b), (2, s_c), (3, s_d)], &shared, &pricing);
+    assert_eq!(reduced_fwd, expected);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_tracks_long_running_step_beyond_256_rows_without_full_scan() {
+    let root = private_dir("agy-cursor-long-running-step");
+    let db_path = root.join("long-running.db");
+    let conn = sqlite::open(&db_path).expect("open");
+    conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);")
+        .expect("create gen");
+    conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB);")
+        .expect("create steps");
+    conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB);")
+        .expect("create traj");
+
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    {
+        let mut gen_ins = conn
+            .prepare("INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)")
+            .expect("gen_ins");
+        let mut step_ins = conn
+            .prepare("INSERT INTO steps (idx, status, metadata) VALUES (?1, ?2, ?3)")
+            .expect("step_ins");
+        let gen_blob = agy_metadata_blob("gemini-3-pro", "gen-1", 1_778_500_000, 100, 0, 20);
+        gen_ins.bind((1, 1_i64)).expect("bind");
+        gen_ins.bind((2, gen_blob.as_slice())).expect("bind");
+        gen_ins.next().expect("insert gen");
+
+        for idx in 1..=400_i64 {
+            // Step 10 is RUNNING (status=2) — 390 rows behind max_step (400)!
+            let status: i64 = if idx == 10 { 2 } else { 3 };
+            let step_blob = agy_step_metadata_blob(
+                Some("gemini-3-pro"),
+                Some(&format!("long-step-{idx}")),
+                1_778_500_000 + idx as u64,
+                if idx == 10 { 50 } else { 10 + idx as u64 },
+                0,
+                if idx == 10 { 5 } else { 12 },
+            );
+            step_ins.bind((1, idx)).expect("bind");
+            step_ins.bind((2, status)).expect("bind");
+            step_ins.bind((3, step_blob.as_slice())).expect("bind");
+            step_ins.next().expect("insert step");
+            step_ins.reset().expect("reset step");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("non-empty state1");
+    // Watermark must still advance past step 10 (no 390-row freeze!).
+    assert!(
+        state1.sealed_step_idx.is_some_and(|sealed| sealed >= 300),
+        "long-running step at idx=10 must be tracked individually without freezing sealed_step_idx: {:?}",
+        state1.sealed_step_idx
+    );
+
+    // Finish step 10 (status 2 -> 3) with final token count AND append step 401.
+    let finished_10 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("long-step-10"),
+        1_778_500_010,
+        7_777,
+        0,
+        888,
+    );
+    {
+        let mut upd = conn
+            .prepare("UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 10")
+            .expect("upd");
+        upd.bind((1, finished_10.as_slice())).expect("bind");
+        upd.next().expect("update 10");
+    }
+    let step_401 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("long-step-401"),
+        1_778_500_401,
+        500,
+        0,
+        50,
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, status, metadata) VALUES (401, 3, ?1)")
+            .expect("ins 401");
+        ins.bind((1, step_401.as_slice())).expect("bind");
+        ins.next().expect("insert 401");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("non-empty state2");
+    assert!(
+        !stats2.fell_back_to_full,
+        "finishing long-running step must stay incremental: {stats2:?}"
+    );
+    let max_scan = (ccusage_adapter_antigravity::AGY_TAIL_WINDOW as usize) + 4;
+    assert!(
+        stats2.step_rows_scanned <= max_scan,
+        "expected <= {max_scan} step rows scanned (tail + tracked running step), got {}",
+        stats2.step_rows_scanned
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_advances_watermark_across_null_metadata_steps_without_status() {
+    let root = private_dir("agy-cursor-null-steps-no-status");
+    let db_path = root.join("null-steps.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "gen-null-1", 1_778_600_000, 100, 0, 20),
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, NULL)")
+            .expect("ins null");
+        for idx in 1..=500_i64 {
+            ins.bind((1, idx)).expect("bind");
+            ins.next().expect("insert");
+            ins.reset().expect("reset");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("state1");
+    assert!(
+        state1.sealed_step_idx.is_some_and(|sealed| sealed >= 480),
+        "NULL-metadata steps without status column must still advance sealed_step_idx: {:?}",
+        state1.sealed_step_idx
+    );
+
+    // Append one real metadata step at 501; incremental parse must scan only the tail.
+    let step_501 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-501"),
+        1_778_600_501,
+        250,
+        0,
+        30,
+    );
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (501, ?1)")
+            .expect("ins 501");
+        ins.bind((1, step_501.as_slice())).expect("bind");
+        ins.next().expect("insert 501");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("state2");
+    assert!(!stats2.fell_back_to_full);
+    assert_eq!(stats2.step_rows_scanned, 1);
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_lossless_intra_db_dedup_omits_originals_payload_in_serialized_state() {
+    let root = private_dir("agy-lossless-dedup-no-originals-bloat");
+    let db_path = root.join("lossless-step-gen.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    for idx in 1..=25_i64 {
+        let resp_id = format!("resp-lossless-{idx}");
+        let ts = 1_778_700_000 + idx as u64;
+        // Identical response_id + concrete model + same provider across step and gen_metadata
+        // (100% of real production intra-DB collisions) must collapse losslessly without
+        // serializing duplicate `originals` arrays into shards.
+        insert_agy_row(
+            &conn,
+            idx,
+            &agy_metadata_blob("gemini-3-pro", &resp_id, ts, 200 + idx as u64, 10, 40),
+        );
+        let step_blob = agy_step_metadata_blob(
+            Some("gemini-3-pro"),
+            Some(&resp_id),
+            ts,
+            200 + idx as u64,
+            10,
+            40,
+        );
+        let mut ins = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, ?2)")
+            .expect("ins step");
+        ins.bind((1, idx)).expect("bind idx");
+        ins.bind((2, step_blob.as_slice())).expect("bind blob");
+        ins.next().expect("insert step");
+    }
+    conn.execute("COMMIT;").expect("commit");
+    drop(conn);
+
+    let (state, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("parse incremental");
+    let state = state.expect("non-empty state");
+    assert_eq!(
+        state.sealed_events.len() + state.tail_events.len(),
+        25,
+        "25 colliding step+gen pairs must collapse to 25 deduped events"
+    );
+    let serialized = serde_json::to_string(&state).expect("serialize state");
+    assert!(
+        !serialized.contains("\"originals\""),
+        "lossless intra-DB step+gen collisions must NOT serialize `originals` payload into shards (prevents 3-4x shard & RAM bloat)"
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
     );
 
     let _ = fs::remove_dir_all(&root);
