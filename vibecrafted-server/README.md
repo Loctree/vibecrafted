@@ -76,6 +76,16 @@ curl -s http://127.0.0.1:3024/api/control/lifecycle | python3 -c 'import sys,jso
 curl -s http://127.0.0.1:3024/api/control/lifecycle/<run_id> | python3 -m json.tool | head
 ```
 
+## Tokscale refresh after a restart
+
+The local usage collector can reuse a recent Tokscale reading for up to 30 minutes by default.
+The source directory, effective provider paths, executable path and file stamp, and timeout
+must still match. A change to `VIBECRAFTED_TOKSCALE_HOME` takes effect on the next collection,
+even when the server restarts with a fresh `telemetry/tokscale/models.json`.
+The persisted identity contains digests to keep private paths out of the report.
+Older files and explicit JSON imports remain readable. They do not suppress a new CLI collection.
+`VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S=0` disables the time-based refresh gate.
+
 ## Verify
 
 ```bash
