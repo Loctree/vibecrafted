@@ -994,10 +994,17 @@ fn bar_pool_key(agent: &str, bar: &QuotaBar) -> &'static str {
     }
 }
 
-fn governing_bar<'a>(agent: &str, bars: &'a [QuotaBar]) -> Option<&'a QuotaBar> {
+fn governing_bar<'a>(
+    agent: &str,
+    bars: &'a [QuotaBar],
+    include_stale: bool,
+) -> Option<&'a QuotaBar> {
     // Each pool is limited by its most used window. Keep all bars for display.
     let mut pools = std::collections::BTreeMap::new();
-    for bar in bars.iter().filter(|bar| !bar.stale && bar.ratio.is_some()) {
+    for bar in bars
+        .iter()
+        .filter(|bar| (include_stale || !bar.stale) && bar.ratio.is_some())
+    {
         let limiting = pools.entry(bar_pool_key(agent, bar)).or_insert(bar);
         if bar.ratio > limiting.ratio {
             *limiting = bar;
@@ -1023,12 +1030,9 @@ fn derive_drain(
     stale: bool,
 ) -> DrainSnapshot {
     let burn_tokens = (tokens.unwrap_or(0) as f64 / 24.0 * 10.0).round() / 10.0;
-    let tightest = governing_bar(agent, bars)
-        .filter(|bar| bar.remaining_ratio.is_some())
-        .or_else(|| {
-            bars.iter()
-                .find(|bar| stale && bar.remaining_ratio.is_some())
-        });
+    let tightest = governing_bar(agent, bars, false)
+        .or_else(|| stale.then(|| governing_bar(agent, bars, true)).flatten())
+        .filter(|bar| bar.remaining_ratio.is_some());
 
     if let Some(bar) = tightest
         && stale
@@ -1036,6 +1040,18 @@ fn derive_drain(
         let remaining = bar.remaining_ratio.unwrap_or_default().clamp(0.0, 1.0);
         let score = (remaining * 100.0) as u8;
         let used_pct = (1.0 - remaining) * 100.0;
+        if remaining <= 0.01 && bar.resets_at.is_some_and(|reset| reset > now_secs()) {
+            return DrainSnapshot {
+                state: "stale".to_string(),
+                burn_rate_tokens_per_hour: burn_tokens,
+                routable: false,
+                routing_score: 0,
+                recommended_action: "hold_until_reset".to_string(),
+                reason: format!("{used_pct:.0}% used ({}) · stale until reset", bar.label),
+                burn_rate_pct_per_hour: None,
+                eta_exhaustion_seconds: None,
+            };
+        }
         return DrainSnapshot {
             state: "stale".to_string(),
             burn_rate_tokens_per_hour: burn_tokens,
@@ -1550,7 +1566,7 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
             stale,
         });
     }
-    let actionable = governing_bar(id, &bars);
+    let actionable = governing_bar(id, &bars, false);
     let status = actionable.map(|bar| bar.level).unwrap_or("unknown");
     let first = actionable.or_else(|| bars.first());
     let scope = first.and_then(|bar| bar.scope.as_ref());
@@ -1635,12 +1651,15 @@ fn json_ts(value: &Value) -> Option<u64> {
     value.get("ts").and_then(Value::as_u64)
 }
 
-fn age_secs(ts: u64) -> u64 {
+fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
-        .saturating_sub(ts)
+}
+
+fn age_secs(ts: u64) -> u64 {
+    now_secs().saturating_sub(ts)
 }
 
 fn format_tokens(n: u64) -> String {

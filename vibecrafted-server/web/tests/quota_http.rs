@@ -1278,3 +1278,147 @@ async fn expired_exhausted_5h_window_does_not_preserve_serialized_exhausted_drai
         codex["agents"][0]["drain"]
     );
 }
+
+#[tokio::test]
+async fn all_stale_bars_pick_tightest_window_not_first_in_order() {
+    let home = TestHome::new();
+    let old_iso = chrono::DateTime::from_timestamp((now_s() - 7200) as i64, 0)
+        .expect("2h ago")
+        .to_rfc3339();
+    let future_reset = now_s() + 3 * 86400;
+
+    // 5h bar (90% remaining) appears BEFORE Weekly bar (5% remaining), both stale.
+    home.write_json(
+        "claude",
+        &json!({
+            "agent": "claude",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "observed_at": old_iso,
+                "windows": [
+                    {
+                        "id": "five-hour",
+                        "label": "5h",
+                        "used_ratio": 0.10,
+                        "remaining_ratio": 0.90,
+                        "window_minutes": 300,
+                        "resets_at": now_s() + 7200,
+                        "observed_at": old_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "anthropic"}
+                    },
+                    {
+                        "id": "weekly",
+                        "label": "Weekly",
+                        "used_ratio": 0.95,
+                        "remaining_ratio": 0.05,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": old_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "anthropic"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    let (_, _, claude) = get(&home.0, "/api/usage/quota?agent=claude").await;
+    let drain = &claude["agents"][0]["drain"];
+    assert_eq!(drain["state"], "stale", "Claude: {claude}");
+    assert!(
+        drain["reason"].as_str().unwrap_or("").contains("Weekly")
+            && drain["reason"].as_str().unwrap_or("").contains("95%"),
+        "all-stale drain must choose tightest Weekly 95% bar instead of array-first 5h 10% bar: {drain}"
+    );
+    assert!(
+        drain["routing_score"].as_u64().unwrap() <= 20,
+        "stale 5% remaining bar must keep low score: {drain}"
+    );
+}
+
+#[tokio::test]
+async fn stale_exhausted_window_with_future_reset_stays_unroutable_until_reset() {
+    let home = TestHome::new();
+    let old_iso = chrono::DateTime::from_timestamp((now_s() - 7200) as i64, 0)
+        .expect("2h ago")
+        .to_rfc3339();
+    let future_reset = now_s() + 3 * 86400;
+    let expired_reset = now_s() - 600;
+
+    // 1. Stale 0%-remaining Weekly window whose reset is still 3 days in the future:
+    // state stays "stale" (not fresh exhaustion), but drain MUST remain non-routable.
+    home.write_json(
+        "claude",
+        &json!({
+            "agent": "claude",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "observed_at": old_iso,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "label": "Weekly",
+                        "used_ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 10080,
+                        "resets_at": future_reset,
+                        "observed_at": old_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "anthropic"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    // 2. Stale 0%-remaining 5h window whose reset already passed: verify_or_use + routable.
+    home.write_json(
+        "codex",
+        &json!({
+            "agent": "codex",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "observed_at": old_iso,
+                "windows": [
+                    {
+                        "id": "five-hour",
+                        "label": "5h",
+                        "used_ratio": 1.0,
+                        "remaining_ratio": 0.0,
+                        "window_minutes": 300,
+                        "resets_at": expired_reset,
+                        "observed_at": old_iso,
+                        "source": "tokscale.cli.usage",
+                        "scope": {"pool": "openai"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    let (_, _, claude) = get(&home.0, "/api/usage/quota?agent=claude").await;
+    assert_eq!(claude["agents"][0]["state"], "stale", "Claude: {claude}");
+    assert_eq!(
+        claude["agents"][0]["drain"]["routable"], false,
+        "stale 0% weekly bar with future resets_at must stay blocked until reset: {}",
+        claude["agents"][0]["drain"]
+    );
+    assert_eq!(claude["agents"][0]["drain"]["routing_score"], 0);
+    assert_eq!(
+        claude["agents"][0]["drain"]["recommended_action"],
+        "hold_until_reset"
+    );
+
+    let (_, _, codex) = get(&home.0, "/api/usage/quota?agent=codex").await;
+    assert_eq!(codex["agents"][0]["state"], "stale", "Codex: {codex}");
+    assert_eq!(
+        codex["agents"][0]["drain"]["routable"], true,
+        "expired 0% bar past resets_at may verify_or_use: {}",
+        codex["agents"][0]["drain"]
+    );
+    assert_eq!(
+        codex["agents"][0]["drain"]["recommended_action"],
+        "verify_or_use"
+    );
+}

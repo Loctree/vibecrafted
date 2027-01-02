@@ -125,7 +125,7 @@ def collect_agy(quota):
         observation["drain"] = native_quota.compute_drain_metrics(
             "agy", windows, tokens_recent_24h=fleet_engine._as_int(tokens)
         )
-        exhausted = any(window["remaining_ratio"] <= 0.01 for window in windows)
+        exhausted = observation["drain"].get("state") == "exhausted"
         observation["status"] = "RESOURCE_EXHAUSTED" if exhausted else "OK"
         previous = snapshot.get("quota")
         snapshot["quota"] = {**previous, **observation} if isinstance(previous, dict) else observation
