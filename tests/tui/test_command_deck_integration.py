@@ -707,18 +707,32 @@ def test_stable_frame_web_auth_bootstrap_and_nightly_url_routing_wired() -> None
     notify = (APP / "NotificationManager.swift").read_text()
     makefile = (SHELL / "Makefile").read_text()
 
-    # 1. Stable web fallback uses FrameWebSurfaceController + FrameWebAuthBootstrapper.
+    # 1. Stable web fallback uses FrameWebSurfaceController + FrameWebAuthBootstrapper
+    #    and cancels in-flight auth when dismissing the overlay back to dashboard.
+    frame_web_deck = (APP / "CommandDeck/FrameWebDeckView.swift").read_text()
+    plist = (APP / "Info.plist").read_text()
     assert "FrameWebAuthBootstrapper.defaultTokenLifecycle(" in delegate
     assert "FrameWebSurfaceController(" in delegate
     assert "FrameWebDeckView(" in shell
+    assert "func cancelPendingAuthentication()" in frame_web_deck
+    assert "cancelPendingAuthentication()" in shell
 
-    # 2. Ghostty runtime scrubs parent process VC_FRAME*/ZELLIJ* before init.
-    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" in ghostty
+    # 2. Parent process VC_FRAME*/ZELLIJ* scrubbing happens once at launch (before background
+    #    threads start, avoiding POSIX unsetenv data races), never lazily inside Ghostty init.
+    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" not in ghostty
+    launch_body = delegate.split("func applicationDidFinishLaunching(", 1)[1].split(
+        "func applicationShouldHandleReopen(", 1
+    )[0]
+    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" in launch_body
 
-    # 3. Unified window accepts vibecrafted:// and vibecrafted-nightly:// frame/open?session=...
+    # 3. Unified window advertises VCFrameOpenURLSupported, accepts vibecrafted:// and
+    #    vibecrafted-nightly:// frame/open?session=..., and validates session existence
+    #    against live vc-frame sessions before focusing from an external URL.
+    assert "<key>VCFrameOpenURLSupported</key>" in plist
     assert "parseFrameOpenURL" in notify
     assert "vibecrafted-nightly" in notify
     assert "presentFrameSession" in notify
     assert "presentFrameSession" in delegate
+    assert "NativeFrameSessionCLI.listSessions(" in delegate
     assert "vibecrafted-nightly" in makefile
     assert "plutil -remove CFBundleURLTypes" not in makefile

@@ -63,7 +63,7 @@ struct CommandDeckShell<Workspace: View>: View {
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: .commandDeckToggleTerminal)) { _ in
-      guard nativeFrameSpec != nil else { return }
+      guard nativeFrameSpec != nil || frameWebController != nil else { return }
       if projectingFrame { restoreDashboardFromFrame() } else { activateFrame() }
     }
     .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
@@ -162,6 +162,7 @@ struct CommandDeckShell<Workspace: View>: View {
 
   private func restoreDashboardFromFrame() {
     if mountedNativeFrameSpec == nil && mountedWebController == nil { restoreFrame?() }
+    mountedWebController?.cancelPendingAuthentication()
     mountedWebController = nil
     projectingFrame = false
   }

@@ -2117,19 +2117,36 @@ def _append_event(event: dict[str, Any]) -> None:
 _LAUNCHER_META_MAX_DEPTH = 7
 
 
-def _iter_meta_files() -> Iterator[Path]:
+def _iter_meta_files(*, recent_days: int | None = None) -> Iterator[Path]:
     """Launcher ``*.meta.json`` files under artifacts/, at launcher depth."""
     artifacts_root = vibecrafted_home() / "artifacts"
     if not artifacts_root.is_dir():
         return iter(())
-    return _walk_launcher_metas(artifacts_root)
+    return _walk_launcher_metas(artifacts_root, recent_days=recent_days)
 
 
-def _walk_launcher_metas(root: Path) -> Iterator[Path]:
+def _walk_launcher_metas(
+    root: Path, *, recent_days: int | None = None
+) -> Iterator[Path]:
+    min_day = (
+        (dt.datetime.now() - dt.timedelta(days=recent_days)).strftime("%Y_%m%d")
+        if recent_days is not None
+        else None
+    )
     base_depth = len(root.parts)
     for current, dirs, files in os.walk(root):
-        if len(Path(current).parts) - base_depth >= _LAUNCHER_META_MAX_DEPTH - 1:
-            dirs[:] = []
+        directory = Path(current)
+        rel_depth = len(directory.parts) - base_depth
+        if rel_depth >= _LAUNCHER_META_MAX_DEPTH - 1:
+            dirs.clear()
+        elif rel_depth == 2 and min_day is not None:
+            dirs[:] = [
+                d for d in dirs if d >= min_day or not re.fullmatch(r"\d{4}_\d{4}", d)
+            ]
+        elif "reports" in dirs and (
+            rel_depth == 3 or (rel_depth == 1 and directory.name == "marbles")
+        ):
+            dirs[:] = ["reports"]
         for name in files:
             if name.endswith(".meta.json"):
                 yield Path(current) / name
@@ -2168,7 +2185,8 @@ def _normalize_agent_meta(path: Path) -> RunStatus | None:
         if exit_code is not None or liveness == "terminal"
         else _state_health(state, updated_at)
     )
-    extra: dict[str, Any] = {}
+    # Legacy launcher files need not contain their own path.
+    extra: dict[str, Any] = {"meta": str(path)}
     for key in (
         "runtime",
         "source_dir",
@@ -2199,7 +2217,6 @@ def _normalize_agent_meta(path: Path) -> RunStatus | None:
         "terminal_reason",
         "exit_signal",
         "heartbeat_at",
-        "meta",
         "artifact_ok",
         "artifact_errors",
         "artifact_warnings",
@@ -4044,7 +4061,7 @@ def _project_run_payload(
             "tui": settlement.tui_key,
         }
         revision = _coerce_int(payload.get("settlement_revision"))
-        if revision is not None:
+        if revision is not None and revision > 0:
             payload["settlement"]["revision"] = revision
     return payload
 
@@ -4055,6 +4072,7 @@ def sync_state(
     include_orphans: bool = True,
     probe_processes: bool = True,
     run_maintenance: bool = True,
+    recent_launcher_days: int | None = None,
     scan_launcher_metas: bool = True,
 ) -> dict[str, Any]:
     """Project on-disk run artifacts into control-plane snapshots.
@@ -4090,22 +4108,63 @@ def sync_state(
         archived_ids = set() if scoped else _archived_run_ids()
         merged: dict[str, RunStatus] = {}
 
-        def merge_launcher_metas() -> None:
-            for path in _iter_meta_files():
-                status = _normalize_agent_meta(path)
-                if status is not None and _in_scope(status.run_id):
-                    merged[status.run_id] = _merge_status(
-                        merged.get(status.run_id), status
-                    )
+        def merge_launcher_meta(path: Path) -> None:
+            status = _normalize_agent_meta(path)
+            if status is not None and _in_scope(status.run_id):
+                merged[status.run_id] = _merge_status(merged.get(status.run_id), status)
 
-        # Preserve source precedence for full rebuilds.
+        def _refresh_known_launcher_metas() -> None:
+            # Only launcher snapshots establish a discovery root. A runtime
+            # meta.json alone is not evidence that a scoped run exists.
+            reports = None
+            refreshed: set[Path] = set()
+            for run_id, prev in previous_snapshots.items():
+                if not _in_scope(run_id) or run_id in merged:
+                    continue
+                meta = prev.get("meta")
+                if not isinstance(meta, str) or not meta.endswith(".meta.json"):
+                    continue
+                path = Path(meta)
+                if path.is_file():
+                    merge_launcher_meta(path)
+                    refreshed.add(path)
+                if scoped and run_id == scope:
+                    reports = path.parent
+
+            if reports is not None and reports.is_dir():
+                for current, dirs, files in os.walk(reports):
+                    directory = Path(current)
+                    if len(directory.parts) - len(reports.parts) >= 2:
+                        dirs.clear()
+                    for name in files:
+                        if not name.endswith(".meta.json"):
+                            continue
+                        candidate = directory / name
+                        if candidate not in refreshed:
+                            merge_launcher_meta(candidate)
+
         if not scoped and scan_launcher_metas:
-            merge_launcher_metas()
+            for path in _iter_meta_files(recent_days=recent_launcher_days):
+                merge_launcher_meta(path)
+        if scoped or scan_launcher_metas:
+            _refresh_known_launcher_metas()
 
         for path in _iter_lock_files():
             status = _normalize_lock(path)
             if status is None or not _in_scope(status.run_id):
                 continue
+            prev = previous_snapshots.get(status.run_id)
+            if prev and _run_is_terminal(prev):
+                # Cleanup can lag completion. Only a proven later start
+                # permits a lock to represent a new incarnation of the run.
+                started = _parse_iso(status.started_at)
+                prior = _parse_iso(prev.get("started_at"))
+                if (
+                    not started
+                    or not prior
+                    or started.astimezone(dt.UTC) <= prior.astimezone(dt.UTC)
+                ):
+                    continue
             merged[status.run_id] = _merge_status(merged.get(status.run_id), status)
 
         for path in _iter_marbles_state_files():
@@ -4126,7 +4185,8 @@ def sync_state(
             and scope not in merged
             and scope not in previous_snapshots
         ):
-            merge_launcher_metas()
+            for path in _iter_meta_files():
+                merge_launcher_meta(path)
 
         payload_runs = []
         run_snapshot_dir().mkdir(parents=True, exist_ok=True)
@@ -4151,9 +4211,17 @@ def sync_state(
                 previous,
                 probe_processes=probe_processes or run_id != scope,
             )
+            settlement = payload.get("settlement")
             if (
                 previous is not None
                 and payload == previous
+                and (
+                    not isinstance(settlement, dict)
+                    or (
+                        isinstance(settlement.get("revision"), int)
+                        and settlement["revision"] > 0
+                    )
+                )
                 and "settlement_history" not in previous
             ):
                 payload_runs.append(previous)

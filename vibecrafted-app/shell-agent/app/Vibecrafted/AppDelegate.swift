@@ -210,6 +210,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   private var frameWebProcess: Process?
   private var frameWebSurface: FrameWebSurfaceController?
   private var pendingFrameSession: String?
+  private var frameOpenGeneration: UInt64 = 0
   let eventObserver = EventObserver()
 
   func showMainWindowIfNeeded() {
@@ -308,6 +309,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    NativeFrameLaunchSpec.scrubProcessEnvironment()
     if isNightly && AppInstanceOwnership.isSpecialLaunch(arguments: ProcessInfo.processInfo.arguments) {
       fputs("Nightly uses an installed runtime. Use the stable installer for runtime changes.\n", stderr)
       exit(EXIT_FAILURE)
@@ -499,6 +501,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   }
 
   private func openFrameSessionInUnifiedWindow(_ session: String) {
+    frameOpenGeneration &+= 1
     pendingFrameSession = session
     showMainWindowIfNeeded()
     deliverPendingFrameSession()
@@ -507,16 +510,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   private func deliverPendingFrameSession() {
     guard pendingFrameSession != nil else { return }
     // Let the hosting view subscribe after window creation or upgrade dismissal.
-    DispatchQueue.main.async { [weak self] in
+    Task { @MainActor [weak self] in
       guard let self, let session = self.pendingFrameSession, let window = self.mainWindow,
-        self.model.presentation.pendingUpgrade == nil, self.canonicalRuntimeEnvironment != nil
+        self.model.presentation.pendingUpgrade == nil, let spec = self.buildNativeFrameLaunchSpec()
       else { return }
-      if NativeFrameRuntimeCapability.hasGhosttyKit {
-        guard window.nativeFrameSpec?() != nil else { return }
-      } else {
+      if !NativeFrameRuntimeCapability.hasGhosttyKit {
         guard window.configuredFrameOrigin() != nil else { return }
       }
+      let generation = self.frameOpenGeneration
       self.pendingFrameSession = nil
+      let sessions = await NativeFrameSessionCLI.listSessions(using: spec)
+      guard self.frameOpenGeneration == generation, self.mainWindow === window,
+        self.model.presentation.pendingUpgrade == nil, self.buildNativeFrameLaunchSpec() == spec
+      else { return }
+      guard sessions.contains(where: { $0.name == session && !$0.isExited }) else {
+        lifecycleLog("frame-open.url-rejected session=\(session) reason=unknown-session")
+        return
+      }
       NotificationCenter.default.post(name: .commandDeckOpenTerminal, object: session)
     }
   }

@@ -2,15 +2,23 @@
 
 Covers:
 1. Unchanged settled snapshots keep ``settlement["revision"]`` and skip redundant
-   ``_write_run_snapshot`` / ``persist_settlement_to_meta`` fsync rewrites.
-2. ``collect_lifecycle_activity()`` skips storage maintenance and legacy
-   ``artifacts/`` walks while returning accurate active/stalled lanes.
-3. Scoped ``sync_state(only_run_id=...)`` skips the ``artifacts/`` walk when the
-   target run is already present in snapshots/runtime_runs/events, while still
-   falling back to ``_iter_meta_files()`` for legacy artifact-only runs.
-4. ``frame_sdk.open_frame_session()`` routes straight into a running unified
-   Vibecrafted Nightly / Stable app via its URL scheme before falling back to
-   external ``vc-terminal``.
+   ``_write_run_snapshot`` / ``persist_settlement_to_meta`` fsync rewrites, while
+   never skipping revision adoption when a settled snapshot lacks positive revision.
+2. ``collect_lifecycle_activity()`` skips storage maintenance and prunes old
+   ``YYYY_MMDD`` day directories while still discovering recent cold launcher-only
+   runs and refreshing known meta files.
+3. Stale ``*.lock`` files never regress a completed run back to ``running`` during
+   the lock-cleanup window across ``lookup_run()``, ``collect_lifecycle_activity()``,
+   and full ``sync_state()``.
+4. Scoped ``sync_state(only_run_id=...)`` skips full ``artifacts/`` walks when the
+   target run is already known, refreshes known meta files on completion, discovers
+   same-directory metadata-only child rounds, and falls back to full scan for cold
+   legacy-only runs.
+5. ``frame_sdk.open_frame_session()`` routes straight into a running unified
+   Vibecrafted Nightly / Stable app ONLY when the bundle advertises
+   ``VCFrameOpenURLSupported``, the session matches the Swift URL grammar, and the
+   session already exists in ``vc-frame list-sessions``; otherwise it falls back
+   cleanly to ``vc-terminal``.
 
 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI
 """
@@ -19,6 +27,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import plistlib
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,36 +37,56 @@ import pytest
 from vibecrafted_core import control_plane, frame_sdk, run_board
 
 
+def _now_iso(delta_seconds: int = 0) -> str:
+    return (
+        dt.datetime.now(tz=dt.UTC) + dt.timedelta(seconds=delta_seconds)
+    ).isoformat()
+
+
 def _seed_settled_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     run_id: str = "just-270102-010101-11111",
+    *,
+    with_launcher_meta: bool = False,
 ) -> tuple[Path, Path]:
     home = tmp_path / ".vibecrafted"
     monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
-    now_iso = dt.datetime.now(tz=dt.UTC).isoformat()
+    now_iso = _now_iso()
 
     runtime_dir = home / "control_plane" / "runtime_runs" / run_id
     runtime_dir.mkdir(parents=True, exist_ok=True)
     runtime_meta = runtime_dir / "meta.json"
-    runtime_meta.write_text(
-        json.dumps(
-            {
-                "run_id": run_id,
-                "agent": "codex",
-                "skill": "justdo",
-                "status": "completed",
-                "state": "completed",
-                "exit_code": 0,
-                "started_at": now_iso,
-                "updated_at": now_iso,
-                "completed_at": now_iso,
-                "root": str(tmp_path / "repo"),
-                "settlement_revision": 1,
-            }
-        ),
-        encoding="utf-8",
-    )
+    meta_body = {
+        "run_id": run_id,
+        "agent": "codex",
+        "skill": "justdo",
+        "skill_code": "just",
+        "status": "completed",
+        "state": "completed",
+        "exit_code": 0,
+        "liveness": "terminal",
+        "started_at": now_iso,
+        "updated_at": now_iso,
+        "completed_at": now_iso,
+        "root": str(tmp_path / "repo"),
+        "settlement_revision": 1,
+    }
+    runtime_meta.write_text(json.dumps(meta_body), encoding="utf-8")
+
+    if with_launcher_meta:
+        today_dir = dt.datetime.now().strftime("%Y_%m%d")
+        launcher_meta = (
+            home
+            / "artifacts"
+            / "org"
+            / "repo"
+            / today_dir
+            / "reports"
+            / f"{run_id}.meta.json"
+        )
+        launcher_meta.parent.mkdir(parents=True, exist_ok=True)
+        launcher_meta.write_text(json.dumps(meta_body), encoding="utf-8")
 
     events_path = home / "control_plane" / "events.jsonl"
     events_path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,7 +115,7 @@ def _seed_settled_snapshot(
 def test_sync_state_preserves_settlement_revision_and_skips_unchanged_snapshot_rewrite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home, _ = _seed_settled_snapshot(tmp_path, monkeypatch)
+    home, _ = _seed_settled_snapshot(tmp_path, monkeypatch, with_launcher_meta=True)
     run_id = "just-270102-010101-11111"
 
     # First pass materializes snapshot + revision.
@@ -94,6 +125,8 @@ def test_sync_state_preserves_settlement_revision_and_skips_unchanged_snapshot_r
     assert first_snap.get("settlement", {}).get("revision") == first_snap.get(
         "settlement_revision"
     )
+    assert isinstance(first_snap["settlement"]["revision"], int)
+    assert first_snap["settlement"]["revision"] >= 1
 
     # Second pass with identical inputs must NOT rewrite the snapshot or runtime meta.
     writes: list[str] = []
@@ -109,37 +142,98 @@ def test_sync_state_preserves_settlement_revision_and_skips_unchanged_snapshot_r
     assert writes == [], f"Expected zero redundant snapshot rewrites, got: {writes}"
 
 
-def test_collect_lifecycle_activity_skips_maintenance_and_launcher_meta_walk(
+def test_sync_state_does_not_skip_revision_adoption_when_settled_revision_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, runtime_meta = _seed_settled_snapshot(
+        tmp_path,
+        monkeypatch,
+        run_id="just-270102-010102-11112",
+        with_launcher_meta=True,
+    )
+    run_id = "just-270102-010102-11112"
+    # Seed a legacy pre-revision completed snapshot directly (no ledger entry yet).
+    control_plane.sync_state(include_orphans=False)
+    snap_path = home / "control_plane" / "runs" / f"{run_id}.json"
+    legacy_snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    legacy_snap.pop("settlement_revision", None)
+    if isinstance(legacy_snap.get("settlement"), dict):
+        legacy_snap["settlement"].pop("revision", None)
+    snap_path.write_text(json.dumps(legacy_snap), encoding="utf-8")
+    meta_doc = json.loads(runtime_meta.read_text(encoding="utf-8"))
+    meta_doc.pop("settlement_revision", None)
+    meta_doc.pop("settlement", None)
+    runtime_meta.write_text(json.dumps(meta_doc), encoding="utf-8")
+    ledger_dir = home / "control_plane" / "settlement"
+    if ledger_dir.exists():
+        for p in ledger_dir.rglob("*"):
+            if p.is_file():
+                p.unlink()
+
+    # Next sync MUST adopt a positive settlement revision rather than skipping.
+    control_plane.sync_state(include_orphans=False)
+    migrated = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert isinstance(migrated.get("settlement", {}).get("revision"), int)
+    assert migrated["settlement"]["revision"] >= 1
+
+
+def test_collect_lifecycle_activity_discovers_cold_recent_launcher_run_and_prunes_old_days(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / ".vibecrafted"
     monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
-    runs_dir = home / "control_plane" / "runs"
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    now_iso = dt.datetime.now(tz=dt.UTC).isoformat()
+    now_iso = _now_iso()
+    today_dir = dt.datetime.now().strftime("%Y_%m%d")
 
-    (runs_dir / "act-1.json").write_text(
+    # Cold recent launcher-only running meta (no lock, no events, no snapshot yet).
+    recent_meta = (
+        home
+        / "artifacts"
+        / "org"
+        / "repo"
+        / today_dir
+        / "reports"
+        / "cold-270102-010103-11113.meta.json"
+    )
+    recent_meta.parent.mkdir(parents=True, exist_ok=True)
+    recent_meta.write_text(
         json.dumps(
             {
-                "run_id": "act-1",
-                "state": "running",
-                "health": "active",
+                "run_id": "cold-270102-010103-11113",
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "running",
                 "started_at": now_iso,
                 "updated_at": now_iso,
                 "root": str(tmp_path / "repo"),
+                "launcher_pid": os.getpid(),
             }
         ),
         encoding="utf-8",
     )
-    (runs_dir / "stl-1.json").write_text(
+
+    # Ancient day directory that must be pruned on activity polling.
+    old_meta = (
+        home
+        / "artifacts"
+        / "org"
+        / "repo"
+        / "2025_0101"
+        / "reports"
+        / "ancient-250101-000000-00001.meta.json"
+    )
+    old_meta.parent.mkdir(parents=True, exist_ok=True)
+    old_meta.write_text(
         json.dumps(
             {
-                "run_id": "stl-1",
-                "state": "stalled",
-                "health": "stalled",
+                "run_id": "ancient-250101-000000-00001",
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "running",
                 "started_at": now_iso,
                 "updated_at": now_iso,
                 "root": str(tmp_path / "repo"),
+                "launcher_pid": os.getpid(),
             }
         ),
         encoding="utf-8",
@@ -150,17 +244,100 @@ def test_collect_lifecycle_activity_skips_maintenance_and_launcher_meta_walk(
             "collect_lifecycle_activity must not run storage maintenance"
         )
 
-    def fail_meta_walk():
-        raise AssertionError("collect_lifecycle_activity must not walk artifacts/")
-
     monkeypatch.setattr(
         control_plane, "_maintain_runtime_run_storage", fail_maintenance
     )
-    monkeypatch.setattr(control_plane, "_iter_meta_files", fail_meta_walk)
 
     result = run_board.collect_lifecycle_activity()
-    assert result["summary"] == {"lanes": 2, "running": 1, "worktrees": 0}
-    assert {lane["run_id"] for lane in result["lanes"]} == {"act-1", "stl-1"}
+    lane_ids = {lane["run_id"] for lane in result["lanes"]}
+    assert "cold-270102-010103-11113" in lane_ids
+    assert "ancient-250101-000000-00001" not in lane_ids
+    assert result["summary"]["running"] == 1
+
+
+@pytest.mark.parametrize("old_run", [False, True])
+@pytest.mark.parametrize("intermediate_fullsync", [True, False])
+def test_lock_window_never_regresses_completed_run_back_to_running(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_run: bool,
+    intermediate_fullsync: bool,
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "just-270102-040404-44444"
+    root = str(tmp_path / "repo")
+    base = -3600 if old_run else -5
+    day_dir = "2025_0101" if old_run else dt.datetime.now().strftime("%Y_%m%d")
+
+    reports_dir = home / "artifacts" / "org" / "repo" / day_dir / "reports"
+    reports_dir.mkdir(parents=True)
+    runtime_dir = home / "control_plane" / "runtime_runs" / run_id
+
+    def write_meta(status: str, updated_at: str, **extra: object) -> None:
+        body = json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": status,
+                "started_at": _now_iso(base - 60),
+                "updated_at": updated_at,
+                "root": root,
+                "launcher_pid": os.getpid(),
+                **extra,
+            }
+        )
+        (reports_dir / f"{run_id}.meta.json").write_text(body, encoding="utf-8")
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        (runtime_dir / "meta.json").write_text(body, encoding="utf-8")
+
+    write_meta("running", _now_iso(base))
+    lock_dir = home / "locks" / "org" / "repo"
+    lock_dir.mkdir(parents=True)
+    lock_file = lock_dir / f"{run_id}.lock"
+    lock_file.write_text(
+        f"run_id={run_id}\nagent=codex\nskill=just\nroot={root}\n"
+        f"status=running\nstarted={_now_iso(base - 60)}\n",
+        encoding="utf-8",
+    )
+
+    control_plane.sync_state()
+    initial = control_plane.lookup_run(run_id)
+    assert initial is not None and initial["state"] == "running"
+
+    time.sleep(0.05)
+    write_meta(
+        "completed",
+        _now_iso(),
+        exit_code=0,
+        completed_at=_now_iso(),
+        liveness="terminal",
+    )
+    if intermediate_fullsync:
+        control_plane.sync_state()
+        snap = control_plane.lookup_run_snapshot(run_id)
+        assert snap is not None and snap["state"] == "completed"
+
+    # While lock still exists, neither lookup_run nor collect_lifecycle_activity
+    # nor a subsequent sync_state may regress the run back to running.
+    looked = control_plane.lookup_run(run_id)
+    assert looked is not None and looked["state"] == "completed"
+    assert looked["exit_code"] == 0
+
+    run_board.collect_lifecycle_activity()
+    snap_after_tick = control_plane.lookup_run_snapshot(run_id)
+    assert snap_after_tick is not None and snap_after_tick["state"] == "completed"
+
+    control_plane.sync_state()
+    after_sync = control_plane.lookup_run(run_id)
+    assert after_sync is not None and after_sync["state"] == "completed"
+
+    # After lock removal, repeated lookups still return completed.
+    lock_file.unlink()
+    after_unlock = control_plane.lookup_run(run_id)
+    assert after_unlock is not None and after_unlock["state"] == "completed"
+    assert after_unlock["exit_code"] == 0
 
 
 def test_scoped_sync_state_skips_artifacts_walk_when_run_already_known(
@@ -169,7 +346,7 @@ def test_scoped_sync_state_skips_artifacts_walk_when_run_already_known(
     _seed_settled_snapshot(tmp_path, monkeypatch, run_id="just-270102-020202-22222")
     run_id = "just-270102-020202-22222"
 
-    def fail_meta_walk():
+    def fail_meta_walk(**_kwargs):
         raise AssertionError(
             "scoped sync_state must not walk artifacts/ when target run is already resolved"
         )
@@ -181,13 +358,96 @@ def test_scoped_sync_state_skips_artifacts_walk_when_run_already_known(
     assert found["run_id"] == run_id
 
 
+def test_scoped_lookup_refreshes_known_meta_on_completion_and_discovers_child_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "meta-270102-050505-55555"
+    child_id = f"{run_id}-r1"
+    reports_dir = home / "artifacts" / "org" / "repo" / "2027_0102" / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = reports_dir / f"{run_id}.meta.json"
+
+    meta_path.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "running",
+                "started_at": _now_iso(-10),
+                "updated_at": _now_iso(-5),
+                "root": str(tmp_path / "repo"),
+                "launcher_pid": os.getpid(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    first = control_plane.lookup_run(run_id)
+    assert first is not None and first["state"] == "running"
+
+    # Update parent meta to completed and add a metadata-only child round in the same reports dir.
+    meta_path.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "completed",
+                "exit_code": 0,
+                "liveness": "terminal",
+                "started_at": _now_iso(-10),
+                "updated_at": _now_iso(),
+                "completed_at": _now_iso(),
+                "root": str(tmp_path / "repo"),
+                "launcher_pid": os.getpid(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (reports_dir / f"{child_id}.meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": child_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "completed",
+                "exit_code": 0,
+                "liveness": "terminal",
+                "started_at": _now_iso(-8),
+                "updated_at": _now_iso(),
+                "completed_at": _now_iso(),
+                "root": str(tmp_path / "repo"),
+                "launcher_pid": os.getpid(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Full artifacts walk must NOT be needed on the second scoped lookup!
+    def fail_meta_walk(**_kwargs):
+        raise AssertionError(
+            "second scoped lookup should refresh known meta path without full artifacts walk"
+        )
+
+    monkeypatch.setattr(control_plane, "_iter_meta_files", fail_meta_walk)
+
+    control_plane.sync_state(only_run_id=run_id)
+    parent_snap = control_plane.lookup_run_snapshot(run_id)
+    child_snap = control_plane.lookup_run_snapshot(child_id)
+    assert parent_snap is not None and parent_snap["state"] == "completed"
+    assert child_snap is not None and child_snap["state"] == "completed"
+
+
 def test_scoped_sync_state_falls_back_to_artifacts_walk_when_legacy_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / ".vibecrafted"
     monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
     run_id = "legacy-270102-030303-33333"
-    now_iso = dt.datetime.now(tz=dt.UTC).isoformat()
+    now_iso = _now_iso()
 
     legacy_meta = (
         home
@@ -237,6 +497,11 @@ def test_frame_open_routes_into_running_unified_vibecrafted_app(
     monkeypatch.setattr(
         frame_sdk, "_running_unified_vibecrafted_app", lambda: (bundle_id, scheme)
     )
+    monkeypatch.setattr(
+        frame_sdk,
+        "list_frame_sessions",
+        lambda: {"available": True, "sessions": ["x9bus", "vc-frame"]},
+    )
 
     open_calls: list[list[str]] = []
 
@@ -264,3 +529,93 @@ def test_frame_open_routes_into_running_unified_vibecrafted_app(
     assert open_calls == [
         ["/usr/bin/open", "-b", bundle_id, f"{scheme}://frame/open?session=x9bus"]
     ]
+
+
+@pytest.mark.parametrize("session_name", ["qa demo", "not-live-yet"])
+def test_frame_open_falls_back_when_session_incompatible_or_not_live(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    session_name: str,
+) -> None:
+    fake_frame = tmp_path / "vc-frame"
+    monkeypatch.setattr(frame_sdk, "resolve_frame", lambda: fake_frame)
+    monkeypatch.setattr(
+        frame_sdk,
+        "_running_unified_vibecrafted_app",
+        lambda: ("io.vetcoders.vibecrafted.nightly", "vibecrafted-nightly"),
+    )
+    monkeypatch.setattr(
+        frame_sdk,
+        "list_frame_sessions",
+        lambda: {"available": True, "sessions": ["x9bus", "qa demo"]},
+    )
+    monkeypatch.setattr(frame_sdk, "_activate_vc_terminal_app", lambda: None)
+    monkeypatch.setattr(frame_sdk, "_session_client_ids", lambda *_a, **_kw: [])
+    fake_term = tmp_path / "vc-terminal"
+    fake_entry = tmp_path / "vc-terminal-product-entry.sh"
+    monkeypatch.setattr(frame_sdk, "resolve_terminal", lambda: fake_term)
+    monkeypatch.setattr(
+        frame_sdk, "_resolve_product_entry_scripts", lambda: (fake_entry, None)
+    )
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(
+        frame_sdk.subprocess,
+        "Popen",
+        lambda argv, **_kw: spawned.append(list(argv)) or SimpleNamespace(pid=4242),
+    )
+
+    def fail_open(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        if argv and argv[0] == "/usr/bin/open":
+            raise AssertionError(f"must not dispatch unified URL for {session_name!r}")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(frame_sdk.subprocess, "run", fail_open)
+
+    rc, payload = frame_sdk.open_frame_session(session_name)
+    assert rc == 0
+    assert payload["ok"] is True
+    assert payload.get("host") != "io.vetcoders.vibecrafted.nightly"
+    assert spawned and session_name in spawned[0]
+
+
+def test_running_unified_app_requires_frame_open_capability_in_info_plist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(frame_sdk.sys, "platform", "darwin")
+    app = tmp_path / "Vibecrafted Nightly.app"
+    exe = app / "Contents" / "MacOS" / "Vibecrafted Nightly"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("", encoding="utf-8")
+    plist_path = app / "Contents" / "Info.plist"
+
+    monkeypatch.setattr(
+        frame_sdk.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=f"{exe}\n", stderr=""),
+    )
+
+    # Older bundle without VCFrameOpenURLSupported must NOT be admitted.
+    plist_path.write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "io.vetcoders.vibecrafted.nightly",
+                "CFBundleURLTypes": [{"CFBundleURLSchemes": ["vibecrafted-nightly"]}],
+            }
+        )
+    )
+    assert frame_sdk._running_unified_vibecrafted_app() is None
+
+    # Capable bundle advertising VCFrameOpenURLSupported + matching scheme IS admitted.
+    plist_path.write_bytes(
+        plistlib.dumps(
+            {
+                "CFBundleIdentifier": "io.vetcoders.vibecrafted.nightly",
+                "VCFrameOpenURLSupported": True,
+                "CFBundleURLTypes": [{"CFBundleURLSchemes": ["vibecrafted-nightly"]}],
+            }
+        )
+    )
+    assert frame_sdk._running_unified_vibecrafted_app() == (
+        "io.vetcoders.vibecrafted.nightly",
+        "vibecrafted-nightly",
+    )

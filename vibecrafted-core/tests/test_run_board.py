@@ -150,6 +150,6 @@ def test_lifecycle_activity_skips_the_orphan_artifact_scan(monkeypatch) -> None:
         {
             "include_orphans": False,
             "run_maintenance": False,
-            "scan_launcher_metas": False,
+            "recent_launcher_days": 3,
         }
     ]

@@ -78,6 +78,12 @@ final class FrameWebSurfaceController: TerminalSurface {
     connect(origin: origin, sessionName: activeSessionName)
   }
 
+  func cancelPendingAuthentication() {
+    guard phase == .authenticating else { return }
+    cancelBootstrap()
+    phase = .idle
+  }
+
   private func cancelBootstrap() {
     bootstrapTask?.cancel()
     bootstrapTask = nil
