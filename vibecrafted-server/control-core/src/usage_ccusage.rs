@@ -26,9 +26,9 @@ use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::usage_ccusage_cache::{
-    CACHE_DIR_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CachedProjection, FileCacheStore,
-    FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp, SqliteStamp,
-    StampIndex, StreamingRefreshConfig, home_cache, load_shard_values, now_unix_sec,
+    CACHE_DIR_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CacheEntry, CachedProjection,
+    FileCacheStore, FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp,
+    SqliteStamp, StampIndex, StreamingRefreshConfig, home_cache, load_shard_entries, now_unix_sec,
     refresh_shards_streaming, refresh_shards_streaming_with_meta, write_atomic,
     write_atomic_if_changed,
 };
@@ -41,8 +41,8 @@ const CODEX_EVENTS: u64 = 1;
 // Bump Kimi parser version independently so existing Kimi shards written before
 // `KimiCachedFile::{Wire, Config}` rebuild cleanly without invalidating other providers.
 const KIMI_CACHE_PARSER_VERSION: u32 = 2;
-// Invalidate v2 shards that lack boundary fingerprints or deduplication originals.
-const AGY_CACHE_PARSER_VERSION: u32 = 3;
+// Invalidate v3 shards written before nullable status tracking added sealed_step_nonnull_count.
+const AGY_CACHE_PARSER_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Provider {
@@ -680,6 +680,25 @@ impl ClaudeSessionAccumulator {
     }
 }
 
+fn resolve_codex_second_pass_file<'a>(
+    key: &str,
+    overlay: &'a HashMap<String, CodexCachedFile>,
+    expected_stamps: &HashMap<String, FileStamp>,
+    cached: &'a HashMap<String, CacheEntry<FileStamp, CodexCachedFile>>,
+) -> Result<&'a CodexCachedFile, &'static str> {
+    if let Some(file) = overlay.get(key) {
+        return Ok(file);
+    }
+    let expected = expected_stamps
+        .get(key)
+        .ok_or("ccusage cache could not be read")?;
+    let entry = cached.get(key).ok_or("ccusage cache could not be read")?;
+    if entry.stamp != *expected {
+        return Err("ccusage cache could not be read");
+    }
+    Ok(&entry.value)
+}
+
 fn run_streaming_codex_provider(
     ctx: ProviderContext<'_>,
     shared: &SharedArgs,
@@ -733,7 +752,7 @@ fn run_streaming_codex_provider(
             result.map_err(|_| "ccusage adapter failed")?;
             let started = Instant::now();
             let load = |shard| {
-                load_shard_values::<FileStamp, CodexCachedFile>(
+                load_shard_entries::<FileStamp, CodexCachedFile>(
                     &shard_dir,
                     shard,
                     CACHE_SCHEMA_VERSION,
@@ -754,13 +773,21 @@ fn run_streaming_codex_provider(
                         }
                     }
                 }
+                let empty = HashMap::new();
                 for (shard, files) in parents {
                     let cached = std::cell::OnceCell::new();
                     for (order, key) in files {
-                        let file = overlay
-                            .get(&key)
-                            .or_else(|| cached.get_or_init(|| load(shard)).get(&key))
-                            .ok_or("ccusage cache could not be read")?;
+                        let shard_entries = if overlay.contains_key(&key) {
+                            &empty
+                        } else {
+                            cached.get_or_init(|| load(shard))
+                        };
+                        let file = resolve_codex_second_pass_file(
+                            &key,
+                            &overlay,
+                            &outcome.stamp_index.stamps,
+                            shard_entries,
+                        )?;
                         reducer.register_parent_file(order, file);
                     }
                 }
@@ -773,10 +800,17 @@ fn run_streaming_codex_provider(
                                 .map(|file| file.0)
                                 .find(|&candidate| candidate != order)
                         });
-                        let file = overlay
-                            .get(&key)
-                            .or_else(|| cached.get_or_init(|| load(shard)).get(&key))
-                            .ok_or("ccusage cache could not be read")?;
+                        let shard_entries = if overlay.contains_key(&key) {
+                            &empty
+                        } else {
+                            cached.get_or_init(|| load(shard))
+                        };
+                        let file = resolve_codex_second_pass_file(
+                            &key,
+                            &overlay,
+                            &outcome.stamp_index.stamps,
+                            shard_entries,
+                        )?;
                         reducer
                             .push_child_file(order, parent, file)
                             .map_err(|_| "ccusage adapter failed")?;
@@ -1688,6 +1722,132 @@ mod tests {
             fs::read(&projection_path).expect("read updated projection"),
             updated_projection
         );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn codex_second_pass_rejects_mismatched_shard_stamp() {
+        use crate::usage_ccusage_cache::{CacheEntry, load_shard_entries};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::var_os("TMPDIR")
+            .or_else(|| std::env::var_os("TEMP"))
+            .or_else(|| std::env::var_os("TMP"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let root = base.join(format!(
+            "vc-codex-second-pass-stamp-{}-{nanos}-{nonce}",
+            std::process::id()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root).expect("private temp dir");
+        let path_v1 = root.join("rollout-2027-01-01T10-00-00-11111111-2222-3333-4444-555555555555.jsonl");
+        let path_v2 = root.join("rollout-2027-01-01T10-05-00-22222222-3333-4444-5555-666666666666.jsonl");
+        fs::write(
+            &path_v1,
+            r#"{"timestamp":"2027-01-01T10:00:00.000Z","type":"session_meta","payload":{"id":"11111111-2222-3333-4444-555555555555","timestamp":"2027-01-01T10:00:00.000Z"}}"#,
+        )
+        .expect("write v1");
+        fs::write(
+            &path_v2,
+            r#"{"timestamp":"2027-01-01T10:05:00.000Z","type":"session_meta","payload":{"id":"22222222-3333-4444-5555-666666666666","timestamp":"2027-01-01T10:05:00.000Z"}}
+{"timestamp":"2027-01-01T10:05:01.000Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#,
+        )
+        .expect("write v2");
+
+        let stamp_v1 = FileStamp::capture(&path_v1).expect("stamp v1");
+        let stamp_v2 = FileStamp::capture(&path_v2).expect("stamp v2");
+        assert_ne!(stamp_v1, stamp_v2);
+
+        let file_v1 = ccusage_adapter_codex::parse_codex_file(&path_v1).expect("parse v1");
+        let file_v2 = ccusage_adapter_codex::parse_codex_file(&path_v2).expect("parse v2");
+
+        let overlay = HashMap::from([("volatile-key".to_string(), file_v2.clone())]);
+        let expected_stamps = HashMap::from([("stable-key".to_string(), stamp_v1.clone())]);
+
+        // Matching on-disk stamp succeeds.
+        let matching_shard = HashMap::from([(
+            "stable-key".to_string(),
+            CacheEntry {
+                stamp: stamp_v1,
+                value: file_v1.clone(),
+            },
+        )]);
+        let ok = resolve_codex_second_pass_file(
+            "stable-key",
+            &overlay,
+            &expected_stamps,
+            &matching_shard,
+        );
+        assert!(ok.is_ok(), "matching shard stamp must succeed: {ok:?}");
+        assert_eq!(
+            ok.expect("matching entry").meta_session_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+
+        // Overlay hit bypasses disk shard and expected_stamps.
+        let vol_ok = resolve_codex_second_pass_file(
+            "volatile-key",
+            &overlay,
+            &expected_stamps,
+            &matching_shard,
+        );
+        assert_eq!(
+            vol_ok.expect("volatile overlay hit").meta_session_id.as_deref(),
+            Some("22222222-3333-4444-5555-666666666666")
+        );
+
+        // Concurrent collector overwriting shard with a different FileStamp MUST be rejected.
+        let mismatched_shard = HashMap::from([(
+            "stable-key".to_string(),
+            CacheEntry {
+                stamp: stamp_v2,
+                value: file_v2,
+            },
+        )]);
+        let mismatch = resolve_codex_second_pass_file(
+            "stable-key",
+            &overlay,
+            &expected_stamps,
+            &mismatched_shard,
+        );
+        assert_eq!(
+            mismatch.err(),
+            Some("ccusage cache could not be read"),
+            "second-pass shard entry with mismatched FileStamp must fail cleanly"
+        );
+
+        // Missing expected stamp from Pass 1 must also be rejected.
+        let missing_expected = resolve_codex_second_pass_file(
+            "stable-key",
+            &overlay,
+            &HashMap::new(),
+            &matching_shard,
+        );
+        assert_eq!(
+            missing_expected.err(),
+            Some("ccusage cache could not be read")
+        );
+
+        // Exercise load_shard_entries signature against a missing shard dir cleanly.
+        let empty = load_shard_entries::<FileStamp, CodexCachedFile>(
+            &root.join("missing"),
+            0,
+            CACHE_SCHEMA_VERSION,
+            CACHE_PARSER_VERSION,
+        );
+        assert!(empty.is_empty());
 
         fs::remove_dir_all(root).ok();
     }

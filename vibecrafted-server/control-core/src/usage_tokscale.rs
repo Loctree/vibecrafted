@@ -539,6 +539,7 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(cached) = cache.get(&dest)
+            && !cached.timed_out
             && cached.key == *key
         {
             return cached.outcome.clone();
@@ -759,13 +760,20 @@ fn tokscale_store_digest(
         "GROK_HOME",
         "KIMI_DATA_DIR",
         "COPILOT_HOME",
+        "GEMINI_CLI_HOME",
         "ANTIGRAVITY_DATA_DIR",
         "PI_CODING_AGENT_DIR",
     ] {
         if let Some(raw) = env_map.get(var).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let root = expand_tilde(part, env_map.get("HOME").map(String::as_str));
-                if var == "ANTIGRAVITY_DATA_DIR"
+                if var == "GEMINI_CLI_HOME" {
+                    roots.push(if root.file_name().is_some_and(|n| n == ".gemini") {
+                        root.join("tmp")
+                    } else {
+                        root.join(".gemini/tmp")
+                    });
+                } else if var == "ANTIGRAVITY_DATA_DIR"
                     && (root.join("conversations").is_dir()
                         || root.ends_with(".gemini/antigravity-cli"))
                 {
@@ -2457,6 +2465,121 @@ mod tests {
             TOKSCALE_DIGEST_COUNT.with(std::cell::Cell::get),
             1,
             "steady_timeout_backoff must short-circuit BEFORE tokscale_store_digest"
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tokscale_timeout_retries_after_cooldown_even_when_store_is_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("tokscale-timeout-retries-after-cooldown");
+        let home = root.join("vc-home");
+        let host = root.join("host");
+        let projects = host.join(".claude").join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+        let flag = root.join("timeout-once");
+        fs::write(&flag, "1").unwrap();
+        let bin = root.join("timeout-then-ok-tokscale");
+        let payload = serde_json::to_string(&healthy_models_json()).unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then rm -f '{}'; sleep 2; exit 0; fi\nprintf '%s\\n' '{}'\n",
+            flag.display(),
+            flag.display(),
+            payload.replace('\'', "'\\''")
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("VIBECRAFTED_TOKSCALE_TIMEOUT_S", "1".to_string()),
+        ];
+
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        let first = collect_with_lookup_trust(&home, env.clone(), Duration::ZERO);
+        assert_eq!(first.reason, "models_timeout");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Expire TIMEOUT_RETRY_COOLDOWN without modifying any store file, binary, or cache file.
+        {
+            let mut cache = TOKSCALE_COLLECT_CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = cache
+                .get_mut(&cache_path(&home))
+                .expect("cached timeout entry");
+            entry.recorded_at = Instant::now()
+                .checked_sub(TIMEOUT_RETRY_COOLDOWN + Duration::from_secs(1))
+                .expect("expired timeout timestamp");
+        }
+
+        let second = collect_with_lookup_trust(&home, env, Duration::ZERO);
+        assert_eq!(
+            second.status, "observed",
+            "expired timeout must retry even when store digest is unchanged: {second:?}"
+        );
+        assert_eq!(
+            TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get),
+            2,
+            "expired timeout must respawn tokscale instead of hitting the ordinary cache key check"
+        );
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn tokscale_store_digest_tracks_gemini_cli_home_override() {
+        let root = temp_dir("tokscale-gemini-cli-home");
+        let host = root.join("host");
+        let custom_gemini_home = root.join("custom-gemini-home");
+        let custom_chats = custom_gemini_home
+            .join(".gemini")
+            .join("tmp")
+            .join("proj")
+            .join("chats");
+        let custom_brain = custom_gemini_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-junk");
+        fs::create_dir_all(&host).unwrap();
+        fs::create_dir_all(&custom_chats).unwrap();
+        fs::create_dir_all(&custom_brain).unwrap();
+
+        let env_map = BTreeMap::from([
+            ("HOME".to_string(), host.to_string_lossy().into_owned()),
+            (
+                "GEMINI_CLI_HOME".to_string(),
+                custom_gemini_home.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let (baseline, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+
+        fs::write(custom_brain.join("ignored.json"), "{}\n").unwrap();
+        let (after_brain, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_eq!(
+            baseline, after_brain,
+            "GEMINI_CLI_HOME digest scope must still ignore antigravity-cli/brain"
+        );
+
+        fs::write(custom_chats.join("session-override.json"), "{}\n").unwrap();
+        let (after_chat, _) = tokscale_store_digest(&host, &env_map, Duration::ZERO);
+        assert_ne!(
+            after_brain, after_chat,
+            "GEMINI_CLI_HOME override must track .gemini/tmp sessions"
         );
 
         fs::remove_dir_all(root).ok();

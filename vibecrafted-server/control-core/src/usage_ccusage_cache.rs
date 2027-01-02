@@ -843,18 +843,17 @@ where
     })
 }
 
-pub(crate) fn load_shard_values<S: DeserializeOwned, V: DeserializeOwned>(
+pub(crate) fn load_shard_entries<S: DeserializeOwned, V: DeserializeOwned>(
     shard_dir: &Path,
     shard: usize,
     schema_version: u32,
     parser_version: u32,
-) -> HashMap<String, V> {
+) -> HashMap<String, CacheEntry<S, V>> {
     let path = shard_dir.join(shard_file_name(shard as u8));
     load_shard_file::<S, V>(&path, schema_version, parser_version)
         .unwrap_or_default()
         .into_iter()
         .filter(|(key, _)| usize::from(shard_index(key)) == shard)
-        .map(|(key, entry)| (key, entry.value))
         .collect()
 }
 

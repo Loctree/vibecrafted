@@ -3563,6 +3563,70 @@ fn antigravity_v2_stale_shard_is_invalidated_by_parser_version_bump() {
 }
 
 #[test]
+fn antigravity_v3_stale_shard_is_invalidated_by_parser_version_bump() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-v3-stale-shard-invalidation");
+
+    let agy_db = rig.store.join("agy/conversations/agy-v3-nullable.db");
+    let conn = init_agy_db(&agy_db, false);
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob_opt(
+            Some("gemini-3-pro"),
+            Some("resp-v3"),
+            None,
+            1_778_720_001,
+            250,
+            50,
+            75,
+        ),
+    );
+    drop(conn);
+    age_file(&agy_db, 60);
+
+    let _cold = collect_with_stats(&rig.home);
+
+    // Overwrite the Antigravity shard with a stale parser_version=3 envelope (as written by
+    // pre-fix commit ba8149cf0 before nullable steps.status nonnull_count tracking landed).
+    let agy_shard_dir = rig.home.join("telemetry/agy").join(CACHE_DIR_NAME);
+    fs::remove_dir_all(&agy_shard_dir).expect("clear agy shards");
+    fs::create_dir_all(&agy_shard_dir).expect("recreate agy shard dir");
+    let key = path_cache_key(&agy_db);
+    let stale_v3_envelope = json!({
+        "schema_version": 2,
+        "parser_version": 3,
+        "entries": {
+            key.clone(): {
+                "stamp": control_core::usage_ccusage_cache::SqliteStamp::capture(&agy_db).expect("stamp"),
+                "value": ccusage_adapter_antigravity::AntigravityDbState::default()
+            }
+        }
+    });
+    let encoded = zstd::stream::encode_all(
+        serde_json::to_vec(&stale_v3_envelope)
+            .expect("serialize stale v3")
+            .as_slice(),
+        3,
+    )
+    .expect("compress stale v3");
+    fs::write(
+        agy_shard_dir.join(shard_file_name(shard_index(&key))),
+        encoded,
+    )
+    .expect("write stale v3 shard");
+
+    clear_in_memory_cache(&rig.home);
+    let upgraded = collect_with_stats(&rig.home);
+    let agy_stat = stat_for(&upgraded.stats, Provider::Agy);
+    assert_eq!(
+        agy_stat.files_parsed, 1,
+        "stale parser_version=3 agy shard must be invalidated and reparsed: {agy_stat:?}"
+    );
+    assert_exact_parity(&rig.home, Provider::Agy, "agy v3 stale shard invalidation");
+}
+
+#[test]
 fn antigravity_dropping_steps_status_column_preserves_tracked_running_step() {
     let root = private_dir("agy-drop-steps-status-tracked");
     let db_path = root.join("drop-status.db");
