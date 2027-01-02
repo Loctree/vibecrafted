@@ -73,7 +73,9 @@ pub(crate) struct CodexIncremental {
 pub(super) fn codex_set_session_id(file: &mut CodexCachedFile, expected: &str) {
     if file.session_id != expected {
         file.session_id = expected.to_owned();
-        for event in &mut file.events {
+    }
+    for event in &mut file.events {
+        if event.session_id != expected {
             event.session_id = expected.to_owned();
         }
     }

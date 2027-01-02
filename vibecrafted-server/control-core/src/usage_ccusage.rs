@@ -835,6 +835,26 @@ fn reduce_codex_full(
     let dir = config.parent_dir;
     let shard_dir = dir.join(CACHE_DIR_NAME);
     let parser_version = config.parser_version;
+    // Unknown file identities cannot safely be assumed distinct from any
+    // already reduced file. Hash and length match the reducer's Usage key.
+    let all_ids_known = discovered
+        .iter()
+        .all(|path| raw_ids.contains_key(&path_cache_key(path)));
+    let mut counts = HashMap::<(u64, usize), usize>::new();
+    if all_ids_known {
+        for path in discovered {
+            let id = &raw_ids[&path_cache_key(path)];
+            *counts
+                .entry((ccusage_adapter_codex::session_dedupe_hash(id), id.len()))
+                .or_default() += 1;
+        }
+    }
+    let isolated = |key: &str| {
+        all_ids_known
+            && raw_ids.get(key).is_some_and(|id| {
+                counts.get(&(ccusage_adapter_codex::session_dedupe_hash(id), id.len())) == Some(&1)
+            })
+    };
     let mut metadata = HashMap::new();
     let mut reducer = CodexStreamReducer::new(shared, AgentReportKind::Session);
     let mut overlay = HashMap::new();
@@ -872,7 +892,11 @@ fn reduce_codex_full(
                     .or_default()
                     .push((order, key.to_owned(), pid.clone()));
             } else if result.is_ok() {
-                result = reducer.push_root_file(order, &file);
+                result = if isolated(key) {
+                    reducer.push_child_file_isolated_usage(order, None, &file, &raw_ids[key])
+                } else {
+                    reducer.push_root_file(order, &file)
+                };
             }
             if volatile {
                 overlay.insert(key.to_owned(), file);
@@ -951,9 +975,12 @@ fn reduce_codex_full(
                     &outcome.stamp_index.stamps,
                     shard_entries,
                 )?;
-                reducer
-                    .push_child_file(order, parent, file)
-                    .map_err(|_| "ccusage adapter failed")?;
+                if isolated(&key) {
+                    reducer.push_child_file_isolated_usage(order, parent, file, &raw_ids[&key])
+                } else {
+                    reducer.push_child_file(order, parent, file)
+                }
+                .map_err(|_| "ccusage adapter failed")?;
             }
         }
     }

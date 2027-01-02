@@ -266,8 +266,41 @@ impl<'a> CodexStreamReducer<'a> {
         parent_order: Option<usize>,
         file: &parser::CodexCachedFile,
     ) -> Result<()> {
+        self.push_file(file_order, parent_order, file, false)
+    }
+
+    /// The caller must establish that this session hash and length occur in no
+    /// other file in the complete run. Response IDs still use global dedupe.
+    #[doc(hidden)]
+    pub fn push_child_file_isolated_usage(
+        &mut self,
+        file_order: usize,
+        parent_order: Option<usize>,
+        file: &parser::CodexCachedFile,
+        session_id: &str,
+    ) -> Result<()> {
+        if self.kind != AgentReportKind::Session
+            || file.session_id != session_id
+            || file
+                .events
+                .iter()
+                .any(|event| event.session_id != session_id)
+        {
+            return Err(crate::cli_error("Codex isolated session ID mismatch"));
+        }
+        self.push_file(file_order, parent_order, file, true)
+    }
+
+    fn push_file(
+        &mut self,
+        file_order: usize,
+        parent_order: Option<usize>,
+        file: &parser::CodexCachedFile,
+        isolated_usage: bool,
+    ) -> Result<()> {
         let parent = parent_order.and_then(|order| self.parent_streams.get(&order));
         let kind = self.kind;
+        let mut local_seen = FxHashMap::default();
         visit_cached_events(file, parent, |event| {
             let Some(model) = event.model.as_deref().filter(|model| !model.is_empty()) else {
                 return Ok(());
@@ -277,7 +310,12 @@ impl<'a> CodexStreamReducer<'a> {
                 crate::cli_error(format!("Invalid Codex timestamp: {}", event.timestamp))
             })?;
             let key = codex_event_key(event, timestamp, model.as_ref(), kind);
-            if record_codex_event(&mut self.seen, key, event, timestamp, file_order, || {
+            let seen = if isolated_usage && event.response_id.is_none() {
+                &mut local_seen
+            } else {
+                &mut self.seen
+            };
+            if record_codex_event(seen, key, event, timestamp, file_order, || {
                 (
                     self.models.intern(model.as_ref()),
                     (kind == AgentReportKind::Session)
@@ -295,7 +333,22 @@ impl<'a> CodexStreamReducer<'a> {
                 )?;
             }
             Ok(())
-        })
+        })?;
+        if local_seen
+            .values()
+            .any(|record| record.service_tier.is_some())
+        {
+            apply_recorded_names_with_timezone(
+                &mut self.groups,
+                local_seen.iter(),
+                self.shared,
+                self.kind,
+                self.timezone.as_ref(),
+                |id| self.models.values[*id as usize].as_str(),
+                |id| self.sessions.values[*id as usize].as_str(),
+            );
+        }
+        Ok(())
     }
 
     pub fn finish(mut self) -> BTreeMap<String, CodexGroup> {
@@ -853,6 +906,26 @@ fn apply_recorded_names<'a, T: 'a>(
     session_name: impl Fn(&'a T) -> &'a str,
 ) {
     let timezone = parse_tz(shared.timezone.as_deref()).or_else(|| Some(JiffTimeZone::system()));
+    apply_recorded_names_with_timezone(
+        groups,
+        records,
+        shared,
+        kind,
+        timezone.as_ref(),
+        model_name,
+        session_name,
+    );
+}
+
+fn apply_recorded_names_with_timezone<'a, T: 'a>(
+    groups: &mut BTreeMap<String, CodexGroup>,
+    records: impl IntoIterator<Item = (&'a CodexEventKey, &'a CodexDedupeRecord<T>)>,
+    shared: &SharedArgs,
+    kind: AgentReportKind,
+    timezone: Option<&JiffTimeZone>,
+    model_name: impl Fn(&'a T) -> &'a str,
+    session_name: impl Fn(&'a T) -> &'a str,
+) {
     for (key, record) in records {
         let model = model_name(&record.model);
         if let Some(compaction) = &record.compaction {
@@ -864,7 +937,7 @@ fn apply_recorded_names<'a, T: 'a>(
                 compaction.timestamp,
                 Some(&event.session_id),
                 kind,
-                timezone.as_ref(),
+                timezone,
                 shared,
             ) {
                 accumulate_codex_event_into_group(
@@ -887,7 +960,7 @@ fn apply_recorded_names<'a, T: 'a>(
             key.timestamp,
             record.session_id.as_ref().map(&session_name),
             kind,
-            timezone.as_ref(),
+            timezone,
             shared,
         ) else {
             continue;

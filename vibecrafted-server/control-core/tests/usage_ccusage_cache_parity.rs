@@ -4948,3 +4948,238 @@ fn codex_incremental_refresh_skips_an_unrelated_shard_on_an_independent_edit() {
     let recovered_shard = fs::read(&unchanged_shard_path).expect("read recovered shard");
     zstd::stream::decode_all(recovered_shard.as_slice()).expect("recovered shard is readable");
 }
+
+#[test]
+fn codex_isolated_usage_preserves_global_dedupe() {
+    use ccusage_adapter_codex::{
+        CodexCachedFile, CodexServiceTier, CodexStreamReducer, CodexTokenUsageEvent,
+        aggregate_cached_files,
+    };
+    use ccusage_core::cli::{AgentReportKind, SharedArgs};
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-isolated-usage-parity");
+    let _ = collect_with_stats(&rig.home);
+    let shared = SharedArgs {
+        timezone: Some("UTC".into()),
+        ..SharedArgs::default()
+    };
+    let mut files = Vec::new();
+    for i in 0..32 {
+        let id = format!("session-{i}");
+        let mut events = Vec::new();
+        for n in 1..=64 {
+            let event = CodexTokenUsageEvent {
+                session_id: id.clone(),
+                response_id: None,
+                timestamp: "2026-09-01T00:00:01Z".into(),
+                model: Some("gpt-5".into()),
+                input_tokens: n,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 1,
+                reasoning_output_tokens: 0,
+                total_tokens: n + 1,
+                is_fallback_model: false,
+                service_tier: Some(CodexServiceTier::Fast),
+            };
+            events.push(event.clone());
+            let mut duplicate = event;
+            duplicate.service_tier = Some(CodexServiceTier::Standard);
+            events.push(duplicate);
+        }
+        let mut response = events[0].clone();
+        response.response_id = Some("shared-response".into());
+        response.service_tier = Some(if i % 2 == 0 {
+            CodexServiceTier::Standard
+        } else {
+            CodexServiceTier::Fast
+        });
+        events.push(response);
+        files.push(CodexCachedFile {
+            path: PathBuf::from(id.as_str()),
+            session_id: id.clone(),
+            meta_session_id: Some(id),
+            parent_id: None,
+            meta_timestamp: None,
+            rewritten_burst_start: None,
+            events,
+            compaction_history: BTreeMap::new(),
+        });
+    }
+    // Two files with the same session must use the global map.
+    let mut shared_file = files[0].clone();
+    shared_file.session_id = "shared-session".into();
+    for event in &mut shared_file.events {
+        event.session_id = shared_file.session_id.clone();
+    }
+    files.push(shared_file.clone());
+    files.push(shared_file);
+
+    let expected = aggregate_cached_files(&files, &shared, AgentReportKind::Session).unwrap();
+    let mut reducer = CodexStreamReducer::new(&shared, AgentReportKind::Session);
+    for (index, file) in files.iter().enumerate() {
+        if index < 32 {
+            reducer
+                .push_child_file_isolated_usage(index, None, file, &file.session_id)
+                .unwrap();
+        } else {
+            reducer.push_root_file(index, file).unwrap();
+        }
+    }
+    assert_eq!(format!("{:?}", reducer.finish()), format!("{expected:?}"));
+
+    let mut invalid = files[0].clone();
+    invalid.events[0].session_id = "another-session".into();
+    let mut reducer = CodexStreamReducer::new(&shared, AgentReportKind::Session);
+    assert!(
+        reducer
+            .push_child_file_isolated_usage(0, None, &invalid, &invalid.session_id)
+            .is_err()
+    );
+    assert!(reducer.finish().is_empty());
+}
+
+#[test]
+fn codex_restart_normalizes_cached_event_session_id_to_source() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    for shared_session in [false, true] {
+        let rig = TestRig::new("codex-cached-event-session-id");
+        let session_id = "11111111-2222-4333-8444-555555555673";
+        let at = days_ago(3);
+        let path = codex_session_path(&rig.store, session_id, at, false);
+        let lines = codex_fixture_parent_lines(session_id, at, 400);
+        write_aged_codex_rollout(&path, &lines);
+        if shared_session {
+            let other_store = rig.root.join("other-store");
+            let other_path = codex_session_path(&other_store, session_id, at, false);
+            write_aged_codex_rollout(&other_path, &lines);
+            set_codex_test_homes(&rig.store.join("codex"), &other_store.join("codex"));
+        }
+        collect_codex_inputs(
+            &rig.home,
+            "source before cache alteration",
+            &[(session_id, 400)],
+        );
+
+        let key = path_cache_key(&path);
+        let shard_path = rig
+            .home
+            .join("telemetry/codex")
+            .join(CACHE_DIR_NAME)
+            .join(shard_file_name(shard_index(&key)));
+        let decoded = zstd::stream::decode_all(fs::File::open(&shard_path).expect("open shard"))
+            .expect("decode shard");
+        let mut shard: Value = serde_json::from_slice(&decoded).expect("parse shard");
+        let cached = &mut shard["entries"][&key]["value"];
+        let file_id = cached["session_id"].as_str().expect("file ID").to_owned();
+        let events = cached["events"].as_array_mut().expect("events");
+        assert_eq!(events[0]["session_id"].as_str(), Some(file_id.as_str()));
+        events[0]["session_id"] = json!("incorrect-cached-event-id");
+        let encoded = zstd::stream::encode_all(
+            serde_json::to_vec(&shard).expect("encode shard").as_slice(),
+            3,
+        )
+        .expect("compress shard");
+        fs::write(&shard_path, encoded).expect("write shard");
+
+        clear_in_memory_cache(&rig.home);
+        let restarted = collect_codex_inputs(
+            &rig.home,
+            "restart with mismatched cached event ID",
+            &[(session_id, 400)],
+        );
+        assert_eq!(
+            restarted.files_cache_hit,
+            if shared_session { 2 } else { 1 },
+            "{restarted:?}"
+        );
+        assert_eq!(restarted.files_parsed, 0, "{restarted:?}");
+    }
+}
+
+#[test]
+fn isolated_usage_matches_nested_parent_replay() {
+    use ccusage_adapter_codex::{
+        CodexCachedFile, CodexServiceTier, CodexStreamReducer, CodexTokenUsageEvent,
+        aggregate_cached_files,
+    };
+    use ccusage_core::cli::{AgentReportKind, SharedArgs};
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("codex-isolated-nested-replay");
+    let _ = collect_with_stats(&rig.home);
+    let shared = SharedArgs {
+        timezone: Some("UTC".into()),
+        ..SharedArgs::default()
+    };
+    let make_event = |id: &str, tokens, response: Option<&str>| CodexTokenUsageEvent {
+        session_id: id.into(),
+        response_id: response.map(str::to_owned),
+        timestamp: "2026-09-01T00:00:01Z".into(),
+        model: Some("gpt-5".into()),
+        input_tokens: tokens,
+        cached_input_tokens: 0,
+        cache_creation_tokens: 0,
+        output_tokens: 1,
+        reasoning_output_tokens: 0,
+        total_tokens: tokens + 1,
+        is_fallback_model: false,
+        service_tier: Some(CodexServiceTier::Fast),
+    };
+    let file = |id: &str, parent: Option<&str>, events| CodexCachedFile {
+        path: PathBuf::from(id),
+        session_id: id.into(),
+        meta_session_id: Some(id.into()),
+        parent_id: parent.map(str::to_owned),
+        meta_timestamp: ccusage_core::parse_ts_timestamp("2026-09-01T00:00:02Z"),
+        rewritten_burst_start: None,
+        events,
+        compaction_history: BTreeMap::from([(
+            "response".into(),
+            ccusage_core::parse_ts_timestamp("2026-09-01T00:00:01Z"),
+        )]),
+    };
+    let files = vec![
+        file(
+            "root",
+            None,
+            vec![
+                make_event("root", 10, None),
+                make_event("root", 2, Some("response")),
+            ],
+        ),
+        file(
+            "child",
+            Some("root"),
+            vec![
+                make_event("child", 10, None),
+                make_event("child", 20, None),
+                make_event("child", 2, Some("response")),
+            ],
+        ),
+        file(
+            "grandchild",
+            Some("child"),
+            vec![
+                make_event("grandchild", 10, None),
+                make_event("grandchild", 20, None),
+                make_event("grandchild", 30, None),
+                make_event("grandchild", 2, Some("response")),
+            ],
+        ),
+    ];
+    let expected = aggregate_cached_files(&files, &shared, AgentReportKind::Session).unwrap();
+    let mut reducer = CodexStreamReducer::new(&shared, AgentReportKind::Session);
+    reducer.register_parent_file(0, &files[0]);
+    reducer.register_parent_file(1, &files[1]);
+    for (index, file) in files.iter().enumerate() {
+        let parent = index.checked_sub(1);
+        reducer
+            .push_child_file_isolated_usage(index, parent, file, &file.session_id)
+            .unwrap();
+    }
+    assert_eq!(format!("{:?}", reducer.finish()), format!("{expected:?}"));
+}
