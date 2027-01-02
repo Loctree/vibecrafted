@@ -2617,9 +2617,19 @@ mod tests {
 
             TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
             let first = collect_with_lookup_trust(&home, env.clone(), Duration::ZERO);
-            assert_eq!(first.status, expected_first_status, "case={label}: {first:?}");
-            assert_eq!(first.reason, expected_first_reason, "case={label}: {first:?}");
-            assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1, "case={label}");
+            assert_eq!(
+                first.status, expected_first_status,
+                "case={label}: {first:?}"
+            );
+            assert_eq!(
+                first.reason, expected_first_reason,
+                "case={label}: {first:?}"
+            );
+            assert_eq!(
+                TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get),
+                1,
+                "case={label}"
+            );
 
             // Age past both TIMEOUT_RETRY_COOLDOWN and refresh_cooldown with unchanged inputs.
             {
@@ -2629,8 +2639,8 @@ mod tests {
                 let entry = cache
                     .get_mut(&cache_path(&home))
                     .expect("cached timed-out json entry");
-                let expired = TIMEOUT_RETRY_COOLDOWN.max(Duration::from_secs(1800))
-                    + Duration::from_secs(1);
+                let expired =
+                    TIMEOUT_RETRY_COOLDOWN.max(Duration::from_secs(1800)) + Duration::from_secs(1);
                 entry.recorded_at = Instant::now()
                     .checked_sub(expired)
                     .expect("expired timestamp");

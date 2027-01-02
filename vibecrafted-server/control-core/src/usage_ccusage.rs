@@ -1752,8 +1752,10 @@ mod tests {
             builder.mode(0o700);
         }
         builder.create(&root).expect("private temp dir");
-        let path_v1 = root.join("rollout-2027-01-01T10-00-00-11111111-2222-3333-4444-555555555555.jsonl");
-        let path_v2 = root.join("rollout-2027-01-01T10-05-00-22222222-3333-4444-5555-666666666666.jsonl");
+        let path_v1 =
+            root.join("rollout-2027-01-01T10-00-00-11111111-2222-3333-4444-555555555555.jsonl");
+        let path_v2 =
+            root.join("rollout-2027-01-01T10-05-00-22222222-3333-4444-5555-666666666666.jsonl");
         fs::write(
             &path_v1,
             r#"{"timestamp":"2027-01-01T10:00:00.000Z","type":"session_meta","payload":{"id":"11111111-2222-3333-4444-555555555555","timestamp":"2027-01-01T10:00:00.000Z"}}"#,
@@ -1804,7 +1806,10 @@ mod tests {
             &matching_shard,
         );
         assert_eq!(
-            vol_ok.expect("volatile overlay hit").meta_session_id.as_deref(),
+            vol_ok
+                .expect("volatile overlay hit")
+                .meta_session_id
+                .as_deref(),
             Some("22222222-3333-4444-5555-666666666666")
         );
 
