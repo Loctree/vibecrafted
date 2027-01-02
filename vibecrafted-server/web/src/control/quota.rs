@@ -978,11 +978,23 @@ fn bar_pool_key(agent: &str, bar: &QuotaBar) -> &'static str {
     }
 }
 
+fn future_reset_at(bar: &QuotaBar, now: u64) -> Option<u64> {
+    bar.resets_at.filter(|&reset| reset > now)
+}
+
+fn bar_limit_cmp(a: &QuotaBar, b: &QuotaBar, now: u64) -> std::cmp::Ordering {
+    a.ratio
+        .unwrap_or_default()
+        .total_cmp(&b.ratio.unwrap_or_default())
+        .then_with(|| future_reset_at(a, now).cmp(&future_reset_at(b, now)))
+}
+
 fn governing_bar<'a>(
     agent: &str,
     bars: &'a [QuotaBar],
     include_stale: bool,
 ) -> Option<&'a QuotaBar> {
+    let now = now_secs();
     // Each pool is limited by its most used window. Keep all bars for display.
     let mut pools = std::collections::BTreeMap::new();
     for bar in bars
@@ -990,18 +1002,14 @@ fn governing_bar<'a>(
         .filter(|bar| (include_stale || !bar.stale) && bar.ratio.is_some())
     {
         let limiting = pools.entry(bar_pool_key(agent, bar)).or_insert(bar);
-        if bar.ratio > limiting.ratio {
+        if bar_limit_cmp(bar, limiting, now).is_gt() {
             *limiting = bar;
         }
     }
     let account = pools.remove("default");
-    let best_model = pools.into_values().min_by(|a, b| {
-        a.ratio
-            .unwrap_or_default()
-            .total_cmp(&b.ratio.unwrap_or_default())
-    });
+    let best_model = pools.into_values().min_by(|a, b| bar_limit_cmp(a, b, now));
     match (agent, account, best_model) {
-        ("agy", Some(cap), Some(model)) if model.ratio > cap.ratio => Some(model),
+        ("agy", Some(cap), Some(model)) if bar_limit_cmp(model, cap, now).is_gt() => Some(model),
         _ => account.or(best_model),
     }
 }

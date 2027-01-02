@@ -1438,3 +1438,81 @@ async fn stale_exhausted_window_with_future_reset_stays_unroutable_until_reset()
         "verify_or_use"
     );
 }
+
+#[tokio::test]
+async fn stale_exhausted_tie_holds_until_future_reset_regardless_of_bar_order() {
+    let home = TestHome::new();
+    let aged_iso = chrono::DateTime::from_timestamp((now_s() - 2100) as i64, 0)
+        .expect("35m ago")
+        .to_rfc3339();
+    let expired_reset = now_s() - 300;
+    let future_reset = now_s() + 3600;
+
+    let make_windows = |pool: &str| {
+        let five_h = json!({
+            "id": "five-hour",
+            "label": "5h",
+            "used_ratio": 1.0,
+            "remaining_ratio": 0.0,
+            "window_minutes": 300,
+            "resets_at": expired_reset,
+            "observed_at": aged_iso,
+            "source": "tokscale.cli.usage",
+            "scope": {"pool": pool}
+        });
+        let weekly = json!({
+            "id": "weekly",
+            "label": "Weekly",
+            "used_ratio": 1.0,
+            "remaining_ratio": 0.0,
+            "window_minutes": 10080,
+            "resets_at": future_reset,
+            "observed_at": aged_iso,
+            "source": "tokscale.cli.usage",
+            "scope": {"pool": pool}
+        });
+        (five_h, weekly)
+    };
+
+    // Order 1: expired 5h before future Weekly.
+    let (codex_5h, codex_weekly) = make_windows("openai");
+    home.write_json(
+        "codex",
+        &json!({
+            "agent": "codex",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "observed_at": aged_iso,
+                "windows": [codex_5h, codex_weekly]
+            }
+        }),
+    );
+    // Order 2: future Weekly before expired 5h.
+    let (claude_5h, claude_weekly) = make_windows("anthropic");
+    home.write_json(
+        "claude",
+        &json!({
+            "agent": "claude",
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "observed_at": aged_iso,
+                "windows": [claude_weekly, claude_5h]
+            }
+        }),
+    );
+
+    for agent in ["codex", "claude"] {
+        let (_, _, body) = get(&home.0, &format!("/api/usage/quota?agent={agent}")).await;
+        assert_eq!(body["agents"][0]["state"], "stale", "{agent}: {body}");
+        assert_eq!(
+            body["agents"][0]["drain"]["routable"], false,
+            "{agent} stale 0% tie must stay blocked until future reset regardless of order: {}",
+            body["agents"][0]["drain"]
+        );
+        assert_eq!(body["agents"][0]["drain"]["routing_score"], 0);
+        assert_eq!(
+            body["agents"][0]["drain"]["recommended_action"],
+            "hold_until_reset"
+        );
+    }
+}

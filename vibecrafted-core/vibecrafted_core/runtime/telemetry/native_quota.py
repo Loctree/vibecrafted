@@ -974,12 +974,25 @@ def _primary_windows(windows: Sequence[dict], now_s: float) -> list[dict]:
     return primary
 
 
-def _pool_winners(agent: str, primary: list[dict]) -> dict[str, dict]:
+def _future_reset_epoch(window: dict, now_s: float) -> float:
+    epoch = _window_epoch(window.get("resets_at"))
+    return float(epoch) if epoch is not None and epoch > now_s else -1.0
+
+
+def _window_limit_key(window: dict, now_s: float) -> tuple[bool, float, float]:
+    return (
+        window["stale"],
+        window["remaining_ratio"],
+        -_future_reset_epoch(window, now_s),
+    )
+
+
+def _pool_winners(agent: str, primary: list[dict], now_s: float) -> dict[str, dict]:
     pools: dict[str, list[dict]] = {}
     for window in primary:
         pools.setdefault(window_pool_key(agent, window), []).append(window)
     return {
-        pool: min(members, key=lambda w: (w["stale"], w["remaining_ratio"]))
+        pool: min(members, key=lambda w: _window_limit_key(w, now_s))
         for pool, members in pools.items()
     }
 
@@ -994,20 +1007,24 @@ def select_governing_window(
         return None
     aid = (agent or "").strip().lower()
     if aid not in {"claude", "agy"}:
-        return min(primary, key=lambda w: (w["stale"], w["remaining_ratio"]))
+        return min(primary, key=lambda w: _window_limit_key(w, now_s))
 
-    winners = _pool_winners(aid, primary)
+    winners = _pool_winners(aid, primary, now_s)
     account = winners.get("default")
     # A model pool cannot speak for an unmeasured sibling or account.
     if aid == "claude" or not {"gemini", "claude_gpt"}.issubset(winners):
         return account
     best = max(
         (winners["gemini"], winners["claude_gpt"]),
-        key=lambda w: (not w["stale"], w["remaining_ratio"]),
+        key=lambda w: (
+            not w["stale"],
+            w["remaining_ratio"],
+            -_future_reset_epoch(w, now_s),
+        ),
     )
     if account is None:
         return best
-    return min((account, best), key=lambda w: (w["stale"], w["remaining_ratio"]))
+    return min((account, best), key=lambda w: _window_limit_key(w, now_s))
 
 
 def _has_unparseable_governing_window(agent: str, windows: Sequence[dict]) -> bool:
@@ -1033,7 +1050,7 @@ def summarize_agent_pools(
 ) -> list[dict]:
     """Expose the tightest fresh reading per pool, retaining stale-only pools."""
     now_s = datetime.now(UTC).timestamp() if now is None else now
-    winners = _pool_winners(agent, _primary_windows(windows, now_s))
+    winners = _pool_winners(agent, _primary_windows(windows, now_s), now_s)
 
     summaries = []
     for pool, win in sorted(winners.items()):

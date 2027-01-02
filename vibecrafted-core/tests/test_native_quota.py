@@ -864,3 +864,64 @@ def test_tokscale_explicit_active_beats_unspecified_and_stale_exhausted_future_r
     assert drain_expired["state"] == "stale"
     assert drain_expired["routable"] is True
     assert drain_expired["recommended_action"] == "verify_or_use"
+
+
+def test_stale_exhausted_tie_prefers_future_reset_regardless_of_window_order() -> None:
+    """Order-independent tie-breaker: stale 0% with future reset beats expired 0% in same pool."""
+    now = 1_800_000_000.0
+    aged_iso = datetime.fromtimestamp(now - 2100, tz=UTC).isoformat()
+    expired_reset = datetime.fromtimestamp(now - 300, tz=UTC).isoformat()
+    future_reset = datetime.fromtimestamp(now + 3600, tz=UTC).isoformat()
+
+    five_h = {
+        "id": "five-hour",
+        "label": "5h",
+        "used_ratio": 1.0,
+        "remaining_ratio": 0.0,
+        "window_minutes": 300,
+        "resets_at": expired_reset,
+        "observed_at": aged_iso,
+        "source": "tokscale.cli.usage",
+    }
+    weekly = {
+        "id": "weekly",
+        "label": "Weekly",
+        "used_ratio": 1.0,
+        "remaining_ratio": 0.0,
+        "window_minutes": 10080,
+        "resets_at": future_reset,
+        "observed_at": aged_iso,
+        "source": "tokscale.cli.usage",
+    }
+
+    for ordered in ([five_h, weekly], [weekly, five_h]):
+        drain = native_quota.compute_drain_metrics("codex", ordered, now=now)
+        assert drain["state"] == "stale"
+        assert drain["routable"] is False
+        assert drain["routing_score"] == 0
+        assert drain["recommended_action"] == "hold_until_reset"
+
+    # Independent pools (AGY): when both pools are 0% stale, prefer the pool that already reset.
+    gemini_expired = {
+        "id": "gemini-weekly",
+        "label": "Gemini Weekly",
+        "used_ratio": 1.0,
+        "remaining_ratio": 0.0,
+        "resets_at": expired_reset,
+        "observed_at": aged_iso,
+        "source": "agy.cli.usage",
+    }
+    claude_future = {
+        "id": "3p-weekly",
+        "label": "Claude/GPT Weekly",
+        "used_ratio": 1.0,
+        "remaining_ratio": 0.0,
+        "resets_at": future_reset,
+        "observed_at": aged_iso,
+        "source": "agy.cli.usage",
+    }
+    for ordered in ([claude_future, gemini_expired], [gemini_expired, claude_future]):
+        drain = native_quota.compute_drain_metrics("agy", ordered, now=now)
+        assert drain["state"] == "stale"
+        assert drain["routable"] is True
+        assert drain["recommended_action"] == "verify_or_use"
