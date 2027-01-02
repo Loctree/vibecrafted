@@ -332,6 +332,10 @@ def test_package_has_canonical_app_icon_and_no_competing_tray() -> None:
     assert "vc-mux-tray" not in makefile
     assert "libvibecrafted_shell_ffi" in project  # notifications still consume FFI
     assert "docs/presence/logo-master.png" in builder + makefile
+    assert "docs/presence/logo-nightly-master.png" in makefile
+    assert (ROOT / "docs/presence/logo-master.png").read_bytes() != (
+        ROOT / "docs/presence/logo-nightly-master.png"
+    ).read_bytes()
     assert "VIBECRAFTED_ICON_SOURCE:-$TERMINAL_REPO" not in builder
     assert (
         'ICON_SOURCE="${VIBECRAFTED_ICON_SOURCE:-$SOURCE_ROOT/docs/presence/logo-master.png}"'
