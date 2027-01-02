@@ -38,7 +38,7 @@ struct CommandDeckShell<Workspace: View>: View {
         workspace()
           .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
             if !projectingFrame {
-              FrameProjectionMarkButton(available: frameAvailable, present: activateFrame)
+              FrameProjectionMarkButton(available: frameAvailable, present: { activateFrame() })
                 .padding(.trailing, 16)
                 .padding(.bottom, 12)
                 .padding(.top, 4)
@@ -65,8 +65,9 @@ struct CommandDeckShell<Workspace: View>: View {
     .onChange(of: pendingTerminalSessionRequest, initial: true) { _, pending in
       guard let pending else { return }
       requestedSession = pending
-      consumeTerminalSessionRequest?(pending.token)
-      activateFrame()
+      if activateFrame() {
+        consumeTerminalSessionRequest?(pending.token)
+      }
     }
     .onReceive(NotificationCenter.default.publisher(for: .commandDeckOpenTerminal)) { note in
       if let rawSession = note.object as? String,
@@ -120,23 +121,24 @@ struct CommandDeckShell<Workspace: View>: View {
     projectingFrame && mountedNativeFrameSpec != nil
   }
 
-  private func activateFrame() {
+  @discardableResult private func activateFrame() -> Bool {
     if NativeFrameRuntimeCapability.hasGhosttyKit {
       guard let spec = nativeFrameSpec?() else {
         onFrameUnavailable?(
           "The embedded terminal could not attach because the runtime environment is not ready yet.")
-        return
+        return false
       }
       if mountedNativeFrameSpec != spec {
         mountedNativeFrameSpec = spec
       }
       projectingFrame = true
-      return
+      return true
     }
 
-    guard frameOrigin?() != nil else { return }
-    guard presentFrame?() == true else { return }
+    guard frameOrigin?() != nil else { return false }
+    guard presentFrame?() == true else { return false }
     projectingFrame = true
+    return true
   }
 
   private func restoreDashboardFromFrame() {

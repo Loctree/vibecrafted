@@ -50,7 +50,6 @@ import json
 import os
 import plistlib
 import re
-import shlex
 import socket
 import stat
 import subprocess
@@ -607,49 +606,31 @@ def owns_fixed_terminal_ancestor(
 _FRAME_SESSION = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,63}")
 
 
-def _frame_attach_session(command: str) -> str | None:
-    try:
-        argv = shlex.split(command)
-    except ValueError:
-        argv = command.split()
-    if not argv or os.path.basename(argv[0].lstrip("-")) != "vc-frame":
-        return None
-    if "--server" in argv[1:]:
-        return None
-
-    args = iter(argv[1:])
-    session = None
-    for arg in args:
-        if arg == "attach":
-            break
-        if arg in ("-s", "--session"):
-            session = next(args, None)
-        elif arg.startswith("--session="):
-            session = arg.partition("=")[2]
-        elif arg in ("-c", "--config", "--config-dir", "--data-dir", "-l", "--layout"):
-            next(args, None)
-        elif not arg.startswith("-"):
-            return None
-    else:
-        return None
-
-    # -c changes from a config path to a boolean once inside attach.
-    for arg in args:
-        if arg == "options":
-            break
-        if arg == "--index":
-            next(args, None)
-        elif not arg.startswith("-"):
-            return arg
-    return session
+def _matches_frame_session_socket(name: str, session_name: str, uid: int) -> bool:
+    sock_dir = os.environ.get("VC_FRAME_SOCKET_DIR") or os.environ.get(
+        "ZELLIJ_SOCKET_DIR"
+    )
+    if sock_dir and name in (
+        os.path.join(sock_dir, session_name),
+        os.path.join(os.path.realpath(sock_dir), session_name),
+    ):
+        return True
+    return (
+        re.fullmatch(
+            rf"(?:/private)?/tmp/vc-frame-{uid}/contract_version_[0-9]+/{re.escape(session_name)}",
+            name,
+        )
+        is not None
+    )
 
 
 def attached_frame_client_pids(session_name: str) -> list[int]:
     if sys.platform != "darwin" or not _FRAME_SESSION.fullmatch(session_name):
         return []
     try:
+        uid = os.getuid()
         result = subprocess.run(
-            ["/bin/ps", "-u", str(os.getuid()), "-ww", "-o", "pid=,command="],
+            ["/usr/sbin/lsof", "-nP", "-U", "-a", "-u", str(uid), "-F", "pcdn"],
             timeout=2.0,
             check=False,
             capture_output=True,
@@ -659,14 +640,38 @@ def attached_frame_client_pids(session_name: str) -> list[int]:
         return []
     if result.returncode:
         return []
-    pids: set[int] = set()
-    for row in result.stdout.splitlines():
-        fields = row.split(None, 1)
-        if len(fields) != 2 or not fields[0].isdecimal():
-            continue
-        if _frame_attach_session(fields[1]) == session_name:
-            pids.add(int(fields[0]))
-    return sorted(pids)
+
+    entries: list[tuple[int, str | None, str]] = []
+    current_pid = None
+    current_dev = None
+    for line in result.stdout.splitlines():
+        if line.startswith("p"):
+            current_pid = int(line[1:]) if line[1:].isdecimal() else None
+            current_dev = None
+        elif line.startswith("f"):
+            current_dev = None
+        elif line.startswith("d"):
+            current_dev = line[1:]
+        elif line.startswith("n") and current_pid is not None:
+            entries.append((current_pid, current_dev, line[1:]))
+
+    server_pids: set[int] = set()
+    server_addrs: set[str] = set()
+    try:
+        for pid, dev, name in entries:
+            if _matches_frame_session_socket(name, session_name, uid):
+                server_pids.add(pid)
+                if dev:
+                    server_addrs.add(dev)
+    except (OSError, UnicodeError):
+        return []
+
+    client_pids = {
+        pid
+        for pid, _, name in entries
+        if pid not in server_pids and name.startswith("->") and name[2:] in server_addrs
+    }
+    return sorted(client_pids)
 
 
 def owns_attached_frame_session(session_name: str) -> bool:

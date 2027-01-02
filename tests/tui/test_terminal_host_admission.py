@@ -1628,3 +1628,92 @@ def test_owns_attached_frame_session_admits_embedded_app_only(
         lambda session: [200] if session == "x9bus" else [],
     )
     assert module.owns_attached_frame_session("x9bus") is False
+
+
+def test_attached_frame_client_pids_uses_kernel_unix_socket_pairing(monkeypatch):
+    module = _helper_module()
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    uid = os.getuid()
+    lsof_output = "\n".join(
+        [
+            # Client 13608 originally launched with `attach lbrx-services` but
+            # switched to `x9bus`: its connected peer socket points at 38229's x9bus fd.
+            "p13608",
+            "cvc-frame",
+            "f8",
+            "d0x32e94dc5f66b85cd",
+            "n->0x134e7224e0990e65",
+            "f9",
+            "d0x32e94dc5f66b85cd",
+            "n->0x134e7224e0990e65",
+            # Foreign client 20001 also attached to `mixed` via another accepted fd.
+            "p20001",
+            "ccustom-bin",
+            "f7",
+            "d0xaaaa000000000001",
+            "n->0xbbbb000000000002",
+            # Embedded client 10001 also attached to `mixed`.
+            "p10001",
+            "cvc-frame",
+            "f7",
+            "d0xaaaa000000000003",
+            "n->0xbbbb000000000004",
+            # Server for lbrx-services (no attached peers — detached / create-background).
+            "p35001",
+            "cvc-frame",
+            "f5",
+            "d0xe172f365c60e2b15",
+            f"n/tmp/vc-frame-{uid}/contract_version_5/lbrx-services",
+            "f8",
+            "d0x3f4dfcf3b338402c",
+            "n->0x48fc19bcb885c65d",
+            "f9",
+            "d0x48fc19bcb885c65d",
+            "n->0x3f4dfcf3b338402c",
+            # Server for x9bus (accepted peer socket 0x134e7224e0990e65).
+            "p38229",
+            "cvc-frame",
+            "f5",
+            "d0x22bc6a46b258d873",
+            f"n/private/tmp/vc-frame-{uid}/contract_version_5/x9bus",
+            "f53",
+            "d0x134e7224e0990e65",
+            f"n/tmp/vc-frame-{uid}/contract_version_5/x9bus",
+            # Server for mixed session under socket dir containing spaces.
+            "p44000",
+            "cvc-frame",
+            "f5",
+            "d0xbbbb000000000002",
+            "n/Volumes/Work Disk/vc-frame-sock/mixed",
+            "f6",
+            "d0xbbbb000000000004",
+            "n/Volumes/Work Disk/vc-frame-sock/mixed",
+        ]
+    )
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=lsof_output, stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.delenv("VC_FRAME_SOCKET_DIR", raising=False)
+
+    assert module.attached_frame_client_pids("x9bus") == [13608]
+    assert module.attached_frame_client_pids("lbrx-services") == []
+    assert calls and calls[0][0].endswith("lsof")
+
+    # Custom socket dir with spaces resolves both attached clients regardless of comm name.
+    monkeypatch.setenv("VC_FRAME_SOCKET_DIR", "/Volumes/Work Disk/vc-frame-sock")
+    assert module.attached_frame_client_pids("mixed") == [10001, 20001]
+
+    # Fail closed if lsof returns non-zero.
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="err"
+        ),
+    )
+    assert module.attached_frame_client_pids("x9bus") == []
