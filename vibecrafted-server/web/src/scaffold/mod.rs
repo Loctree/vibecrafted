@@ -6,7 +6,7 @@ pub mod api {
     use std::time::Duration;
 
     use axum::extract::{DefaultBodyLimit, Form, Query};
-    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use axum::response::{Html, IntoResponse, Response};
     use axum::routing::{get, post};
     use axum::{Json, Router};
@@ -37,6 +37,8 @@ pub mod api {
         plan_id: String,
         artifact_id: String,
         content: String,
+        #[serde(default)]
+        content_json: Option<String>,
         expected_hash: String,
     }
 
@@ -69,6 +71,8 @@ pub mod api {
         pub day: String,
         pub plan_id: String,
         pub artifact_id: String,
+        #[serde(default)]
+        pub expected_hash: Option<String>,
         #[serde(default)]
         pub item_id: Option<String>,
         #[serde(default)]
@@ -242,6 +246,19 @@ pub mod api {
     }
 
     async fn save_artifact(Form(form): Form<SaveArtifactForm>) -> impl IntoResponse {
+        let content = if let Some(raw_json) = form.content_json.as_deref().filter(|s| !s.is_empty())
+        {
+            let Ok(decoded) = serde_json::from_str::<String>(raw_json) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid content_json" })),
+                )
+                    .into_response();
+            };
+            decoded
+        } else {
+            form.content
+        };
         let store = ScaffoldArtifactStore::new(vibecrafted_home());
         let result = store.write_artifact(
             &form.org,
@@ -250,7 +267,7 @@ pub mod api {
             &form.plan_id,
             ScaffoldArtifactPatch {
                 artifact_id: form.artifact_id,
-                content: form.content,
+                content,
                 expected_hash: form.expected_hash,
             },
         );
@@ -310,11 +327,78 @@ pub mod api {
         })
     }
 
+    fn parse_if_match(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
+        let mut values = headers.get_all(header::IF_MATCH).into_iter();
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        let tag = value
+            .to_str()
+            .map_err(|_| "invalid If-Match header")?
+            .trim();
+        if tag.is_empty() {
+            return Err("empty If-Match header");
+        }
+        if tag == "*" {
+            return Err("wildcard If-Match is not allowed");
+        }
+        if values.next().is_some() || tag.contains(',') {
+            return Err("multiple If-Match entity-tags are not supported");
+        }
+        // Proxies may weaken ETags. We still compare the exact SHA-256 content digest.
+        let tag = tag
+            .strip_prefix("W/")
+            .or_else(|| tag.strip_prefix("w/"))
+            .unwrap_or(tag);
+        let tag = tag
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or(tag)
+            .trim();
+        if tag.contains('"') {
+            return Err("malformed If-Match entity-tag");
+        }
+        if tag.is_empty() {
+            return Err("empty If-Match entity-tag");
+        }
+        Ok(Some(tag.to_string()))
+    }
+
     async fn save_status(headers: HeaderMap, body: String) -> impl IntoResponse {
         let (form, is_json) = match decode_scaffold_action::<SaveStatusForm>(&headers, &body) {
             Ok(action) => action,
             Err(error) => return error.into_response(),
         };
+        let if_match = match parse_if_match(&headers) {
+            Ok(tag) => tag,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        };
+        let body_hash = form
+            .expected_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(body), Some(tag)) = (body_hash, if_match.as_deref())
+            && body != tag
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    serde_json::json!({ "error": "expected_hash does not match If-Match header" }),
+                ),
+            )
+                .into_response();
+        }
+        let expected_hash = body_hash
+            .map(str::to_string)
+            .or(if_match)
+            .unwrap_or_default();
 
         let store = ScaffoldArtifactStore::new(vibecrafted_home());
         let result = store.write_status(
@@ -324,6 +408,7 @@ pub mod api {
             &form.plan_id,
             ScaffoldStatusPatch {
                 artifact_id: form.artifact_id,
+                expected_hash,
                 item_id: form.item_id,
                 item_index: form.item_index,
                 status: form.status,
@@ -331,13 +416,23 @@ pub mod api {
             },
         );
 
-        if is_json {
+        if is_json || matches!(&result, Err(ScaffoldError::Conflict { .. })) {
             match result {
-                Ok(refreshed) => Json(serde_json::json!({
-                    "status": "ok",
-                    "artifact": refreshed
-                }))
-                .into_response(),
+                Ok(refreshed) => {
+                    let mut headers_out = HeaderMap::new();
+                    let etag = HeaderValue::from_str(&format!("\"{}\"", refreshed.content_hash))
+                        .expect("SHA-256 content hashes are valid header values");
+                    headers_out.insert(header::ETAG, etag);
+                    (
+                        headers_out,
+                        Json(serde_json::json!({
+                            "status": "ok",
+                            "etag": refreshed.content_hash,
+                            "artifact": refreshed
+                        })),
+                    )
+                        .into_response()
+                }
                 Err(error) => scaffold_error_response(error),
             }
         } else {
@@ -1356,6 +1451,16 @@ pub mod api {
         )
     }
 
+    fn escape_json_for_script(value: &serde_json::Value) -> String {
+        serde_json::to_string(value)
+            .expect("JSON values are serializable")
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
+    }
+
     fn render_panel(
         workspace: &ScaffoldWorkspace,
         artifact: &ScaffoldArtifact,
@@ -1404,8 +1509,10 @@ pub mod api {
   </header>
   <form method="post" action="/api/scaffold/artifact" class="editor-form">
     {}
+    <script type="application/json" class="artifact-raw-data">{}</script>
     <div class="editor-body">
-      <textarea name="content" class="raw-pane" spellcheck="false" hidden>{}</textarea>
+      <textarea name="content" class="raw-pane" spellcheck="false" hidden>
+{}</textarea>
       <div class="rich-pane md-body" aria-live="polite"></div>
     </div>
     <button type="submit" class="save-artifact-btn" hidden>Save artifact</button>
@@ -1428,6 +1535,7 @@ pub mod api {
             escape_html(&artifact.relative_path),
             status,
             hidden_context(workspace, artifact),
+            escape_json_for_script(&serde_json::json!({ "content": artifact.content })),
             escape_html(&artifact.content),
             hidden_context(workspace, artifact),
             checked,
@@ -1447,30 +1555,105 @@ pub mod api {
     /// close) and `beforeunload` (Cmd-W). It introduces no new persistence
     /// path: it re-uses each form's own `action`, never the checkpoint form,
     /// and only warns natively when a beacon flush is impossible.
-    fn save_on_close_guard() -> &'static str {
+    fn save_on_close_guard() -> String {
         r#"<script>
 (function () {
+"#
+        .to_string()
+            + include_str!("skills-text.js")
+            + r#"
   var forms = Array.prototype.slice.call(
     document.querySelectorAll("form.editor-form")
   );
   forms.forEach(function (form) {
     var ta = form.querySelector("textarea[name=content]");
     if (!ta) return;
+    var rawEl = form.querySelector("script.artifact-raw-data");
+    var initialRaw = ta.value;
+    if (rawEl) {
+      try {
+        var parsed = JSON.parse(rawEl.textContent);
+        if (parsed && typeof parsed.content === "string") initialRaw = parsed.content;
+      } catch (e) {}
+    }
+    var buffer = createSkillBuffer(initialRaw);
+    ta.value = initialRaw;
+    var baselineRaw = initialRaw;
     form.dataset.baseline = ta.value;
-    ta.addEventListener("input", function () {
-      form.dataset.dirty = ta.value !== form.dataset.baseline ? "1" : "";
-    });
-    form.addEventListener("submit", function () {
+    var pastedText = null;
+    var pendingInput = null;
+
+    function getRaw() {
+      return buffer.failed() ? ta.value : buffer.raw();
+    }
+    function isDirty() {
+      return buffer.failed() || ta.value !== form.dataset.baseline || buffer.raw() !== baselineRaw;
+    }
+    function syncDirty() {
+      form.dataset.dirty = isDirty() ? "1" : "";
+    }
+    function commitBaseline() {
+      baselineRaw = getRaw();
+      buffer = createSkillBuffer(baselineRaw);
+      pendingInput = null;
+      pastedText = null;
       form.dataset.baseline = ta.value;
       form.dataset.dirty = "";
+      form.dataset.conflict = "";
+      form.dataset.statusHalted = "";
+      var panel = form.closest && form.closest(".artifact-panel");
+      var notice = panel && panel.querySelector("[data-status-notice]");
+      if (notice) {
+        notice.hidden = true;
+        notice.textContent = "";
+      }
+    }
+    function resetRaw(nextRaw, markAsBaseline) {
+      buffer = createSkillBuffer(nextRaw);
+      ta.value = nextRaw;
+      pendingInput = null;
+      pastedText = null;
+      if (markAsBaseline) commitBaseline();
+      else syncDirty();
+    }
+    form._scaffoldRaw = {
+      getRaw: getRaw,
+      isDirty: isDirty,
+      syncDirty: syncDirty,
+      resetRaw: resetRaw,
+      commitBaseline: commitBaseline
+    };
+    ta.addEventListener("paste", function (ev) {
+      pastedText = ev.clipboardData ? ev.clipboardData.getData("text/plain") : null;
     });
+    ta.addEventListener("beforeinput", function (ev) {
+      pendingInput = {
+        type: ev.inputType,
+        start: ta.selectionStart,
+        end: ta.selectionEnd,
+        paste: pastedText
+      };
+      pastedText = null;
+    });
+    ta.addEventListener("input", function () {
+      buffer.apply(ta.value, pendingInput);
+      pendingInput = null;
+      syncDirty();
+    });
+    form.addEventListener("formdata", function (ev) {
+      var raw = getRaw();
+      // Send exact bytes once via content_json (escaped before form CRLF
+      // normalization) and clear `content` so sendBeacon stays within its 64 KiB budget.
+      ev.formData.set("content", "");
+      ev.formData.set("content_json", JSON.stringify(raw));
+    });
+    form.addEventListener("submit", commitBaseline);
   });
 
   function flush() {
     if (!navigator.sendBeacon) return;
     forms.forEach(function (form) {
-      if (form.dataset.dirty !== "1") return;
-      var ta = form.querySelector("textarea[name=content]");
+      if (form.dataset.dirty !== "1" || form.dataset.conflict === "1") return;
       try {
         var body = new URLSearchParams(new FormData(form));
         // sendBeacon serializes a URLSearchParams body as text/plain, which the
@@ -1480,8 +1663,7 @@ pub mod api {
           type: "application/x-www-form-urlencoded",
         });
         if (navigator.sendBeacon(form.getAttribute("action"), payload)) {
-          form.dataset.dirty = "";
-          if (ta) form.dataset.baseline = ta.value;
+          form._scaffoldRaw.commitBaseline();
         }
       } catch (e) {}
     });
@@ -1599,6 +1781,7 @@ pub mod api {
     var form = panel.querySelector("form.editor-form");
     var ta = panel.querySelector("textarea.raw-pane");
     if (!form || !ta) return;
+    if (form._scaffoldRaw) return form._scaffoldRaw.syncDirty();
     if (typeof form.dataset.baseline === "undefined") {
       form.dataset.baseline = ta.value;
     }
@@ -1662,7 +1845,22 @@ pub mod api {
     }
   }
 
+  function setStatusNotice(panel, message) {
+    var el = panel.querySelector("[data-status-notice]");
+    if (!el) {
+      if (!message) return;
+      el = document.createElement("div");
+      el.className = "editor-status-notice";
+      el.setAttribute("data-status-notice", "1");
+      el.setAttribute("role", "alert");
+      panel.prepend(el);
+    }
+    el.hidden = !message;
+    el.textContent = message;
+  }
+
   document.querySelectorAll(".artifact-panel").forEach(function (panel) {
+    var statusChain = Promise.resolve();
     var btn = panel.querySelector(".render-mode-btn");
     var form = panel.querySelector("form.editor-form");
     if (btn) {
@@ -1706,40 +1904,91 @@ pub mod api {
         var occ = Number(chip.getAttribute("data-task-occ"));
         var cur = chip.getAttribute("data-mark") || " ";
         var nxt = nextMark(cur);
-        ta.value = replaceStatusOcc(ta.value, occ, nxt);
-        markFormDirty(panel);
+        var raw = form && form._scaffoldRaw;
+        var rawSrc = raw ? raw.getRaw() : ta.value;
+        var nextRaw = replaceStatusOcc(rawSrc, occ, nxt);
+        if (raw) raw.resetRaw(nextRaw, false);
+        else {
+          ta.value = nextRaw;
+          markFormDirty(panel);
+        }
         // Keep rich open and re-parse so indices stay consistent.
         renderRich(panel);
 
         if (org && repo && day && plan_id && artifact_id) {
+          if (form.dataset.statusHalted === "1" || form.dataset.conflict === "1") {
+            form.dataset.dirty = "1";
+            return;
+          }
           // Multiple clicks and raw edits can overtake this request. Only the
           // latest untouched textarea may adopt the server's canonical bytes.
           var requestSeq = Number(form.dataset.statusRequestSeq || "0") + 1;
           form.dataset.statusRequestSeq = String(requestSeq);
-          var requestedContent = ta.value;
-          fetch("/api/scaffold/status", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              org: org,
-              repo: repo,
-              day: day,
-              plan_id: plan_id,
-              artifact_id: artifact_id,
-              item_index: occ,
-              status: nxt
-            })
-          }).then(function (res) {
-            if (!res.ok) throw new Error("status update failed");
-            return res.json();
-          }).then(function (payload) {
-            if (Number(form.dataset.statusRequestSeq || "0") === requestSeq && ta.value === requestedContent) {
+          var requestedValue = ta.value;
+          statusChain = statusChain.catch(function () {}).then(function () {
+            if (form.dataset.statusHalted === "1" || form.dataset.conflict === "1") return;
+            var hashInput = form.querySelector("input[name=expected_hash]");
+            var currentHash = hashInput ? hashInput.value : "";
+            var headers = { "Content-Type": "application/json" };
+            if (currentHash) headers["If-Match"] = '"' + currentHash + '"';
+            return fetch("/api/scaffold/status", {
+              method: "POST",
+              headers: headers,
+              body: JSON.stringify({
+                org: org,
+                repo: repo,
+                day: day,
+                plan_id: plan_id,
+                artifact_id: artifact_id,
+                item_index: occ,
+                status: nxt,
+                expected_hash: currentHash
+              })
+            }).then(function (res) {
+              if (res.status === 409) {
+                form.dataset.conflict = "1";
+                form.dataset.statusHalted = "1";
+                form.dataset.dirty = "1";
+                setStatusNotice(panel, "Conflict (409): artifact changed on disk — reload before saving.");
+                throw new Error("status conflict");
+              }
+              if (!res.ok) {
+                form.dataset.statusHalted = "1";
+                form.dataset.dirty = "1";
+                setStatusNotice(panel, "Status update failed (" + res.status + ") — save or reload to reconcile.");
+                throw new Error("status update failed");
+              }
+              return res.json();
+            }).then(function (payload) {
+              if (form.dataset.statusHalted === "1" || form.dataset.conflict === "1") return;
+              form.dataset.conflict = "";
+              setStatusNotice(panel, "");
+              // The next queued write needs this revision even after another click.
+              var nextHash = (payload && payload.artifact && payload.artifact.content_hash) ||
+                (payload && payload.etag) || "";
+              if (hashInput && nextHash) hashInput.value = nextHash;
+              if (Number(form.dataset.statusRequestSeq || "0") !== requestSeq ||
+                  ta.value !== requestedValue) return;
               var canonical = payload && payload.artifact && payload.artifact.content;
-              if (typeof canonical === "string") ta.value = canonical;
-              form.dataset.baseline = ta.value;
-              form.dataset.dirty = "";
+              if (typeof canonical === "string") {
+                if (raw) {
+                  raw.resetRaw(canonical, true);
+                } else {
+                  ta.value = canonical;
+                  form.dataset.baseline = canonical;
+                  form.dataset.dirty = "";
+                }
+                renderRich(panel);
+              }
+            });
+          }).catch(function () {
+            form.dataset.statusHalted = "1";
+            form.dataset.dirty = "1";
+            var notice = panel.querySelector("[data-status-notice]");
+            if (!notice || notice.hidden || !notice.textContent) {
+              setStatusNotice(panel, "Status update failed — save or reload to reconcile.");
             }
-          }).catch(function () {});
+          });
         }
       });
     }
@@ -2942,6 +3191,558 @@ pub mod api {
             assert!(html.contains("frontmatter_missing · R11"));
             assert!(html.contains("DRIVER.md"));
             assert!(html.contains("frontmatter is required"));
+        }
+
+        #[test]
+        fn editor_preserves_leading_newline_and_embeds_raw_buffer_for_textarea() {
+            let mut workspace = fixture();
+            workspace.artifacts[0].content =
+                "\n# Leading blank\r\n</script>\u{2028}line 2\r\n".into();
+            let html = render_editor(&workspace);
+
+            // HTML5 parsers strip one leading newline right after `<textarea ...>`.
+            // Emitting a synthetic `\n` guarantees the real leading `\n` survives even without JS.
+            assert!(
+                html.contains(
+                    "<textarea name=\"content\" class=\"raw-pane\" spellcheck=\"false\" hidden>\n\n# Leading blank"
+                ),
+                "textarea must prepend one synthetic newline before artifact content"
+            );
+
+            // Exact raw bytes (including leading LF and CRLF) live in an escaped JSON embed
+            // and wire `createSkillBuffer` + standard `formdata` event before save-on-close baseline.
+            assert!(
+                html.contains(r#"<script type="application/json" class="artifact-raw-data">"#),
+                "editor must embed exact raw bytes per artifact"
+            );
+            assert!(
+                html.contains(r"\u003c/script\u003e"),
+                "artifact-raw-data JSON must escape `<` and `>` to prevent script breakout"
+            );
+            assert!(
+                !html.contains("</script>\u{2028}"),
+                "raw closing script tag must never appear unescaped inside artifact-raw-data"
+            );
+            assert!(
+                html.contains(r"\u2028"),
+                "artifact-raw-data JSON must escape U+2028 line separator"
+            );
+            assert!(
+                html.contains("createSkillBuffer"),
+                "editor must reuse skills-text.js raw newline buffer"
+            );
+            assert!(
+                html.contains("\"formdata\""),
+                "editor must hook formdata so native submit and sendBeacon send exact raw bytes"
+            );
+        }
+
+        #[test]
+        fn status_chip_client_serializes_requests_and_propagates_expected_hash_and_if_match() {
+            let html = render_editor(&fixture());
+            assert!(
+                html.contains("\"If-Match\""),
+                "status chip POST must send If-Match header"
+            );
+            assert!(
+                html.contains("expected_hash:"),
+                "status chip POST JSON must carry expected_hash"
+            );
+            assert!(
+                html.contains("input[name=expected_hash]"),
+                "status chip client must read and advance the form's expected_hash revision"
+            );
+            assert!(
+                html.contains("statusChain"),
+                "status chip clicks must serialize on a per-form chain so rapid clicks advance H0 -> H1 -> H2"
+            );
+        }
+
+        #[test]
+        fn editor_client_scripts_preserve_raw_bytes_and_serialize_status_chips_in_node() {
+            use std::io::Write;
+            let mut workspace = fixture();
+            workspace.artifacts[0].content = "\n# Leading blank\r\n- [ ] T1\r\n- [ ] T2\r\n".into();
+            workspace.artifacts[0].content_hash = "sha256:h0".into();
+            let html = render_editor(&workspace);
+
+            let runner = r#"
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const html = fs.readFileSync(0, "utf8");
+
+// Extract JSON raw data embed (verifies valid JSON after script escaping).
+const rawMatch = html.match(/<script type="application\/json" class="artifact-raw-data">([\s\S]*?)<\/script>/);
+assert.ok(rawMatch, "missing artifact-raw-data script");
+const rawJsonText = rawMatch[1];
+
+// Extract textarea inner HTML and simulate HTML5 parser stripping ONLY one leading newline.
+const taMatch = html.match(/<textarea name="content" class="raw-pane" spellcheck="false" hidden>([\s\S]*?)<\/textarea>/);
+assert.ok(taMatch, "missing content textarea");
+const html5TextareaInitial = taMatch[1].replace(/^\r?\n/, "");
+assert.ok(
+  html5TextareaInitial.startsWith("\n# Leading blank"),
+  "HTML5 single-leading-newline strip must preserve real leading LF even before JS runs"
+);
+
+// Extract executable <script> blocks (excluding application/json embeds).
+const scripts = [];
+const scriptRe = /<script(?:\s+[^>]*)?>([\s\S]*?)<\/script>/g;
+let m;
+while ((m = scriptRe.exec(html)) !== null) {
+  if (m[0].includes('type="application/json"')) continue;
+  scripts.push(m[1]);
+}
+assert.ok(scripts.length >= 2, "expected save_on_close_guard and render_mode_script");
+
+// Minimal DOM harness implementing real FormData + formdata event, textarea CRLF->LF normalization,
+// rich chip clicks, sendBeacon, and deferred fetch queue.
+class FakeElement {
+  constructor(tag) {
+    this.tag = tag;
+    this.dataset = {};
+    this.listeners = new Map();
+    this.hidden = false;
+    this.classList = { contains: () => false, toggle() {} };
+    this.attributes = new Map();
+    this.children = [];
+    this.textContent = "";
+    this.className = "";
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    ev.preventDefault = ev.preventDefault || (() => { ev.defaultPrevented = true; });
+    for (const fn of this.listeners.get(ev.type) || []) fn(ev);
+  }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  appendChild(child) { this.children.push(child); return child; }
+  prepend(child) { this.children.unshift(child); }
+  contains() { return true; }
+  focus() {}
+}
+
+class FakeTextarea extends FakeElement {
+  constructor(initial) {
+    super("textarea");
+    this._value = String(initial).replace(/\r\n|\r/g, "\n");
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+  }
+  get value() { return this._value; }
+  set value(v) { this._value = String(v).replace(/\r\n|\r/g, "\n"); }
+}
+
+const ta = new FakeTextarea(html5TextareaInitial);
+const rawDataEl = { textContent: rawJsonText };
+const inputs = {
+  org: { value: "vetcoders" },
+  repo: { value: "vibecrafted" },
+  day: { value: "2026_0615" },
+  plan_id: { value: "plan-a" },
+  artifact_id: { value: "master-dispatch" },
+  expected_hash: { value: "sha256:h0" },
+};
+const rich = new FakeElement("div");
+rich.innerHTML = "";
+const btn = new FakeElement("button");
+const saveBtn = new FakeElement("button");
+
+const form = new FakeElement("form");
+form.setAttribute("action", "/api/scaffold/artifact");
+form.querySelector = (sel) => {
+  if (sel === "textarea[name=content]" || sel === "textarea.raw-pane") return ta;
+  if (sel === "script.artifact-raw-data") return rawDataEl;
+  const im = sel.match(/^input\[name=([^\]]+)\]$/);
+  if (im) return inputs[im[1]] || null;
+  return null;
+};
+form.requestSubmit = () => {};
+
+const panel = new FakeElement("article");
+let statusNoticeEl = null;
+panel.querySelector = (sel) => {
+  if (sel === "form.editor-form") return form;
+  if (sel === "textarea.raw-pane") return ta;
+  if (sel === ".rich-pane") return rich;
+  if (sel === ".render-mode-btn") return btn;
+  if (sel === ".save-artifact-btn") return saveBtn;
+  if (sel === "[data-status-notice]" || sel === ".editor-status-notice") return statusNoticeEl;
+  return null;
+};
+const origPrepend = panel.prepend.bind(panel);
+panel.prepend = (child) => {
+  if (child && (child.attributes.get("data-status-notice") !== undefined || String(child.className).includes("editor-status-notice"))) {
+    statusNoticeEl = child;
+  }
+  return origPrepend(child);
+};
+const origAppend = panel.appendChild.bind(panel);
+panel.appendChild = (child) => {
+  if (child && (child.attributes.get("data-status-notice") !== undefined || String(child.className).includes("editor-status-notice"))) {
+    statusNoticeEl = child;
+  }
+  return origAppend(child);
+};
+
+class FakeFormData {
+  constructor(f) {
+    this.entriesMap = new Map();
+    for (const [k, v] of Object.entries(inputs)) this.entriesMap.set(k, v.value);
+    this.entriesMap.set("content", ta.value);
+    f.dispatchEvent({ type: "formdata", formData: this });
+  }
+  set(k, v) { this.entriesMap.set(k, String(v)); }
+  get(k) { return this.entriesMap.get(k); }
+  [Symbol.iterator]() { return this.entriesMap[Symbol.iterator](); }
+}
+
+const beacons = [];
+const fetchCalls = [];
+let inFlight = 0;
+let maxInFlight = 0;
+const pendingResolvers = [];
+
+function fakeFetch(url, opts) {
+  inFlight++;
+  maxInFlight = Math.max(maxInFlight, inFlight);
+  const rec = { url, opts, body: JSON.parse(opts.body) };
+  fetchCalls.push(rec);
+  return new Promise((resolve) => {
+    pendingResolvers.push((resObj) => {
+      inFlight--;
+      resolve(resObj);
+    });
+  });
+}
+
+const windowListeners = new Map();
+const sandbox = {
+  console,
+  URLSearchParams,
+  Blob,
+  Promise,
+  Number,
+  String,
+  Array,
+  Object,
+  RegExp,
+  Error,
+  JSON,
+  FormData: FakeFormData,
+  fetch: fakeFetch,
+  navigator: {
+    sendBeacon(url, blob) {
+      beacons.push({ url, blob });
+      return true;
+    },
+  },
+  window: {
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+  },
+  document: {
+    createElement(tag) { return new FakeElement(tag); },
+    querySelectorAll(sel) {
+      if (sel === "form.editor-form") return [form];
+      if (sel === ".artifact-panel") return [panel];
+      return [];
+    },
+    querySelector() { return null; },
+    getElementById() { return null; },
+  },
+};
+
+const ctx = vm.createContext(sandbox);
+const guardScript = scripts.find((s) => s.includes("createSkillBuffer"));
+const modeScript = scripts.find((s) => s.includes("statusChain"));
+assert.ok(guardScript, "missing save_on_close_guard script");
+assert.ok(modeScript, "missing render_mode_script");
+vm.runInContext(guardScript, ctx);
+vm.runInContext(modeScript, ctx);
+
+(async () => {
+  // 1. Untouched form emits byte-exact `content_json` with zero raw CR/LF bytes
+  //    (immune to browser form CRLF normalization) and clears `content` so payload is not doubled.
+  const fd0 = new FakeFormData(form);
+  assert.equal(fd0.get("content"), "");
+  assert.equal(fd0.get("content_json"), JSON.stringify("\n# Leading blank\r\n- [ ] T1\r\n- [ ] T2\r\n"));
+  assert.ok(!fd0.get("content_json").includes("\n") && !fd0.get("content_json").includes("\r"));
+  assert.equal(form.dataset.dirty || "", "");
+
+  // 2. Typing a character via beforeinput+input preserves leading LF + untouched CRLF,
+  //    and pagehide sendBeacon flushes exact raw bytes via content_json without doubling.
+  const insertAt = "\n# Leading blank".length;
+  ta.selectionStart = insertAt;
+  ta.selectionEnd = insertAt;
+  ta.dispatchEvent({ type: "beforeinput", inputType: "insertText" });
+  ta.value = ta.value.slice(0, insertAt) + "!" + ta.value.slice(insertAt);
+  ta.dispatchEvent({ type: "input" });
+  assert.equal(form.dataset.dirty, "1");
+  const fd1 = new FakeFormData(form);
+  assert.equal(fd1.get("content"), "");
+  assert.equal(fd1.get("content_json"), JSON.stringify("\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n"));
+  for (const fn of windowListeners.get("pagehide") || []) fn();
+  assert.equal(beacons.length, 1);
+  const beaconText = await beacons[0].blob.text();
+  const beaconParams = new URLSearchParams(beaconText);
+  assert.equal(beaconParams.get("content"), "");
+  assert.equal(beaconParams.get("content_json"), JSON.stringify("\n# Leading blank!\r\n- [ ] T1\r\n- [ ] T2\r\n"));
+  assert.equal(form.dataset.dirty, "");
+
+  // 3. Rapid double chip click: serialized strictly (maxInFlight === 1),
+  //    advancing H0 -> H1 -> H2 with matching expected_hash + If-Match headers
+  //    while preserving leading LF + CRLF!
+  const chip0 = {
+    getAttribute(k) { return k === "data-task-occ" ? "0" : k === "data-mark" ? " " : null; },
+    closest(s) { return s === ".md-status" ? this : null; },
+  };
+  const chip1 = {
+    getAttribute(k) { return k === "data-task-occ" ? "1" : k === "data-mark" ? " " : null; },
+    closest(s) { return s === ".md-status" ? this : null; },
+  };
+  rich.dispatchEvent({ type: "click", target: chip0 });
+  rich.dispatchEvent({ type: "click", target: chip1 });
+
+  // Wait microtasks so first fetch enters flight; second MUST still be queued behind it.
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls.length, 1, "second click must wait for first status request");
+  assert.equal(maxInFlight, 1);
+  assert.equal(fetchCalls[0].body.expected_hash, "sha256:h0");
+  assert.equal(fetchCalls[0].opts.headers["If-Match"], '"sha256:h0"');
+  assert.equal(fetchCalls[0].body.item_index, 0);
+  assert.equal(fetchCalls[0].body.status, "~");
+
+  // Resolve first request with H1.
+  pendingResolvers.shift()({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        status: "ok",
+        etag: "sha256:h1",
+        artifact: {
+          content_hash: "sha256:h1",
+          content: "\n# Leading blank!\r\n- [~] T1\r\n- [ ] T2\r\n",
+        },
+      };
+    },
+  });
+
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls.length, 2, "second click must run immediately after first resolves");
+  assert.equal(maxInFlight, 1);
+  assert.equal(fetchCalls[1].body.expected_hash, "sha256:h1");
+  assert.equal(fetchCalls[1].opts.headers["If-Match"], '"sha256:h1"');
+  assert.equal(fetchCalls[1].body.item_index, 1);
+  assert.equal(fetchCalls[1].body.status, "~");
+  // First response must NOT have cleared dirty while second click is still in flight.
+  assert.equal(form.dataset.dirty, "1");
+
+  // Resolve second request with H2.
+  pendingResolvers.shift()({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        status: "ok",
+        etag: "sha256:h2",
+        artifact: {
+          content_hash: "sha256:h2",
+          content: "\n# Leading blank!\r\n- [~] T1\r\n- [~] T2\r\n",
+        },
+      };
+    },
+  });
+
+  await new Promise((r) => setImmediate(r));
+  assert.equal(inputs.expected_hash.value, "sha256:h2");
+  assert.equal(form.dataset.dirty, "");
+  assert.equal(
+    JSON.parse(new FakeFormData(form).get("content_json")),
+    "\n# Leading blank!\r\n- [~] T1\r\n- [~] T2\r\n"
+  );
+
+  // 4. 409 Conflict leaves expected_hash unchanged, keeps dirty="1", marks conflict="1",
+  //    shows a visible conflict notice, and prevents beforeunload sendBeacon from falsely
+  //    clearing dirty so the browser warns before closing.
+  const chip0AfterSave = {
+    getAttribute(k) { return k === "data-task-occ" ? "0" : k === "data-mark" ? "~" : null; },
+    closest(s) { return s === ".md-status" ? this : null; },
+  };
+  rich.dispatchEvent({ type: "click", target: chip0AfterSave });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls.length, 3);
+  assert.equal(fetchCalls[2].body.expected_hash, "sha256:h2");
+  assert.equal(fetchCalls[2].body.status, "?");
+  pendingResolvers.shift()({ ok: false, status: 409, async json() { return { error: "conflict" }; } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(inputs.expected_hash.value, "sha256:h2");
+  assert.equal(form.dataset.dirty, "1");
+  assert.equal(form.dataset.conflict, "1");
+  assert.ok(
+    statusNoticeEl && /409|conflict/i.test(statusNoticeEl.textContent),
+    "409 Conflict must display a visible notice to the user"
+  );
+  const beaconsBeforeConflictUnload = beacons.length;
+  const beforeUnloadEv = { defaultPrevented: false, returnValue: undefined, preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of windowListeners.get("beforeunload") || []) fn(beforeUnloadEv);
+  assert.equal(
+    beacons.length,
+    beaconsBeforeConflictUnload,
+    "beforeunload flush must NOT sendBeacon for a conflicted form with stale expected_hash"
+  );
+  assert.equal(form.dataset.dirty, "1", "conflicted form must remain dirty on beforeunload");
+  assert.equal(beforeUnloadEv.defaultPrevented, true, "beforeunload must warn user when conflicted");
+
+  // 5. commitBaseline resets sticky buffer.failed() (e.g. IME/dictation input without beforeinput).
+  ta.value = ta.value + "ime";
+  ta.dispatchEvent({ type: "input" });
+  assert.equal(form.dataset.dirty, "1");
+  form._scaffoldRaw.commitBaseline();
+  assert.equal(form.dataset.dirty, "");
+  assert.equal(form.dataset.conflict || "", "");
+  form._scaffoldRaw.syncDirty();
+  assert.equal(
+    form.dataset.dirty,
+    "",
+    "commitBaseline must reset sticky buffer.failed() so syncDirty does not re-dirty an unchanged form"
+  );
+
+  // 6. A 35 KiB plan flushes via sendBeacon strictly below the browser 64 KiB beacon cap
+  //    because `content` is cleared when `content_json` carries the payload.
+  const largePlan = "\n# Large plan\n" + "- [ ] Line item with steady ascii content\n".repeat(860);
+  assert.ok(Buffer.byteLength(largePlan, "utf8") > 35000, "fixture must exceed 35 KB");
+  form._scaffoldRaw.resetRaw(largePlan, false);
+  const beaconsBeforeLarge = beacons.length;
+  for (const fn of windowListeners.get("pagehide") || []) fn();
+  assert.equal(beacons.length, beaconsBeforeLarge + 1);
+  const largeBeaconBytes = Buffer.byteLength(await beacons[beacons.length - 1].blob.text(), "utf8");
+  assert.ok(
+    largeBeaconBytes < 64 * 1024,
+    `35 KB plan sendBeacon payload (${largeBeaconBytes} B) must stay below 64 KiB browser cap`
+  );
+  const largeBeaconParams = new URLSearchParams(await beacons[beacons.length - 1].blob.text());
+  assert.equal(largeBeaconParams.get("content"), "");
+  assert.equal(JSON.parse(largeBeaconParams.get("content_json")), largePlan);
+
+  // 7. Two rapid status clicks (A then B) where A fails with HTTP 500:
+  //    - queue MUST halt after A fails so B NEVER fires on the stale/unreconciled hash
+  //    - local buffer MUST preserve BOTH A and B (no resetRaw wipe of A)
+  //    - form.dataset.dirty MUST stay "1" and the error notice MUST remain visible
+  //    - a subsequent click while halted also stays local without firing fetch
+  //    - reconciling via commitBaseline() clears the halt so future chip saves resume.
+  form._scaffoldRaw.resetRaw("\n# Queue halt\r\n- [ ] A\r\n- [ ] B\r\n- [ ] C\r\n", true);
+  inputs.expected_hash.value = "sha256:h10";
+  const callsBefore500 = fetchCalls.length;
+  const chipA = {
+    getAttribute(k) { return k === "data-task-occ" ? "0" : k === "data-mark" ? " " : null; },
+    closest(s) { return s === ".md-status" ? this : null; },
+  };
+  const chipB = {
+    getAttribute(k) { return k === "data-task-occ" ? "1" : k === "data-mark" ? " " : null; },
+    closest(s) { return s === ".md-status" ? this : null; },
+  };
+  const chipC = {
+    getAttribute(k) { return k === "data-task-occ" ? "2" : k === "data-mark" ? " " : null; },
+    closest(s) { return s === ".md-status" ? this : null; },
+  };
+  rich.dispatchEvent({ type: "click", target: chipA });
+  rich.dispatchEvent({ type: "click", target: chipB });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls.length, callsBefore500 + 1, "only click A should be in flight");
+  assert.equal(fetchCalls[callsBefore500].body.item_index, 0);
+
+  // Fail A with HTTP 500.
+  pendingResolvers.shift()({ ok: false, status: 500, async json() { return { error: "internal" }; } });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(
+    fetchCalls.length,
+    callsBefore500 + 1,
+    "queued click B must NOT execute after click A failed with 500"
+  );
+  assert.equal(form.dataset.dirty, "1", "buffer must remain dirty after 500");
+  assert.equal(form.dataset.statusHalted, "1", "status queue must latch halted after 500");
+  assert.equal(
+    form._scaffoldRaw.getRaw(),
+    "\n# Queue halt\r\n- [~] A\r\n- [~] B\r\n- [ ] C\r\n",
+    "both local edits A and B must remain intact in the raw buffer"
+  );
+  assert.ok(
+    statusNoticeEl && !statusNoticeEl.hidden && /500|failed/i.test(statusNoticeEl.textContent),
+    "500 error notice must remain visible after queued click B is halted"
+  );
+
+  // A third click C while halted stays local without firing fetch or clearing notice.
+  rich.dispatchEvent({ type: "click", target: chipC });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls.length, callsBefore500 + 1, "click C while halted must not POST");
+  assert.equal(
+    form._scaffoldRaw.getRaw(),
+    "\n# Queue halt\r\n- [~] A\r\n- [~] B\r\n- [~] C\r\n",
+    "click C must still apply locally"
+  );
+  assert.equal(form.dataset.dirty, "1");
+  assert.ok(statusNoticeEl && !statusNoticeEl.hidden, "error notice must stay visible until reconciled");
+
+  // Reconciling via commitBaseline() clears statusHalted so future chip updates work again.
+  form._scaffoldRaw.commitBaseline();
+  assert.equal(form.dataset.statusHalted || "", "");
+  assert.equal(form.dataset.dirty, "");
+  rich.dispatchEvent({ type: "click", target: chipA });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCalls.length, callsBefore500 + 2, "status queue must resume after reconciliation");
+  pendingResolvers.shift()({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        status: "ok",
+        etag: "sha256:h11",
+        artifact: {
+          content_hash: "sha256:h11",
+          content: "\n# Queue halt\r\n- [~] A\r\n- [~] B\r\n- [~] C\r\n",
+        },
+      };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(inputs.expected_hash.value, "sha256:h11");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+            let mut child = Command::new("node")
+                .args(["-e", runner])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("node must be available to run scaffold client runtime test");
+            child
+                .stdin
+                .as_mut()
+                .expect("piped stdin")
+                .write_all(html.as_bytes())
+                .expect("write rendered html to node stdin");
+            let output = child.wait_with_output().expect("wait for node test");
+            assert!(
+                output.status.success(),
+                "scaffold client Node runtime test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 }

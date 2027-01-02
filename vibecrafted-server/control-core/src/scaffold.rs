@@ -6,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -225,6 +226,7 @@ pub struct ScaffoldCheckpointPatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScaffoldStatusPatch {
     pub artifact_id: String,
+    pub expected_hash: String,
     #[serde(default)]
     pub item_id: Option<String>,
     #[serde(default)]
@@ -755,39 +757,42 @@ impl ScaffoldArtifactStore {
                 message: format!("artifact is not editable: {}", artifact.id),
             });
         }
-        let actual = content_hash(fs::read(&artifact.path)?.as_slice());
-        if patch.expected_hash != actual {
-            return Err(ScaffoldError::Conflict {
-                expected: patch.expected_hash,
-                actual,
-            });
-        }
         let root = PathBuf::from(&workspace.plan_root);
         let path = root.join(validate_relative_markdown_path(&artifact.relative_path)?);
-        reject_symlink_path(&root, &path)?;
-        write_atomic(&path, patch.content.as_bytes())?;
-        let refreshed = self
-            .workspace(org, repo, day, Some(plan_id))?
-            .artifacts
-            .into_iter()
-            .find(|candidate| candidate.id == artifact.id)
-            .ok_or_else(|| ScaffoldError::ArtifactNotFound {
-                id: artifact.id.clone(),
-            })?;
-        append_change(
-            &root,
-            ScaffoldChange {
-                ts: now_ts(),
-                plan_id: plan_id.to_string(),
-                artifact_id: refreshed.id.clone(),
-                relative_path: refreshed.relative_path.clone(),
-                role: refreshed.role,
-                action: "edit".into(),
-                bytes: refreshed.bytes,
-                checkpointed: refreshed.checkpoint.approved,
-                note: String::new(),
-            },
-        )?;
+        let refreshed = with_plan_write_lock(&root, || {
+            reject_symlink_path(&root, &path)?;
+            let actual = content_hash(&fs::read(&path)?);
+            if patch.expected_hash != actual {
+                return Err(ScaffoldError::Conflict {
+                    expected: patch.expected_hash,
+                    actual,
+                });
+            }
+            write_atomic(&path, patch.content.as_bytes())?;
+            let refreshed = self
+                .workspace(org, repo, day, Some(plan_id))?
+                .artifacts
+                .into_iter()
+                .find(|candidate| candidate.id == artifact.id)
+                .ok_or_else(|| ScaffoldError::ArtifactNotFound {
+                    id: artifact.id.clone(),
+                })?;
+            append_change(
+                &root,
+                ScaffoldChange {
+                    ts: now_ts(),
+                    plan_id: plan_id.to_string(),
+                    artifact_id: refreshed.id.clone(),
+                    relative_path: refreshed.relative_path.clone(),
+                    role: refreshed.role,
+                    action: "edit".into(),
+                    bytes: refreshed.bytes,
+                    checkpointed: refreshed.checkpoint.approved,
+                    note: String::new(),
+                },
+            )?;
+            Ok(refreshed)
+        })?;
         emit_scaffold_control_event(
             &self.home,
             "scaffold.artifact.saved",
@@ -829,31 +834,34 @@ impl ScaffoldArtifactStore {
             });
         }
         let root = PathBuf::from(&workspace.plan_root);
-        let mut store = read_checkpoints(&checkpoint_path(&root));
-        let checkpoint = ScaffoldCheckpoint {
-            artifact_id: artifact.id.clone(),
-            approved: patch.approved,
-            note: patch.note,
-            updated_at: now_ts(),
-        };
-        store
-            .artifacts
-            .insert(checkpoint.artifact_id.clone(), checkpoint.clone());
-        write_checkpoints(&checkpoint_path(&root), &store)?;
-        append_change(
-            &root,
-            ScaffoldChange {
-                ts: checkpoint.updated_at.clone(),
-                plan_id: plan_id.to_string(),
+        let checkpoint = with_plan_write_lock(&root, || {
+            let mut store = read_checkpoints(&checkpoint_path(&root));
+            let checkpoint = ScaffoldCheckpoint {
                 artifact_id: artifact.id.clone(),
-                relative_path: artifact.relative_path.clone(),
-                role: artifact.role,
-                action: "checkpoint".into(),
-                bytes: artifact.bytes,
-                checkpointed: checkpoint.approved,
-                note: checkpoint.note.clone(),
-            },
-        )?;
+                approved: patch.approved,
+                note: patch.note,
+                updated_at: now_ts(),
+            };
+            store
+                .artifacts
+                .insert(checkpoint.artifact_id.clone(), checkpoint.clone());
+            write_checkpoints(&checkpoint_path(&root), &store)?;
+            append_change(
+                &root,
+                ScaffoldChange {
+                    ts: checkpoint.updated_at.clone(),
+                    plan_id: plan_id.to_string(),
+                    artifact_id: artifact.id.clone(),
+                    relative_path: artifact.relative_path.clone(),
+                    role: artifact.role,
+                    action: "checkpoint".into(),
+                    bytes: artifact.bytes,
+                    checkpointed: checkpoint.approved,
+                    note: checkpoint.note.clone(),
+                },
+            )?;
+            Ok(checkpoint)
+        })?;
         emit_scaffold_control_event(
             &self.home,
             "scaffold.checkpoint.saved",
@@ -905,49 +913,60 @@ impl ScaffoldArtifactStore {
 
         let root = PathBuf::from(&workspace.plan_root);
         let path = root.join(validate_relative_markdown_path(&artifact.relative_path)?);
-        reject_symlink_path(&root, &path)?;
+        let refreshed = with_plan_write_lock(&root, || {
+            reject_symlink_path(&root, &path)?;
 
-        let current_content = fs::read_to_string(&path)?;
-        let updated_content = update_markdown_status(
-            &current_content,
-            patch.item_id.as_deref(),
-            patch.item_index,
-            &patch.status,
-        );
+            let current_bytes = fs::read(&path)?;
+            let actual = content_hash(&current_bytes);
+            if patch.expected_hash != actual {
+                return Err(ScaffoldError::Conflict {
+                    expected: patch.expected_hash,
+                    actual,
+                });
+            }
+            let current_content = String::from_utf8(current_bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let updated_content = update_markdown_status(
+                &current_content,
+                patch.item_id.as_deref(),
+                patch.item_index,
+                &patch.status,
+            );
 
-        write_atomic(&path, updated_content.as_bytes())?;
+            write_atomic(&path, updated_content.as_bytes())?;
 
-        let refreshed = self
-            .workspace(org, repo, day, Some(plan_id))?
-            .artifacts
-            .into_iter()
-            .find(|candidate| candidate.id == artifact.id)
-            .ok_or_else(|| ScaffoldError::ArtifactNotFound {
-                id: artifact.id.clone(),
-            })?;
+            let refreshed = self
+                .workspace(org, repo, day, Some(plan_id))?
+                .artifacts
+                .into_iter()
+                .find(|candidate| candidate.id == artifact.id)
+                .ok_or_else(|| ScaffoldError::ArtifactNotFound {
+                    id: artifact.id.clone(),
+                })?;
 
-        let note = patch.note.clone().unwrap_or_default();
-        let change_note = if let Some(item) = &patch.item_id {
-            format!("item: {item}, status: {}, note: {note}", patch.status)
-        } else {
-            format!("status: {}, note: {note}", patch.status)
-        };
+            let note = patch.note.clone().unwrap_or_default();
+            let change_note = if let Some(item) = &patch.item_id {
+                format!("item: {item}, status: {}, note: {note}", patch.status)
+            } else {
+                format!("status: {}, note: {note}", patch.status)
+            };
 
-        append_change(
-            &root,
-            ScaffoldChange {
-                ts: now_ts(),
-                plan_id: plan_id.to_string(),
-                artifact_id: refreshed.id.clone(),
-                relative_path: refreshed.relative_path.clone(),
-                role: refreshed.role,
-                action: "status".into(),
-                bytes: refreshed.bytes,
-                checkpointed: refreshed.checkpoint.approved,
-                note: change_note,
-            },
-        )?;
-
+            append_change(
+                &root,
+                ScaffoldChange {
+                    ts: now_ts(),
+                    plan_id: plan_id.to_string(),
+                    artifact_id: refreshed.id.clone(),
+                    relative_path: refreshed.relative_path.clone(),
+                    role: refreshed.role,
+                    action: "status".into(),
+                    bytes: refreshed.bytes,
+                    checkpointed: refreshed.checkpoint.approved,
+                    note: change_note,
+                },
+            )?;
+            Ok(refreshed)
+        })?;
         emit_scaffold_control_event(
             &self.home,
             "scaffold.status.updated",
@@ -2749,6 +2768,37 @@ fn modified_at(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn write_lock_path(root: &Path) -> PathBuf {
+    root.join(".scaffold-write.lock")
+}
+
+fn with_plan_write_lock<T>(
+    root: &Path,
+    f: impl FnOnce() -> ScaffoldResult<T>,
+) -> ScaffoldResult<T> {
+    static PLAN_WRITE_LOCKS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let plan_lock = PLAN_WRITE_LOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(key)
+        .or_default()
+        .clone();
+    let _guard = plan_lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    let lock_path = write_lock_path(root);
+    reject_symlink_path(root, &lock_path)?;
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    f()
+}
+
 fn checkpoint_path(root: &Path) -> PathBuf {
     root.join(".scaffold-checkpoints.json")
 }
@@ -2958,7 +3008,7 @@ fn find_closing_backticks(
     run_len: usize,
     cache: Option<&mut LineLinkCache>,
 ) -> Option<usize> {
-    let mut cache = cache.filter(|c| c.limit == end);
+    let cache = cache.filter(|c| c.limit == end);
     if let Some(c) = cache.as_deref()
         && let Some(&no_from) = c.no_backtick_from.get(&run_len)
         && from >= no_from
@@ -2984,7 +3034,7 @@ fn find_closing_backticks(
         }
         k += 1;
     }
-    if let Some(c) = cache.as_deref_mut() {
+    if let Some(c) = cache {
         c.no_backtick_from
             .entry(run_len)
             .and_modify(|existing| *existing = (*existing).min(from))
@@ -3015,9 +3065,7 @@ fn match_safe_href_prefix(bytes: &[u8], pos: usize, end: usize) -> usize {
     let slice = &bytes[pos..end];
     if slice.starts_with(b"https://") {
         8
-    } else if slice.starts_with(b"http://") {
-        7
-    } else if slice.starts_with(b"mailto:") {
+    } else if slice.starts_with(b"http://") || slice.starts_with(b"mailto:") {
         7
     } else if slice.starts_with(b"../") {
         3

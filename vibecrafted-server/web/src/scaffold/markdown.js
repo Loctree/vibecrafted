@@ -1167,9 +1167,14 @@
     function inline(s, allowLinks) {
       var str = String(s);
       var canLink = allowLinks !== false;
-      var codes = [];
-      var chips = [];
-      var links = [];
+      var phPrefix = "\u0000VCPH";
+      while (str.indexOf(phPrefix) >= 0) phPrefix += "X";
+      var tokens = [];
+      function pushToken(html) {
+        var idx = tokens.length;
+        tokens.push(html);
+        return phPrefix + idx + "\u0000";
+      }
       var buf = "";
       var i = 0;
       var len = str.length;
@@ -1177,9 +1182,7 @@
       while (i < len) {
         var sent = parseSentinelAt(str, i, sentinelPrefix, sentinelEnd);
         if (sent !== null) {
-          var chipIdx = chips.length;
-          chips.push(statusChip(sent.mark, sent.occ));
-          buf += "\u0000CHIP" + chipIdx + "\u0000";
+          buf += pushToken(statusChip(sent.mark, sent.occ));
           i = sent.end;
           continue;
         }
@@ -1203,9 +1206,7 @@
             ) {
               codeContent = codeContent.slice(1, -1);
             }
-            var codeIdx = codes.length;
-            codes.push("<code>" + esc(codeContent) + "</code>");
-            buf += "\u0000CODE" + codeIdx + "\u0000";
+            buf += pushToken("<code>" + esc(codeContent) + "</code>");
             i = close + n;
           } else {
             buf += esc(str.slice(i, j));
@@ -1228,8 +1229,7 @@
               hrefRaw.indexOf("http://") === 0
                 ? ' rel="noopener noreferrer" target="_blank"'
                 : "";
-            var linkIdx = links.length;
-            links.push(
+            buf += pushToken(
               '<a href="' +
                 esc(hrefRaw) +
                 '"' +
@@ -1238,7 +1238,6 @@
                 inline(labelRaw, false) +
                 "</a>"
             );
-            buf += "\u0000LINK" + linkIdx + "\u0000";
             i = link.end;
             continue;
           }
@@ -1248,15 +1247,12 @@
       }
 
       buf = formatEmphasis(buf);
-      buf = buf.replace(/\u0000LINK(\d+)\u0000/g, function (_, idx) {
-        return links[Number(idx)];
-      });
-      buf = buf.replace(/\u0000CODE(\d+)\u0000/g, function (_, idx) {
-        return codes[Number(idx)];
-      });
-      buf = buf.replace(/\u0000CHIP(\d+)\u0000/g, function (_, idx) {
-        return chips[Number(idx)];
-      });
+      if (tokens.length > 0) {
+        var phRe = new RegExp(phPrefix + "(\\d+)\\u0000", "g");
+        buf = buf.replace(phRe, function (_, idx) {
+          return tokens[Number(idx)];
+        });
+      }
       return buf;
     }
   }

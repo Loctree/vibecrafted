@@ -881,3 +881,57 @@ def test_codex_dos_residual_quadratic_variants_in_js(name: str, src: str) -> Non
     assert _rendered_occs(res["html"]) == [(0, " ")]
     assert len(res["matches"]) == 1
     assert res["replaced"].endswith("- [x] Real\n")
+
+
+def test_inline_placeholder_literals_do_not_collide_or_emit_undefined() -> None:
+    src = (
+        "Literal \u0000CHIP0\u0000 and \u0000CODE0\u0000 and \u0000LINK0\u0000 "
+        "and \u0000VCPH0\u0000 and \u0000CHIP99\u0000.\n"
+        "- [ ] Real task with `inline \u0000CHIP0\u0000 \u0000LINK0\u0000` "
+        "and [link \u0000CODE0\u0000](https://example.test/\u0000CHIP0\u0000)\n"
+    )
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 0, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res)
+    rendered = res["html"]
+    assert "undefined" not in rendered, (
+        f"placeholder collision emitted undefined: {rendered!r}"
+    )
+    assert "\u0000CHIP0\u0000" in rendered
+    assert "\u0000CODE0\u0000" in rendered
+    assert "\u0000LINK0\u0000" in rendered
+    assert "\u0000VCPH0\u0000" in rendered
+    assert "\u0000CHIP99\u0000" in rendered
+    assert "<code>inline \u0000CHIP0\u0000 \u0000LINK0\u0000</code>" in rendered, (
+        rendered
+    )
+    assert (
+        '<a href="https://example.test/\u0000CHIP0\u0000" rel="noopener noreferrer" target="_blank">'
+        "link \u0000CODE0\u0000</a>"
+    ) in rendered, rendered
+    assert rendered.count("md-status") == 1, (
+        f"chip expanded inside code/href: {rendered!r}"
+    )
+    assert _rendered_occs(rendered) == [(0, " ")]
+    assert res["replaced"].endswith(
+        "- [x] Real task with `inline \u0000CHIP0\u0000 \u0000LINK0\u0000` "
+        "and [link \u0000CODE0\u0000](https://example.test/\u0000CHIP0\u0000)\n"
+    )
+
+
+def test_inline_placeholder_cross_expansion_between_link_code_and_chip() -> None:
+    # A link href containing \u0000CODE0\u0000 alongside an inline code span, and a code span
+    # containing \u0000CHIP0\u0000 alongside a chip, must never cross-expand in multi-pass replace.
+    src = (
+        "[a](https://example.test/\u0000CODE0\u0000) `code \u0000CHIP0\u0000` [ ]\n"
+        "And `\u0000VCPH0\u0000` with [b](https://example.test/\u0000VCPH0\u0000) and [~]\n"
+    )
+    res = _run_node({"mode": "render_and_scan", "src": src, "occ": 1, "newMark": "x"})
+    _assert_clean_links_and_occ_parity(res)
+    rendered = res["html"]
+    assert "undefined" not in rendered
+    assert 'href="https://example.test/\u0000CODE0\u0000"' in rendered, rendered
+    assert "<code>code \u0000CHIP0\u0000</code>" in rendered, rendered
+    assert "<code>\u0000VCPH0\u0000</code>" in rendered, rendered
+    assert 'href="https://example.test/\u0000VCPH0\u0000"' in rendered, rendered
+    assert _rendered_occs(rendered) == [(0, " "), (1, "~")]
+    assert rendered.count("md-status") == 2
