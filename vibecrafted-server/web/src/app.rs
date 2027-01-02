@@ -934,7 +934,7 @@ pub fn UsagePage() -> impl IntoView {
             <div class="server-console-shell route-page-shell usage-dashboard" data-usage-dashboard>
                 <header class="usage-toolbar">
                     <div class="usage-toolbar-title">
-                        <h1>"Cost & usage"</h1>
+                        <h1>"Costs & usage"</h1>
                         <p id="usage-status" role="status">"Loading usage…"</p>
                     </div>
                     <form id="usage-filter-form" class="usage-filter-bar" aria-label="Usage filters">
@@ -1041,7 +1041,7 @@ pub fn UsagePage() -> impl IntoView {
                 <section class="usage-tokscale" id="usage-tokscale" aria-label="Tokscale telemetry" data-tokscale-panel>
                     <div class="control-panel-head">
                         <div class="usage-tokscale-title">
-                            <h2>"Tokscale"</h2>
+                            <h2>"Tokscale · All-time"</h2>
                             <span class="usage-tokscale-badge" id="usage-tokscale-badge" data-status="absent">"absent"</span>
                         </div>
                         <span class="usage-tokscale-meta" id="usage-tokscale-refreshed">"No tokscale cache collected yet"</span>
@@ -1481,6 +1481,7 @@ fn quota_dashboard_script() -> &'static str {
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || ('HTTP ' + response.status));
       render(payload);
+      loadRouting();
     } catch (error) {
       status.textContent = 'Quota refresh failed: ' + error.message;
     }
@@ -1524,9 +1525,18 @@ fn usage_dashboard_script() -> &'static str {
   const unknown = (value) => value && typeof value === 'object' && value.value === 'unknown';
   const label = (value) => unknown(value) || value === null || value === '' || value === undefined ? 'unknown' : String(value);
   const reason = (value) => unknown(value) && value.reason ? value.reason : '';
+  const usd = new Intl.NumberFormat('en-US', {
+    style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2
+  });
+  const formatCurrencyAmount = (amount, unit) => {
+    const n = typeof amount === 'string' && amount.trim() ? Number(amount) : amount;
+    if (unit !== 'USD' || !Number.isFinite(n)) return label(amount) + ' ' + unit;
+    if (n === 0) return '$0.00';
+    return Math.abs(n) < 0.01 ? '$' + n.toFixed(4) : usd.format(n);
+  };
   const costText = (cost) => {
     if (!cost || unknown(cost.amount)) return 'unknown';
-    const text = label(cost.amount) + ' ' + (cost.unit || cost.currency || 'USD');
+    const text = formatCurrencyAmount(cost.amount, cost.unit || cost.currency || 'USD');
     return String(cost.source || '').startsWith('estimated') ? '~' + text : text;
   };
   const costTitle = (cost) => {
@@ -1536,7 +1546,7 @@ fn usage_dashboard_script() -> &'static str {
   };
   const costsText = (values) => {
     const entries = Object.entries(values || {});
-    return entries.length ? entries.map(([unit, amount]) => label(amount) + ' ' + unit).join(' · ') : 'none known';
+    return entries.length ? entries.map(([unit, amount]) => formatCurrencyAmount(amount, unit)).join(' · ') : 'none known';
   };
   const tokensKnownText = (totals) => {
     const runs = Number(totals && totals.runs) || 0;
@@ -1639,7 +1649,9 @@ fn usage_dashboard_script() -> &'static str {
       attribute(badge, 'data-status', badgeStatus);
     }
     const reasonText = String(tokscale.reason || '').replace(/_/g, ' ');
-    text(refreshed, tokscale.refreshed_at ? 'Refreshed ' + tokscale.refreshed_at : (reasonText || 'No tokscale cache collected yet'));
+    const refreshedAt = new Date(tokscale.refreshed_at);
+    const localTime = Number.isNaN(refreshedAt.getTime()) ? tokscale.refreshed_at : refreshedAt.toLocaleString();
+    text(refreshed, tokscale.refreshed_at ? 'Refreshed ' + localTime : (reasonText || 'No tokscale cache collected yet'));
     const totals = tokscale.totals || {};
     const providers = tokscale.providers || [];
     const models = tokscale.models || [];
@@ -7015,7 +7027,7 @@ pub(crate) mod tests {
         assert!(aicx.contains("/api/aicx/search"));
         assert!(aicx.contains("location.search"));
         assert!(aicx.contains("Search AICX"));
-        assert!(usage.contains("Cost &amp; usage"));
+        assert!(usage.contains("Costs &amp; usage"));
         assert!(usage.contains("id=\"usage-filter-form\""));
         assert!(usage.contains("/api/usage?"));
         assert!(usage.contains("data-quota-board"));

@@ -501,3 +501,427 @@ def test_canonical_portable_lock_is_used_when_fcntl_import_is_unavailable(monkey
     monkeypatch.setattr(builtins, "__import__", imports)
     engine = _engine()
     assert engine.fcntl.__name__ == "vibecrafted_core.portable_lock"
+
+
+def test_parse_tokscale_usage_payload_maps_claude_codex_copilot_grok():
+    now = NOW
+    payload = [
+        {
+            "provider": "Claude",
+            "plan": "Max 20x",
+            "email": None,
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 55.0,
+                    "remaining_percent": 45.0,
+                    "remaining_label": None,
+                    "resets_at": datetime.fromtimestamp(
+                        now + 3 * 86400, UTC
+                    ).isoformat(),
+                },
+                {
+                    "label": "Fable",
+                    "used_percent": 20.0,
+                    "remaining_percent": 80.0,
+                    "remaining_label": None,
+                    "resets_at": datetime.fromtimestamp(
+                        now + 3 * 86400, UTC
+                    ).isoformat(),
+                },
+            ],
+            "freshness": {"fetched_at": int(now - 600), "stale": False},
+        },
+        {
+            "provider": "Codex",
+            "account": {"id": "acct-codex-1", "is_active": True},
+            "plan": "Pro",
+            "email": "dev@example.com",
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 4.0,
+                    "remaining_percent": 96.0,
+                    "remaining_label": None,
+                    "resets_at": datetime.fromtimestamp(
+                        now + 6 * 86400, UTC
+                    ).isoformat(),
+                }
+            ],
+        },
+        {
+            "provider": "Copilot",
+            "plan": "Individual",
+            "email": None,
+            "metrics": [
+                {
+                    "label": "Chat",
+                    "used_percent": 0.0,
+                    "remaining_percent": 100.0,
+                    "remaining_label": "200/200 left",
+                    "resets_at": "2027-02-01",
+                },
+                {
+                    "label": "Premium",
+                    "used_percent": 100.0,
+                    "remaining_percent": 0.0,
+                    "remaining_label": None,
+                    "resets_at": "2027-02-01",
+                },
+            ],
+        },
+        {
+            "provider": "Grok",
+            "plan": None,
+            "email": "dev@example.com",
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 42.0,
+                    "remaining_percent": 58.0,
+                    "remaining_label": None,
+                    "resets_at": datetime.fromtimestamp(
+                        now + 2 * 86400, UTC
+                    ).isoformat(),
+                }
+            ],
+        },
+    ]
+
+    parsed = native_quota.parse_tokscale_usage_payload(payload, now=now)
+    assert set(parsed.keys()) == {"claude", "codex", "copilot", "grok"}
+    assert parsed["claude"]["source"] == native_quota.TOKSCALE_USAGE_SOURCE
+    assert len(parsed["claude"]["windows"]) == 2
+    assert parsed["claude"]["windows"][0]["used_ratio"] == pytest.approx(0.55)
+    assert parsed["claude"]["windows"][0]["remaining_ratio"] == pytest.approx(0.45)
+    assert parsed["claude"]["windows"][0]["scope"]["plan_type"] == "Max 20x"
+    # 10 min old live CLI observation stays fresh under 30-min LIVE_CLI_QUOTA_STALE_SECONDS
+    assert not native_quota.is_window_stale(parsed["claude"]["windows"][0], now=now)
+    assert native_quota.is_window_stale(
+        parsed["claude"]["windows"][0],
+        now=now + native_quota.LIVE_CLI_QUOTA_STALE_SECONDS + 10,
+    )
+    assert parsed["codex"]["scope"]["account"] == "dev@example.com"
+    assert parsed["copilot"]["windows"][0]["resets_at"] is not None
+    assert parsed["copilot"]["windows"][1]["used_ratio"] == pytest.approx(1.0)
+    assert parsed["grok"]["windows"][0]["remaining_ratio"] == pytest.approx(0.58)
+
+
+def test_parse_agy_usage_payload_maps_groups_and_buckets():
+    now = NOW
+    payload = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.985,
+                                "reset_time": datetime.fromtimestamp(
+                                    now + 3 * 86400, UTC
+                                ).isoformat(),
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 0.90,
+                                "reset_time": datetime.fromtimestamp(
+                                    now + 3 * 3600, UTC
+                                ).isoformat(),
+                            },
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 1,
+                            }
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+
+    obs = native_quota.parse_agy_usage_payload(payload, now=now)
+    assert obs is not None
+    assert obs["source"] == native_quota.AGY_USAGE_SOURCE
+    assert len(obs["windows"]) == 3
+    by_id = {w["id"]: w for w in obs["windows"]}
+    assert by_id["gemini-weekly"]["remaining_ratio"] == pytest.approx(0.985)
+    assert by_id["gemini-weekly"]["used_ratio"] == pytest.approx(0.015)
+    assert by_id["gemini-weekly"]["window_minutes"] == 10080
+    assert by_id["gemini-5h"]["window_minutes"] == 300
+    assert by_id["3p-5h"]["resets_at"] is None
+    assert by_id["3p-5h"]["remaining_ratio"] == pytest.approx(1.0)
+    assert not native_quota.is_window_stale(by_id["3p-5h"], now=now + 600)
+
+
+def test_local_scan_preserves_fresh_live_cli_quota_windows(tmp_path):
+    engine = _engine()
+    store = tmp_path / "claude-store"
+    store.mkdir()
+    root = tmp_path / "telemetry-claude"
+    now = datetime.now(UTC).timestamp()
+    obs = {
+        "source": native_quota.TOKSCALE_USAGE_SOURCE,
+        "provenance": native_quota.TOKSCALE_USAGE_SOURCE,
+        "observed_at": datetime.fromtimestamp(now - 60, UTC).isoformat(),
+        "scope": {"pool": "anthropic", "plan_type": "Max 20x"},
+        "windows": [
+            {
+                "id": "weekly",
+                "label": "Weekly",
+                "used_ratio": 0.45,
+                "remaining_ratio": 0.55,
+                "window_minutes": 10080,
+                "resets_at": int(now + 86400),
+                "observed_at": datetime.fromtimestamp(now - 60, UTC).isoformat(),
+                "source": native_quota.TOKSCALE_USAGE_SOURCE,
+                "scope": {"pool": "anthropic", "plan_type": "Max 20x"},
+            }
+        ],
+    }
+
+    assert engine.publish_live_quota_observation("claude", obs, root) is True
+    assert engine.run("claude", "once", store, root) == 0
+    saved = json.loads((root / "quota.json").read_text(encoding="utf-8"))
+    assert saved["quota"]["source"] == native_quota.TOKSCALE_USAGE_SOURCE
+    assert len(saved["quota"]["windows"]) == 1
+    assert saved["quota"]["windows"][0]["remaining_ratio"] == pytest.approx(0.55)
+
+
+def test_tokscale_inactive_account_never_overwrites_active_account():
+    now = NOW
+    reset = datetime.fromtimestamp(now + 3 * 86400, UTC).isoformat()
+    payload = [
+        {
+            "provider": "Codex",
+            "plan": "Pro",
+            "email": "active@example.com",
+            "account": {"id": "acct-active", "is_active": True},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 100.0,
+                    "remaining_percent": 0.0,
+                    "resets_at": reset,
+                }
+            ],
+        },
+        {
+            "provider": "Codex",
+            "plan": "Free",
+            "email": "inactive@example.com",
+            "account": {"id": "acct-inactive", "is_active": False},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 0.0,
+                    "remaining_percent": 100.0,
+                    "resets_at": reset,
+                }
+            ],
+        },
+    ]
+
+    parsed = native_quota.parse_tokscale_usage_payload(payload, now=now)
+    assert "codex" in parsed
+    assert parsed["codex"]["scope"]["account"] == "active@example.com"
+    assert parsed["codex"]["windows"][0]["used_ratio"] == pytest.approx(1.0)
+    drain = native_quota.compute_drain_metrics(
+        "codex", parsed["codex"]["windows"], now=now
+    )
+    assert drain["state"] == "exhausted"
+    assert drain["routing_score"] == 0
+
+
+def test_tokscale_explicit_freshness_stale_marks_windows_stale():
+    now = NOW
+    reset = datetime.fromtimestamp(now + 3 * 86400, UTC).isoformat()
+    payload = [
+        {
+            "provider": "Claude",
+            "plan": "Max 20x",
+            "freshness": {"fetched_at": now - 60, "stale": True},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 20.0,
+                    "remaining_percent": 80.0,
+                    "resets_at": reset,
+                }
+            ],
+        }
+    ]
+
+    parsed = native_quota.parse_tokscale_usage_payload(payload, now=now)
+    assert "claude" in parsed
+    win = parsed["claude"]["windows"][0]
+    assert win.get("stale") is True
+    assert native_quota.is_window_stale(win, now=now) is True
+
+
+def test_tokscale_explicit_active_beats_unspecified_and_stale_exhausted_future_reset_holds():
+    now = NOW
+    future_reset = datetime.fromtimestamp(now + 3 * 86400, UTC).isoformat()
+    expired_reset = datetime.fromtimestamp(now - 600, UTC).isoformat()
+
+    # 1. Entry lacking is_active metadata must NOT overwrite an explicitly active account.
+    payload = [
+        {
+            "provider": "Codex",
+            "plan": "Pro",
+            "email": "active@example.com",
+            "account": {"id": "acct-active", "is_active": True},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 100.0,
+                    "remaining_percent": 0.0,
+                    "resets_at": future_reset,
+                }
+            ],
+        },
+        {
+            "provider": "Codex",
+            "plan": "Free",
+            "email": "unknown-status@example.com",
+            "account": {"id": "acct-unspecified"},
+            "metrics": [
+                {
+                    "label": "Weekly",
+                    "used_percent": 0.0,
+                    "remaining_percent": 100.0,
+                    "resets_at": future_reset,
+                }
+            ],
+        },
+    ]
+    parsed = native_quota.parse_tokscale_usage_payload(payload, now=now)
+    assert parsed["codex"]["scope"]["account"] == "active@example.com"
+
+    # 2. Stale 0%-remaining with future resets_at MUST hold until reset (parity with Rust quota.rs).
+    stale_future = native_quota.parse_tokscale_usage_payload(
+        [
+            {
+                "provider": "Codex",
+                "plan": "Pro",
+                "freshness": {"fetched_at": now - 60, "stale": True},
+                "metrics": [
+                    {
+                        "label": "Weekly",
+                        "used_percent": 100.0,
+                        "remaining_percent": 0.0,
+                        "resets_at": future_reset,
+                    }
+                ],
+            }
+        ],
+        now=now,
+    )
+    drain_future = native_quota.compute_drain_metrics(
+        "codex", stale_future["codex"]["windows"], now=now
+    )
+    assert drain_future["state"] == "stale"
+    assert drain_future["routable"] is False
+    assert drain_future["routing_score"] == 0
+    assert drain_future["recommended_action"] == "hold_until_reset"
+
+    # 3. Stale 0%-remaining with EXPIRED resets_at may verify_or_use.
+    stale_expired = native_quota.parse_tokscale_usage_payload(
+        [
+            {
+                "provider": "Codex",
+                "plan": "Pro",
+                "freshness": {"fetched_at": now - 3600, "stale": True},
+                "metrics": [
+                    {
+                        "label": "5h",
+                        "used_percent": 100.0,
+                        "remaining_percent": 0.0,
+                        "resets_at": expired_reset,
+                    }
+                ],
+            }
+        ],
+        now=now,
+    )
+    drain_expired = native_quota.compute_drain_metrics(
+        "codex", stale_expired["codex"]["windows"], now=now
+    )
+    assert drain_expired["state"] == "stale"
+    assert drain_expired["routable"] is True
+    assert drain_expired["recommended_action"] == "verify_or_use"
+
+
+def test_stale_exhausted_tie_prefers_future_reset_regardless_of_window_order() -> None:
+    """Order-independent tie-breaker: stale 0% with future reset beats expired 0% in same pool."""
+    now = 1_800_000_000.0
+    aged_iso = datetime.fromtimestamp(now - 2100, tz=UTC).isoformat()
+    expired_reset = datetime.fromtimestamp(now - 300, tz=UTC).isoformat()
+    future_reset = datetime.fromtimestamp(now + 3600, tz=UTC).isoformat()
+
+    five_h = {
+        "id": "five-hour",
+        "label": "5h",
+        "used_ratio": 1.0,
+        "remaining_ratio": 0.0,
+        "window_minutes": 300,
+        "resets_at": expired_reset,
+        "observed_at": aged_iso,
+        "source": "tokscale.cli.usage",
+    }
+    weekly = {
+        "id": "weekly",
+        "label": "Weekly",
+        "used_ratio": 1.0,
+        "remaining_ratio": 0.0,
+        "window_minutes": 10080,
+        "resets_at": future_reset,
+        "observed_at": aged_iso,
+        "source": "tokscale.cli.usage",
+    }
+
+    for ordered in ([five_h, weekly], [weekly, five_h]):
+        drain = native_quota.compute_drain_metrics("codex", ordered, now=now)
+        assert drain["state"] == "stale"
+        assert drain["routable"] is False
+        assert drain["routing_score"] == 0
+        assert drain["recommended_action"] == "hold_until_reset"
+
+    # Independent pools (AGY): when both pools are 0% stale, prefer the pool that already reset.
+    gemini_expired = {
+        "id": "gemini-weekly",
+        "label": "Gemini Weekly",
+        "used_ratio": 1.0,
+        "remaining_ratio": 0.0,
+        "resets_at": expired_reset,
+        "observed_at": aged_iso,
+        "source": "agy.cli.usage",
+    }
+    claude_future = {
+        "id": "3p-weekly",
+        "label": "Claude/GPT Weekly",
+        "used_ratio": 1.0,
+        "remaining_ratio": 0.0,
+        "resets_at": future_reset,
+        "observed_at": aged_iso,
+        "source": "agy.cli.usage",
+    }
+    for ordered in ([claude_future, gemini_expired], [gemini_expired, claude_future]):
+        drain = native_quota.compute_drain_metrics("agy", ordered, now=now)
+        assert drain["state"] == "stale"
+        assert drain["routable"] is True
+        assert drain["recommended_action"] == "verify_or_use"

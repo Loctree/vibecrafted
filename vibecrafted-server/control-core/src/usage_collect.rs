@@ -12,8 +12,8 @@
 //! Two modes, and only the second may touch the network:
 //!
 //! * `local` — scan host session stores; reads only files on this machine;
-//! * `quota` — ask a provider-owned source whether quota is exhausted (the kimi
-//!   probe), strictly on explicit request or task preflight.
+//! * `quota` — ask a provider-owned source for live windows or exhaustion status,
+//!   strictly on explicit request or task preflight.
 //!
 //! Providers without a quota source report `unavailable` — never a guess.
 
@@ -78,7 +78,7 @@ impl CollectOutcome {
 }
 
 const COLLECT_SCRIPT: &str = r#"
-import contextlib, importlib.util, io, json, sys
+import contextlib, importlib.util, io, json, sys, time
 from pathlib import Path
 
 request = json.load(sys.stdin)
@@ -87,6 +87,7 @@ import vibecrafted_core
 telemetry = Path(vibecrafted_core.__file__).resolve().parent / "runtime" / "telemetry"
 sys.path.insert(0, str(telemetry))
 import fleet_engine
+import native_quota
 
 
 def load(name, relative):
@@ -97,8 +98,48 @@ def load(name, relative):
     return module
 
 
+def collect_agy(quota):
+    observation = native_quota.collect_agy_usage_cli() if quota else None
+    root = fleet_engine.quota_dir("agy")
+    path = root / "quota.json"
+    with fleet_engine.publication_lease(root):
+        snapshot = fleet_engine._load_json(path)
+        if not observation or not observation.get("windows"):
+            module = load("agy_monitor", "agy-monitor/agy_monitor.py")
+            config = module.load_config(None)
+            code = module.cmd_once(config)
+            if code or not snapshot:
+                return code
+            # The dashboard prefers the fleet path over the monitor's own file.
+            current = fleet_engine._load_json(module.quota_path(config))
+            if not current:
+                return 0
+            observation = fleet_engine._retained_live_quota(snapshot, current)
+            if not observation:
+                fleet_engine.atomic_write_json(path, current)
+                return 0
+            snapshot = current
+        windows = observation["windows"]
+        metrics = snapshot.get("metrics")
+        tokens = metrics.get("estimated_tokens") if isinstance(metrics, dict) else None
+        observation["drain"] = native_quota.compute_drain_metrics(
+            "agy", windows, tokens_recent_24h=fleet_engine._as_int(tokens)
+        )
+        exhausted = observation["drain"].get("state") == "exhausted"
+        observation["status"] = "RESOURCE_EXHAUSTED" if exhausted else "OK"
+        previous = snapshot.get("quota")
+        snapshot["quota"] = {**previous, **observation} if isinstance(previous, dict) else observation
+        snapshot["ts"] = int(time.time())
+        fleet_engine.atomic_write_json(path, snapshot)
+    return 0
+
+
 results = []
 quota = request["mode"] == "quota"
+tokscale_agents = {"claude", "codex", "copilot", "grok"}
+live = {}
+if quota and tokscale_agents.intersection(request["agents"]):
+    live = native_quota.collect_tokscale_usage_cli()
 for agent in request["agents"]:
     row = {"agent": agent, "status": "ok", "detail": ""}
     sink = io.StringIO()
@@ -111,13 +152,15 @@ for agent in request["agents"]:
                 if code:
                     row["status"], row["detail"] = "error", f"kimi exit {code}"
             elif agent == "agy":
-                module = load("agy_monitor", "agy-monitor/agy_monitor.py")
-                code = module.cmd_once(module.load_config(None))
-                if code:
+                if collect_agy(quota):
                     row["status"] = "error" if quota else "unavailable"
                     row["detail"] = "no active agy session"
             elif agent in fleet_engine.FLEET_AGENTS:
-                if quota:
+                if quota and agent in tokscale_agents and agent in live:
+                    fleet_engine.publish_live_quota_observation(
+                        agent, live[agent], fleet_engine.quota_dir(agent)
+                    )
+                elif quota:
                     native = getattr(fleet_engine, "refresh_native_quota", None)
                     found = bool(
                         native

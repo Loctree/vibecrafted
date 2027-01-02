@@ -2,8 +2,8 @@
 
 The existing fleet engine owns persistence and scheduling. This adapter reads
 bounded local Codex rollout tails and reuses that engine's per-file scan cache.
-It never reads credentials, calls a provider, estimates capacity from tokens or
-promotes collection time to the time a native limit was observed.
+Explicit quota refreshes can also request JSON from provider CLIs. Local
+scans never launch them or estimate capacity from token consumption.
 """
 
 from __future__ import annotations
@@ -12,7 +12,10 @@ import hashlib
 import json
 import math
 import os
+import re
+import shutil
 import sqlite3
+import subprocess
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +26,10 @@ MAX_LIMITS = 16
 MAX_RECORD_BYTES = 16 * 1024
 MAX_TAIL_BYTES = 512 * 1024
 STALE_SECONDS = 300
+LIVE_CLI_QUOTA_STALE_SECONDS = 1800
+TOKSCALE_USAGE_SOURCE = "tokscale.cli.usage"
+AGY_USAGE_SOURCE = "agy.cli.usage"
+LIVE_CLI_SOURCES = (TOKSCALE_USAGE_SOURCE, AGY_USAGE_SOURCE)
 OMP_HISTORY_STALE_SECONDS = 24 * 3600
 SOURCE = "codex.native.token_count.rate_limits"
 OMP_HISTORY_SOURCE = "omp.agent_db.usage_history"
@@ -672,7 +679,7 @@ def _is_auxiliary_credit_window(window: dict) -> bool:
     return (minutes is None or minutes <= 0) and window.get("resets_at") is None
 
 
-_CLAUDE_MODEL_POOLS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku")
+_CLAUDE_MODEL_POOLS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku", "extra")
 
 
 def window_pool_key(agent: str, window: dict) -> str:
@@ -686,8 +693,10 @@ def window_pool_key(agent: str, window: dict) -> str:
     if aid == "agy":
         if "gemini" in text:
             return "gemini"
-        if "claude" in text or "gpt" in text:
+        if any(token in text for token in ("3p", "claude", "gpt", "anthropic")):
             return "claude_gpt"
+    if aid == "copilot" and "premium" in text:
+        return "premium"
     return "default"
 
 
@@ -720,12 +729,231 @@ def _window_epoch(value: object) -> float | None:
     return epoch
 
 
+def _cli_reset(value: object) -> int | None:
+    stamp = _window_epoch(value) if isinstance(value, str) else None
+    return int(stamp) if stamp is not None else None
+
+
+def _cli_observation(
+    source: str, observed_at: str, scope: dict, windows: list[dict]
+) -> dict:
+    for window in windows:
+        window.update(source=source, observed_at=observed_at, scope=dict(scope))
+    return {
+        "source": source,
+        "provenance": source,
+        "observed_at": observed_at,
+        "scope": scope,
+        "windows": windows,
+    }
+
+
+def _cli_rows(value: object) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    return [row for row in value if isinstance(row, dict)]
+
+
+def _cli_text(value: object) -> str:
+    return (_text(value) or "").strip()
+
+
+def _cli_ratio(value: float) -> float:
+    return min(1.0, max(0.0, value))
+
+
+def parse_tokscale_usage_payload(
+    payload: object, *, now: float | None = None
+) -> dict[str, dict]:
+    pools = {
+        "claude": "anthropic",
+        "codex": "openai",
+        "copilot": "github",
+        "grok": "xai",
+    }
+    now_s = datetime.now(UTC).timestamp() if now is None else now
+    observations = {}
+    priority_seen: dict[str, int] = {}
+    for entry in _cli_rows(payload):
+        agent = _cli_text(entry.get("provider")).lower()
+        if agent not in pools:
+            continue
+        account = entry.get("account")
+        explicit_active = (
+            (isinstance(account, dict) and account.get("is_active") is True)
+            or entry.get("is_active") is True
+            or entry.get("active") is True
+        )
+        explicit_inactive = (
+            (isinstance(account, dict) and account.get("is_active") is False)
+            or entry.get("is_active") is False
+            or entry.get("active") is False
+        )
+        priority = 2 if explicit_active else 0 if explicit_inactive else 1
+        if priority < priority_seen.get(agent, -1):
+            continue
+        freshness = entry.get("freshness")
+        explicit_stale = isinstance(freshness, dict) and freshness.get("stale") is True
+        fetched = (
+            _number(freshness.get("fetched_at"))
+            if isinstance(freshness, dict)
+            else None
+        )
+        stamp = fetched if fetched is not None and fetched <= now_s + 60 else now_s
+        try:
+            observed_at = datetime.fromtimestamp(stamp, UTC).isoformat()
+        except (OverflowError, OSError, ValueError):
+            observed_at = datetime.fromtimestamp(now_s, UTC).isoformat()
+        scope = {"pool": pools[agent]}
+        identity = _cli_text(entry.get("email"))
+        if not identity and isinstance(account, dict):
+            identity = _cli_text(account.get("id"))
+        if identity:
+            scope["account"] = identity
+        if plan := _cli_text(entry.get("plan")):
+            scope["plan_type"] = plan
+
+        windows = []
+        for metric in _cli_rows(entry.get("metrics")):
+            used = _number(metric.get("used_percent"))
+            remaining = _number(metric.get("remaining_percent"))
+            if used is None:
+                if remaining is None:
+                    continue
+                used = 100 - remaining
+            if remaining is None:
+                remaining = 100 - used
+            label = _cli_text(metric.get("label")) or "quota"
+            key = label.lower()
+            minutes = _window_minutes_from_label(None, key)
+            if not minutes:
+                for hint, duration in (
+                    ("five hour", 300),
+                    ("week", 10080),
+                    ("day", 1440),
+                ):
+                    if hint in key:
+                        minutes = duration
+                        break
+            windows.append(
+                {
+                    "id": re.sub(r"[^a-z0-9]+", "-", key).strip("-") or "quota",
+                    "label": label,
+                    "used_ratio": _cli_ratio(used / 100),
+                    "remaining_ratio": _cli_ratio(remaining / 100),
+                    "window_minutes": minutes or None,
+                    "resets_at": _cli_reset(metric.get("resets_at")),
+                }
+            )
+        if windows:
+            observation = _cli_observation(
+                TOKSCALE_USAGE_SOURCE, observed_at, scope, windows
+            )
+            if explicit_stale:
+                observation["status"] = "stale"
+                for window in windows:
+                    window["stale"] = True
+            priority_seen[agent] = priority
+            observations[agent] = observation
+    return observations
+
+
+def parse_agy_usage_payload(
+    payload: object, *, now: float | None = None
+) -> dict | None:
+    command = payload.get("command") if isinstance(payload, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
+    if not isinstance(data, dict):
+        return None
+    windows = []
+    for group in _cli_rows(data.get("groups")):
+        prefix = _cli_text(group.get("name"))
+        name = prefix.lower()
+        if "gemini" in name:
+            prefix = "Gemini"
+        elif "claude" in name or "gpt" in name:
+            prefix = "Claude/GPT"
+        for bucket in _cli_rows(group.get("buckets")):
+            bucket_id = _cli_text(bucket.get("id"))
+            remaining = _number(bucket.get("remaining_fraction"))
+            if not bucket_id or remaining is None:
+                continue
+            window = _cli_text(bucket.get("window")).lower()
+            suffix = {"5h": "5h", "weekly": "Weekly"}.get(window)
+            suffix = suffix or _cli_text(bucket.get("name")) or bucket_id
+            windows.append(
+                {
+                    "id": bucket_id,
+                    "label": f"{prefix} {suffix}".strip(),
+                    "used_ratio": _cli_ratio(1 - remaining),
+                    "remaining_ratio": _cli_ratio(remaining),
+                    "window_minutes": {"5h": 300, "weekly": 10080}.get(window),
+                    "resets_at": _cli_reset(bucket.get("reset_time")),
+                }
+            )
+    if not windows:
+        return None
+    observed = datetime.now(UTC) if now is None else datetime.fromtimestamp(now, UTC)
+    return _cli_observation(
+        AGY_USAGE_SOURCE, observed.isoformat(), {"pool": "google"}, windows
+    )
+
+
+def _usage_json(name: str, timeout: float) -> object:
+    try:
+        exe = os.environ.get(f"VIBECRAFTED_{name.upper()}_BIN") or shutil.which(name)
+        if not exe:
+            search = os.pathsep.join(
+                (str(Path.home() / ".local/bin"), "/opt/homebrew/bin")
+            )
+            exe = shutil.which(name, path=search)
+        if not exe:
+            return None
+        result = subprocess.run(
+            [exe, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return json.loads(result.stdout) if result.returncode == 0 else None
+    except (
+        OSError,
+        ValueError,
+        OverflowError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ):
+        return None
+
+
+def collect_tokscale_usage_cli(
+    *, now: float | None = None, timeout: float = 15.0
+) -> dict[str, dict]:
+    return parse_tokscale_usage_payload(_usage_json("tokscale", timeout), now=now)
+
+
+def collect_agy_usage_cli(
+    *, now: float | None = None, timeout: float = 15.0
+) -> dict | None:
+    return parse_agy_usage_payload(_usage_json("agy", timeout), now=now)
+
+
 def is_window_stale(window: dict, *, now: float | None = None) -> bool:
     if window.get("stale"):
         return True
     reset = _window_epoch(window.get("resets_at"))
     now_s = datetime.now(UTC).timestamp() if now is None else now
-    return reset is not None and reset <= now_s
+    if reset is not None and reset <= now_s:
+        return True
+    source = window.get("source")
+    max_age = STALE_SECONDS
+    if source in LIVE_CLI_SOURCES:
+        max_age = LIVE_CLI_QUOTA_STALE_SECONDS
+    elif source == OMP_HISTORY_SOURCE:
+        max_age = OMP_HISTORY_STALE_SECONDS
+    observed = _window_epoch(window.get("observed_at"))
+    return observed is not None and now_s - observed > max_age
 
 
 def _primary_windows(windows: Sequence[dict], now_s: float) -> list[dict]:
@@ -746,12 +974,25 @@ def _primary_windows(windows: Sequence[dict], now_s: float) -> list[dict]:
     return primary
 
 
-def _pool_winners(agent: str, primary: list[dict]) -> dict[str, dict]:
+def _future_reset_epoch(window: dict, now_s: float) -> float:
+    epoch = _window_epoch(window.get("resets_at"))
+    return float(epoch) if epoch is not None and epoch > now_s else -1.0
+
+
+def _window_limit_key(window: dict, now_s: float) -> tuple[bool, float, float]:
+    return (
+        window["stale"],
+        window["remaining_ratio"],
+        -_future_reset_epoch(window, now_s),
+    )
+
+
+def _pool_winners(agent: str, primary: list[dict], now_s: float) -> dict[str, dict]:
     pools: dict[str, list[dict]] = {}
     for window in primary:
         pools.setdefault(window_pool_key(agent, window), []).append(window)
     return {
-        pool: min(members, key=lambda w: (w["stale"], w["remaining_ratio"]))
+        pool: min(members, key=lambda w: _window_limit_key(w, now_s))
         for pool, members in pools.items()
     }
 
@@ -766,20 +1007,24 @@ def select_governing_window(
         return None
     aid = (agent or "").strip().lower()
     if aid not in {"claude", "agy"}:
-        return min(primary, key=lambda w: (w["stale"], w["remaining_ratio"]))
+        return min(primary, key=lambda w: _window_limit_key(w, now_s))
 
-    winners = _pool_winners(aid, primary)
+    winners = _pool_winners(aid, primary, now_s)
     account = winners.get("default")
     # A model pool cannot speak for an unmeasured sibling or account.
     if aid == "claude" or not {"gemini", "claude_gpt"}.issubset(winners):
         return account
     best = max(
         (winners["gemini"], winners["claude_gpt"]),
-        key=lambda w: (not w["stale"], w["remaining_ratio"]),
+        key=lambda w: (
+            not w["stale"],
+            w["remaining_ratio"],
+            -_future_reset_epoch(w, now_s),
+        ),
     )
     if account is None:
         return best
-    return min((account, best), key=lambda w: (w["stale"], w["remaining_ratio"]))
+    return min((account, best), key=lambda w: _window_limit_key(w, now_s))
 
 
 def _has_unparseable_governing_window(agent: str, windows: Sequence[dict]) -> bool:
@@ -805,7 +1050,7 @@ def summarize_agent_pools(
 ) -> list[dict]:
     """Expose the tightest fresh reading per pool, retaining stale-only pools."""
     now_s = datetime.now(UTC).timestamp() if now is None else now
-    winners = _pool_winners(agent, _primary_windows(windows, now_s))
+    winners = _pool_winners(agent, _primary_windows(windows, now_s), now_s)
 
     summaries = []
     for pool, win in sorted(winners.items()):
@@ -886,14 +1131,18 @@ def compute_drain_metrics(
         else None
     )
 
-    # Stale observations (expired reset or >TTL old) are uncertainty, never proof
-    # of current exhaustion (aligned with dispatch/quota.py).
+    # Hold stale exhaustion only while the reported reset is still in the future.
     if all_stale:
         drain_state = "stale"
-        routable = True
-        base_score = max(55, min(85, int(remaining * 85)))
-        score = max(45, base_score - 10)
-        action = "verify_or_use" if remaining <= 0.10 else "use"
+        if remaining <= 0.01 and hours_to_reset is not None:
+            routable = False
+            score = 0
+            action = "hold_until_reset"
+        else:
+            routable = True
+            base_score = max(55, min(85, int(remaining * 85)))
+            score = max(45, base_score - 10)
+            action = "verify_or_use" if remaining <= 0.10 else "use"
     elif remaining <= 0.01:
         drain_state = "exhausted"
         routable = False

@@ -133,6 +133,37 @@ fn usage_charts_expose_scales_tooltips_metric_switch_and_drain_routing_controls(
     }
 }
 
+#[test]
+fn usage_dashboard_formats_currency_labels_tokscale_all_time_and_matches_sidebar_title() {
+    let html = usage_html();
+    // Title matches the sidebar link ("Costs & usage").
+    assert!(
+        html.contains("<h1>Costs &amp; usage</h1>"),
+        "UsagePage H1 must match sidebar label 'Costs & usage'"
+    );
+    // Tokscale header clearly states all-time scope.
+    assert!(
+        html.contains("All-time"),
+        "Tokscale section must clearly indicate All-time scope"
+    );
+    // USD formatting helper avoids raw float strings like 7.8295249999999995 USD.
+    assert!(
+        html.contains("formatCurrencyAmount"),
+        "UsagePage script must format USD currency cleanly via formatCurrencyAmount"
+    );
+    // Refresh quota button refreshes the routing advisor immediately too.
+    let refresh_pos = html
+        .find("fetch('/api/usage/quota?refresh=network'")
+        .expect("refresh fetch handler");
+    let refresh_slice = &html[refresh_pos..(refresh_pos + 500).min(html.len())];
+    assert!(
+        refresh_slice.contains("loadRouting()"),
+        "Quota refresh handler must also refresh the Routing Advisor"
+    );
+    // Bounded 3-pane contract remains intact.
+    assert_eq!(html.matches(" usage-pane\"").count(), 3);
+}
+
 fn element_with_id(html: &str, id: &str) -> String {
     let needle = format!("id=\"{id}\"");
     let id_at = html

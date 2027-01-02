@@ -32,6 +32,7 @@ use serde_json::Value;
 const SCHEMA: &str = "vibecrafted.quota-dashboard.v1";
 const ROUTING_SCHEMA: &str = "vibecrafted.quota-routing.v1";
 const STALE_SECS: u64 = 300;
+const LIVE_CLI_QUOTA_STALE_SECS: u64 = 1800;
 const OMP_HISTORY_STALE_SECS: u64 = 24 * 3600;
 const NEAR_LIMIT: f64 = 0.85;
 const BLOCKED_LIMIT: f64 = 1.0;
@@ -433,18 +434,11 @@ pub async fn routing(
             let adjusted = if !agent.drain.routable || agent.state == "exhausted" {
                 0u8
             } else {
-                (i16::from(agent.drain.routing_score) + bonus).clamp(1, 100) as u8
+                let ceiling = if agent.stale { 65 } else { 100 };
+                (i16::from(agent.drain.routing_score) + bonus).clamp(1, ceiling) as u8
             };
-            let tightest = agent
-                .bars
-                .iter()
-                .filter(|b| !b.stale)
-                .min_by(|a, b| {
-                    a.remaining_ratio
-                        .unwrap_or(1.0)
-                        .partial_cmp(&b.remaining_ratio.unwrap_or(1.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+            let tightest = governing_bar(agent.id, &agent.bars, false)
+                .or_else(|| governing_bar(agent.id, &agent.bars, true))
                 .or_else(|| agent.bars.first());
             RoutingCandidate {
                 agent: agent.id.to_string(),
@@ -522,16 +516,8 @@ fn collect_draining_alerts(agents: &[QuotaAgent]) -> Vec<DrainAlert> {
         let Some(severity) = severity else {
             continue;
         };
-        let tightest = agent
-            .bars
-            .iter()
-            .filter(|b| !b.stale)
-            .min_by(|a, b| {
-                a.remaining_ratio
-                    .unwrap_or(1.0)
-                    .partial_cmp(&b.remaining_ratio.unwrap_or(1.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        let tightest = governing_bar(agent.id, &agent.bars, false)
+            .or_else(|| governing_bar(agent.id, &agent.bars, true))
             .or_else(|| agent.bars.first());
         alerts.push(DrainAlert {
             agent: agent.id.to_string(),
@@ -626,6 +612,20 @@ fn observation_state(status: &str, stale: bool, timed: bool) -> &'static str {
     }
 }
 
+fn is_live_cli_source(source: Option<&str>) -> bool {
+    matches!(source, Some("tokscale.cli.usage" | "agy.cli.usage"))
+}
+
+fn quota_max_age(is_omp_history: bool, is_live_cli: bool) -> u64 {
+    if is_omp_history {
+        OMP_HISTORY_STALE_SECS
+    } else if is_live_cli {
+        LIVE_CLI_QUOTA_STALE_SECS
+    } else {
+        STALE_SECS
+    }
+}
+
 fn project(
     id: &'static str,
     name: &'static str,
@@ -702,11 +702,9 @@ fn project(
             let is_omp_history = fields.provenance.as_deref() == Some("omp_local_usage_history")
                 || value.pointer("/quota/source").and_then(Value::as_str)
                     == Some("omp.agent_db.usage_history");
-            let max_age = if is_omp_history {
-                OMP_HISTORY_STALE_SECS
-            } else {
-                STALE_SECS
-            };
+            let is_live_cli = is_live_cli_source(fields.provenance.as_deref())
+                || is_live_cli_source(value.pointer("/quota/source").and_then(Value::as_str));
+            let max_age = quota_max_age(is_omp_history, is_live_cli);
             let stale = fields.force_stale || age_s.is_some_and(|age| age > max_age);
             let state = observation_state(fields.status, stale, observed_ts.is_some());
             if stale || observed_ts.is_none() {
@@ -724,8 +722,17 @@ fn project(
                     fields.detail.push_str(tag);
                 }
             }
-            let drain = parse_drain_json(&value)
-                .unwrap_or_else(|| derive_drain(&fields.bars, fields.tokens, state, stale));
+            let drain = if stale || fields.bars.iter().any(|bar| bar.stale) {
+                derive_drain(id, &fields.bars, fields.tokens, state, stale)
+            } else {
+                parse_drain_json(&value)
+                    .filter(|drain| {
+                        !native
+                            || fields.bars.is_empty()
+                            || (drain.state == "exhausted") == (state == "exhausted")
+                    })
+                    .unwrap_or_else(|| derive_drain(id, &fields.bars, fields.tokens, state, false))
+            };
             let pool = fields.pool.or_else(|| default_pool_for(id));
             QuotaAgent {
                 native_windows: native,
@@ -947,18 +954,107 @@ fn parse_drain_json(value: &Value) -> Option<DrainSnapshot> {
     })
 }
 
-fn derive_drain(bars: &[QuotaBar], tokens: Option<u64>, state: &str, stale: bool) -> DrainSnapshot {
-    let burn_tokens = (tokens.unwrap_or(0) as f64 / 24.0 * 10.0).round() / 10.0;
-    let tightest = bars
+fn bar_pool_key(agent: &str, bar: &QuotaBar) -> &'static str {
+    let text = format!("{} {}", bar.id, bar.label).to_ascii_lowercase();
+    match agent {
+        "agy" => {
+            if text.contains("gemini") {
+                "gemini"
+            } else if ["3p", "claude", "gpt", "anthropic"]
+                .iter()
+                .any(|token| text.contains(*token))
+            {
+                "claude_gpt"
+            } else {
+                "default"
+            }
+        }
+        "claude" => ["fable", "opus", "sonnet", "haiku", "extra"]
+            .into_iter()
+            .find(|pool| text.contains(*pool))
+            .unwrap_or("default"),
+        "copilot" if text.contains("premium") => "premium",
+        _ => "default",
+    }
+}
+
+fn future_reset_at(bar: &QuotaBar, now: u64) -> Option<u64> {
+    bar.resets_at.filter(|&reset| reset > now)
+}
+
+fn bar_limit_cmp(a: &QuotaBar, b: &QuotaBar, now: u64) -> std::cmp::Ordering {
+    a.ratio
+        .unwrap_or_default()
+        .total_cmp(&b.ratio.unwrap_or_default())
+        .then_with(|| future_reset_at(a, now).cmp(&future_reset_at(b, now)))
+}
+
+fn governing_bar<'a>(
+    agent: &str,
+    bars: &'a [QuotaBar],
+    include_stale: bool,
+) -> Option<&'a QuotaBar> {
+    let now = now_secs();
+    // Each pool is limited by its most used window. Keep all bars for display.
+    let mut pools = std::collections::BTreeMap::new();
+    for bar in bars
         .iter()
-        .filter(|b| !b.stale && b.remaining_ratio.is_some())
-        .min_by(|a, b| {
-            a.remaining_ratio
-                .unwrap_or(1.0)
-                .partial_cmp(&b.remaining_ratio.unwrap_or(1.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .or_else(|| bars.iter().find(|b| b.remaining_ratio.is_some()));
+        .filter(|bar| (include_stale || !bar.stale) && bar.ratio.is_some())
+    {
+        let limiting = pools.entry(bar_pool_key(agent, bar)).or_insert(bar);
+        if bar_limit_cmp(bar, limiting, now).is_gt() {
+            *limiting = bar;
+        }
+    }
+    let account = pools.remove("default");
+    let best_model = pools.into_values().min_by(|a, b| bar_limit_cmp(a, b, now));
+    match (agent, account, best_model) {
+        ("agy", Some(cap), Some(model)) if bar_limit_cmp(model, cap, now).is_gt() => Some(model),
+        _ => account.or(best_model),
+    }
+}
+
+fn derive_drain(
+    agent: &str,
+    bars: &[QuotaBar],
+    tokens: Option<u64>,
+    state: &str,
+    stale: bool,
+) -> DrainSnapshot {
+    let burn_tokens = (tokens.unwrap_or(0) as f64 / 24.0 * 10.0).round() / 10.0;
+    let tightest = governing_bar(agent, bars, false)
+        .or_else(|| stale.then(|| governing_bar(agent, bars, true)).flatten())
+        .filter(|bar| bar.remaining_ratio.is_some());
+
+    if let Some(bar) = tightest
+        && stale
+    {
+        let remaining = bar.remaining_ratio.unwrap_or_default().clamp(0.0, 1.0);
+        let score = (remaining * 100.0) as u8;
+        let used_pct = (1.0 - remaining) * 100.0;
+        if remaining <= 0.01 && bar.resets_at.is_some_and(|reset| reset > now_secs()) {
+            return DrainSnapshot {
+                state: "stale".to_string(),
+                burn_rate_tokens_per_hour: burn_tokens,
+                routable: false,
+                routing_score: 0,
+                recommended_action: "hold_until_reset".to_string(),
+                reason: format!("{used_pct:.0}% used ({}) · stale until reset", bar.label),
+                burn_rate_pct_per_hour: None,
+                eta_exhaustion_seconds: None,
+            };
+        }
+        return DrainSnapshot {
+            state: "stale".to_string(),
+            burn_rate_tokens_per_hour: burn_tokens,
+            routable: true,
+            routing_score: score.saturating_sub(25).clamp(10, 60),
+            recommended_action: "verify_or_use".to_string(),
+            reason: format!("{used_pct:.0}% used ({}) · stale", bar.label),
+            burn_rate_pct_per_hour: None,
+            eta_exhaustion_seconds: None,
+        };
+    }
 
     if state == "exhausted" {
         return DrainSnapshot {
@@ -993,18 +1089,13 @@ fn derive_drain(bars: &[QuotaBar], tokens: Option<u64>, state: &str, stale: bool
         } else {
             ("idle", 98u8, "use")
         };
-        let adj_score = if stale {
-            score.saturating_sub(15).max(10)
-        } else {
-            score
-        };
         return DrainSnapshot {
             state: d_state.to_string(),
             burn_rate_tokens_per_hour: burn_tokens,
             burn_rate_pct_per_hour: None,
             eta_exhaustion_seconds: None,
             routable: d_state != "exhausted",
-            routing_score: adj_score,
+            routing_score: score,
             recommended_action: action.to_string(),
             reason: format!("{used_pct:.0}% used ({})", bar.label),
         };
@@ -1420,14 +1511,12 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
         let (Some(ratio), Some(timestamp)) = (ratio, timestamp) else {
             continue;
         };
-        if !is_omp_history {
-            let (Some(_), Some(reset_val)) = (minutes, reset) else {
-                continue;
-            };
-            if reset_val <= timestamp {
-                continue;
-            }
-        } else if reset.is_some_and(|reset_val| reset_val <= timestamp) {
+        let is_live_cli = is_live_cli_source(source.as_deref())
+            || is_live_cli_source(quota.get("provenance").and_then(Value::as_str));
+        if !is_omp_history && !is_live_cli && (minutes.is_none() || reset.is_none()) {
+            continue;
+        }
+        if reset.is_some_and(|reset_val| reset_val <= timestamp) {
             continue;
         }
         let remaining = window
@@ -1437,11 +1526,7 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
         if remaining.is_some_and(|remaining| (remaining + ratio - 1.0).abs() > 0.02) {
             continue;
         }
-        let max_age = if is_omp_history {
-            OMP_HISTORY_STALE_SECS
-        } else {
-            STALE_SECS
-        };
+        let max_age = quota_max_age(is_omp_history, is_live_cli);
         let stale = window.get("stale").and_then(Value::as_bool) == Some(true)
             || now.saturating_sub(timestamp) > max_age
             || reset.is_some_and(|reset_val| reset_val <= now);
@@ -1473,11 +1558,7 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
             stale,
         });
     }
-    let actionable = bars.iter().filter(|bar| !bar.stale).max_by(|left, right| {
-        left.ratio
-            .partial_cmp(&right.ratio)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let actionable = governing_bar(id, &bars, false);
     let status = actionable.map(|bar| bar.level).unwrap_or("unknown");
     let first = actionable.or_else(|| bars.first());
     let scope = first.and_then(|bar| bar.scope.as_ref());
@@ -1507,7 +1588,9 @@ fn native_windows(id: &str, value: &Value, query: &QuotaQuery) -> Option<(QuotaF
             limit_id: scope.and_then(|scope| scope.limit_id.clone()),
             plan_type: scope.and_then(|scope| scope.plan_type.clone()),
             pool,
-            provenance: text_field(quota, "provenance").or_else(|| text_field(quota, "source")),
+            provenance: text_field(quota, "provenance")
+                .or_else(|| text_field(quota, "source"))
+                .or_else(|| first.and_then(|bar| bar.source.clone())),
             observed_ts: first
                 .and_then(|bar| bar.observed_at.as_deref())
                 .and_then(iso_to_ts),
@@ -1560,12 +1643,15 @@ fn json_ts(value: &Value) -> Option<u64> {
     value.get("ts").and_then(Value::as_u64)
 }
 
-fn age_secs(ts: u64) -> u64 {
+fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
-        .saturating_sub(ts)
+}
+
+fn age_secs(ts: u64) -> u64 {
+    now_secs().saturating_sub(ts)
 }
 
 fn format_tokens(n: u64) -> String {
