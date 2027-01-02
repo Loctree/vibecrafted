@@ -31,6 +31,7 @@ pub const TOKSCALE_SCHEMA: &str = "vibecrafted.tokscale-usage.v1";
 pub const TOKSCALE_CACHE_RELATIVE: &str = "telemetry/tokscale/models.json";
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_REFRESH_COOLDOWN: Duration = Duration::from_secs(1800);
 const MIN_TIMEOUT_SECS: f64 = 0.05;
 const MAX_TIMEOUT_SECS: f64 = 120.0;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -348,6 +349,27 @@ where
     collect_with_lookup_trust(home, vars, TRUST_AFTER)
 }
 
+fn resolve_refresh_cooldown(
+    env_map: &BTreeMap<String, String>,
+    trust_after: Duration,
+) -> Duration {
+    if let Some(value) = env_map
+        .get("VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return value
+            .parse::<u64>()
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_REFRESH_COOLDOWN);
+    }
+    if trust_after.is_zero() {
+        Duration::ZERO
+    } else {
+        DEFAULT_REFRESH_COOLDOWN
+    }
+}
+
 fn collect_with_lookup_trust<I, K, V>(
     home: &Path,
     vars: I,
@@ -448,6 +470,35 @@ where
     let now_sys = SystemTime::now();
     let binary_stamp = FileStamp::for_path(&binary);
     let dest_stamp = FileStamp::for_path(&dest);
+    let refresh_cooldown = resolve_refresh_cooldown(&env_map, trust_after);
+    if !refresh_cooldown.is_zero() {
+        let cache = TOKSCALE_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(&dest) {
+            if !cached.timed_out
+                && cached.recorded_at.elapsed() < refresh_cooldown
+                && cached.key.source_home == source_home
+                && cached.key.binary == binary
+                && binary_stamp.as_ref() == Some(&cached.key.binary_stamp)
+                && cached.key.timeout == timeout
+                && cached.key.dest_stamp == dest_stamp
+            {
+                return cached.outcome.clone();
+            }
+        } else if let Some(kept) = &existing
+            && fs::symlink_metadata(&dest)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|mtime| now_sys.duration_since(mtime).ok())
+                .is_some_and(|age| age < refresh_cooldown)
+        {
+            return TokscaleCollectOutcome {
+                status: kept.status.clone(),
+                reason: kept.reason.clone(),
+            };
+        }
+    }
     let (store_digest, store_trusted) = tokscale_store_digest(&source_home, &env_map, trust_after);
     let cache_key = binary_stamp.map(|binary_stamp| TokscaleCacheKey {
         source_home: source_home.clone(),
@@ -2148,6 +2199,86 @@ mod tests {
         fs::write(projects.join("s2.jsonl"), "{}\n").unwrap();
         let third = collect_with_lookup_trust(&home, env, Duration::ZERO);
         assert_eq!(third.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 2);
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refresh_cooldown_skips_tokscale_respawn_when_active_store_mutates_and_across_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("refresh-cooldown");
+        let home = root.join("vc");
+        let host = root.join("host");
+        let bin = root.join("tokscale");
+        let projects = host.join(".claude/projects/p");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+        let payload = serde_json::to_string(&healthy_models_json()).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+            payload.replace('\'', "'\\''")
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cooldown_env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S",
+                "1800".to_string(),
+            ),
+        ];
+
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        let first = collect_with_lookup_trust(&home, cooldown_env.clone(), Duration::ZERO);
+        assert_eq!(first.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Active session store mutates inside the cooldown window -> no respawn.
+        fs::write(projects.join("s2.jsonl"), "{}\n").unwrap();
+        let second = collect_with_lookup_trust(&home, cooldown_env.clone(), Duration::ZERO);
+        assert_eq!(second.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Simulated vc-server restart (in-memory cache cleared) while on-disk models.json is still
+        // fresh inside the cooldown window -> no respawn even when store mutates.
+        TOKSCALE_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cache_path(&home));
+        fs::write(projects.join("s3.jsonl"), "{}\n").unwrap();
+        let third = collect_with_lookup_trust(&home, cooldown_env, Duration::ZERO);
+        assert_eq!(third.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Setting VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S=0 disables cooldown -> respawns.
+        let unthrottled_env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S", "0".to_string()),
+        ];
+        let fourth = collect_with_lookup_trust(&home, unthrottled_env, Duration::ZERO);
+        assert_eq!(fourth.status, "observed");
         assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 2);
 
         fs::remove_dir_all(root).ok();

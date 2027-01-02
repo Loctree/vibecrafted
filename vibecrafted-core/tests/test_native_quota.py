@@ -501,3 +501,51 @@ def test_canonical_portable_lock_is_used_when_fcntl_import_is_unavailable(monkey
     monkeypatch.setattr(builtins, "__import__", imports)
     engine = _engine()
     assert engine.fcntl.__name__ == "vibecrafted_core.portable_lock"
+
+
+def test_refresh_native_quota_and_local_quota_never_read_or_rewrite_scan_cache(
+    tmp_path, monkeypatch
+):
+    engine = _engine()
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", "")
+
+    # 1. Codex: refresh_native_quota and refresh_local_quota must use a small
+    #    dedicated native-quota-cache.json and never read or overwrite scan-cache.json.
+    codex_store = tmp_path / "codex-store"
+    codex_root = tmp_path / "codex-projection"
+    event = _event(
+        at=datetime.now(UTC).timestamp() - 2,
+        reset=int(datetime.now(UTC).timestamp() + 86400),
+    )
+    _write(codex_store / "sessions/latest.jsonl", [event])
+    sentinel_scan_cache = b'{"sentinel":"do-not-read-or-rewrite"}\n'
+    codex_root.mkdir(parents=True, exist_ok=True)
+    (codex_root / "scan-cache.json").write_bytes(sentinel_scan_cache)
+
+    assert engine.refresh_native_quota("codex", codex_store, codex_root) is True
+    assert (codex_root / "scan-cache.json").read_bytes() == sentinel_scan_cache
+    assert (codex_root / "native-quota-cache.json").is_file()
+    assert (
+        json.loads((codex_root / "quota.json").read_text())["quota"]["observed_at"]
+        == event["timestamp"]
+    )
+
+    assert engine.refresh_local_quota("codex", codex_store, codex_root) == 0
+    assert (codex_root / "scan-cache.json").read_bytes() == sentinel_scan_cache
+
+    # 2. Claude (non-codex): refresh_native_quota and refresh_local_quota must never
+    #    touch scan-cache.json, yet refresh_local_quota still publishes a valid quota.json.
+    claude_store = tmp_path / "claude-store"
+    claude_root = tmp_path / "claude-projection"
+    claude_root.mkdir(parents=True, exist_ok=True)
+    (claude_root / "scan-cache.json").write_bytes(sentinel_scan_cache)
+
+    assert engine.refresh_native_quota("claude", claude_store, claude_root) is False
+    assert (claude_root / "scan-cache.json").read_bytes() == sentinel_scan_cache
+
+    assert engine.refresh_local_quota("claude", claude_store, claude_root) == 0
+    assert (claude_root / "scan-cache.json").read_bytes() == sentinel_scan_cache
+    claude_quota = json.loads((claude_root / "quota.json").read_text())
+    assert claude_quota["agent"] == "claude"
+    assert isinstance(claude_quota.get("quota"), dict)
+    assert "drain" in claude_quota["quota"]

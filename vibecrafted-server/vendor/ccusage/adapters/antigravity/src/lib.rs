@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub(crate) use loader::load_entries;
-pub use loader::{finalize_events, load_entries_with_warnings};
+pub use loader::{finalize_event_slices, finalize_events, load_entries_with_warnings};
 pub use parser::{AntigravityUsageEvent, parse_sqlite_file as parse_db_file};
 pub use paths::conversation_db_paths as discover_db_paths;
 pub(crate) use report::report_from_rows;

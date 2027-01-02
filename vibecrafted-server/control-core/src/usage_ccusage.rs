@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::usage_ccusage_cache::{
     CACHE_DIR_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CachedProjection, FileCacheStore,
-    FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp, home_cache,
-    now_unix_sec, write_atomic, write_atomic_if_changed,
+    FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp, StampIndex,
+    home_cache, now_unix_sec, write_atomic, write_atomic_if_changed,
 };
 
 pub const PROJECTION_FILE: &str = "ccusage-sessions.json";
@@ -391,13 +391,8 @@ fn collect_provider_incremental(
             ccusage_adapter_antigravity::discover_db_paths,
             |path| ccusage_adapter_antigravity::parse_db_file(path).map(Option::unwrap_or_default),
             |files| {
-                let total_events: usize = files.iter().map(|file_events| file_events.len()).sum();
-                let mut all_events = Vec::with_capacity(total_events);
-                for file_events in files {
-                    all_events.extend_from_slice(file_events);
-                }
                 let entries =
-                    ccusage_adapter_antigravity::finalize_events(all_events, shared, pricing);
+                    ccusage_adapter_antigravity::finalize_event_slices(files, shared, pricing);
                 Ok(sessions_from_entries("agy", &entries, pricing, false))
             },
         ),
@@ -421,7 +416,7 @@ fn run_cached_provider<S, V, Slot, Disc, Parse, Fin>(
 where
     S: SourceStamp,
     V: Serialize + serde::de::DeserializeOwned,
-    Slot: Fn(&mut HomeCacheState) -> &mut Option<FileCacheStore<S, V>>,
+    Slot: Fn(&mut HomeCacheState) -> &mut Option<StampIndex<S>>,
     Disc: FnOnce() -> ccusage_core::Result<Vec<PathBuf>>,
     Parse: FnMut(&Path) -> ccusage_core::Result<V>,
     Fin: FnOnce(&[&V]) -> ccusage_core::Result<Vec<ProjectedSession>>,
@@ -435,12 +430,22 @@ where
     let home_state = home_cache(ctx.home);
     let mut state = home_state.lock().unwrap_or_else(PoisonError::into_inner);
 
-    let (mut store, was_corrupt) = match slot_fn(&mut state).take() {
-        Some(existing) => (existing, false),
-        None => {
-            FileCacheStore::load_from_disk(&shard_dir, CACHE_SCHEMA_VERSION, ctx.parser_version)
-        }
-    };
+    let projection_generation = state.projections.get(ctx.agent).map(|proj| proj.generation);
+    if let Some(index) = slot_fn(&mut state).as_ref()
+        && projection_generation == Some(index.generation)
+        && index.matches_discovered(&discovered)
+    {
+        ctx.stats.files_discovered = discovered.len();
+        ctx.stats.files_cache_hit = discovered.len();
+        return restore_projection(&mut state, ctx, &dir);
+    }
+
+    let (mut store, was_corrupt) =
+        FileCacheStore::load_from_disk(&shard_dir, CACHE_SCHEMA_VERSION, ctx.parser_version);
+    if let Some(prev_index) = slot_fn(&mut state).as_ref() {
+        store.set_generation(prev_index.generation);
+        store.set_projection_includes_volatile(prev_index.projection_includes_volatile);
+    }
 
     let can_short_circuit = !was_corrupt
         && state
@@ -459,38 +464,16 @@ where
 
     match plan {
         RefreshPlan::Unchanged => {
-            *slot_fn(&mut state) = Some(store);
-            let projection_path = dir.join(PROJECTION_FILE);
-            let Some(proj) = state.projections.get_mut(ctx.agent) else {
-                return Err("ccusage projection cache inconsistent");
-            };
-            if let Ok(current_stamp) = FileStamp::capture(&projection_path) {
-                if current_stamp == proj.disk_stamp {
-                    ctx.stats.sessions_written = false;
-                    return Ok(proj.session_count);
-                }
-                if fs::read(&projection_path).is_ok_and(|existing| existing == proj.bytes) {
-                    proj.disk_stamp = current_stamp;
-                    ctx.stats.sessions_written = false;
-                    return Ok(proj.session_count);
-                }
-            }
-            if !write_atomic(&dir, PROJECTION_FILE, &proj.bytes) {
-                return Err("ccusage projection could not be recorded");
-            }
-            if let Ok(new_stamp) = FileStamp::capture(&projection_path) {
-                proj.disk_stamp = new_stamp;
-            }
-            ctx.stats.sessions_written = true;
-            ctx.stats.projection_bytes_written =
-                u64::try_from(proj.bytes.len()).unwrap_or(u64::MAX);
-            Ok(proj.session_count)
+            let next_index = StampIndex::from_store(&store);
+            drop(store);
+            *slot_fn(&mut state) = Some(next_index);
+            restore_projection(&mut state, ctx, &dir)
         }
         RefreshPlan::Updated(refreshed) => {
             if store.has_dirty_shards() {
                 let save_started = Instant::now();
                 let Ok(save_stats) = store.save_dirty_shards(&dir) else {
-                    *slot_fn(&mut state) = Some(store);
+                    drop(store);
                     return Err("ccusage cache could not be recorded");
                 };
                 ctx.stats.cache_save_ms = elapsed_ms(save_started);
@@ -510,9 +493,11 @@ where
             let refs = store.resolve_refs(&refreshed);
             let sessions_res = finalize(&refs);
             ctx.stats.reduce_ms = elapsed_ms(reduce_started);
+            let next_index = StampIndex::from_store(&store);
             drop(refs);
             drop(refreshed);
-            *slot_fn(&mut state) = Some(store);
+            drop(store);
+            *slot_fn(&mut state) = Some(next_index);
 
             let sessions = sessions_res.map_err(|_| "ccusage adapter failed")?;
             let session_count = sessions.len();
@@ -547,6 +532,38 @@ where
             Ok(session_count)
         }
     }
+}
+
+fn restore_projection(
+    state: &mut HomeCacheState,
+    ctx: ProviderContext<'_>,
+    dir: &Path,
+) -> Result<usize, &'static str> {
+    let projection_path = dir.join(PROJECTION_FILE);
+    let Some(proj) = state.projections.get_mut(ctx.agent) else {
+        return Err("ccusage projection cache inconsistent");
+    };
+    if let Ok(current_stamp) = FileStamp::capture(&projection_path) {
+        if current_stamp == proj.disk_stamp {
+            ctx.stats.sessions_written = false;
+            return Ok(proj.session_count);
+        }
+        if fs::read(&projection_path).is_ok_and(|existing| existing == proj.bytes) {
+            proj.disk_stamp = current_stamp;
+            ctx.stats.sessions_written = false;
+            return Ok(proj.session_count);
+        }
+    }
+    if !write_atomic(dir, PROJECTION_FILE, &proj.bytes) {
+        return Err("ccusage projection could not be recorded");
+    }
+    if let Ok(new_stamp) = FileStamp::capture(&projection_path) {
+        proj.disk_stamp = new_stamp;
+    }
+    ctx.stats.sessions_written = true;
+    ctx.stats.projection_bytes_written =
+        u64::try_from(proj.bytes.len()).unwrap_or(u64::MAX);
+    Ok(proj.session_count)
 }
 
 fn project_codex_groups(

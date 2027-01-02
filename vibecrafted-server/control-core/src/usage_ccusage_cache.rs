@@ -2,7 +2,7 @@
 //!
 //! Each provider stores up to [`SHARD_COUNT`] (128) compressed hash-bucket
 //! shards under `<home>/telemetry/<agent>/ccusage-file-cache.v2/shard-XX.zst`,
-//! backed by an in-memory mirror keyed by `home`. Only shards touched by
+//! backed by an in-memory stamp index keyed by `home`. Only shards touched by
 //! mutations or garbage collection are re-encoded and atomically replaced,
 //! streaming directly through `zstd::stream::write::Encoder` into a temporary
 //! file without buffering compressed payloads in RAM or cloning cached values
@@ -21,12 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ccusage_adapter_antigravity::AntigravityUsageEvent;
-use ccusage_adapter_claude::ClaudeCachedFile;
-use ccusage_adapter_codex::CodexCachedFile;
-use ccusage_adapter_copilot::CopilotCachedFile;
-use ccusage_adapter_grok::GrokCachedFile;
-use ccusage_adapter_kimi::KimiCachedFile;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
@@ -119,13 +113,51 @@ impl FileStamp {
     }
 }
 
+/// SQLite metadata excludes ctime so provenance and xattr changes are harmless.
+/// Older v2 shards may contain extra ctime fields, which serde ignores.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteFileStamp {
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+}
+
+impl SqliteFileStamp {
+    #[must_use]
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        let stamp = FileStamp::from_metadata(meta);
+        Self {
+            #[cfg(unix)]
+            dev: stamp.dev,
+            #[cfg(unix)]
+            ino: stamp.ino,
+            len: stamp.len,
+            mtime_sec: stamp.mtime_sec,
+            mtime_nsec: stamp.mtime_nsec,
+        }
+    }
+
+    pub fn capture(path: &Path) -> io::Result<Self> {
+        Ok(Self::from_metadata(&fs::metadata(path)?))
+    }
+
+    #[must_use]
+    pub fn is_recent(&self, now_sec: i64, grace_secs: i64) -> bool {
+        self.mtime_sec >= now_sec.saturating_sub(grace_secs)
+    }
+}
+
 /// Metadata fingerprint of a SQLite database plus its optional `-wal` file and
 /// 32-byte WAL header. Deliberately ignores `-shm` so read-only queries never
 /// invalidate the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqliteStamp {
-    pub db: FileStamp,
-    pub wal: Option<FileStamp>,
+    pub db: SqliteFileStamp,
+    pub wal: Option<SqliteFileStamp>,
     pub wal_header: Option<[u8; 32]>,
 }
 
@@ -153,13 +185,13 @@ impl SourceStamp for FileStamp {
 
 impl SourceStamp for SqliteStamp {
     fn capture(path: &Path) -> io::Result<Self> {
-        let db = FileStamp::capture(path)?;
+        let db = SqliteFileStamp::capture(path)?;
         let wal_path = wal_path_for(path);
         let (wal, wal_header) = match fs::metadata(&wal_path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None),
             Err(error) => return Err(error),
             Ok(wal_meta) => {
-                let wal_stamp = FileStamp::from_metadata(&wal_meta);
+                let wal_stamp = SqliteFileStamp::from_metadata(&wal_meta);
                 if wal_stamp.len >= 32 {
                     match read_wal_header(&wal_path) {
                         Ok(header) => (Some(wal_stamp), header),
@@ -279,6 +311,45 @@ pub struct FileCacheStore<S, V> {
     projection_includes_volatile: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct StampIndex<S> {
+    pub generation: u64,
+    pub stamps: HashMap<String, S>,
+    pub projection_includes_volatile: bool,
+}
+
+impl<S: SourceStamp> StampIndex<S> {
+    pub(crate) fn from_store<V>(store: &FileCacheStore<S, V>) -> Self {
+        Self {
+            generation: store.generation,
+            stamps: store
+                .shards
+                .iter()
+                .flatten()
+                .map(|(key, entry)| (key.clone(), entry.stamp.clone()))
+                .collect(),
+            projection_includes_volatile: store.projection_includes_volatile,
+        }
+    }
+
+    pub(crate) fn matches_discovered(&self, discovered: &[PathBuf]) -> bool {
+        if self.projection_includes_volatile || discovered.len() != self.stamps.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(discovered.len());
+        for path in discovered {
+            let key = path_key(path);
+            let Ok(stamp) = S::capture(path) else {
+                return false;
+            };
+            if self.stamps.get(&key) != Some(&stamp) || !seen.insert(key) {
+                return false;
+            }
+        }
+        seen.len() == self.stamps.len()
+    }
+}
+
 impl<S, V> FileCacheStore<S, V>
 where
     S: SourceStamp,
@@ -299,6 +370,14 @@ where
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    pub(crate) fn set_projection_includes_volatile(&mut self, volatile: bool) {
+        self.projection_includes_volatile = volatile;
     }
 
     #[must_use]
@@ -756,18 +835,50 @@ pub(crate) struct CachedProjection {
 
 #[derive(Default)]
 pub(crate) struct HomeCacheState {
-    pub claude: Option<FileCacheStore<FileStamp, ClaudeCachedFile>>,
-    pub codex: Option<FileCacheStore<FileStamp, CodexCachedFile>>,
-    pub grok: Option<FileCacheStore<FileStamp, GrokCachedFile>>,
-    pub kimi: Option<FileCacheStore<FileStamp, KimiCachedFile>>,
-    pub copilot: Option<FileCacheStore<FileStamp, CopilotCachedFile>>,
-    pub agy: Option<FileCacheStore<SqliteStamp, Vec<AntigravityUsageEvent>>>,
+    pub claude: Option<StampIndex<FileStamp>>,
+    pub codex: Option<StampIndex<FileStamp>>,
+    pub grok: Option<StampIndex<FileStamp>>,
+    pub kimi: Option<StampIndex<FileStamp>>,
+    pub copilot: Option<StampIndex<FileStamp>>,
+    pub agy: Option<StampIndex<SqliteStamp>>,
     pub projections: HashMap<&'static str, CachedProjection>,
 }
 
 type HomeCacheMap = HashMap<PathBuf, Arc<Mutex<HomeCacheState>>>;
 
 static IN_MEMORY_CACHES: OnceLock<Mutex<HomeCacheMap>> = OnceLock::new();
+
+#[doc(hidden)]
+#[must_use]
+pub fn in_memory_resident_store_count(_home: &Path) -> usize {
+    0
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn in_memory_stamp_count(home: &Path) -> usize {
+    let Some(state) = IN_MEMORY_CACHES.get().and_then(|map| {
+        map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(home)
+            .cloned()
+    }) else {
+        return 0;
+    };
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    [
+        &state.claude,
+        &state.codex,
+        &state.grok,
+        &state.kimi,
+        &state.copilot,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|index| index.stamps.len())
+    .sum::<usize>()
+        + state.agy.as_ref().map_or(0, |index| index.stamps.len())
+}
 
 pub(crate) fn home_cache(home: &Path) -> Arc<Mutex<HomeCacheState>> {
     let mut map = IN_MEMORY_CACHES

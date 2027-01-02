@@ -92,6 +92,22 @@ pub fn finalize_events(
         .collect()
 }
 
+/// Deduplicate borrowed files without allocating a combined input vector.
+pub fn finalize_event_slices(
+    files: &[&Vec<AntigravityUsageEvent>],
+    shared: &SharedArgs,
+    pricing: &PricingMap,
+) -> Vec<LoadedEntry> {
+    let timezone = parse_tz(shared.timezone.as_deref());
+    let mut events =
+        deduplicate_events(files.iter().flat_map(|events| events.iter().cloned()));
+    events.sort_by_key(|event| event.timestamp);
+    events
+        .into_iter()
+        .map(|event| event_to_loaded(event, timezone.as_ref(), shared.mode, pricing))
+        .collect()
+}
+
 fn deduplicate_events(
     events: impl IntoIterator<Item = AntigravityUsageEvent>,
 ) -> Vec<AntigravityUsageEvent> {

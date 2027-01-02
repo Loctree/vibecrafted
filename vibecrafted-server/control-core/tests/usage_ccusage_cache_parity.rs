@@ -17,7 +17,8 @@ use control_core::usage_ccusage::{
 };
 use control_core::usage_ccusage_cache::{
     CACHE_DIR_NAME, FileStamp, LEGACY_CACHE_FILE_NAME, ProviderCollectStats, SourceStamp,
-    clear_in_memory_cache, path_cache_key, shard_file_name, shard_index,
+    clear_in_memory_cache, in_memory_resident_store_count, in_memory_stamp_count, path_cache_key,
+    shard_file_name, shard_index,
 };
 use serde_json::{Value, json};
 
@@ -1940,4 +1941,194 @@ fn kimi_legacy_parser_v1_shard_rebuilds_cleanly_without_invalidating_other_provi
         read_projected_sessions(&rig.home, Provider::Kimi)[0].model,
         "kimi-k3"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn antigravity_ctime_only_metadata_change_does_not_reparse_or_rewrite_shards() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-ctime-only-storm");
+
+    let agy_wal_db = rig.store.join("agy/conversations/agy-ctime-session.db");
+    let conn = init_agy_db(&agy_wal_db, true);
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-ctime-1", 1_778_000_000, 400, 100, 60),
+    );
+    let wal_sidecar = sidecar_path(&agy_wal_db, "-wal");
+    assert!(wal_sidecar.is_file(), "WAL sidecar should exist");
+    age_file(&agy_wal_db, 60);
+    age_file(&wal_sidecar, 60);
+
+    let cold = collect_with_stats(&rig.home);
+    let cold_stat = stat_for(&cold.stats, Provider::Agy);
+    assert_eq!(cold_stat.files_discovered, 1, "{cold_stat:?}");
+    assert_eq!(cold_stat.files_parsed, 1, "{cold_stat:?}");
+    assert_eq!(cold_stat.shards_written, 1, "{cold_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy ctime cold");
+
+    // Advance POSIX ctime only (chmod round-trip leaves dev, ino, len, and mtime identical).
+    let before_file_stamp = FileStamp::capture(&agy_wal_db).expect("before file stamp");
+    std::thread::sleep(Duration::from_millis(20));
+    fs::set_permissions(&agy_wal_db, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    fs::set_permissions(&agy_wal_db, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    fs::set_permissions(&wal_sidecar, fs::Permissions::from_mode(0o644)).expect("wal chmod 644");
+    fs::set_permissions(&wal_sidecar, fs::Permissions::from_mode(0o600)).expect("wal chmod 600");
+    let after_file_stamp = FileStamp::capture(&agy_wal_db).expect("after file stamp");
+    assert_ne!(
+        (before_file_stamp.ctime_sec, before_file_stamp.ctime_nsec),
+        (after_file_stamp.ctime_sec, after_file_stamp.ctime_nsec),
+        "test fixture must actually advance POSIX ctime"
+    );
+    assert_eq!(
+        (
+            before_file_stamp.dev,
+            before_file_stamp.ino,
+            before_file_stamp.len,
+            before_file_stamp.mtime_sec,
+            before_file_stamp.mtime_nsec,
+        ),
+        (
+            after_file_stamp.dev,
+            after_file_stamp.ino,
+            after_file_stamp.len,
+            after_file_stamp.mtime_sec,
+            after_file_stamp.mtime_nsec,
+        ),
+        "chmod must not alter dev/ino/len/mtime"
+    );
+
+    // Warm cycle: ctime-only churn must NOT reparse SQLite or rewrite any zstd shard.
+    let warm = collect_with_stats(&rig.home);
+    let warm_stat = stat_for(&warm.stats, Provider::Agy);
+    assert_eq!(warm_stat.files_cache_hit, 1, "{warm_stat:?}");
+    assert_eq!(warm_stat.files_parsed, 0, "{warm_stat:?}");
+    assert_eq!(warm_stat.shards_written, 0, "{warm_stat:?}");
+    assert!(!warm_stat.cache_written, "{warm_stat:?}");
+    assert_eq!(warm_stat.logical_bytes_read, 0, "{warm_stat:?}");
+
+    // Legacy v2 shards containing `ctime_sec`/`ctime_nsec` fields must deserialize
+    // seamlessly on restart with zero reparse and zero shard rewrite.
+    let key = path_cache_key(&agy_wal_db);
+    let shard_path = rig
+        .home
+        .join("telemetry/agy")
+        .join(CACHE_DIR_NAME)
+        .join(shard_file_name(shard_index(&key)));
+    let raw_bytes = zstd::stream::decode_all(fs::File::open(&shard_path).expect("open agy shard"))
+        .expect("decode agy shard");
+    let mut legacy_json: Value = serde_json::from_slice(&raw_bytes).expect("parse agy shard");
+    let entry_stamp = &mut legacy_json["entries"][&key]["stamp"];
+    entry_stamp["db"]["ctime_sec"] = json!(1);
+    entry_stamp["db"]["ctime_nsec"] = json!(2);
+    if entry_stamp["wal"].is_object() {
+        entry_stamp["wal"]["ctime_sec"] = json!(3);
+        entry_stamp["wal"]["ctime_nsec"] = json!(4);
+    }
+    let reencoded = zstd::stream::encode_all(
+        serde_json::to_vec(&legacy_json).expect("encode legacy").as_slice(),
+        3,
+    )
+    .expect("recompress legacy shard");
+    fs::write(&shard_path, reencoded).expect("write legacy shard");
+
+    clear_in_memory_cache(&rig.home);
+    let restarted = collect_with_stats(&rig.home);
+    let restarted_stat = stat_for(&restarted.stats, Provider::Agy);
+    assert_eq!(restarted_stat.files_cache_hit, 1, "{restarted_stat:?}");
+    assert_eq!(restarted_stat.files_parsed, 0, "{restarted_stat:?}");
+    assert_eq!(restarted_stat.shards_written, 0, "{restarted_stat:?}");
+    assert!(!restarted_stat.cache_written, "{restarted_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy legacy ctime shard restart");
+
+    // Real WAL write must still invalidate cleanly and maintain parity.
+    insert_agy_row(
+        &conn,
+        2,
+        &agy_metadata_blob("gemini-3-pro", "resp-ctime-2", 1_778_000_050, 300, 50, 40),
+    );
+    age_file(&agy_wal_db, 60);
+    age_file(&wal_sidecar, 60);
+
+    let updated = collect_with_stats(&rig.home);
+    let updated_stat = stat_for(&updated.stats, Provider::Agy);
+    assert_eq!(updated_stat.files_parsed, 1, "{updated_stat:?}");
+    assert_eq!(updated_stat.shards_written, 1, "{updated_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy real WAL insert");
+}
+
+#[test]
+fn in_memory_cache_evicts_full_provider_stores_after_collect_while_keeping_warm_stamp_hits() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("evict-full-stores");
+    let old = days_ago(3);
+
+    let claude_session = "c1a0de00-0000-4000-8000-000000009701";
+    let claude_file = claude_path(&rig.store, claude_session);
+    append_line(
+        &claude_file,
+        &claude_line(
+            claude_session,
+            "m-9701",
+            "r-9701",
+            old,
+            "claude-opus-5-5",
+            [120, 40, 10, 30],
+        ),
+    );
+    age_file(&claude_file, 60);
+
+    let agy_db = rig.store.join("agy/conversations/agy-evict-session.db");
+    let agy_conn = init_agy_db(&agy_db, false);
+    insert_agy_row(
+        &agy_conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-evict-1", 1_778_000_200, 200, 50, 25),
+    );
+    drop(agy_conn);
+    age_file(&agy_db, 60);
+
+    let cold = collect_with_stats(&rig.home);
+    assert_eq!(stat_for(&cold.stats, Provider::Claude).files_parsed, 1);
+    assert_eq!(stat_for(&cold.stats, Provider::Agy).files_parsed, 1);
+    assert_eq!(
+        in_memory_resident_store_count(&rig.home),
+        0,
+        "full FileCacheStore payloads must be dropped after each provider finishes"
+    );
+    assert!(
+        in_memory_stamp_count(&rig.home) >= 2,
+        "lightweight in-memory StampIndex must stay populated for zero-I/O warm hits"
+    );
+
+    // Corrupt the on-disk Claude shard WITHOUT modifying any source file:
+    // a warm unchanged cycle must hit the in-memory StampIndex without touching disk shards.
+    let claude_key = path_cache_key(&claude_file);
+    let claude_shard = rig
+        .home
+        .join("telemetry/claude")
+        .join(CACHE_DIR_NAME)
+        .join(shard_file_name(shard_index(&claude_key)));
+    fs::write(&claude_shard, b"corrupt-zstd-payload").expect("corrupt shard");
+
+    let warm = collect_with_stats(&rig.home);
+    let warm_claude = stat_for(&warm.stats, Provider::Claude);
+    assert_eq!(warm_claude.files_cache_hit, 1, "{warm_claude:?}");
+    assert_eq!(warm_claude.files_parsed, 0, "{warm_claude:?}");
+    assert!(!warm_claude.cache_written, "{warm_claude:?}");
+    assert_eq!(in_memory_resident_store_count(&rig.home), 0);
+
+    // After restart (clearing in-memory stamp index), loading from disk must isolate and
+    // repair the corrupt shard, restore exact parity, and still drop full stores afterward.
+    clear_in_memory_cache(&rig.home);
+    let repaired = collect_with_stats(&rig.home);
+    let repaired_claude = stat_for(&repaired.stats, Provider::Claude);
+    assert_eq!(repaired_claude.files_parsed, 1, "{repaired_claude:?}");
+    assert!(repaired_claude.cache_written, "{repaired_claude:?}");
+    assert_exact_parity(&rig.home, Provider::Claude, "repaired after eviction restart");
+    assert_eq!(in_memory_resident_store_count(&rig.home), 0);
+    assert!(in_memory_stamp_count(&rig.home) >= 2);
 }
