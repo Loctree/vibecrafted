@@ -2211,3 +2211,787 @@ fn external_writer_shard_update_does_not_restore_stale_in_memory_projection() {
         "after external writer shard update",
     );
 }
+
+#[test]
+fn antigravity_incremental_append_in_place_tail_mutation_and_replacement_keep_exact_parity() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-incremental-cursor-e2e");
+
+    let db_active = rig.store.join("agy/conversations/active-cursor.db");
+    let db_quiet = rig.store.join("agy/conversations/quiet-cursor.db");
+    let active_conn = init_agy_db(&db_active, true);
+    for idx in 1..=60_i64 {
+        insert_agy_row(
+            &active_conn,
+            idx,
+            &agy_metadata_blob(
+                "gemini-3-pro",
+                &format!("resp-active-{idx}"),
+                1_778_500_000 + idx as u64,
+                100 + idx as u64,
+                25,
+                30,
+            ),
+        );
+    }
+    let quiet_conn = init_agy_db(&db_quiet, false);
+    insert_agy_row(
+        &quiet_conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-quiet-1", 1_778_500_000, 50, 10, 15),
+    );
+    drop(quiet_conn);
+
+    let wal_sidecar = sidecar_path(&db_active, "-wal");
+    age_file(&db_active, 60);
+    age_file(&wal_sidecar, 60);
+    age_file(&db_quiet, 60);
+
+    // 1. Cold collect: both DBs parsed and exact parity with full uncached.
+    let cold = collect_with_stats(&rig.home);
+    let agy_cold = stat_for(&cold.stats, Provider::Agy);
+    assert_eq!(agy_cold.files_discovered, 2, "{agy_cold:?}");
+    assert_eq!(agy_cold.files_parsed, 2, "{agy_cold:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy incremental cold");
+
+    // 2. Multiple WAL appends: only active DB parsed, only its shard rewritten, exact parity.
+    for idx in 61..=65_i64 {
+        insert_agy_row(
+            &active_conn,
+            idx,
+            &agy_metadata_blob(
+                "gemini-3-pro",
+                &format!("resp-active-{idx}"),
+                1_778_500_000 + idx as u64,
+                500,
+                50,
+                75,
+            ),
+        );
+    }
+    age_file(&wal_sidecar, 60);
+
+    let after_append = collect_with_stats(&rig.home);
+    let agy_append = stat_for(&after_append.stats, Provider::Agy);
+    assert_eq!(agy_append.files_cache_hit, 1, "{agy_append:?}");
+    assert_eq!(agy_append.files_parsed, 1, "{agy_append:?}");
+    assert_eq!(agy_append.shards_written, 1, "{agy_append:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy incremental after appends");
+
+    // 3. In-place mutation of tail row (idx = 65): must replace cleanly without double-counting.
+    let mutated_blob = agy_metadata_blob(
+        "gemini-3-pro",
+        "resp-active-65",
+        1_778_500_065,
+        2_500,
+        10,
+        120,
+    );
+    {
+        let mut stmt = active_conn
+            .prepare("UPDATE gen_metadata SET data = ?1 WHERE idx = 65")
+            .expect("prepare update");
+        stmt.bind((1, mutated_blob.as_slice())).expect("bind blob");
+        stmt.next().expect("update tail row");
+    }
+    age_file(&wal_sidecar, 60);
+
+    let after_mutate = collect_with_stats(&rig.home);
+    let agy_mutate = stat_for(&after_mutate.stats, Provider::Agy);
+    assert_eq!(agy_mutate.files_cache_hit, 1, "{agy_mutate:?}");
+    assert_eq!(agy_mutate.files_parsed, 1, "{agy_mutate:?}");
+    assert_exact_parity(
+        &rig.home,
+        Provider::Agy,
+        "agy incremental after in-place tail update",
+    );
+
+    // 4. Truncate & replace active DB with a smaller DB at the same path: clean reset to full parse.
+    drop(active_conn);
+    let _ = fs::remove_file(&wal_sidecar);
+    let _ = fs::remove_file(sidecar_path(&db_active, "-shm"));
+    fs::remove_file(&db_active).expect("remove old active db");
+    let replaced_conn = init_agy_db(&db_active, false);
+    insert_agy_row(
+        &replaced_conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-replaced-1", 1_778_600_000, 77, 11, 22),
+    );
+    drop(replaced_conn);
+    age_file(&db_active, 60);
+
+    let after_replace = collect_with_stats(&rig.home);
+    let agy_replace = stat_for(&after_replace.stats, Provider::Agy);
+    assert_eq!(agy_replace.files_cache_hit, 1, "{agy_replace:?}");
+    assert_eq!(agy_replace.files_parsed, 1, "{agy_replace:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy after db replacement");
+
+    // 5. Restart process: reload shards from disk -> 0 parses, 0 writes, exact parity.
+    clear_in_memory_cache(&rig.home);
+    let after_restart = collect_with_stats(&rig.home);
+    let agy_restart = stat_for(&after_restart.stats, Provider::Agy);
+    assert_eq!(agy_restart.files_cache_hit, 2, "{agy_restart:?}");
+    assert_eq!(agy_restart.files_parsed, 0, "{agy_restart:?}");
+    assert!(!agy_restart.cache_written, "{agy_restart:?}");
+    assert!(!agy_restart.sessions_written, "{agy_restart:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy after restart");
+}
+
+#[test]
+fn antigravity_legacy_parser_v1_shard_rebuilds_cleanly_without_invalidating_other_providers() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("agy-parser-v1-upgrade");
+    let old = days_ago(4);
+
+    let claude_session = "c1a0de00-0000-4000-8000-000000009901";
+    let claude_file = claude_path(&rig.store, claude_session);
+    append_line(
+        &claude_file,
+        &claude_line(
+            claude_session,
+            "m-9901",
+            "r-9901",
+            old,
+            "claude-opus-5-5",
+            [150, 30, 0, 20],
+        ),
+    );
+    age_file(&claude_file, 60);
+
+    let agy_db = rig.store.join("agy/conversations/agy-v1-upgrade.db");
+    let conn = init_agy_db(&agy_db, false);
+    insert_agy_row(
+        &conn,
+        1,
+        &agy_metadata_blob("gemini-3-pro", "resp-v1-1", 1_778_700_000, 320, 40, 60),
+    );
+    drop(conn);
+    age_file(&agy_db, 60);
+
+    let _cold = collect_with_stats(&rig.home);
+
+    // Replace agy shard with a parser_version=1 envelope (legacy Vec<AntigravityUsageEvent> shape).
+    let agy_shard_dir = rig.home.join("telemetry/agy").join(CACHE_DIR_NAME);
+    fs::remove_dir_all(&agy_shard_dir).expect("clear agy shards");
+    fs::create_dir_all(&agy_shard_dir).expect("recreate agy shard dir");
+    let key = path_cache_key(&agy_db);
+    let legacy_envelope = json!({
+        "schema_version": 2,
+        "parser_version": 1,
+        "entries": {
+            key.clone(): {
+                "stamp": control_core::usage_ccusage_cache::SqliteStamp::capture(&agy_db).expect("stamp"),
+                "value": []
+            }
+        }
+    });
+    let encoded = zstd::stream::encode_all(
+        serde_json::to_vec(&legacy_envelope)
+            .expect("serialize legacy")
+            .as_slice(),
+        3,
+    )
+    .expect("compress legacy");
+    fs::write(
+        agy_shard_dir.join(shard_file_name(shard_index(&key))),
+        encoded,
+    )
+    .expect("write legacy agy shard");
+
+    clear_in_memory_cache(&rig.home);
+    let upgraded = collect_with_stats(&rig.home);
+
+    let claude_stat = stat_for(&upgraded.stats, Provider::Claude);
+    assert_eq!(claude_stat.files_cache_hit, 1, "{claude_stat:?}");
+    assert_eq!(claude_stat.files_parsed, 0, "{claude_stat:?}");
+
+    let agy_stat = stat_for(&upgraded.stats, Provider::Agy);
+    assert_eq!(agy_stat.files_discovered, 1, "{agy_stat:?}");
+    assert_eq!(agy_stat.files_parsed, 1, "{agy_stat:?}");
+    assert!(agy_stat.cache_written, "{agy_stat:?}");
+    assert_exact_parity(&rig.home, Provider::Agy, "agy legacy v1 shard upgrade");
+}
+
+fn agy_metadata_blob_opt(
+    model: Option<&str>,
+    response_id: Option<&str>,
+    message_id: Option<&str>,
+    ts_secs: u64,
+    input: u64,
+    cache_read: u64,
+    output: u64,
+) -> Vec<u8> {
+    let mut usage = Vec::new();
+    proto_varint(2, input, &mut usage);
+    proto_varint(3, output, &mut usage);
+    if cache_read > 0 {
+        proto_varint(5, cache_read, &mut usage);
+    }
+    if let Some(mid) = message_id {
+        proto_bytes(7, mid.as_bytes(), &mut usage);
+    }
+    proto_varint(10, output, &mut usage);
+    if let Some(rid) = response_id {
+        proto_bytes(11, rid.as_bytes(), &mut usage);
+    }
+
+    let mut ts = Vec::new();
+    proto_varint(1, ts_secs, &mut ts);
+    let mut gen_info = Vec::new();
+    proto_bytes(4, &ts, &mut gen_info);
+
+    let mut chat_model = Vec::new();
+    proto_bytes(4, &usage, &mut chat_model);
+    proto_bytes(9, &gen_info, &mut chat_model);
+    if let Some(m) = model {
+        proto_bytes(19, m.as_bytes(), &mut chat_model);
+    }
+
+    let mut metadata = Vec::new();
+    proto_bytes(1, &chat_model, &mut metadata);
+    metadata
+}
+
+fn agy_step_metadata_blob(
+    model: Option<&str>,
+    response_id: Option<&str>,
+    ts_secs: u64,
+    input: u64,
+    cache_read: u64,
+    output: u64,
+) -> Vec<u8> {
+    let mut usage = Vec::new();
+    proto_varint(2, input, &mut usage);
+    proto_varint(3, output, &mut usage);
+    if cache_read > 0 {
+        proto_varint(5, cache_read, &mut usage);
+    }
+    proto_varint(10, output, &mut usage);
+    if let Some(rid) = response_id {
+        proto_bytes(11, rid.as_bytes(), &mut usage);
+    }
+
+    let mut ts = Vec::new();
+    proto_varint(1, ts_secs, &mut ts);
+
+    let mut metadata = Vec::new();
+    proto_bytes(8, &ts, &mut metadata);
+    proto_bytes(9, &usage, &mut metadata);
+    if let Some(m) = model {
+        let mut model_info = Vec::new();
+        proto_bytes(12, m.as_bytes(), &mut model_info);
+        proto_bytes(24, &model_info, &mut metadata);
+    }
+    metadata
+}
+
+fn agy_test_shared_and_pricing() -> (
+    ccusage_core::cli::SharedArgs,
+    ccusage_core::pricing::PricingMap,
+) {
+    let mut shared = ccusage_core::cli::SharedArgs::with_defaults();
+    shared.mode = ccusage_core::cli::CostMode::Calculate;
+    shared.single_thread = true;
+    shared.timezone = Some("UTC".to_string());
+    let mut pricing = ccusage_core::pricing::PricingMap::default();
+    let loaded = pricing.load_json(
+        r#"{
+            "gemini-3-pro": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000002,
+                "cache_creation_input_token_cost": 0.000001,
+                "cache_read_input_token_cost": 0.0000001
+            },
+            "gemini-3.6-flash": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000004
+            }
+        }"#,
+    );
+    assert_eq!(loaded, 2);
+    (shared, pricing)
+}
+
+type ReducedEventTuple = (String, String, i64, u64, u64, u64, u64, f64, Option<String>);
+
+fn collect_agy_reduced(
+    dbs: &[(u32, ccusage_adapter_antigravity::AntigravityDbState)],
+    shared: &ccusage_core::cli::SharedArgs,
+    pricing: &ccusage_core::pricing::PricingMap,
+) -> Vec<ReducedEventTuple> {
+    let mut reducer = ccusage_adapter_antigravity::AntigravityStreamReducer::new();
+    for (file_order, state) in dbs {
+        reducer.push_db_state(*file_order, state.clone());
+    }
+    let mut out = Vec::new();
+    reducer.finish_for_each(shared, pricing, |ev| {
+        out.push((
+            ev.session_id.to_string(),
+            ev.model.to_string(),
+            ev.timestamp.as_millis(),
+            ev.input_tokens,
+            ev.output_tokens,
+            ev.cache_creation_tokens,
+            ev.cache_read_tokens,
+            ev.cost,
+            ev.missing_pricing_model,
+        ));
+    });
+    out
+}
+
+fn loaded_entries_to_tuples(entries: &[ccusage_core::LoadedEntry]) -> Vec<ReducedEventTuple> {
+    entries
+        .iter()
+        .map(|entry| {
+            let usage = entry.data.message.usage;
+            (
+                entry.session_id.to_string(),
+                entry.model.clone().unwrap_or_default(),
+                entry.timestamp.as_millis(),
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_creation_token_count(),
+                usage.cache_read_input_tokens,
+                entry.cost,
+                entry.missing_pricing_model.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn antigravity_incremental_cursor_skips_sealed_rows_on_2000_row_db_append() {
+    let root = private_dir("agy-cursor-2000-append");
+    let db_path = root.join("large-incremental.db");
+    let conn = init_agy_db(&db_path, false);
+    conn.execute("BEGIN TRANSACTION;").expect("begin");
+    {
+        let mut gen_stmt = conn
+            .prepare("INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)")
+            .expect("prepare gen");
+        let mut step_stmt = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, ?2)")
+            .expect("prepare step");
+        for idx in 1..=2_000_i64 {
+            let rid = format!("resp-{idx}");
+            let ts = 1_778_000_000 + idx as u64;
+            let gen_blob = agy_metadata_blob("gemini-3-pro", &rid, ts, 100 + idx as u64, 50, 30);
+            gen_stmt.bind((1, idx)).expect("bind");
+            gen_stmt.bind((2, gen_blob.as_slice())).expect("bind");
+            gen_stmt.next().expect("insert gen");
+            gen_stmt.reset().expect("reset gen");
+
+            let step_blob = agy_step_metadata_blob(
+                Some("gemini-3-pro"),
+                Some(&rid),
+                ts,
+                100 + idx as u64,
+                50,
+                30,
+            );
+            step_stmt.bind((1, idx)).expect("bind");
+            step_stmt.bind((2, step_blob.as_slice())).expect("bind");
+            step_stmt.next().expect("insert step");
+            step_stmt.reset().expect("reset step");
+        }
+    }
+    conn.execute("COMMIT;").expect("commit");
+
+    let (state1, stats1) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("initial incremental parse");
+    let state1 = state1.expect("non-empty state1");
+    assert_eq!(stats1.gen_rows_scanned, 2_000);
+    assert_eq!(stats1.step_rows_scanned, 2_000);
+    assert!(state1.sealed_gen_idx.is_some());
+    assert!(state1.sealed_step_idx.is_some());
+
+    // Append 1 gen row + 1 step row at idx=2001.
+    let gen_blob = agy_metadata_blob("gemini-3-pro", "resp-2001", 1_778_005_000, 9_999, 321, 700);
+    insert_agy_row(&conn, 2_001, &gen_blob);
+    let step_blob = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("resp-2001"),
+        1_778_005_000,
+        9_999,
+        321,
+        700,
+    );
+    {
+        let mut step_stmt = conn
+            .prepare("INSERT INTO steps (idx, metadata) VALUES (?1, ?2)")
+            .expect("prepare step 2001");
+        step_stmt.bind((1, 2_001_i64)).expect("bind");
+        step_stmt.bind((2, step_blob.as_slice())).expect("bind");
+        step_stmt.next().expect("insert step 2001");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("incremental append parse");
+    let state2 = state2.expect("non-empty state2");
+    assert!(
+        !stats2.fell_back_to_full,
+        "single append must NOT fall back to full scan: {stats2:?}"
+    );
+    let max_tail_scan = (ccusage_adapter_antigravity::AGY_TAIL_WINDOW as usize) + 2;
+    assert!(
+        stats2.gen_rows_scanned <= max_tail_scan,
+        "expected <= {max_tail_scan} gen rows scanned, got {}",
+        stats2.gen_rows_scanned
+    );
+    assert!(
+        stats2.step_rows_scanned <= max_tail_scan,
+        "expected <= {max_tail_scan} step rows scanned, got {}",
+        stats2.step_rows_scanned
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_events = ccusage_adapter_antigravity::parse_db_file(&db_path)
+        .expect("full parse")
+        .expect("full events");
+    let full_entries = ccusage_adapter_antigravity::finalize_events(full_events, &shared, &pricing);
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_replaces_in_place_tail_and_running_step_without_double_counting()
+{
+    let root = private_dir("agy-cursor-inplace-running");
+    let db_path = root.join("in-place-mutate.db");
+    let conn = sqlite::open(&db_path).expect("open");
+    conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);")
+        .expect("create gen");
+    conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, metadata BLOB);")
+        .expect("create steps");
+    conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB);")
+        .expect("create traj");
+
+    {
+        let mut gen_ins = conn
+            .prepare("INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)")
+            .expect("gen_ins");
+        let mut step_ins = conn
+            .prepare("INSERT INTO steps (idx, status, metadata) VALUES (?1, ?2, ?3)")
+            .expect("step_ins");
+        for idx in 1..=100_i64 {
+            let rid = (idx != 100).then(|| format!("gen-mut-{idx}"));
+            let gen_blob = agy_metadata_blob_opt(
+                Some("gemini-3-pro"),
+                rid.as_deref(),
+                None,
+                1_778_100_000 + idx as u64,
+                100 + idx as u64,
+                0,
+                20,
+            );
+            gen_ins.bind((1, idx)).expect("bind");
+            gen_ins.bind((2, gen_blob.as_slice())).expect("bind");
+            gen_ins.next().expect("insert gen");
+            gen_ins.reset().expect("reset gen");
+
+            // Step 60 is status=2 (RUNNING), older than 100 - AGY_TAIL_WINDOW!
+            let status: i64 = if idx == 60 { 2 } else { 3 };
+            let step_rid = format!("step-mut-{idx}");
+            let step_blob = agy_step_metadata_blob(
+                Some("gemini-3-pro"),
+                Some(&step_rid),
+                1_778_100_000 + idx as u64,
+                if idx == 60 { 50 } else { 10 + idx as u64 },
+                0,
+                if idx == 60 { 5 } else { 12 },
+            );
+            step_ins.bind((1, idx)).expect("bind");
+            step_ins.bind((2, status)).expect("bind");
+            step_ins.bind((3, step_blob.as_slice())).expect("bind");
+            step_ins.next().expect("insert step");
+            step_ins.reset().expect("reset step");
+        }
+    }
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("non-empty state1");
+    assert!(
+        state1.sealed_step_idx.is_none_or(|sealed| sealed < 60),
+        "RUNNING step (status=2) at idx=60 must stay unsealed: {:?}",
+        state1.sealed_step_idx
+    );
+
+    // Mutate un-keyed tail gen row 100 IN PLACE (decreasing tokens!) and finish RUNNING step 60 (status 2 -> 3).
+    let updated_gen_100 =
+        agy_metadata_blob_opt(Some("gemini-3-pro"), None, None, 1_778_100_100, 42, 0, 9);
+    {
+        let mut gen_upd = conn
+            .prepare("UPDATE gen_metadata SET data = ?1 WHERE idx = 100")
+            .expect("gen_upd");
+        gen_upd.bind((1, updated_gen_100.as_slice())).expect("bind");
+        gen_upd.next().expect("update gen 100");
+    }
+    let finished_step_60 = agy_step_metadata_blob(
+        Some("gemini-3-pro"),
+        Some("step-mut-60"),
+        1_778_100_060,
+        1_234,
+        0,
+        500,
+    );
+    {
+        let mut step_upd = conn
+            .prepare("UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 60")
+            .expect("step_upd");
+        step_upd
+            .bind((1, finished_step_60.as_slice()))
+            .expect("bind");
+        step_upd.next().expect("update step 60");
+    }
+    drop(conn);
+
+    let (state2, stats2) = ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+        &db_path,
+        Some(&state1),
+        true,
+    )
+    .expect("state2");
+    let state2 = state2.expect("non-empty state2");
+    assert!(
+        !stats2.fell_back_to_full,
+        "in-place tail + running step update should stay incremental: {stats2:?}"
+    );
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_entries = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state2)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_entries)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_incremental_cursor_restarts_cleanly_on_truncation_boundary_edit_and_replacement() {
+    let root = private_dir("agy-cursor-truncate-replace");
+    let db_path = root.join("truncate-restart.db");
+    let conn = init_agy_db(&db_path, false);
+    for idx in 1..=80_i64 {
+        insert_agy_row(
+            &conn,
+            idx,
+            &agy_metadata_blob(
+                "gemini-3-pro",
+                &format!("trunc-{idx}"),
+                1_778_200_000 + idx as u64,
+                100 + idx as u64,
+                0,
+                20,
+            ),
+        );
+    }
+
+    let (state1, _) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_path, None, true)
+            .expect("state1");
+    let state1 = state1.expect("non-empty state1");
+    let sealed_idx = state1.sealed_gen_idx.expect("sealed_gen_idx");
+
+    // Case A: allow_incremental = false (inode change / shrink / replacement) forces clean full parse.
+    let (state_forced, stats_forced) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+            &db_path,
+            Some(&state1),
+            false,
+        )
+        .expect("forced full");
+    assert!(stats_forced.fell_back_to_full);
+    assert!(state_forced.is_some());
+
+    // Case B: mutating the sealed boundary row length triggers full-parse fallback.
+    let longer_blob = agy_metadata_blob(
+        "gemini-3.6-flash",
+        "mutated-boundary-response-with-much-longer-payload",
+        1_778_200_500,
+        999_999,
+        0,
+        88_888,
+    );
+    {
+        let mut stmt = conn
+            .prepare("UPDATE gen_metadata SET data = ?1 WHERE idx = ?2")
+            .expect("update boundary");
+        stmt.bind((1, longer_blob.as_slice())).expect("bind");
+        stmt.bind((2, sealed_idx)).expect("bind");
+        stmt.next().expect("update");
+    }
+    let (state_boundary, stats_boundary) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+            &db_path,
+            Some(&state1),
+            true,
+        )
+        .expect("boundary fallback");
+    let state_boundary = state_boundary.expect("state_boundary");
+    assert!(
+        stats_boundary.fell_back_to_full,
+        "mutating sealed boundary row length must fall back to full parse"
+    );
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let full_boundary = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full boundary")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state_boundary)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_boundary)
+    );
+
+    // Case C: truncate rows so max(idx) < sealed_gen_idx.
+    conn.execute(format!(
+        "DELETE FROM gen_metadata WHERE idx > {}",
+        sealed_idx - 10
+    ))
+    .expect("truncate");
+    drop(conn);
+
+    let (state_trunc, stats_trunc) =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(
+            &db_path,
+            Some(&state1),
+            true,
+        )
+        .expect("truncate fallback");
+    let state_trunc = state_trunc.expect("state_trunc");
+    assert!(
+        stats_trunc.fell_back_to_full,
+        "truncating max(idx) < sealed_gen_idx must fall back to full parse"
+    );
+    let full_trunc = ccusage_adapter_antigravity::finalize_events(
+        ccusage_adapter_antigravity::parse_db_file(&db_path)
+            .expect("full trunc")
+            .expect("events"),
+        &shared,
+        &pricing,
+    );
+    assert_eq!(
+        collect_agy_reduced(&[(0, state_trunc)], &shared, &pricing),
+        loaded_entries_to_tuples(&full_trunc)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn antigravity_stream_reducer_matches_discovery_order_in_reverse_shard_order() {
+    let root = private_dir("agy-stream-reverse-order");
+    let db_a = root.join("a/first.db");
+    let db_b = root.join("b/second.db");
+    let db_c = root.join("c/third.db");
+
+    // Transitive 3-DB chain: A has default model + k1, B has gemini-3-pro + k2, C has gemini-3.6-flash + (k1, k2).
+    {
+        let c = init_agy_db(&db_a, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(None, Some("k1"), None, 1_778_300_000, 100, 0, 20),
+        );
+    }
+    {
+        let c = init_agy_db(&db_b, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-3-pro"),
+                None,
+                Some("k2"),
+                1_778_300_001,
+                200,
+                0,
+                40,
+            ),
+        );
+    }
+    {
+        let c = init_agy_db(&db_c, false);
+        insert_agy_row(
+            &c,
+            1,
+            &agy_metadata_blob_opt(
+                Some("gemini-3.6-flash"),
+                Some("k1"),
+                Some("k2"),
+                1_778_300_002,
+                300,
+                0,
+                60,
+            ),
+        );
+    }
+
+    let state_a =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_a, None, true)
+            .expect("a")
+            .0
+            .expect("state_a");
+    let state_b =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_b, None, true)
+            .expect("b")
+            .0
+            .expect("state_b");
+    let state_c =
+        ccusage_adapter_antigravity::parse_db_file_incremental_with_stats(&db_c, None, true)
+            .expect("c")
+            .0
+            .expect("state_c");
+
+    let (shared, pricing) = agy_test_shared_and_pricing();
+    let mut full_raw = Vec::new();
+    for p in [&db_a, &db_b, &db_c] {
+        full_raw.extend(
+            ccusage_adapter_antigravity::parse_db_file(p)
+                .expect("full")
+                .expect("events"),
+        );
+    }
+    let full_entries = ccusage_adapter_antigravity::finalize_events(full_raw, &shared, &pricing);
+
+    // Feed in adversarial reverse order: C (2), then A (0), then B (1).
+    let reduced = collect_agy_reduced(
+        &[(2, state_c), (0, state_a), (1, state_b)],
+        &shared,
+        &pricing,
+    );
+    assert_eq!(reduced, loaded_entries_to_tuples(&full_entries));
+    assert_eq!(reduced.len(), 1);
+    assert_eq!(
+        reduced[0].0, "first",
+        "earliest file_order session must win"
+    );
+    assert_eq!(
+        reduced[0].1, "gemini-3-pro",
+        "earliest non-default model in discovery order (B before C) must win"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -12,8 +12,15 @@ use crate::{
 };
 
 pub(crate) use loader::load_entries;
-pub use loader::{finalize_event_slices, finalize_events, load_entries_with_warnings};
-pub use parser::{AntigravityUsageEvent, parse_sqlite_file as parse_db_file};
+pub use loader::{
+    AntigravityProjectedEvent, AntigravityStreamReducer, finalize_event_slices, finalize_events,
+    load_entries_with_warnings,
+};
+pub use parser::{
+    AGY_TAIL_WINDOW, AntigravityDbState, AntigravityUsageEvent, IncrementalParseStats,
+    parse_sqlite_file as parse_db_file, parse_sqlite_file_incremental as parse_db_file_incremental,
+    parse_sqlite_file_incremental_with_stats as parse_db_file_incremental_with_stats,
+};
 pub use paths::conversation_db_paths as discover_db_paths;
 pub(crate) use report::report_from_rows;
 pub use report::summarize_entries;

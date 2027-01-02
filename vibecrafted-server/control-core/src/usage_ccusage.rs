@@ -14,16 +14,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, PoisonError};
 use std::time::Instant;
 
-use ccusage_core::LoadedEntry;
+use ccusage_adapter_antigravity::{
+    AntigravityDbState, AntigravityProjectedEvent, AntigravityStreamReducer,
+};
 use ccusage_core::cli::{AgentReportKind, CodexSpeed, CostMode, PricingOverride, SharedArgs};
 use ccusage_core::pricing::{EmbeddedSnapshots, Pricing, PricingMap};
+use ccusage_core::{LoadedEntry, TimestampMs};
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 
 use crate::usage_ccusage_cache::{
     CACHE_DIR_NAME, CACHE_PARSER_VERSION, CACHE_SCHEMA_VERSION, CachedProjection, FileCacheStore,
-    FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp, StampIndex,
-    home_cache, now_unix_sec, write_atomic, write_atomic_if_changed,
+    FileStamp, HomeCacheState, ProviderCollectStats, RefreshPlan, SourceStamp, SqliteStamp,
+    StampIndex, StreamingRefreshConfig, home_cache, now_unix_sec, refresh_shards_streaming,
+    write_atomic, write_atomic_if_changed,
 };
 
 pub const PROJECTION_FILE: &str = "ccusage-sessions.json";
@@ -34,6 +38,7 @@ const CODEX_EVENTS: u64 = 1;
 // Bump Kimi parser version independently so existing Kimi shards written before
 // `KimiCachedFile::{Wire, Config}` rebuild cleanly without invalidating other providers.
 const KIMI_CACHE_PARSER_VERSION: u32 = 2;
+const AGY_CACHE_PARSER_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Provider {
@@ -71,9 +76,8 @@ impl Provider {
     fn cache_parser_version(self) -> u32 {
         match self {
             Self::Kimi => KIMI_CACHE_PARSER_VERSION,
-            Self::Claude | Self::Codex | Self::Grok | Self::Copilot | Self::Agy => {
-                CACHE_PARSER_VERSION
-            }
+            Self::Agy => AGY_CACHE_PARSER_VERSION,
+            Self::Claude | Self::Codex | Self::Grok | Self::Copilot => CACHE_PARSER_VERSION,
         }
     }
 
@@ -385,17 +389,7 @@ fn collect_provider_incremental(
                 Ok(sessions_from_entries("copilot", &entries, pricing, true))
             },
         ),
-        Provider::Agy => run_cached_provider(
-            ctx,
-            |state| &mut state.agy,
-            ccusage_adapter_antigravity::discover_db_paths,
-            |path| ccusage_adapter_antigravity::parse_db_file(path).map(Option::unwrap_or_default),
-            |files| {
-                let entries =
-                    ccusage_adapter_antigravity::finalize_event_slices(files, shared, pricing);
-                Ok(sessions_from_entries("agy", &entries, pricing, false))
-            },
-        ),
+        Provider::Agy => run_streaming_agy_provider(ctx, shared, pricing),
     }
 }
 
@@ -497,36 +491,191 @@ where
             *slot_fn(&mut state) = Some(next_index);
 
             let sessions = sessions_res.map_err(|_| "ccusage adapter failed")?;
-            let session_count = sessions.len();
-            let projection = ProjectionFile {
-                schema: SCHEMA.to_string(),
-                sessions,
-            };
-            let projection_bytes = serde_json::to_vec(&projection)
-                .map_err(|_| "ccusage projection could not be encoded")?;
-            let (written, disk_stamp, sha256) = write_atomic_if_changed(
-                &dir,
-                PROJECTION_FILE,
-                &projection_bytes,
-                state.projections.get(ctx.agent),
+            save_projection(&mut state, ctx, &dir, generation, sessions)
+        }
+    }
+}
+
+fn save_projection(
+    state: &mut HomeCacheState,
+    ctx: ProviderContext<'_>,
+    dir: &Path,
+    generation: u64,
+    sessions: Vec<ProjectedSession>,
+) -> Result<usize, &'static str> {
+    let session_count = sessions.len();
+    let projection = ProjectionFile {
+        schema: SCHEMA.to_string(),
+        sessions,
+    };
+    let projection_bytes =
+        serde_json::to_vec(&projection).map_err(|_| "ccusage projection could not be encoded")?;
+    let (written, disk_stamp, sha256) = write_atomic_if_changed(
+        dir,
+        PROJECTION_FILE,
+        &projection_bytes,
+        state.projections.get(ctx.agent),
+    )
+    .map_err(|()| "ccusage projection could not be recorded")?;
+    ctx.stats.sessions_written = written;
+    if written {
+        ctx.stats.projection_bytes_written =
+            u64::try_from(projection_bytes.len()).unwrap_or(u64::MAX);
+    }
+    state.projections.insert(
+        ctx.agent,
+        CachedProjection {
+            generation,
+            disk_stamp,
+            sha256,
+            bytes: projection_bytes,
+            session_count,
+        },
+    );
+    Ok(session_count)
+}
+
+fn sqlite_stamp_allows_incremental(prev: &SqliteStamp, cur: &SqliteStamp) -> bool {
+    #[cfg(unix)]
+    if prev.db.dev != cur.db.dev || prev.db.ino != cur.db.ino {
+        return false;
+    }
+    cur.db.len >= prev.db.len
+}
+
+fn run_streaming_agy_provider(
+    ctx: ProviderContext<'_>,
+    shared: &SharedArgs,
+    pricing: &PricingMap,
+) -> Result<usize, &'static str> {
+    let dir = ctx.home.join("telemetry").join(ctx.agent);
+    let started = Instant::now();
+    let discovered =
+        ccusage_adapter_antigravity::discover_db_paths().map_err(|_| "ccusage adapter failed")?;
+    ctx.stats.discover_ms = elapsed_ms(started);
+    let home_state = home_cache(ctx.home);
+    let mut state = home_state.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = state.agy.as_ref();
+    if let Some(index) = previous
+        && state.projections.get(ctx.agent).map(|p| p.generation) == Some(index.generation)
+        && index.matches_discovered(&discovered)
+    {
+        ctx.stats.files_discovered = discovered.len();
+        ctx.stats.files_cache_hit = discovered.len();
+        return restore_projection(&mut state, ctx, &dir);
+    }
+
+    let mut reducer = AntigravityStreamReducer::new();
+    let outcome = refresh_shards_streaming::<SqliteStamp, AntigravityDbState, _, _, _>(
+        StreamingRefreshConfig {
+            parent_dir: &dir,
+            schema_version: CACHE_SCHEMA_VERSION,
+            parser_version: ctx.parser_version,
+            prev_generation: previous.map_or(0, |index| index.generation),
+            prev_projection_includes_volatile: previous
+                .is_some_and(|index| index.projection_includes_volatile),
+        },
+        &discovered,
+        ctx.stats,
+        |path, prev, cur| {
+            let allow_incremental =
+                prev.is_some_and(|(stamp, _)| sqlite_stamp_allows_incremental(stamp, cur));
+            ccusage_adapter_antigravity::parse_db_file_incremental(
+                path,
+                prev.map(|(_, state)| state),
+                allow_incremental,
             )
-            .map_err(|()| "ccusage projection could not be recorded")?;
-            ctx.stats.sessions_written = written;
-            if written {
-                ctx.stats.projection_bytes_written =
-                    u64::try_from(projection_bytes.len()).unwrap_or(u64::MAX);
+            .map(Option::unwrap_or_default)
+        },
+        |order, db| reducer.push_db_state(u32::try_from(order).unwrap_or(u32::MAX), db),
+    )
+    .map_err(|_| "ccusage cache could not be recorded")?;
+    debug_assert_eq!(outcome.any_volatile, ctx.stats.files_volatile > 0);
+
+    let started = Instant::now();
+    let mut grouped = BTreeMap::<String, AgySessionAccumulator>::new();
+    reducer.finish_for_each(shared, pricing, |event| {
+        grouped
+            .entry(session_key("agy", event.session_id))
+            .or_default()
+            .add(event);
+    });
+    let sessions = grouped
+        .into_iter()
+        .map(|(id, session)| session.into_projected(id))
+        .collect();
+    ctx.stats.reduce_ms = ctx.stats.reduce_ms.saturating_add(elapsed_ms(started));
+    let generation = outcome.stamp_index.generation;
+    let count = save_projection(&mut state, ctx, &dir, generation, sessions)?;
+    state.agy = Some(outcome.stamp_index);
+    Ok(count)
+}
+
+#[derive(Default)]
+struct AgySessionAccumulator {
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    events: u64,
+    model_tokens: BTreeMap<String, u64>,
+    best_ms: i64,
+    price_missing: bool,
+    unpriced_models: BTreeSet<String>,
+    cost_sum: f64,
+}
+
+impl AgySessionAccumulator {
+    fn add(&mut self, event: AntigravityProjectedEvent<'_>) {
+        self.input = self.input.saturating_add(event.input_tokens);
+        self.cache_read = self.cache_read.saturating_add(event.cache_read_tokens);
+        self.cache_write = self.cache_write.saturating_add(event.cache_creation_tokens);
+        self.output = self.output.saturating_add(event.output_tokens);
+        if !event.model.is_empty() {
+            let row = event
+                .input_tokens
+                .saturating_add(event.cache_read_tokens)
+                .saturating_add(event.cache_creation_tokens)
+                .saturating_add(event.output_tokens);
+            let tokens = self
+                .model_tokens
+                .entry(event.model.to_string())
+                .or_default();
+            *tokens = tokens.saturating_add(row);
+        }
+        let ms = event.timestamp.as_millis();
+        if self.events == 0 || ms >= self.best_ms {
+            self.best_ms = ms;
+        }
+        self.events = self.events.saturating_add(1);
+        self.cost_sum += event.cost;
+        if let Some(model) = event.missing_pricing_model {
+            self.price_missing = true;
+            if crate::usage::valid_model_name(&model) {
+                self.unpriced_models.insert(model);
             }
-            state.projections.insert(
-                ctx.agent,
-                CachedProjection {
-                    generation,
-                    disk_stamp,
-                    sha256,
-                    bytes: projection_bytes,
-                    session_count,
-                },
-            );
-            Ok(session_count)
+        }
+    }
+
+    fn into_projected(self, id: String) -> ProjectedSession {
+        let text = ccusage_core::format_rfc3339_millis(TimestampMs::from_millis(self.best_ms));
+        ProjectedSession {
+            id,
+            model: dominant(&self.model_tokens),
+            recorded_at: stamp_text(&text, self.best_ms),
+            events: self.events.max(1),
+            input: self.input,
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+            output: self.output,
+            total: self
+                .input
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write)
+                .saturating_add(self.output),
+            cost_amount: (!self.price_missing).then_some(self.cost_sum),
+            cost_source: "estimated:ccusage".to_string(),
+            unpriced_models: self.unpriced_models.into_iter().collect(),
         }
     }
 }

@@ -610,7 +610,7 @@ where
                     stat_before,
                     now_sec,
                 },
-                &mut parse,
+                &mut |path, _| parse(path),
                 stats,
                 &mut parse_elapsed,
             ) {
@@ -706,7 +706,7 @@ where
     ) -> ParsedEntry<S, V>
     where
         E: fmt::Display,
-        F: FnMut(&Path) -> Result<V, E>,
+        F: FnMut(&Path, &S) -> Result<V, E>,
     {
         let ParseTarget {
             path,
@@ -721,7 +721,7 @@ where
             .saturating_add(stat_before.logical_bytes());
 
         let parse_started = Instant::now();
-        let first_res = parse(path);
+        let first_res = parse(path, &stat_before);
         *parse_elapsed = parse_elapsed.saturating_add(parse_started.elapsed());
 
         let first_value = match first_res {
@@ -756,7 +756,7 @@ where
                     .saturating_add(stat_before2.logical_bytes());
 
                 let parse_started2 = Instant::now();
-                let second_res = parse(path);
+                let second_res = parse(path, &stat_before2);
                 *parse_elapsed = parse_elapsed.saturating_add(parse_started2.elapsed());
 
                 let second_value = match second_res {
@@ -806,6 +806,177 @@ where
         }
         ParsedEntry::Skipped
     }
+}
+
+pub(crate) struct StreamingRefreshConfig<'a> {
+    pub parent_dir: &'a Path,
+    pub schema_version: u32,
+    pub parser_version: u32,
+    pub prev_generation: u64,
+    pub prev_projection_includes_volatile: bool,
+}
+
+pub(crate) struct StreamingRefreshOutcome<S> {
+    pub stamp_index: StampIndex<S>,
+    pub any_volatile: bool,
+}
+
+/// Only one bucket of the store is populated at a time. Persist it before
+/// handing its values to the reducer so no cached payload needs cloning.
+pub(crate) fn refresh_shards_streaming<S, V, E, Parse, Visit>(
+    config: StreamingRefreshConfig<'_>,
+    discovered: &[PathBuf],
+    stats: &mut ProviderCollectStats,
+    mut parse: Parse,
+    mut visit: Visit,
+) -> io::Result<StreamingRefreshOutcome<S>>
+where
+    S: SourceStamp,
+    V: Serialize + DeserializeOwned,
+    E: fmt::Display,
+    Parse: FnMut(&Path, Option<(&S, &V)>, &S) -> Result<V, E>,
+    Visit: FnMut(usize, V),
+{
+    let StreamingRefreshConfig {
+        parent_dir,
+        schema_version,
+        parser_version,
+        prev_generation,
+        prev_projection_includes_volatile,
+    } = config;
+    let shard_dir = parent_dir.join(CACHE_DIR_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&shard_dir)
+        && !meta.is_dir()
+    {
+        fs::remove_file(&shard_dir)?;
+    }
+    let mut buckets = vec![Vec::new(); SHARD_COUNT];
+    for (order, path) in discovered.iter().enumerate() {
+        let key = path_key(path);
+        buckets[usize::from(shard_index(&key))].push((order, path.as_path(), key));
+    }
+    stats.files_discovered = discovered.len();
+    let mut stamps = HashMap::with_capacity(discovered.len());
+    let mut store = FileCacheStore::<S, V>::new(schema_version, parser_version);
+    let mut parse_elapsed = Duration::ZERO;
+    let mut save_elapsed = Duration::ZERO;
+    let mut reduce_elapsed = Duration::ZERO;
+    let mut any_dirty = false;
+    let now_sec = now_unix_sec();
+    for (shard, bucket) in buckets.into_iter().enumerate() {
+        let shard_path = shard_dir.join(shard_file_name(shard as u8));
+        let exists = shard_path.exists();
+        if bucket.is_empty() && !exists {
+            continue;
+        }
+        if exists {
+            match load_shard_file::<S, V>(&shard_path, schema_version, parser_version) {
+                Ok(mut entries) => {
+                    let before = entries.len();
+                    entries.retain(|key, _| usize::from(shard_index(key)) == shard);
+                    store.dirty_shards[shard] = entries.len() != before;
+                    store.shards[shard] = entries;
+                }
+                Err(()) => store.dirty_shards[shard] = true,
+            }
+        }
+        let mut active_keys = HashSet::with_capacity(bucket.len());
+        let mut slots = Vec::with_capacity(bucket.len());
+        let mut volatile_values = Vec::new();
+        for (order, path, key) in bucket {
+            let Ok(stat_before) = S::capture(path) else {
+                continue;
+            };
+            active_keys.insert(key.clone());
+            let previous = store.shards[shard].get(&key);
+            if previous.is_some_and(|entry| entry.stamp == stat_before) {
+                stats.files_cache_hit += 1;
+                slots.push((order, ValueSlot::Cached { shard, key }));
+                continue;
+            }
+            let prev = previous.map(|entry| (&entry.stamp, &entry.value));
+            let result = store.parse_with_retry(
+                ParseTarget {
+                    path,
+                    shard,
+                    key: &key,
+                    stat_before,
+                    now_sec,
+                },
+                &mut |path, stamp| parse(path, prev, stamp),
+                stats,
+                &mut parse_elapsed,
+            );
+            match result {
+                ParsedEntry::Stable { stamp, value } => {
+                    store.shards[shard].insert(key.clone(), CacheEntry { stamp, value });
+                    store.dirty_shards[shard] = true;
+                    slots.push((order, ValueSlot::Cached { shard, key }));
+                }
+                ParsedEntry::Volatile(value) => {
+                    stats.files_volatile += 1;
+                    slots.push((order, ValueSlot::Volatile(volatile_values.len())));
+                    volatile_values.push(Some(value));
+                }
+                ParsedEntry::RetainedPrevious => {
+                    stats.files_volatile += 1;
+                    slots.push((order, ValueSlot::Cached { shard, key }));
+                }
+                ParsedEntry::Vanished | ParsedEntry::Skipped => {
+                    if matches!(result, ParsedEntry::Vanished) {
+                        active_keys.remove(&key);
+                    }
+                    store.dirty_shards[shard] |= store.shards[shard].remove(&key).is_some();
+                }
+            }
+        }
+        let before = store.shards[shard].len();
+        store.shards[shard].retain(|key, _| active_keys.contains(key));
+        let removed = before - store.shards[shard].len();
+        stats.files_removed += removed;
+        if removed > 0 || store.dirty_shards[shard] {
+            any_dirty = true;
+            store.dirty_shards[shard] = true;
+            let started = Instant::now();
+            let saved = store.save_dirty_shards(parent_dir)?;
+            save_elapsed += started.elapsed();
+            stats.shards_written += saved.shards_written;
+            stats.shards_removed += saved.shards_removed;
+            stats.cache_bytes_written = stats
+                .cache_bytes_written
+                .saturating_add(saved.bytes_written);
+        }
+        let mut entries = std::mem::take(&mut store.shards[shard]);
+        for (key, entry) in &entries {
+            stamps.insert(key.clone(), entry.stamp.clone());
+        }
+        let started = Instant::now();
+        for (order, slot) in slots {
+            let value = match slot {
+                ValueSlot::Cached { key, .. } => entries.remove(&key).map(|entry| entry.value),
+                ValueSlot::Volatile(idx) => volatile_values[idx].take(),
+            };
+            if let Some(value) = value {
+                visit(order, value);
+            }
+        }
+        reduce_elapsed += started.elapsed();
+    }
+    stats.parse_ms = u64::try_from(parse_elapsed.as_millis()).unwrap_or(u64::MAX);
+    stats.cache_save_ms = u64::try_from(save_elapsed.as_millis()).unwrap_or(u64::MAX);
+    stats.reduce_ms = u64::try_from(reduce_elapsed.as_millis()).unwrap_or(u64::MAX);
+    stats.cache_written = stats.shards_written > 0 || stats.shards_removed > 0;
+    let any_volatile = stats.files_volatile > 0;
+    let changed =
+        any_dirty || stats.files_parsed > 0 || any_volatile || prev_projection_includes_volatile;
+    Ok(StreamingRefreshOutcome {
+        stamp_index: StampIndex {
+            generation: prev_generation.wrapping_add(u64::from(changed)),
+            stamps,
+            projection_includes_volatile: any_volatile,
+        },
+        any_volatile,
+    })
 }
 
 struct ParseTarget<'a, S> {
