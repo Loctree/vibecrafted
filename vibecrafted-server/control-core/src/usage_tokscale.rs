@@ -326,6 +326,7 @@ static TOKSCALE_COLLECT_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedTokscaleCol
 
 #[cfg(test)]
 std::thread_local! {
+    static TOKSCALE_DIGEST_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOKSCALE_SPAWN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -498,6 +499,28 @@ where
             };
         }
     }
+    let binary_trusted = binary_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.is_trusted(now_sys, trust_after));
+    let dest_trusted = dest_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.is_trusted(now_sys, trust_after));
+    if binary_trusted && dest_trusted {
+        let cache = TOKSCALE_COLLECT_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(&dest)
+            && cached.timed_out
+            && cached.recorded_at.elapsed() < TIMEOUT_RETRY_COOLDOWN
+            && cached.key.source_home == source_home
+            && cached.key.binary == binary
+            && binary_stamp.as_ref() == Some(&cached.key.binary_stamp)
+            && cached.key.timeout == timeout
+            && cached.key.dest_stamp == dest_stamp
+        {
+            return cached.outcome.clone();
+        }
+    }
     let (store_digest, store_trusted) = tokscale_store_digest(&source_home, &env_map, trust_after);
     let cache_key = binary_stamp.map(|binary_stamp| TokscaleCacheKey {
         source_home: source_home.clone(),
@@ -507,30 +530,18 @@ where
         store_digest,
         dest_stamp,
     });
-    if let Some(key) = &cache_key {
-        let binary_trusted = key.binary_stamp.is_trusted(now_sys, trust_after);
-        let dest_trusted = key
-            .dest_stamp
-            .as_ref()
-            .is_some_and(|stamp| stamp.is_trusted(now_sys, trust_after));
+    if store_trusted
+        && binary_trusted
+        && dest_trusted
+        && let Some(key) = &cache_key
+    {
         let cache = TOKSCALE_COLLECT_CACHE
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = cache.get(&dest) {
-            let steady_timeout_backoff = cached.timed_out
-                && cached.recorded_at.elapsed() < TIMEOUT_RETRY_COOLDOWN
-                && cached.key.source_home == key.source_home
-                && cached.key.binary == key.binary
-                && cached.key.binary_stamp == key.binary_stamp
-                && cached.key.timeout == key.timeout
-                && cached.key.dest_stamp == key.dest_stamp
-                && binary_trusted
-                && dest_trusted;
-            if steady_timeout_backoff
-                || (store_trusted && binary_trusted && dest_trusted && cached.key == *key)
-            {
-                return cached.outcome.clone();
-            }
+        if let Some(cached) = cache.get(&dest)
+            && cached.key == *key
+        {
+            return cached.outcome.clone();
         }
     }
 
@@ -720,6 +731,8 @@ fn tokscale_store_digest(
     env_map: &BTreeMap<String, String>,
     trust_after: Duration,
 ) -> ([u8; 32], bool) {
+    #[cfg(test)]
+    TOKSCALE_DIGEST_COUNT.with(|count| count.set(count.get() + 1));
     let mut roots = vec![
         source_home.join(".claude/projects"),
         source_home.join(".config/claude/projects"),
@@ -729,8 +742,13 @@ fn tokscale_store_digest(
         source_home.join(".kimi/sessions"),
         source_home.join(".kimi-code/sessions"),
         source_home.join(".copilot"),
-        source_home.join(".gemini"),
-        source_home.join(".config/antigravity"),
+        source_home.join(".gemini/tmp"),
+        source_home.join(".gemini/antigravity/conversations"),
+        source_home.join(".gemini/antigravity-cli/conversations"),
+        source_home.join(".gemini/antigravity-ide/conversations"),
+        source_home.join(".gemini/antigravity-backup/conversations"),
+        source_home.join(".gemini/antigravity-acp/conversations"),
+        source_home.join(".config/antigravity/conversations"),
         source_home.join(".config/opencode"),
         source_home.join(".local/share/opencode"),
         source_home.join(".omp/agent/sessions"),
@@ -746,7 +764,15 @@ fn tokscale_store_digest(
     ] {
         if let Some(raw) = env_map.get(var).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                roots.push(expand_tilde(part, env_map.get("HOME").map(String::as_str)));
+                let root = expand_tilde(part, env_map.get("HOME").map(String::as_str));
+                if var == "ANTIGRAVITY_DATA_DIR"
+                    && (root.join("conversations").is_dir()
+                        || root.ends_with(".gemini/antigravity-cli"))
+                {
+                    roots.push(root.join("conversations"));
+                } else {
+                    roots.push(root);
+                }
             }
         }
     }

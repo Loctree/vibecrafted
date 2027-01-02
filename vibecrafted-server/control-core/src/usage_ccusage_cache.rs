@@ -828,7 +828,7 @@ pub(crate) fn refresh_shards_streaming<S, V, E, Parse, Visit>(
     config: StreamingRefreshConfig<'_>,
     discovered: &[PathBuf],
     stats: &mut ProviderCollectStats,
-    mut parse: Parse,
+    parse: Parse,
     mut visit: Visit,
 ) -> io::Result<StreamingRefreshOutcome<S>>
 where
@@ -837,6 +837,40 @@ where
     E: fmt::Display,
     Parse: FnMut(&Path, Option<(&S, &V)>, &S) -> Result<V, E>,
     Visit: FnMut(usize, V),
+{
+    refresh_shards_streaming_with_meta(config, discovered, stats, parse, |_, order, _, _, value| {
+        visit(order as usize, value);
+    })
+}
+
+pub(crate) fn load_shard_values<S: DeserializeOwned, V: DeserializeOwned>(
+    shard_dir: &Path,
+    shard: usize,
+    schema_version: u32,
+    parser_version: u32,
+) -> HashMap<String, V> {
+    let path = shard_dir.join(shard_file_name(shard as u8));
+    load_shard_file::<S, V>(&path, schema_version, parser_version)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(key, _)| usize::from(shard_index(key)) == shard)
+        .map(|(key, entry)| (key, entry.value))
+        .collect()
+}
+
+pub(crate) fn refresh_shards_streaming_with_meta<S, V, E, Parse, Visit>(
+    config: StreamingRefreshConfig<'_>,
+    discovered: &[PathBuf],
+    stats: &mut ProviderCollectStats,
+    mut parse: Parse,
+    mut visit: Visit,
+) -> io::Result<StreamingRefreshOutcome<S>>
+where
+    S: SourceStamp,
+    V: Serialize + DeserializeOwned,
+    E: fmt::Display,
+    Parse: FnMut(&Path, Option<(&S, &V)>, &S) -> Result<V, E>,
+    Visit: FnMut(usize, u32, &str, bool, V),
 {
     let StreamingRefreshConfig {
         parent_dir,
@@ -892,7 +926,7 @@ where
             let previous = store.shards[shard].get(&key);
             if previous.is_some_and(|entry| entry.stamp == stat_before) {
                 stats.files_cache_hit += 1;
-                slots.push((order, ValueSlot::Cached { shard, key }));
+                slots.push((order, false, ValueSlot::Cached { shard, key }));
                 continue;
             }
             let prev = previous.map(|entry| (&entry.stamp, &entry.value));
@@ -912,16 +946,16 @@ where
                 ParsedEntry::Stable { stamp, value } => {
                     store.shards[shard].insert(key.clone(), CacheEntry { stamp, value });
                     store.dirty_shards[shard] = true;
-                    slots.push((order, ValueSlot::Cached { shard, key }));
+                    slots.push((order, false, ValueSlot::Cached { shard, key }));
                 }
                 ParsedEntry::Volatile(value) => {
                     stats.files_volatile += 1;
-                    slots.push((order, ValueSlot::Volatile(volatile_values.len())));
-                    volatile_values.push(Some(value));
+                    slots.push((order, true, ValueSlot::Volatile(volatile_values.len())));
+                    volatile_values.push(Some((key, value)));
                 }
                 ParsedEntry::RetainedPrevious => {
                     stats.files_volatile += 1;
-                    slots.push((order, ValueSlot::Cached { shard, key }));
+                    slots.push((order, true, ValueSlot::Cached { shard, key }));
                 }
                 ParsedEntry::Vanished | ParsedEntry::Skipped => {
                     if matches!(result, ParsedEntry::Vanished) {
@@ -952,13 +986,19 @@ where
             stamps.insert(key.clone(), entry.stamp.clone());
         }
         let started = Instant::now();
-        for (order, slot) in slots {
-            let value = match slot {
-                ValueSlot::Cached { key, .. } => entries.remove(&key).map(|entry| entry.value),
-                ValueSlot::Volatile(idx) => volatile_values[idx].take(),
-            };
-            if let Some(value) = value {
-                visit(order, value);
+        for (order, volatile, slot) in slots {
+            let order = u32::try_from(order).unwrap_or(u32::MAX);
+            match slot {
+                ValueSlot::Cached { key, .. } => {
+                    if let Some(entry) = entries.remove(&key) {
+                        visit(shard, order, &key, volatile, entry.value);
+                    }
+                }
+                ValueSlot::Volatile(idx) => {
+                    if let Some((key, value)) = volatile_values[idx].take() {
+                        visit(shard, order, &key, volatile, value);
+                    }
+                }
             }
         }
         reduce_elapsed += started.elapsed();
