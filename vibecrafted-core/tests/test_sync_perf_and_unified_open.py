@@ -694,6 +694,83 @@ def test_scoped_first_lookup_with_lock_discovers_launcher_meta_and_sees_completi
     assert third["exit_code"] == 0
 
 
+@pytest.mark.parametrize("start_terminal", [False, True])
+def test_scoped_first_lookup_with_lock_and_runtime_meta_discovers_launcher_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start_terminal: bool
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = f"lockrt-270102-080808-{int(start_terminal):05d}"
+    root = str(tmp_path / "repo")
+    started = _now_iso(-20)
+    today_dir = dt.datetime.now().strftime("%Y_%m%d")
+
+    reports_dir = home / "artifacts" / "org" / "repo" / today_dir / "reports"
+    reports_dir.mkdir(parents=True)
+    launcher_meta = reports_dir / f"{run_id}.meta.json"
+    runtime_dir = home / "control_plane" / "runtime_runs" / run_id
+    runtime_dir.mkdir(parents=True)
+    runtime_meta = runtime_dir / "meta.json"
+
+    def write_both(status: str, **extra: object) -> None:
+        body = json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": status,
+                "started_at": started,
+                "updated_at": started,
+                "root": root,
+                "launcher_pid": os.getpid(),
+                **extra,
+            }
+        )
+        launcher_meta.write_text(body, encoding="utf-8")
+        runtime_meta.write_text(body, encoding="utf-8")
+
+    if start_terminal:
+        write_both(
+            "completed",
+            exit_code=0,
+            completed_at=started,
+            liveness="terminal",
+        )
+    else:
+        write_both("running")
+
+    lock_dir = home / "locks" / "org" / "repo"
+    lock_dir.mkdir(parents=True)
+    lock_file = lock_dir / f"{run_id}.lock"
+    lock_file.write_text(
+        f"run_id={run_id}\nagent=codex\nskill=just\nroot={root}\n"
+        f"status=running\nstarted={started}\n",
+        encoding="utf-8",
+    )
+
+    first = control_plane.lookup_run(run_id)
+    assert first is not None
+    if start_terminal:
+        assert first["state"] == "completed"
+        assert first["exit_code"] == 0
+    else:
+        assert first["state"] == "running"
+        write_both(
+            "completed",
+            exit_code=0,
+            completed_at=_now_iso(),
+            liveness="terminal",
+        )
+        second = control_plane.lookup_run(run_id)
+        assert second is not None and second["state"] == "completed"
+        assert second["exit_code"] == 0
+
+    lock_file.unlink()
+    final = control_plane.lookup_run(run_id)
+    assert final is not None and final["state"] == "completed"
+    assert final["exit_code"] == 0
+
+
 def test_scoped_lookup_recovers_preexisting_lock_only_snapshot_without_meta_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

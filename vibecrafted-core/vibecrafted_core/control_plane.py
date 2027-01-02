@@ -4215,16 +4215,14 @@ def sync_state(
                 )
             )
             cold_unknown = current is None and snapshot is None
-            # A lock can outlive the launcher that published completion.
-            lock_only = (
-                (current is not None and current.source == "lock")
-                or (
-                    current is None
-                    and snapshot is not None
-                    and snapshot.get("source") == "lock"
-                    and not _run_is_terminal(snapshot)
-                )
-            ) and not (_runtime_run_dir(scope) / "meta.json").is_file()
+            # A lock can outlive the launcher that published completion even when
+            # runtime_runs/<scope>/meta.json also exists alongside it.
+            lock_only = (current is not None and current.source == "lock") or (
+                current is None
+                and snapshot is not None
+                and snapshot.get("source") == "lock"
+                and not _run_is_terminal(snapshot)
+            )
             if cold_unknown or (lock_only and not known_launcher):
                 for path in _iter_meta_files():
                     merge_launcher_meta(path)
