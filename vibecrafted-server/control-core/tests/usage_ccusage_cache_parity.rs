@@ -17,8 +17,7 @@ use control_core::usage_ccusage::{
 };
 use control_core::usage_ccusage_cache::{
     CACHE_DIR_NAME, FileStamp, LEGACY_CACHE_FILE_NAME, ProviderCollectStats, SourceStamp,
-    clear_in_memory_cache, in_memory_resident_store_count, in_memory_stamp_count, path_cache_key,
-    shard_file_name, shard_index,
+    clear_in_memory_cache, in_memory_stamp_count, path_cache_key, shard_file_name, shard_index,
 };
 use serde_json::{Value, json};
 
@@ -2029,7 +2028,9 @@ fn antigravity_ctime_only_metadata_change_does_not_reparse_or_rewrite_shards() {
         entry_stamp["wal"]["ctime_nsec"] = json!(4);
     }
     let reencoded = zstd::stream::encode_all(
-        serde_json::to_vec(&legacy_json).expect("encode legacy").as_slice(),
+        serde_json::to_vec(&legacy_json)
+            .expect("encode legacy")
+            .as_slice(),
         3,
     )
     .expect("recompress legacy shard");
@@ -2094,11 +2095,6 @@ fn in_memory_cache_evicts_full_provider_stores_after_collect_while_keeping_warm_
     let cold = collect_with_stats(&rig.home);
     assert_eq!(stat_for(&cold.stats, Provider::Claude).files_parsed, 1);
     assert_eq!(stat_for(&cold.stats, Provider::Agy).files_parsed, 1);
-    assert_eq!(
-        in_memory_resident_store_count(&rig.home),
-        0,
-        "full FileCacheStore payloads must be dropped after each provider finishes"
-    );
     assert!(
         in_memory_stamp_count(&rig.home) >= 2,
         "lightweight in-memory StampIndex must stay populated for zero-I/O warm hits"
@@ -2119,7 +2115,6 @@ fn in_memory_cache_evicts_full_provider_stores_after_collect_while_keeping_warm_
     assert_eq!(warm_claude.files_cache_hit, 1, "{warm_claude:?}");
     assert_eq!(warm_claude.files_parsed, 0, "{warm_claude:?}");
     assert!(!warm_claude.cache_written, "{warm_claude:?}");
-    assert_eq!(in_memory_resident_store_count(&rig.home), 0);
 
     // After restart (clearing in-memory stamp index), loading from disk must isolate and
     // repair the corrupt shard, restore exact parity, and still drop full stores afterward.
@@ -2128,7 +2123,91 @@ fn in_memory_cache_evicts_full_provider_stores_after_collect_while_keeping_warm_
     let repaired_claude = stat_for(&repaired.stats, Provider::Claude);
     assert_eq!(repaired_claude.files_parsed, 1, "{repaired_claude:?}");
     assert!(repaired_claude.cache_written, "{repaired_claude:?}");
-    assert_exact_parity(&rig.home, Provider::Claude, "repaired after eviction restart");
-    assert_eq!(in_memory_resident_store_count(&rig.home), 0);
+    assert_exact_parity(
+        &rig.home,
+        Provider::Claude,
+        "repaired after eviction restart",
+    );
     assert!(in_memory_stamp_count(&rig.home) >= 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_writer_shard_update_does_not_restore_stale_in_memory_projection() {
+    use std::os::unix::fs::symlink;
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let rig = TestRig::new("external-writer-stale-proj");
+    let old = days_ago(3);
+
+    let s1 = "c1a0de00-0000-4000-8000-000000009801";
+    let s1_file = claude_path(&rig.store, s1);
+    append_line(
+        &s1_file,
+        &claude_line(
+            s1,
+            "m-9801",
+            "r-9801",
+            old,
+            "claude-opus-5-5",
+            [100, 20, 5, 15],
+        ),
+    );
+    age_file(&s1_file, 60);
+
+    // Process A caches s1 in memory (StampIndex + CachedProjection).
+    let first_a = collect_with_stats(&rig.home);
+    assert_eq!(stat_for(&first_a.stats, Provider::Claude).files_parsed, 1);
+    assert_eq!(
+        read_projected_sessions(&rig.home, Provider::Claude).len(),
+        1
+    );
+
+    // A second session file arrives on disk and an external writer (Process B,
+    // simulated via a distinct symlink path sharing the same on-disk home)
+    // updates the shards and projection before Process A runs again.
+    let s2 = "c1a0de00-0000-4000-8000-000000009802";
+    let s2_file = claude_path(&rig.store, s2);
+    append_line(
+        &s2_file,
+        &claude_line(
+            s2,
+            "m-9802",
+            "r-9802",
+            old,
+            "claude-opus-5-5",
+            [200, 40, 10, 30],
+        ),
+    );
+    age_file(&s2_file, 60);
+
+    let proc_b_home = rig.root.join("home-proc-b");
+    symlink(&rig.home, &proc_b_home).expect("symlink proc_b_home");
+    let proc_b = collect_with_stats(&proc_b_home);
+    clear_in_memory_cache(&proc_b_home);
+    assert_eq!(stat_for(&proc_b.stats, Provider::Claude).files_parsed, 1);
+    assert_eq!(
+        read_projected_sessions(&rig.home, Provider::Claude).len(),
+        2
+    );
+
+    // Process A now sees [s1, s2] != its StampIndex [s1], loads fresh shards
+    // from disk (which already include s2), and MUST NOT short-circuit into
+    // restore_projection() with its stale s1-only CachedProjection.
+    let second_a = collect_with_stats(&rig.home);
+    let stat_a = stat_for(&second_a.stats, Provider::Claude);
+    assert_eq!(
+        stat_a.files_parsed, 0,
+        "fresh on-disk shards already hold s1+s2, so zero re-parses are needed: {stat_a:?}"
+    );
+    assert_eq!(
+        read_projected_sessions(&rig.home, Provider::Claude).len(),
+        2,
+        "Process A must keep s1+s2 projection and never overwrite disk with stale s1-only bytes"
+    );
+    assert_exact_parity(
+        &rig.home,
+        Provider::Claude,
+        "after external writer shard update",
+    );
 }

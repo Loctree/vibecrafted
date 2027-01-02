@@ -261,10 +261,7 @@ pub mod api {
             .unwrap_or_else(|| store_state_payload(plane, build_state_payload(plane, now)))
     }
 
-    pub(crate) fn state_json_bytes(
-        plane: &ControlPlane,
-        now: DateTime<Utc>,
-    ) -> axum::body::Bytes {
+    pub(crate) fn state_json_bytes(plane: &ControlPlane, now: DateTime<Utc>) -> axum::body::Bytes {
         state_entry(plane, now).json_bytes
     }
 

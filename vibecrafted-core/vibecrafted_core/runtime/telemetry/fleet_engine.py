@@ -1494,6 +1494,13 @@ def _refresh_native_quota_locked(
             # Explicit refreshes must not restamp a stale projection.
             return False
     snapshot = _load_json(_quota_path(quota_root))
+    if (
+        agent != "codex"
+        and not observation.get("windows")
+        and snapshot.get("agent") == agent
+    ):
+        # A local refresh without windows may only bootstrap a missing snapshot.
+        return False
     if snapshot.get("agent") != agent:
         available = local or bool(observation.get("windows"))
         snapshot = {

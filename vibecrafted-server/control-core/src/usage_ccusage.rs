@@ -443,15 +443,12 @@ where
     let (mut store, was_corrupt) =
         FileCacheStore::load_from_disk(&shard_dir, CACHE_SCHEMA_VERSION, ctx.parser_version);
     if let Some(prev_index) = slot_fn(&mut state).as_ref() {
-        store.set_generation(prev_index.generation);
+        store.set_generation(prev_index.generation.saturating_add(1));
         store.set_projection_includes_volatile(prev_index.projection_includes_volatile);
     }
 
-    let can_short_circuit = !was_corrupt
-        && state
-            .projections
-            .get(ctx.agent)
-            .is_some_and(|proj| proj.generation == store.generation());
+    // Another process may have updated every shard since our last projection.
+    let can_short_circuit = false;
 
     let plan = store.refresh_in_place(
         &discovered,
@@ -561,8 +558,7 @@ fn restore_projection(
         proj.disk_stamp = new_stamp;
     }
     ctx.stats.sessions_written = true;
-    ctx.stats.projection_bytes_written =
-        u64::try_from(proj.bytes.len()).unwrap_or(u64::MAX);
+    ctx.stats.projection_bytes_written = u64::try_from(proj.bytes.len()).unwrap_or(u64::MAX);
     Ok(proj.session_count)
 }
 

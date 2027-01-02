@@ -349,10 +349,7 @@ where
     collect_with_lookup_trust(home, vars, TRUST_AFTER)
 }
 
-fn resolve_refresh_cooldown(
-    env_map: &BTreeMap<String, String>,
-    trust_after: Duration,
-) -> Duration {
+fn resolve_refresh_cooldown(env_map: &BTreeMap<String, String>, trust_after: Duration) -> Duration {
     if let Some(value) = env_map
         .get("VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S")
         .map(|value| value.trim())
@@ -477,6 +474,7 @@ where
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(cached) = cache.get(&dest) {
             if !cached.timed_out
+                && matches!(cached.outcome.status.as_str(), "observed" | "partial")
                 && cached.recorded_at.elapsed() < refresh_cooldown
                 && cached.key.source_home == source_home
                 && cached.key.binary == binary
@@ -487,6 +485,7 @@ where
                 return cached.outcome.clone();
             }
         } else if let Some(kept) = &existing
+            && matches!(kept.status.as_str(), "observed" | "partial")
             && fs::symlink_metadata(&dest)
                 .ok()
                 .and_then(|meta| meta.modified().ok())
@@ -2279,6 +2278,61 @@ mod tests {
         ];
         let fourth = collect_with_lookup_trust(&home, unthrottled_env, Duration::ZERO);
         assert_eq!(fourth.status, "observed");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 2);
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn transient_error_is_not_pinned_for_refresh_cooldown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("tokscale-error-not-pinned");
+        let home = root.join("vc-home");
+        let host = root.join("host");
+        let projects = host.join(".claude").join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+        let bin = root.join("fake-tokscale");
+        let flag = root.join("fail-once");
+        fs::write(&flag, "1").unwrap();
+
+        let payload = serde_json::to_string(&healthy_models_json()).unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then rm -f '{}'; exit 1; fi\nprintf '%s\\n' '{}'\n",
+            flag.display(),
+            flag.display(),
+            payload.replace('\'', "'\\''")
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cooldown_env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_REFRESH_INTERVAL_S",
+                "1800".to_string(),
+            ),
+        ];
+
+        TOKSCALE_SPAWN_COUNT.with(|c| c.set(0));
+        let first = collect_with_lookup_trust(&home, cooldown_env.clone(), Duration::ZERO);
+        assert_eq!(first.status, "error");
+        assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 1);
+
+        // Store mutates after a transient error -> cooldown must NOT pin "error" for 30m.
+        fs::write(projects.join("s2.jsonl"), "{}\n").unwrap();
+        let second = collect_with_lookup_trust(&home, cooldown_env.clone(), Duration::ZERO);
+        assert_eq!(second.status, "observed");
         assert_eq!(TOKSCALE_SPAWN_COUNT.with(std::cell::Cell::get), 2);
 
         fs::remove_dir_all(root).ok();

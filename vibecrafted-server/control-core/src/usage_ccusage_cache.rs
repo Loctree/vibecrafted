@@ -850,12 +850,6 @@ static IN_MEMORY_CACHES: OnceLock<Mutex<HomeCacheMap>> = OnceLock::new();
 
 #[doc(hidden)]
 #[must_use]
-pub fn in_memory_resident_store_count(_home: &Path) -> usize {
-    0
-}
-
-#[doc(hidden)]
-#[must_use]
 pub fn in_memory_stamp_count(home: &Path) -> usize {
     let Some(state) = IN_MEMORY_CACHES.get().and_then(|map| {
         map.lock()

@@ -549,3 +549,41 @@ def test_refresh_native_quota_and_local_quota_never_read_or_rewrite_scan_cache(
     assert claude_quota["agent"] == "claude"
     assert isinstance(claude_quota.get("quota"), dict)
     assert "drain" in claude_quota["quota"]
+
+
+def test_refresh_local_quota_preserves_existing_non_codex_windows_when_local_observation_empty(
+    tmp_path, monkeypatch
+):
+    engine = _engine()
+    monkeypatch.setenv("VIBECRAFTED_OMP_AGENT_DB", "")
+    claude_store = tmp_path / "claude-store"
+    claude_root = tmp_path / "claude-projection"
+    claude_root.mkdir(parents=True, exist_ok=True)
+    prior_generated_at = "2027-01-01T20:00:00+00:00"
+    prior_window = {
+        "id": "weekly",
+        "label": "Weekly",
+        "used_ratio": 0.4,
+        "remaining_ratio": 0.6,
+        "observed_at": prior_generated_at,
+        "source": "tokscale.cli.usage",
+        "scope": {"pool": "anthropic"},
+    }
+    engine.atomic_write_json(
+        claude_root / "quota.json",
+        {
+            "agent": "claude",
+            "status": "ok",
+            "generated_at": prior_generated_at,
+            "quota": {
+                "source": "tokscale.cli.usage",
+                "observed_at": prior_generated_at,
+                "windows": [prior_window],
+            },
+        },
+    )
+
+    assert engine.refresh_local_quota("claude", claude_store, claude_root) == 0
+    after = json.loads((claude_root / "quota.json").read_text())
+    assert after["generated_at"] == prior_generated_at
+    assert after["quota"]["windows"] == [prior_window]

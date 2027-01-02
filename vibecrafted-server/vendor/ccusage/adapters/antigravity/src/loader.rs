@@ -99,8 +99,7 @@ pub fn finalize_event_slices(
     pricing: &PricingMap,
 ) -> Vec<LoadedEntry> {
     let timezone = parse_tz(shared.timezone.as_deref());
-    let mut events =
-        deduplicate_events(files.iter().flat_map(|events| events.iter().cloned()));
+    let mut events = deduplicate_events(files.iter().flat_map(|events| events.iter().cloned()));
     events.sort_by_key(|event| event.timestamp);
     events
         .into_iter()
