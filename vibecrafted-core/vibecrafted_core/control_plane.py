@@ -4220,19 +4220,14 @@ def sync_state(
 
         if scoped and scan_launcher_metas:
             current = merged.get(scope)
-            snapshot = previous_snapshots.get(scope)
-            prev_known_launcher = bool(
-                snapshot
-                and isinstance(snapshot.get("meta"), str)
-                and snapshot["meta"].endswith(".meta.json")
-            )
+            loaded_launcher = scope in known_launcher_metas
             event_meta = (
                 current.extra.get("meta")
                 if current is not None and isinstance(current.extra.get("meta"), str)
                 else None
             )
             if (
-                not prev_known_launcher
+                not loaded_launcher
                 and isinstance(event_meta, str)
                 and event_meta.endswith(".meta.json")
             ):
@@ -4242,23 +4237,21 @@ def sync_state(
                     # preserve canonical precedence without walking artifacts/.
                     discovered = dict(known_launcher_metas)
                     merge_launcher_meta(event_meta_path, into=discovered)
-                    if discovered:
+                    if scope in discovered:
+                        loaded_launcher = True
                         merged = _fold_non_meta_sources(discovered)
                         current = merged.get(scope)
 
-            known_launcher = prev_known_launcher or (
-                isinstance(event_meta, str) and event_meta.endswith(".meta.json")
-            )
             needs_launcher_discovery = (
                 current is None
                 or current.source == "lock"
                 or current.state == "unknown"
             )
-            if needs_launcher_discovery and not known_launcher:
+            if needs_launcher_discovery and not loaded_launcher:
                 discovered = dict(known_launcher_metas)
                 for path in _iter_meta_files():
                     merge_launcher_meta(path, into=discovered)
-                if discovered:
+                if discovered != known_launcher_metas:
                     # Replay non-meta sources after launcher discovery so
                     # precedence matches unscoped sync.
                     merged = _fold_non_meta_sources(discovered)

@@ -1100,3 +1100,151 @@ def test_scoped_sync_loads_event_declared_launcher_meta_without_artifacts_walk(
     assert found["state"] == "completed"
     assert found["exit_code"] == 0
     assert found["meta"] == str(launcher_meta)
+
+
+@pytest.mark.parametrize("with_stale_lock", [False, True])
+def test_scoped_sync_recovers_relocated_launcher_meta_when_snapshot_path_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_stale_lock: bool
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "reloc-270102-01"
+    started = _now_iso(-60)
+    old_meta = (
+        home / "artifacts" / "org" / "old-dir" / "2027_0102" / f"{run_id}.meta.json"
+    )
+    new_meta = (
+        home / "artifacts" / "org" / "new-dir" / "2027_0102" / f"{run_id}.meta.json"
+    )
+    new_meta.parent.mkdir(parents=True)
+    new_meta.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "completed",
+                "exit_code": 0,
+                "liveness": "terminal",
+                "started_at": started,
+                "updated_at": _now_iso(),
+                "completed_at": _now_iso(),
+                "root": str(tmp_path / "repo"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    snapshots = home / "control_plane" / "runs"
+    snapshots.mkdir(parents=True)
+    (snapshots / f"{run_id}.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "state": "running",
+                "status": "running",
+                "source": "lock" if with_stale_lock else "agent-meta",
+                "started_at": started,
+                "meta": str(old_meta),
+            }
+        ),
+        encoding="utf-8",
+    )
+    if with_stale_lock:
+        lock_dir = home / "locks" / "org" / "repo"
+        lock_dir.mkdir(parents=True)
+        (lock_dir / f"{run_id}.lock").write_text(
+            f"run_id={run_id}\nagent=codex\nskill=just\nroot={tmp_path / 'repo'}\n"
+            f"status=running\nstarted={started}\n",
+            encoding="utf-8",
+        )
+
+    first = control_plane.lookup_run(run_id)
+    assert first is not None
+    assert first["state"] == "completed"
+    assert first["exit_code"] == 0
+    assert first["meta"] == str(new_meta)
+
+    def fail_meta_walk(**_kwargs):
+        raise AssertionError(
+            "second scoped poll after relocation recovery must not walk artifacts/"
+        )
+
+    monkeypatch.setattr(control_plane, "_iter_meta_files", fail_meta_walk)
+    second = control_plane.lookup_run(run_id)
+    assert second is not None
+    assert second["state"] == "completed"
+    assert second["exit_code"] == 0
+    assert second["meta"] == str(new_meta)
+
+
+def test_scoped_sync_loads_event_meta_directly_when_snapshot_meta_path_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "reloc-evt-270102-01"
+    old_meta = (
+        home / "artifacts" / "org" / "old-dir" / "2027_0102" / f"{run_id}.meta.json"
+    )
+    new_meta = (
+        home / "artifacts" / "org" / "new-dir" / "2027_0102" / f"{run_id}.meta.json"
+    )
+    new_meta.parent.mkdir(parents=True)
+    new_meta.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "completed",
+                "exit_code": 0,
+                "liveness": "terminal",
+                "root": str(tmp_path / "repo"),
+                "updated_at": _now_iso(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    snapshots = home / "control_plane" / "runs"
+    snapshots.mkdir(parents=True)
+    (snapshots / f"{run_id}.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "state": "running",
+                "meta": str(old_meta),
+            }
+        ),
+        encoding="utf-8",
+    )
+    events_path = home / "control_plane" / "events.jsonl"
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    events_path.write_text(
+        json.dumps(
+            {
+                "ts": _now_iso(-10),
+                "run_id": run_id,
+                "kind": "launch",
+                "payload": {
+                    "agent": "codex",
+                    "skill": "justdo",
+                    "root": str(tmp_path / "repo"),
+                    "meta": str(new_meta),
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def fail_meta_walk(**_kwargs):
+        raise AssertionError(
+            "event-declared relocated launcher meta must load directly without walking artifacts/"
+        )
+
+    monkeypatch.setattr(control_plane, "_iter_meta_files", fail_meta_walk)
+    found = control_plane.lookup_run(run_id)
+    assert found is not None
+    assert found["state"] == "completed"
+    assert found["exit_code"] == 0
+    assert found["meta"] == str(new_meta)
