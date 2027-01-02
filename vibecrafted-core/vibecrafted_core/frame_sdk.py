@@ -21,7 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -205,23 +205,78 @@ def list_frame_sessions() -> dict[str, Any]:
 
 
 def _stable_frame_web_origin_configured() -> bool:
+    """Mirror ToolDestinationConfiguration.parse, including errors in other tools."""
+
+    def unquote(value: str) -> str:
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            return value[1:-1]
+        return value
+
+    destinations: dict[str, urllib.parse.SplitResult] = {}
+    current_key = None
+    inside_tools = False
     try:
-        with config_path().open("rb") as stream:
-            config = tomllib.load(stream)
-        raw = config["tools"]["vc-frame"]["url"]
-        if not isinstance(raw, str) or any(ch.isspace() for ch in raw):
-            return False
-        origin = urllib.parse.urlsplit(raw)
-        return (
-            origin.scheme in {"http", "https"}
-            and origin.hostname in {"localhost", "127.0.0.1", "::1"}
-            and origin.username is None
-            and origin.port != 0
-            and "?" not in raw
-            and "#" not in raw
-        )
-    except (OSError, KeyError, TypeError, ValueError):
+        for line in config_path().read_text(encoding="utf-8").splitlines():
+            quoted = False
+            for index, char in enumerate(line):
+                if char == '"':
+                    quoted = not quoted
+                elif char == "#" and not quoted:
+                    line = line[:index]
+                    break
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("["):
+                if not line.endswith("]"):
+                    return False
+                header = line[1:-1].strip()
+                if header.startswith("[") and header.endswith("]"):
+                    return False
+                current_key = None
+                inside_tools = header == "tools"
+                if header.startswith("tools."):
+                    current_key = unquote(header.removeprefix("tools.").strip())
+                    if current_key not in {"slack-console", "vc-frame"}:
+                        return False
+                continue
+
+            name, equals, value = line.partition("=")
+            if not equals or inside_tools:
+                return False
+            if current_key is None:
+                continue
+            value = value.strip()
+            if (
+                unquote(name.strip()) != "url"
+                or len(value) < 2
+                or not (value.startswith('"') and value.endswith('"'))
+            ):
+                return False
+            raw = value[1:-1]
+            if not raw:
+                continue
+            if any(
+                ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf"} for ch in raw
+            ):
+                return False
+            origin = urllib.parse.urlsplit(raw)
+            if (
+                origin.scheme not in {"http", "https"}
+                or not origin.hostname
+                or origin.username is not None
+                or origin.password is not None
+                or origin.port == 0
+                or "?" in raw
+                or "#" in raw
+            ):
+                return False
+            destinations[current_key] = origin
+    except (OSError, ValueError):
         return False
+
+    frame = destinations.get("vc-frame")
+    return frame is not None and frame.hostname in {"localhost", "127.0.0.1", "::1"}
 
 
 def _supports_frame_open(plist_path: Path, scheme: str) -> bool:
@@ -284,11 +339,20 @@ def _running_unified_vibecrafted_app() -> tuple[str, str] | None:
 def open_frame_session(session: str, *, cwd: str = "") -> tuple[int, dict[str, Any]]:
     """Prefer a running unified app, then focus, switch, or open vc-terminal."""
     target = session.strip()
+    if not _valid_frame_session_name(target):
+        return 2, {
+            "schema": FRAME_OPEN_SCHEMA,
+            "ok": False,
+            "session": target,
+            "error": f"invalid vc-frame session name: {session!r}",
+        }
     listing = list_frame_sessions()
     live_sessions: list[str] = list(listing.get("sessions") or [])
     unified = (
         _running_unified_vibecrafted_app()
-        if _UNIFIED_URL_SESSION_RE.fullmatch(target) and target in live_sessions
+        if target not in {".", ".."}
+        and _UNIFIED_URL_SESSION_RE.fullmatch(target)
+        and target in live_sessions
         else None
     )
     if unified is not None:
@@ -314,13 +378,6 @@ def open_frame_session(session: str, *, cwd: str = "") -> tuple[int, dict[str, A
                     "session": target,
                 }
 
-    if not _valid_frame_session_name(target):
-        return 2, {
-            "schema": FRAME_OPEN_SCHEMA,
-            "ok": False,
-            "session": target,
-            "error": f"invalid vc-frame session name: {session!r}",
-        }
     try:
         vc_frame = resolve_frame()
     except ProductUnavailable as exc:

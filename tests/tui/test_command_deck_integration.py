@@ -717,13 +717,18 @@ def test_stable_frame_web_auth_bootstrap_and_nightly_url_routing_wired() -> None
     assert "func cancelPendingAuthentication()" in frame_web_deck
     assert "cancelPendingAuthentication()" in shell
 
-    # 2. Parent process VC_FRAME*/ZELLIJ* scrubbing happens once at launch (before background
-    #    threads start, avoiding POSIX unsetenv data races), never lazily inside Ghostty init.
+    # 2. Parent process VC_FRAME*/ZELLIJ* scrubbing happens in main.swift BEFORE
+    #    NSApplication.shared (guaranteed single-threaded startup, avoiding POSIX
+    #    unsetenv data races), never lazily inside Ghostty init or after AppKit init.
+    main_swift = (APP / "main.swift").read_text()
+    bootstrap_swift = (APP / "CommandDeck/FrameWebAuthBootstrap.swift").read_text()
     assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" not in ghostty
-    launch_body = delegate.split("func applicationDidFinishLaunching(", 1)[1].split(
-        "func applicationShouldHandleReopen(", 1
-    )[0]
-    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" in launch_body
+    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" not in delegate
+    assert "NativeFrameLaunchSpec.scrubProcessEnvironment()" in main_swift
+    assert main_swift.index(
+        "NativeFrameLaunchSpec.scrubProcessEnvironment()"
+    ) < main_swift.index("NSApplication.shared")
+    assert "httpCookieStore.delete(cookie)" in bootstrap_swift
 
     # 3. Unified window advertises VCFrameOpenURLSupported, accepts vibecrafted:// and
     #    vibecrafted-nightly:// frame/open?session=..., and validates session existence

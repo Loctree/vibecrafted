@@ -309,7 +309,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, Comman
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    NativeFrameLaunchSpec.scrubProcessEnvironment()
     if isNightly && AppInstanceOwnership.isSpecialLaunch(arguments: ProcessInfo.processInfo.arguments) {
       fputs("Nightly uses an installed runtime. Use the stable installer for runtime changes.\n", stderr)
       exit(EXIT_FAILURE)

@@ -619,3 +619,232 @@ def test_running_unified_app_requires_frame_open_capability_in_info_plist(
         "io.vetcoders.vibecrafted.nightly",
         "vibecrafted-nightly",
     )
+
+
+def test_scoped_first_lookup_with_lock_discovers_launcher_meta_and_sees_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "lockfirst-270102-060606-66666"
+    root = str(tmp_path / "repo")
+    started = _now_iso(-20)
+    today_dir = dt.datetime.now().strftime("%Y_%m%d")
+
+    reports_dir = home / "artifacts" / "org" / "repo" / today_dir / "reports"
+    reports_dir.mkdir(parents=True)
+    meta_path = reports_dir / f"{run_id}.meta.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "running",
+                "started_at": started,
+                "updated_at": started,
+                "root": root,
+                "launcher_pid": os.getpid(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    lock_dir = home / "locks" / "org" / "repo"
+    lock_dir.mkdir(parents=True)
+    lock_file = lock_dir / f"{run_id}.lock"
+    lock_file.write_text(
+        f"run_id={run_id}\nagent=codex\nskill=just\nroot={root}\n"
+        f"status=running\nstarted={started}\n",
+        encoding="utf-8",
+    )
+
+    # First scoped lookup WITHOUT any prior full sync or snapshot.
+    first = control_plane.lookup_run(run_id)
+    assert first is not None and first["state"] == "running"
+
+    # Update ONLY launcher metadata to completed (lock still present).
+    completed_at = _now_iso()
+    meta_path.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "completed",
+                "exit_code": 0,
+                "liveness": "terminal",
+                "started_at": started,
+                "updated_at": completed_at,
+                "completed_at": completed_at,
+                "root": root,
+                "launcher_pid": os.getpid(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    second = control_plane.lookup_run(run_id)
+    assert second is not None and second["state"] == "completed"
+    assert second["exit_code"] == 0
+
+    lock_file.unlink()
+    third = control_plane.lookup_run(run_id)
+    assert third is not None and third["state"] == "completed"
+    assert third["exit_code"] == 0
+
+
+def test_scoped_lookup_recovers_preexisting_lock_only_snapshot_without_meta_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / ".vibecrafted"
+    monkeypatch.setenv("VIBECRAFTED_HOME", str(home))
+    run_id = "locksnap-270102-070707-77777"
+    root = str(tmp_path / "repo")
+    started = _now_iso(-20)
+    completed_at = _now_iso()
+    today_dir = dt.datetime.now().strftime("%Y_%m%d")
+
+    # Pre-existing running lock-only snapshot lacking a launcher meta path.
+    snap_dir = home / "control_plane" / "runs"
+    snap_dir.mkdir(parents=True)
+    (snap_dir / f"{run_id}.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "state": "running",
+                "agent": "codex",
+                "skill": "justdo",
+                "source": "lock",
+                "started_at": started,
+                "updated_at": started,
+                "root": root,
+                "health": "active",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reports_dir = home / "artifacts" / "org" / "repo" / today_dir / "reports"
+    reports_dir.mkdir(parents=True)
+    (reports_dir / f"{run_id}.meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "agent": "codex",
+                "skill_code": "just",
+                "status": "completed",
+                "exit_code": 0,
+                "liveness": "terminal",
+                "started_at": started,
+                "updated_at": completed_at,
+                "completed_at": completed_at,
+                "root": root,
+                "launcher_pid": os.getpid(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    found = control_plane.lookup_run(run_id)
+    assert found is not None and found["state"] == "completed"
+    assert found["exit_code"] == 0
+
+
+@pytest.mark.parametrize(
+    ("toml_text", "expected"),
+    [
+        ('[tools.vc-frame]\nurl = "http://127.0.0.1:9000"\n', True),
+        (
+            '[server]\nport = 3024\n\n[tools.vc-frame]\nurl = "http://localhost:9000" # comment\n',
+            True,
+        ),
+        ("[tools.vc-frame]\nurl='http://localhost:9000'\n", False),
+        (
+            '[tools.vc-frame]\nurl = "http://localhost:9000"\nextra = "unsupported"\n',
+            False,
+        ),
+        (
+            '[tools.unknown]\nurl = "http://localhost:9001"\n\n[tools.vc-frame]\nurl = "http://localhost:9000"\n',
+            False,
+        ),
+        (
+            '[tools]\nvc-frame = "http://localhost:9000"\n',
+            False,
+        ),
+        ('[tools.vc-frame]\nurl = "https://remote.example.com"\n', False),
+    ],
+)
+def test_stable_frame_web_origin_matches_swift_tool_destinations_parser(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    toml_text: str,
+    expected: bool,
+) -> None:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(toml_text, encoding="utf-8")
+    monkeypatch.setattr(frame_sdk, "config_path", lambda: cfg)
+    assert frame_sdk._stable_frame_web_origin_configured() is expected
+
+
+@pytest.mark.parametrize("dot_session", [".", ".."])
+def test_frame_open_does_not_dispatch_dot_sessions_to_unified_url(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    dot_session: str,
+) -> None:
+    fake_frame = tmp_path / "vc-frame"
+    monkeypatch.setattr(frame_sdk, "resolve_frame", lambda: fake_frame)
+    monkeypatch.setattr(
+        frame_sdk,
+        "_running_unified_vibecrafted_app",
+        lambda: ("io.vetcoders.vibecrafted", "vibecrafted"),
+    )
+    monkeypatch.setattr(
+        frame_sdk,
+        "list_frame_sessions",
+        lambda: {"available": True, "sessions": [dot_session]},
+    )
+    monkeypatch.setattr(frame_sdk, "_activate_vc_terminal_app", lambda: None)
+    monkeypatch.setattr(frame_sdk, "_session_client_ids", lambda *_a, **_kw: [])
+    fake_term = tmp_path / "vc-terminal"
+    fake_entry = tmp_path / "vc-terminal-product-entry.sh"
+    monkeypatch.setattr(frame_sdk, "resolve_terminal", lambda: fake_term)
+    monkeypatch.setattr(
+        frame_sdk, "_resolve_product_entry_scripts", lambda: (fake_entry, None)
+    )
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(
+        frame_sdk.subprocess,
+        "Popen",
+        lambda argv, **_kw: spawned.append(list(argv)) or SimpleNamespace(pid=4242),
+    )
+
+    def fail_open(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        if argv and argv[0] == "/usr/bin/open":
+            raise AssertionError(
+                f"must not dispatch dot session {dot_session!r} via unified URL"
+            )
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(frame_sdk.subprocess, "run", fail_open)
+
+    rc, payload = frame_sdk.open_frame_session(dot_session)
+    assert rc == 0
+    assert payload["ok"] is True
+    assert payload.get("host") != "io.vetcoders.vibecrafted"
+    assert spawned
+
+
+def test_frame_open_validates_session_name_before_listing_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_list() -> dict[str, object]:
+        raise AssertionError(
+            "invalid session name must fail fast before list_frame_sessions"
+        )
+
+    monkeypatch.setattr(frame_sdk, "list_frame_sessions", fail_list)
+    rc, payload = frame_sdk.open_frame_session("-invalid")
+    assert rc == 2
+    assert payload["ok"] is False

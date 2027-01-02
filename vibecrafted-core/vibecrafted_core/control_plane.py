@@ -4111,7 +4111,23 @@ def sync_state(
         def merge_launcher_meta(path: Path) -> None:
             status = _normalize_agent_meta(path)
             if status is not None and _in_scope(status.run_id):
-                merged[status.run_id] = _merge_status(merged.get(status.run_id), status)
+                existing = merged.get(status.run_id)
+                if (
+                    existing is not None
+                    and existing.source == "lock"
+                    and (status.state in FINAL_STATES or status.exit_code is not None)
+                ):
+                    lock_started = _parse_iso(existing.started_at)
+                    meta_started = _parse_iso(status.started_at)
+                    if (
+                        not lock_started
+                        or not meta_started
+                        or lock_started.astimezone(dt.UTC)
+                        <= meta_started.astimezone(dt.UTC)
+                    ):
+                        merged[status.run_id] = status
+                        return
+                merged[status.run_id] = _merge_status(existing, status)
 
         def _refresh_known_launcher_metas() -> None:
             # Only launcher snapshots establish a discovery root. A runtime
@@ -4154,18 +4170,27 @@ def sync_state(
             if status is None or not _in_scope(status.run_id):
                 continue
             prev = previous_snapshots.get(status.run_id)
+            existing = merged.get(status.run_id)
+            terminal_starts = []
             if prev and _run_is_terminal(prev):
+                terminal_starts.append(_parse_iso(prev.get("started_at")))
+            if (
+                scoped
+                and scan_launcher_metas
+                and existing is not None
+                and (existing.state in FINAL_STATES or existing.exit_code is not None)
+            ):
+                terminal_starts.append(_parse_iso(existing.started_at))
+            if terminal_starts:
                 # Cleanup can lag completion. Only a proven later start
                 # permits a lock to represent a new incarnation of the run.
                 started = _parse_iso(status.started_at)
-                prior = _parse_iso(prev.get("started_at"))
-                if (
-                    not started
-                    or not prior
-                    or started.astimezone(dt.UTC) <= prior.astimezone(dt.UTC)
+                if not started or any(
+                    not prior or started.astimezone(dt.UTC) <= prior.astimezone(dt.UTC)
+                    for prior in terminal_starts
                 ):
                     continue
-            merged[status.run_id] = _merge_status(merged.get(status.run_id), status)
+            merged[status.run_id] = _merge_status(existing, status)
 
         for path in _iter_marbles_state_files():
             status = _normalize_marbles_state(path)
@@ -4179,14 +4204,30 @@ def sync_state(
             snapshots=previous_snapshots,
         )
 
-        if (
-            scoped
-            and scan_launcher_metas
-            and scope not in merged
-            and scope not in previous_snapshots
-        ):
-            for path in _iter_meta_files():
-                merge_launcher_meta(path)
+        if scoped and scan_launcher_metas:
+            current = merged.get(scope)
+            snapshot = previous_snapshots.get(scope)
+            known_launcher = any(
+                isinstance(meta, str) and meta.endswith(".meta.json")
+                for meta in (
+                    current.extra.get("meta") if current else None,
+                    snapshot.get("meta") if snapshot else None,
+                )
+            )
+            cold_unknown = current is None and snapshot is None
+            # A lock can outlive the launcher that published completion.
+            lock_only = (
+                (current is not None and current.source == "lock")
+                or (
+                    current is None
+                    and snapshot is not None
+                    and snapshot.get("source") == "lock"
+                    and not _run_is_terminal(snapshot)
+                )
+            ) and not (_runtime_run_dir(scope) / "meta.json").is_file()
+            if cold_unknown or (lock_only and not known_launcher):
+                for path in _iter_meta_files():
+                    merge_launcher_meta(path)
 
         payload_runs = []
         run_snapshot_dir().mkdir(parents=True, exist_ok=True)

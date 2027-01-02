@@ -184,6 +184,10 @@ final class FrameWebAuthBootstrapper {
     }
     guard !Task.isCancelled else { return .serviceUnreachable(reason: "vc-frame web login cancelled.") }
     await websiteDataStore.httpCookieStore.setCookie(cookie)
+    if Task.isCancelled {
+      await websiteDataStore.httpCookieStore.delete(cookie)
+      return .serviceUnreachable(reason: "vc-frame web login cancelled.")
+    }
     return .authenticated(cookieName: cookie.name)
   }
 
