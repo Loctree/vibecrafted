@@ -974,6 +974,8 @@ fn write_cached_reading(path: &Path, reading: &CachedReading) -> bool {
 }
 
 fn run_bounded(mut command: Command, timeout: Duration) -> (i32, String, String, bool) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let Ok(mut child) = command.spawn() else {
         return (127, String::new(), "spawn_failed".to_string(), false);
     };
@@ -989,14 +991,12 @@ fn run_bounded(mut command: Command, timeout: Duration) -> (i32, String, String,
             Ok(Some(status)) => break status.code().unwrap_or(1),
             Ok(None) if Instant::now() >= deadline => {
                 timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 break 124;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 break 1;
             }
         }
@@ -1005,6 +1005,22 @@ fn run_bounded(mut command: Command, timeout: Duration) -> (i32, String, String,
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
     (exit_code, stdout, stderr, timed_out)
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(child.id())
+        && pgid > 1
+    {
+        // SAFETY: process_group(0) made this child the sole leader of a new group (`pgid > 1`).
+        // The child has not been reaped, so its PID cannot have been reused.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage -- kill(-pgid, SIGKILL) on dedicated process_group(0) before wait()
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn read_capped<R: Read>(pipe: Option<R>, limit: usize) -> String {
@@ -2679,5 +2695,95 @@ mod tests {
         );
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tokscale_timeout_kills_descendant_process_group_and_unblocks_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("tokscale-timeout-kills-pgid");
+        let home = root.join("vc-home");
+        let host = root.join("host");
+        let projects = host.join(".claude").join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join("s1.jsonl"), "{}\n").unwrap();
+
+        let child_pid_file = root.join("grandchild.pid");
+        let bin = root.join("wrapper-spawning-descendant");
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\nchild_pid=$!\nprintf '%s\\n' \"$child_pid\" > '{}'\nwait \"$child_pid\"\n",
+            child_pid_file.display()
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = [
+            ("HOME", host.to_string_lossy().into_owned()),
+            (
+                "VIBECRAFTED_TOKSCALE_HOME",
+                host.to_string_lossy().into_owned(),
+            ),
+            (
+                "VIBECRAFTED_TOKSCALE_BIN",
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("VIBECRAFTED_TOKSCALE_TIMEOUT_S", "1".to_string()),
+        ];
+
+        let started = Instant::now();
+        let outcome = collect_with_lookup_trust(&home, env, Duration::ZERO);
+        let elapsed = started.elapsed();
+
+        let grandchild_pid: Option<u32> = fs::read_to_string(&child_pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&pid| pid > 1);
+
+        // Give the kernel a brief moment to finish tearing down the killed process group.
+        let mut grandchild_alive = false;
+        if let Some(pid) = grandchild_pid {
+            let pid_arg = pid.to_string();
+            for _ in 0..20 {
+                let alive = Command::new("kill")
+                    .args(["-0", &pid_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !alive {
+                    grandchild_alive = false;
+                    break;
+                }
+                grandchild_alive = true;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if grandchild_alive {
+                // Best-effort cleanup so a failing test never leaks `sleep 30`.
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+
+        fs::remove_dir_all(root).ok();
+
+        assert_eq!(outcome.reason, "models_timeout", "{outcome:?}");
+        assert!(
+            grandchild_pid.is_some(),
+            "wrapper must have spawned and recorded descendant pid"
+        );
+        assert!(
+            !grandchild_alive,
+            "timeout must terminate descendant processes in the tokscale process group (pid={grandchild_pid:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout must unblock stdout/stderr readers promptly instead of waiting for descendants (elapsed={elapsed:?})"
+        );
     }
 }
